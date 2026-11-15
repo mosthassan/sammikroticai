@@ -70,6 +70,15 @@ class SaasRbacAndAccessCodesTest {
                 }
                 .map { it.value }
         }
+
+        override suspend fun queryCollection(collectionPath: String, field: String, value: Any): List<Map<String, Any?>> {
+            val prefix = collectionPath.trimEnd('/') + "/"
+            return docs.entries
+                .filter { (k, data) ->
+                    k.startsWith(prefix) && !k.removePrefix(prefix).contains("/") && data[field] == value
+                }
+                .map { it.value }
+        }
     }
 
     @Before

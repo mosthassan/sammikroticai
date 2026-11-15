@@ -518,7 +518,7 @@ fun SplashScreen(
                                 }
                             )
                         },
-                        onSubmitRoleOnboarding = {
+                        onSubmitRoleOnboarding = { isCodeFallbackExpanded ->
                             val role = selectedGatewayRole ?: AppUserRole.NETWORK_OWNER
                             val cleanEmail = emailInput.trim()
                             when (role) {
@@ -550,13 +550,13 @@ fun SplashScreen(
                                 }
                                 AppUserRole.DISTRIBUTOR_AGENT -> {
                                     if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
-                                        gatewayError = "يرجى إدخال البريد الإلكتروني لربط حساب الوكيل واسترجاعه عند تغيير الهاتف"
+                                        gatewayError = "يرجى إدخال البريد الإلكتروني لربط حساب الوكيل"
                                         return@SplashRoleEmailOnboardingCard
                                     }
-                                    if (agentCodeInput.isBlank()) {
+                                    if (!isCodeFallbackExpanded) {
                                         viewModel?.recoverOrBindEmailIdentity(
                                             email = cleanEmail,
-                                            displayName = agentPinInput.trim(),
+                                            displayName = "",
                                             selectedRole = AppUserRole.DISTRIBUTOR_AGENT,
                                             onResult = { resolution ->
                                                 when (resolution) {
@@ -586,11 +586,11 @@ fun SplashScreen(
                                     }
                                 }
                                 AppUserRole.POS_MERCHANT -> {
-                                    if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
-                                        gatewayError = "يرجى إدخال البريد الإلكتروني لربط بوابة نقطة البيع واسترجاعها تلقائياً"
+                                    if (!isCodeFallbackExpanded && (cleanEmail.isBlank() || !cleanEmail.contains("@"))) {
+                                        gatewayError = "يرجى إدخال البريد الإلكتروني لربط بوابة نقطة البيع"
                                         return@SplashRoleEmailOnboardingCard
                                     }
-                                    if (posCodeInput.isBlank()) {
+                                    if (!isCodeFallbackExpanded) {
                                         viewModel?.recoverOrBindEmailIdentity(
                                             email = cleanEmail,
                                             displayName = displayNameInput.trim(),
@@ -817,7 +817,7 @@ private fun SplashRoleEmailOnboardingCard(
     onBackToRoles: () -> Unit,
     onGoogleOneTapRecoverOrBind: () -> Unit,
     onCheckEmailCloudRecovery: () -> Unit,
-    onSubmitRoleOnboarding: () -> Unit
+    onSubmitRoleOnboarding: (Boolean) -> Unit
 ) {
     val accentColor = when (role) {
         AppUserRole.NETWORK_OWNER -> BrandCyanPrimary
@@ -1144,7 +1144,7 @@ private fun SplashRoleEmailOnboardingCard(
             }
 
             Button(
-                onClick = onSubmitRoleOnboarding,
+                onClick = { onSubmitRoleOnboarding(isCodeFallbackExpanded) },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = accentColor,
                     contentColor = Color(0xFF03252E)

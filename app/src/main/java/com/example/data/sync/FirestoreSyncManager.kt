@@ -59,6 +59,7 @@ interface FirestoreAdapter {
     suspend fun delete(path: String) {}
     suspend fun listCollection(collectionPath: String): List<Pair<String, Map<String, Any?>>> = emptyList()
     suspend fun queryCollectionGroup(collectionId: String, field: String, value: Any): List<Map<String, Any?>> = emptyList()
+    suspend fun queryCollection(collectionPath: String, field: String, value: Any): List<Map<String, Any?>> = emptyList()
 }
 
 class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFirestore?) : FirestoreAdapter {
@@ -112,6 +113,18 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
             snapshot.documents.mapNotNull { it.data }
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "queryCollectionGroup error for $collectionId where $field=$value: ${e.message}")
+            emptyList()
+        }
+    }
+
+    override suspend fun queryCollection(collectionPath: String, field: String, value: Any): List<Map<String, Any?>> {
+        val fs = firestoreProvider() ?: return emptyList()
+        return try {
+            val colRef = getCollectionRef(fs, collectionPath)
+            val snapshot = colRef.whereEqualTo(field, value).get().await()
+            snapshot.documents.mapNotNull { it.data }
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "queryCollection error for $collectionPath where $field=$value: ${e.message}")
             emptyList()
         }
     }
@@ -1232,7 +1245,20 @@ class FirestoreSyncManager(
         val cleanCode = sanitizeAccessCode(code)
         if (cleanCode.isBlank()) return@withContext null
         try {
-            val doc = adapter.get("networks/$safeNetId/access_codes/$cleanCode")
+            var doc = if (safeNetId.isNotBlank() && safeNetId != "DEFAULT_ORG") {
+                adapter.get("networks/$safeNetId/access_codes/$cleanCode")
+            } else null
+
+            if (doc == null) {
+                // Read directly from global_role_directory as requested by user
+                val globalResults = adapter.queryCollection("global_role_directory", "inviteCode", cleanCode)
+                doc = globalResults.firstOrNull()
+            }
+            if (doc == null) {
+                // Global fallback across networks if networkId is unknown (e.g. from SplashScreen)
+                val fallbackResults = adapter.queryCollectionGroup("access_codes", "code", cleanCode)
+                doc = fallbackResults.firstOrNull()
+            }
             com.example.data.auth.AccessCodeEntry.fromMap(doc)
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "fetchAccessCodeFromCloud error: ${e.message}")
@@ -1702,19 +1728,18 @@ class FirestoreSyncManager(
                     map = fallbackResults.firstOrNull()
                 }
 
-                if (map != null && map.containsKey("role") && map.containsKey("networkId")) {
-                    val role = com.example.data.auth.AppUserRole.fromNameOrDefault(map["role"] as? String)
-                    // If the account is marked inactive, we shouldn't let them in! We will let AuthManager decide, 
-                    // but we must map `isActive` properly. Wait, CloudUserIdentityBinding doesn't have isActive.
-                    // If isActive == false in global_role_directory, we should probably throw or return something that indicates it.
-                    // But AuthManager recovers session. Let's add isActive to CloudUserIdentityBinding? No, just throw exception here if inactive.
+                if (map != null && map.containsKey("networkId")) {
+                    val rawRole = map["role"] as? String
+                    val inviteCodeStr = (map["inviteCode"] as? String ?: map["agentCode"] as? String ?: map["posCode"] as? String).orEmpty()
+                    val inferredRole = when {
+                        !rawRole.isNullOrBlank() -> com.example.data.auth.AppUserRole.fromNameOrDefault(rawRole)
+                        inviteCodeStr.startsWith("POS", ignoreCase = true) -> com.example.data.auth.AppUserRole.POS_MERCHANT
+                        else -> com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT
+                    }
+                    val role = inferredRole
                     val isActive = map["isActive"] as? Boolean ?: true
                     if (!isActive) {
                         Log.w("FirestoreSyncManager", "fetchUserEmailIdentityFromCloud: Account is inactive.")
-                        // We will return a binding, but AuthManager needs to know it's inactive!
-                        // The user said: "If isActive == false: Show a clear message..."
-                        // We should probably bubble this up. Let's add an `isActive` flag to CloudUserIdentityBinding, or check it in AuthManager?
-                        // Let's add isActive to CloudUserIdentityBinding.
                     }
 
                     val remote = com.example.data.auth.CloudUserIdentityBinding(
@@ -1722,8 +1747,8 @@ class FirestoreSyncManager(
                         role = role,
                         networkId = map["networkId"] as? String ?: "DEFAULT_ORG",
                         networkName = map["networkName"] as? String ?: "",
-                        agentCode = if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT) (map["inviteCode"] as? String ?: map["agentCode"] as? String) else null,
-                        posCode = if (role == com.example.data.auth.AppUserRole.POS_MERCHANT) (map["inviteCode"] as? String ?: map["posCode"] as? String) else null,
+                        agentCode = if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT) inviteCodeStr else null,
+                        posCode = if (role == com.example.data.auth.AppUserRole.POS_MERCHANT) inviteCodeStr else null,
                         partyId = map["partyId"] as? String,
                         partyName = map["displayName"] as? String ?: map["partyName"] as? String,
                         agentId = map["agentId"] as? String,

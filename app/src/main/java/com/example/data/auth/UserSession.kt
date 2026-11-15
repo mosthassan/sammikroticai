@@ -297,7 +297,8 @@ data class AccessCodeEntry(
         @Suppress("UNCHECKED_CAST")
         fun fromMap(map: Map<String, Any?>?): AccessCodeEntry? {
             if (map == null) return null
-            val code = map["code"]?.toString()?.trim()?.uppercase().orEmpty()
+            val rawCode = map["code"] ?: map["inviteCode"] ?: map["agentCode"] ?: map["posCode"]
+            val code = rawCode?.toString()?.trim()?.uppercase().orEmpty()
             if (code.isBlank()) return null
             val roleStr = map["role"]?.toString()
             val role = AppUserRole.fromNameOrDefault(roleStr)
@@ -309,11 +310,11 @@ data class AccessCodeEntry(
                 networkName = map["networkName"]?.toString().orEmpty(),
                 email = map["email"]?.toString()?.lowercase()?.trim().orEmpty(),
                 agentId = map["agentId"]?.toString()?.takeIf { it.isNotBlank() },
-                agentName = map["agentName"]?.toString().orEmpty(),
+                agentName = (map["agentName"] ?: map["displayName"])?.toString().orEmpty(),
                 agentPin = map["agentPin"]?.toString().orEmpty(),
                 agentPhone = map["agentPhone"]?.toString().orEmpty(),
                 partyId = map["partyId"]?.toString()?.takeIf { it.isNotBlank() },
-                partyName = map["partyName"]?.toString().orEmpty(),
+                partyName = (map["partyName"] ?: map["displayName"])?.toString().orEmpty(),
                 partyPhone = map["partyPhone"]?.toString().orEmpty(),
                 permissions = AgentPermissions.fromMap(permsMap),
                 isActive = (map["isActive"] as? Boolean) ?: true,
