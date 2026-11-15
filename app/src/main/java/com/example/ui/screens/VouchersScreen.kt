@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
@@ -170,6 +171,9 @@ fun VouchersScreen(
     }
     val paymentCount = remember(documents) {
         documents.count { it.type == "PAYMENT_VOUCHER" && it.status != "VOIDED" }
+    }
+    val exchangeCount = remember(documents) {
+        documents.count { (it.type == "CURRENCY_EXCHANGE" || it.type == "TREASURY_TRANSFER") && it.status != "VOIDED" }
     }
     val totalReceiptsMinor = remember(documents) {
         documents.filter { it.type == "RECEIPT_VOUCHER" && it.status != "VOIDED" }.sumOf { it.totalBaseMinor }
@@ -354,6 +358,76 @@ fun VouchersScreen(
                         Text(
                             Money(totalPaymentsMinor, CurrencyCode.YER).format(),
                             color = SemanticExpenseRed,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Black,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+                }
+                
+                // Exchanges Tab Card (Tab 2 - Gated by canCreateDisbursements)
+                if (canCreateDisbursements) {
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { selectedTab = 2 }
+                        .border(
+                            BorderStroke(
+                                width = if (selectedTab == 2) 2.dp else 1.dp,
+                                color = if (selectedTab == 2) MikroTikCyan else CyberBorder
+                            ),
+                            RoundedCornerShape(18.dp)
+                        ),
+                    color = if (selectedTab == 2) MikroTikCyan.copy(alpha = 0.14f) else CyberDarkCardElevated
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selectedTab == 2) MikroTikCyan.copy(alpha = 0.25f) else CyberDarkSurface),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.SwapHoriz,
+                                    contentDescription = null,
+                                    tint = MikroTikCyan,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MikroTikCyan.copy(alpha = 0.22f)
+                            ) {
+                                Text(
+                                    "$exchangeCount",
+                                    color = MikroTikCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            "مصارفة وتحويل",
+                            color = if (selectedTab == 2) TextPrimaryDark else TextSecondaryDark,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "تبادل",
+                            color = MikroTikCyan,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Black,
                             fontFamily = FontFamily.Monospace
@@ -812,25 +886,22 @@ fun VoucherCreationBottomSheet(
     var isRateManuallyEdited by rememberSaveable(currency, inheritedZone) { mutableStateOf(false) }
 
     LaunchedEffect(currency, inheritedZone, effectiveConfig) {
-        when (currency) {
-            CurrencyCode.YER -> {
-                rateInputText = "1.0"
-                isRateManuallyEdited = false
-            }
-            CurrencyCode.USD -> {
-                val defaultRateMicros = effectiveConfig.defaultUsdRateMicros.takeIf { it > 0L }
-                    ?: effectiveResolver.resolveOrNull(CurrencyCode.USD, today, inheritedZone)?.rateMicros
+        if (currency == effectiveConfig.baseCurrency || currency == CurrencyCode.YER) {
+            rateInputText = "1.0"
+            isRateManuallyEdited = false
+        } else {
+            val defaultRateMicros = when (currency) {
+                CurrencyCode.USD -> effectiveConfig.defaultUsdRateMicros.takeIf { it > 0L }
+                    ?: effectiveResolver.resolveOrNull(currency, today, inheritedZone)?.rateMicros
                     ?: if (inheritedZone == RateZone.ADEN) 1_600_000_000L else 535_000_000L
-                rateInputText = ExchangeRate.formatRateMicros(defaultRateMicros)
-                isRateManuallyEdited = false
-            }
-            CurrencyCode.SAR -> {
-                val defaultRateMicros = effectiveConfig.defaultSarRateMicros.takeIf { it > 0L }
-                    ?: effectiveResolver.resolveOrNull(CurrencyCode.SAR, today, inheritedZone)?.rateMicros
+                CurrencyCode.SAR -> effectiveConfig.defaultSarRateMicros.takeIf { it > 0L }
+                    ?: effectiveResolver.resolveOrNull(currency, today, inheritedZone)?.rateMicros
                     ?: if (inheritedZone == RateZone.ADEN) 420_000_000L else 140_500_000L
-                rateInputText = ExchangeRate.formatRateMicros(defaultRateMicros)
-                isRateManuallyEdited = false
+                else -> effectiveResolver.resolveOrNull(currency, today, inheritedZone)?.rateMicros
+                    ?: 1_000_000L
             }
+            rateInputText = ExchangeRate.formatRateMicros(defaultRateMicros)
+            isRateManuallyEdited = false
         }
     }
 

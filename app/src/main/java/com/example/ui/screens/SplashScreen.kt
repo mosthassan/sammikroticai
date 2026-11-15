@@ -553,7 +553,6 @@ fun SplashScreen(
                                         gatewayError = "يرجى إدخال البريد الإلكتروني لربط حساب الوكيل واسترجاعه عند تغيير الهاتف"
                                         return@SplashRoleEmailOnboardingCard
                                     }
-                                    // If code is blank, try smart cloud recovery by email first!
                                     if (agentCodeInput.isBlank()) {
                                         viewModel?.recoverOrBindEmailIdentity(
                                             email = cleanEmail,
@@ -565,7 +564,8 @@ fun SplashScreen(
                                                         onRoleCompleted(resolution.session.role)
                                                     }
                                                     else -> {
-                                                        gatewayError = "يرجى إدخال كود دعوة الوكيل (AGT-XXXX) لربطه بالبريد لأول مرة"
+                                                        gatewayNotice = null
+                                                        gatewayError = "هذا البريد غير مفوّض بعد. اطلب من مالك الشبكة إضافة بريدك في شاشة إدارة الوكلاء"
                                                     }
                                                 }
                                             },
@@ -601,7 +601,8 @@ fun SplashScreen(
                                                         onRoleCompleted(resolution.session.role)
                                                     }
                                                     else -> {
-                                                        gatewayError = "يرجى إدخال كود الشفافية الرقمية (POS-XXXXXX) لربطه بالبريد لأول مرة"
+                                                        gatewayNotice = null
+                                                        gatewayError = "هذا البريد غير مفوّض بعد. اطلب من مالك الشبكة إضافة بريدك في شاشة إدارة الوكلاء"
                                                     }
                                                 }
                                             },
@@ -961,130 +962,148 @@ private fun SplashRoleEmailOnboardingCard(
             }
 
             // Role-specific fields
-            when (role) {
-                AppUserRole.NETWORK_OWNER -> {
-                    OutlinedTextField(
-                        value = displayNameInput,
-                        onValueChange = onDisplayNameChange,
-                        label = { Text("اسم الشبكة أو المالك (اختياري)") },
-                        placeholder = { Text("مثال: شبكة المجد اللاسلكية") },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = accentColor,
-                            unfocusedBorderColor = CyberBorder,
-                            focusedTextColor = TextPrimaryDark,
-                            unfocusedTextColor = TextPrimaryDark
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("splash_owner_name_input")
-                    )
+            var isCodeFallbackExpanded by remember { mutableStateOf(false) }
+            val shouldShowCodes = role == AppUserRole.NETWORK_OWNER || isCodeFallbackExpanded
+
+            if (role != AppUserRole.NETWORK_OWNER && !shouldShowCodes) {
+                TextButton(
+                    onClick = { isCodeFallbackExpanded = true },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp), tint = TextSecondaryDark)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("لديك كود دعوة يدوي بدون بريد؟", color = TextSecondaryDark, fontSize = 12.sp)
                 }
+            }
 
-                AppUserRole.DISTRIBUTOR_AGENT -> {
-                    OutlinedTextField(
-                        value = agentCodeInput,
-                        onValueChange = onAgentCodeChange,
-                        label = { Text("كود دعوة الوكيل (AGT-XXXX)") },
-                        placeholder = { Text("يُطلب أول مرة فقط ثم يُربط ببريدك") },
-                        singleLine = true,
-                        leadingIcon = {
-                            Icon(Icons.Default.Key, contentDescription = null, tint = accentColor)
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = accentColor,
-                            unfocusedBorderColor = CyberBorder,
-                            focusedTextColor = TextPrimaryDark,
-                            unfocusedTextColor = TextPrimaryDark
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("splash_agent_code_input")
-                    )
+            AnimatedVisibility(visible = shouldShowCodes) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    when (role) {
+                        AppUserRole.NETWORK_OWNER -> {
+                            OutlinedTextField(
+                                value = displayNameInput,
+                                onValueChange = onDisplayNameChange,
+                                label = { Text("اسم الشبكة أو المالك (اختياري)") },
+                                placeholder = { Text("مثال: شبكة المجد اللاسلكية") },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = accentColor,
+                                    unfocusedBorderColor = CyberBorder,
+                                    focusedTextColor = TextPrimaryDark,
+                                    unfocusedTextColor = TextPrimaryDark
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("splash_owner_name_input")
+                            )
+                        }
 
-                    OutlinedTextField(
-                        value = agentPinInput,
-                        onValueChange = onAgentPinChange,
-                        label = { Text("اسم الوكيل أو رمز PIN") },
-                        placeholder = { Text("اختياري ما لم يحدد المالك رمز PIN") },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = accentColor,
-                            unfocusedBorderColor = CyberBorder,
-                            focusedTextColor = TextPrimaryDark,
-                            unfocusedTextColor = TextPrimaryDark
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("splash_agent_pin_input")
-                    )
+                        AppUserRole.DISTRIBUTOR_AGENT -> {
+                            OutlinedTextField(
+                                value = agentCodeInput,
+                                onValueChange = onAgentCodeChange,
+                                label = { Text("كود دعوة الوكيل (AGT-XXXX)") },
+                                placeholder = { Text("يُطلب أول مرة فقط ثم يُربط ببريدك") },
+                                singleLine = true,
+                                leadingIcon = {
+                                    Icon(Icons.Default.Key, contentDescription = null, tint = accentColor)
+                                },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = accentColor,
+                                    unfocusedBorderColor = CyberBorder,
+                                    focusedTextColor = TextPrimaryDark,
+                                    unfocusedTextColor = TextPrimaryDark
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("splash_agent_code_input")
+                            )
 
-                    if (availableAgentCodes.isNotEmpty()) {
-                        Text(
-                            text = "أكواد الوكلاء المسجلة على الجهاز (اختيار سريع):",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondaryDark
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            availableAgentCodes.take(4).forEach { entry ->
-                                OutlinedButton(
-                                    onClick = {
-                                        onAgentCodeChange(entry.code)
-                                        onAgentPinChange(entry.agentPin.ifBlank { entry.agentName })
-                                    },
-                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                            OutlinedTextField(
+                                value = agentPinInput,
+                                onValueChange = onAgentPinChange,
+                                label = { Text("اسم الوكيل أو رمز PIN") },
+                                placeholder = { Text("اختياري ما لم يحدد المالك رمز PIN") },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = accentColor,
+                                    unfocusedBorderColor = CyberBorder,
+                                    focusedTextColor = TextPrimaryDark,
+                                    unfocusedTextColor = TextPrimaryDark
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("splash_agent_pin_input")
+                            )
+
+                            if (availableAgentCodes.isNotEmpty()) {
+                                Text(
+                                    text = "أكواد الوكلاء المسجلة على الجهاز (اختيار سريع):",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondaryDark
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text("${entry.agentName} (${entry.code})", color = accentColor, fontSize = 11.sp)
+                                    availableAgentCodes.take(4).forEach { entry ->
+                                        OutlinedButton(
+                                            onClick = {
+                                                onAgentCodeChange(entry.code)
+                                                onAgentPinChange(entry.agentPin.ifBlank { entry.agentName })
+                                            },
+                                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                                        ) {
+                                            Text("${entry.agentName} (${entry.code})", color = accentColor, fontSize = 11.sp)
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
 
-                AppUserRole.POS_MERCHANT -> {
-                    OutlinedTextField(
-                        value = posCodeInput,
-                        onValueChange = onPosCodeChange,
-                        label = { Text("كود الشفافية الرقمية للبقالة (POS-XXXXXX)") },
-                        placeholder = { Text("يُطلب أول مرة فقط ثم يُربط ببريدك") },
-                        singleLine = true,
-                        leadingIcon = {
-                            Icon(Icons.Default.Key, contentDescription = null, tint = accentColor)
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = accentColor,
-                            unfocusedBorderColor = CyberBorder,
-                            focusedTextColor = TextPrimaryDark,
-                            unfocusedTextColor = TextPrimaryDark
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("splash_pos_code_input")
-                    )
+                        AppUserRole.POS_MERCHANT -> {
+                            OutlinedTextField(
+                                value = posCodeInput,
+                                onValueChange = onPosCodeChange,
+                                label = { Text("كود الشفافية الرقمية للبقالة (POS-XXXXXX)") },
+                                placeholder = { Text("يُطلب أول مرة فقط ثم يُربط ببريدك") },
+                                singleLine = true,
+                                leadingIcon = {
+                                    Icon(Icons.Default.Key, contentDescription = null, tint = accentColor)
+                                },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = accentColor,
+                                    unfocusedBorderColor = CyberBorder,
+                                    focusedTextColor = TextPrimaryDark,
+                                    unfocusedTextColor = TextPrimaryDark
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("splash_pos_code_input")
+                            )
 
-                    if (availablePosCodes.isNotEmpty()) {
-                        Text(
-                            text = "أكواد نقاط البيع المسجلة على الجهاز (اختيار سريع):",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondaryDark
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            availablePosCodes.take(4).forEach { entry ->
-                                OutlinedButton(
-                                    onClick = { onPosCodeChange(entry.code) },
-                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                            if (availablePosCodes.isNotEmpty()) {
+                                Text(
+                                    text = "أكواد نقاط البيع المسجلة على الجهاز (اختيار سريع):",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondaryDark
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text("${entry.partyName} (${entry.code})", color = accentColor, fontSize = 11.sp)
+                                    availablePosCodes.take(4).forEach { entry ->
+                                        OutlinedButton(
+                                            onClick = { onPosCodeChange(entry.code) },
+                                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                                        ) {
+                                            Text("${entry.partyName} (${entry.code})", color = accentColor, fontSize = 11.sp)
+                                        }
+                                    }
                                 }
                             }
                         }

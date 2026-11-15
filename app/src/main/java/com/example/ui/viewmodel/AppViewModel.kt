@@ -2392,6 +2392,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createOrUpdateAgentInviteCode(
         agentName: String,
+        agentEmail: String = "",
         agentPin: String = "",
         agentPhone: String = "",
         permissions: AgentPermissions = AgentPermissions(),
@@ -2406,8 +2407,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         val netId = resolveCurrentNetworkId()
         val netName = resolveCurrentNetworkName()
+        val oldEntry = existingCode?.let { code -> authManager.accessCodes.value.firstOrNull { it.code.equals(code, ignoreCase = true) } }
+        val oldEmail = oldEntry?.email?.trim()?.lowercase()
+        val newEmail = agentEmail.trim().lowercase()
+
         val entry = authManager.createOrUpdateAgentInviteCode(
             agentName = agentName,
+            agentEmail = agentEmail,
             agentPin = agentPin,
             agentPhone = agentPhone,
             permissions = permissions,
@@ -2417,8 +2423,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
         onCreated(entry)
         viewModelScope.launch {
-            syncManager.syncAccessCodeToCloud(netId, entry)
-            _userMessage.emit("تم حفظ ملف الوكيل (${entry.agentName}) وإصدار الكود: ${entry.code}")
+            if (!oldEmail.isNullOrBlank() && oldEmail != newEmail) {
+                syncManager.revokeAccessCodeInCloud(netId, entry.code, oldEmail)
+            }
+            val res = syncManager.syncAccessCodeToCloud(netId, entry)
+            if (res.isSuccess) {
+                if (agentEmail.isNotBlank()) {
+                    _userMessage.emit("☁️ تم تفعيل صلاحيات البريد ($agentEmail) سحابياً بنجاح")
+                } else {
+                    _userMessage.emit("تم حفظ ملف الوكيل (${entry.agentName}) وإصدار الكود: ${entry.code}")
+                }
+            } else {
+                _userMessage.emit("❌ خطأ في تفعيل السحابة: ${res.exceptionOrNull()?.message}")
+            }
         }
     }
 
@@ -2444,6 +2461,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         partyId: String,
         partyName: String,
         partyPhone: String = "",
+        partyEmail: String = "",
         forceNew: Boolean = false,
         onGenerated: (AccessCodeEntry) -> Unit = {}
     ): AccessCodeEntry? {
@@ -2459,14 +2477,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             partyId = partyId,
             partyName = partyName,
             partyPhone = partyPhone,
+            partyEmail = partyEmail,
             networkId = netId,
             networkName = netName,
             forceNew = forceNew
         )
         onGenerated(entry)
         viewModelScope.launch {
-            syncManager.syncAccessCodeToCloud(netId, entry)
-            _userMessage.emit("كود الشفافية الرقمية لنقطة البيع (${entry.partyName}): ${entry.code}")
+            val res = syncManager.syncAccessCodeToCloud(netId, entry)
+            if (res.isSuccess) {
+                if (partyEmail.isNotBlank()) {
+                    _userMessage.emit("☁️ تم تفعيل صلاحيات البريد ($partyEmail) سحابياً بنجاح")
+                } else {
+                    _userMessage.emit("كود الشفافية الرقمية لنقطة البيع (${entry.partyName}): ${entry.code}")
+                }
+            } else {
+                _userMessage.emit("❌ خطأ في تفعيل السحابة: ${res.exceptionOrNull()?.message}")
+            }
         }
         return entry
     }
@@ -2480,9 +2507,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 syncManager.syncAccessCodeToCloud(netId, updated)
                 _userMessage.emit("تم تفعيل الكود ${updated.code}")
             } else {
-                syncManager.revokeAccessCodeInCloud(netId, updated.code)
+                syncManager.revokeAccessCodeInCloud(netId, updated.code, updated.email)
                 _userMessage.emit("تم إيقاف الكود ${updated.code}")
             }
+        }
+    }
+
+    fun deleteAccessCode(code: String) {
+        if (!RoleAccessPolicy.canAccessTeamAndCodesManager(activeRole.value)) return
+        val deleted = authManager.deleteAccessCode(code) ?: return
+        val netId = resolveCurrentNetworkId()
+        viewModelScope.launch {
+            syncManager.revokeAccessCodeInCloud(netId, deleted.code, deleted.email)
+            _userMessage.emit("تم حذف الكود ${deleted.code} نهائياً وإلغاء صلاحياته السحابية")
         }
     }
 

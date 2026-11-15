@@ -63,8 +63,13 @@ fun TeamAccessCodesScreen(
     var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
     var showCreateAgentForm by remember { mutableStateOf(false) }
 
-    // New Agent Form State
+    // Agent Form & Action State
+    var editingAgentCode by remember { mutableStateOf<String?>(null) }
+    var agentToDelete by remember { mutableStateOf<AccessCodeEntry?>(null) }
+    var posToDelete by remember { mutableStateOf<AccessCodeEntry?>(null) }
+
     var newAgentName by remember { mutableStateOf("") }
+    var newAgentEmail by remember { mutableStateOf("") }
     var newAgentPin by remember { mutableStateOf("") }
     var newAgentPhone by remember { mutableStateOf("") }
     var newAgentPerms by remember { mutableStateOf(AgentPermissions()) }
@@ -286,7 +291,25 @@ fun TeamAccessCodesScreen(
                                         }
                                     }
                                     Button(
-                                        onClick = { showCreateAgentForm = !showCreateAgentForm },
+                                        onClick = {
+                                            if (showCreateAgentForm) {
+                                                showCreateAgentForm = false
+                                                editingAgentCode = null
+                                                newAgentName = ""
+                                                newAgentEmail = ""
+                                                newAgentPin = ""
+                                                newAgentPhone = ""
+                                                newAgentPerms = AgentPermissions()
+                                            } else {
+                                                editingAgentCode = null
+                                                newAgentName = ""
+                                                newAgentEmail = ""
+                                                newAgentPin = ""
+                                                newAgentPhone = ""
+                                                newAgentPerms = AgentPermissions()
+                                                showCreateAgentForm = true
+                                            }
+                                        },
                                         modifier = Modifier.testTag("toggle_create_agent_btn")
                                     ) {
                                         Icon(
@@ -307,6 +330,16 @@ fun TeamAccessCodesScreen(
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         HorizontalDivider()
+                                        OutlinedTextField(
+                                            value = newAgentEmail,
+                                            onValueChange = { newAgentEmail = it },
+                                            label = { Text("البريد الإلكتروني للوكيل (معرّف الدخول السحابي) *") },
+                                            placeholder = { Text("مثال: agent@gmail.com") },
+                                            singleLine = true,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("new_agent_email_input")
+                                        )
                                         OutlinedTextField(
                                             value = newAgentName,
                                             onValueChange = { newAgentName = it },
@@ -356,24 +389,36 @@ fun TeamAccessCodesScreen(
 
                                         Button(
                                             onClick = {
+                                                if (newAgentEmail.isBlank() || !newAgentEmail.contains("@")) {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "يرجى إدخال بريد الوكيل أولاً للربط السحابي",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                    return@Button
+                                                }
                                                 if (newAgentName.isBlank()) {
                                                     Toast.makeText(
                                                         context,
-                                                        "يرجى إدخال اسم الوكيل أولاً",
+                                                        "يرجى إدخال اسم الوكيل",
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                     return@Button
                                                 }
                                                 viewModel.createOrUpdateAgentInviteCode(
                                                     agentName = newAgentName,
+                                                    agentEmail = newAgentEmail,
                                                     agentPin = newAgentPin,
                                                     agentPhone = newAgentPhone,
-                                                    permissions = newAgentPerms
+                                                    permissions = newAgentPerms,
+                                                    existingCode = editingAgentCode
                                                 ) {
                                                     newAgentName = ""
+                                                    newAgentEmail = ""
                                                     newAgentPin = ""
                                                     newAgentPhone = ""
                                                     newAgentPerms = AgentPermissions()
+                                                    editingAgentCode = null
                                                     showCreateAgentForm = false
                                                 }
                                             },
@@ -383,7 +428,7 @@ fun TeamAccessCodesScreen(
                                         ) {
                                             Icon(Icons.Default.VpnKey, contentDescription = null)
                                             Spacer(Modifier.width(8.dp))
-                                            Text("إصدار كود دعوة الوكيل (AGT-XXXX)", fontWeight = FontWeight.Bold)
+                                            Text("تخويل وتفعيل الدخول المباشر", fontWeight = FontWeight.Bold)
                                         }
                                     }
                                 }
@@ -435,10 +480,17 @@ fun TeamAccessCodesScreen(
                                 onToggleActive = { active ->
                                     viewModel.setAccessCodeActive(entry.code, active)
                                 },
-                                onPreviewRole = {
-                                    viewModel.previewRoleFromAccessCode(entry) {
-                                        onPreviewRoleActivated()
-                                    }
+                                onEditClicked = {
+                                    editingAgentCode = entry.code
+                                    newAgentName = entry.agentName
+                                    newAgentEmail = entry.email
+                                    newAgentPin = entry.agentPin
+                                    newAgentPhone = entry.agentPhone
+                                    newAgentPerms = entry.permissions
+                                    showCreateAgentForm = true
+                                },
+                                onDeleteClicked = {
+                                    agentToDelete = entry
                                 }
                             )
                         }
@@ -525,18 +577,17 @@ fun TeamAccessCodesScreen(
                                 party = party,
                                 codeEntry = existingCodeEntry,
                                 networkName = networkName,
-                                onGenerateOrRefreshCode = { forceNew ->
+                                onGenerateOrRefreshCode = { email, forceNew ->
                                     viewModel.generateOrGetPosTransparencyCode(
                                         partyId = party.id,
                                         partyName = party.name,
                                         partyPhone = party.phone,
+                                        partyEmail = email,
                                         forceNew = forceNew
                                     )
                                 },
-                                onPreviewPosPortal = { entry ->
-                                    viewModel.previewRoleFromAccessCode(entry) {
-                                        onPreviewRoleActivated()
-                                    }
+                                onDeletePosCode = { entry ->
+                                    posToDelete = entry
                                 }
                             )
                         }
@@ -544,6 +595,54 @@ fun TeamAccessCodesScreen(
                 }
             }
         }
+    }
+
+    agentToDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { agentToDelete = null },
+            title = { Text("تأكيد حذف الوكيل", fontWeight = FontWeight.Bold) },
+            text = { Text("هل أنت متأكد من حذف الوكيل ${entry.agentName}؟ سيتم إلغاء صلاحياته وسحب وصوله سحابياً فوراً.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteAccessCode(entry.code)
+                        agentToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed)
+                ) {
+                    Text("حذف وإلغاء الوصول")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { agentToDelete = null }) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
+    posToDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { posToDelete = null },
+            title = { Text("تأكيد حذف كود نقطة البيع", fontWeight = FontWeight.Bold) },
+            text = { Text("هل أنت متأكد من حذف كود نقطة البيع (${entry.partyName})؟ سيتم إلغاء وصول هذه البقالة سحابياً.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteAccessCode(entry.code)
+                        posToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed)
+                ) {
+                    Text("حذف وإلغاء الوصول")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { posToDelete = null }) {
+                    Text("إلغاء")
+                }
+            }
+        )
     }
 }
 
@@ -638,7 +737,8 @@ private fun AgentAccessCodeCard(
     networkName: String,
     onPermissionsUpdated: (AgentPermissions) -> Unit,
     onToggleActive: (Boolean) -> Unit,
-    onPreviewRole: () -> Unit
+    onEditClicked: () -> Unit,
+    onDeleteClicked: () -> Unit
 ) {
     val context = LocalContext.current
     var expandedPermissions by remember { mutableStateOf(false) }
@@ -750,13 +850,24 @@ private fun AgentAccessCodeCard(
                 }
 
                 FilledTonalButton(
-                    onClick = onPreviewRole,
+                    onClick = onEditClicked,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                 ) {
-                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("معاينة الدور", style = MaterialTheme.typography.labelMedium)
+                    Text("تعديل", style = MaterialTheme.typography.labelMedium)
+                }
+
+                FilledTonalButton(
+                    onClick = onDeleteClicked,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = SemanticExpenseRed.copy(alpha = 0.1f), contentColor = SemanticExpenseRed),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("حذف", style = MaterialTheme.typography.labelMedium)
                 }
             }
 
@@ -809,10 +920,11 @@ private fun PosPartyTransparencyCodeCard(
     party: PartyEntity,
     codeEntry: AccessCodeEntry?,
     networkName: String,
-    onGenerateOrRefreshCode: (Boolean) -> Unit,
-    onPreviewPosPortal: (AccessCodeEntry) -> Unit
+    onGenerateOrRefreshCode: (String, Boolean) -> Unit,
+    onDeletePosCode: (AccessCodeEntry) -> Unit
 ) {
     val context = LocalContext.current
+    var posEmail by remember(codeEntry) { mutableStateOf(codeEntry?.email ?: "") }
 
     Card(
         shape = RoundedCornerShape(14.dp),
@@ -878,13 +990,33 @@ private fun PosPartyTransparencyCodeCard(
                     }
                 } else {
                     Button(
-                        onClick = { onGenerateOrRefreshCode(false) },
+                        onClick = { onGenerateOrRefreshCode(posEmail, false) },
                         modifier = Modifier.testTag("generate_pos_code_${party.id}")
                     ) {
                         Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("إصدار كود الشفافية")
                     }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = posEmail,
+                    onValueChange = { posEmail = it },
+                    label = { Text("بريد صاحبة البقالة / نقطة البيع") },
+                    placeholder = { Text("pos@gmail.com") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = { onGenerateOrRefreshCode(posEmail, false) }
+                ) {
+                    Icon(Icons.Default.Save, contentDescription = "حفظ البريد", tint = MaterialTheme.colorScheme.primary)
                 }
             }
 
@@ -907,14 +1039,15 @@ private fun PosPartyTransparencyCodeCard(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedButton(
                         onClick = {
                             copyToClipboard(context, "كود نقطة البيع", codeEntry.code)
                         },
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -926,28 +1059,32 @@ private fun PosPartyTransparencyCodeCard(
                             shareViaWhatsApp(context, party.phone, whatsappMessage)
                         },
                         modifier = Modifier
-                            .weight(1.4f)
+                            .weight(1.2f)
                             .testTag("whatsapp_pos_code_${party.id}"),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF128C7E)),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                     ) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("إرسال عبر واتساب", style = MaterialTheme.typography.labelMedium)
+                        Text("واتساب", style = MaterialTheme.typography.labelMedium)
                     }
 
                     FilledTonalButton(
-                        onClick = { onPreviewPosPortal(codeEntry) },
+                        onClick = { onDeletePosCode(codeEntry) },
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = SemanticExpenseRed.copy(alpha = 0.1f),
+                            contentColor = SemanticExpenseRed
+                        ),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("معاينة", style = MaterialTheme.typography.labelMedium)
+                        Text("حذف", style = MaterialTheme.typography.labelMedium)
                     }
 
                     IconButton(
-                        onClick = { onGenerateOrRefreshCode(true) },
+                        onClick = { onGenerateOrRefreshCode(posEmail, true) },
                         modifier = Modifier.size(38.dp)
                     ) {
                         Icon(

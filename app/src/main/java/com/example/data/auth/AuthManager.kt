@@ -569,6 +569,7 @@ class AuthManager(private val context: Context) {
      */
     fun createOrUpdateAgentInviteCode(
         agentName: String,
+        agentEmail: String = "",
         agentPin: String = "",
         agentPhone: String = "",
         permissions: AgentPermissions = AgentPermissions(),
@@ -595,6 +596,7 @@ class AuthManager(private val context: Context) {
             role = AppUserRole.DISTRIBUTOR_AGENT,
             networkId = networkId.ifBlank { "DEFAULT_ORG" },
             networkName = networkName.ifBlank { "الشبكة الرئيسية" },
+            email = agentEmail.trim().lowercase(),
             agentId = agentId,
             agentName = cleanName,
             agentPin = agentPin.trim(),
@@ -661,6 +663,7 @@ class AuthManager(private val context: Context) {
         partyId: String,
         partyName: String,
         partyPhone: String = "",
+        partyEmail: String = "",
         networkId: String = resolveActiveNetworkId(),
         networkName: String = "الشبكة الرئيسية",
         forceNew: Boolean = false
@@ -676,6 +679,7 @@ class AuthManager(private val context: Context) {
                 val refreshed = existingForParty.copy(
                     partyName = partyName.ifBlank { existingForParty.partyName },
                     partyPhone = partyPhone.ifBlank { existingForParty.partyPhone },
+                    email = partyEmail.trim().lowercase().ifBlank { existingForParty.email },
                     networkName = networkName.ifBlank { existingForParty.networkName }
                 )
                 val idx = currentList.indexOfFirst { it.code == existingForParty.code }
@@ -704,6 +708,7 @@ class AuthManager(private val context: Context) {
             role = AppUserRole.POS_MERCHANT,
             networkId = networkId.ifBlank { "DEFAULT_ORG" },
             networkName = networkName.ifBlank { "الشبكة الرئيسية" },
+            email = partyEmail.trim().lowercase(),
             partyId = partyId,
             partyName = partyName.trim().ifBlank { "نقطة بيع" },
             partyPhone = partyPhone.trim(),
@@ -728,6 +733,19 @@ class AuthManager(private val context: Context) {
         currentList[idx] = updated
         saveAccessCodesToPrefs(currentList)
         return updated
+    }
+
+    /**
+     * Completely deletes an access code locally.
+     */
+    fun deleteAccessCode(code: String): AccessCodeEntry? {
+        val cleanCode = code.trim().uppercase()
+        val currentList = _accessCodes.value.toMutableList()
+        val idx = currentList.indexOfFirst { it.code.equals(cleanCode, ignoreCase = true) }
+        if (idx < 0) return null
+        val deleted = currentList.removeAt(idx)
+        saveAccessCodesToPrefs(currentList)
+        return deleted
     }
 
     /**
@@ -966,6 +984,12 @@ class AuthManager(private val context: Context) {
         }
 
         if (existingBinding != null && (selectedRole == null || selectedRole == existingBinding.role)) {
+            if (!existingBinding.isActive) {
+                val err = "تم إيقاف صلاحية هذا البريد من قبل مالك الشبكة"
+                _authError.value = err
+                return@withContext Result.failure(IllegalStateException(err))
+            }
+            
             // Check if there is an updated AccessCodeEntry in cloud for Agent or POS
             val boundCode = existingBinding.boundCode
             val remoteCodeEntry = if (!boundCode.isNullOrBlank() && cloudAccessCodeLookup != null) {

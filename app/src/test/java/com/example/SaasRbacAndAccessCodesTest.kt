@@ -18,6 +18,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -60,6 +61,14 @@ class SaasRbacAndAccessCodesTest {
                     k.startsWith(prefix) && !k.removePrefix(prefix).contains("/")
                 }
                 .map { (k, v) -> k.removePrefix(prefix) to v }
+        }
+
+        override suspend fun queryCollectionGroup(collectionId: String, field: String, value: Any): List<Map<String, Any?>> {
+            return docs.entries
+                .filter { (path, data) ->
+                    path.contains("/$collectionId/") && data[field] == value
+                }
+                .map { it.value }
         }
     }
 
@@ -268,6 +277,161 @@ class SaasRbacAndAccessCodesTest {
         authManager.switchToNetworkOwnerRole()
         assertEquals(AppUserRole.NETWORK_OWNER, authManager.activeRole.value)
         assertEquals(AgentPermissions.FULL_OWNER, authManager.activeAgentPermissions.value)
+    }
+
+    @Test
+    fun `Global Role Directory Sync and Email Authentication`() = runBlocking {
+        val adapter = InMemoryFirestoreAdapter()
+        val authManager = AuthManager(context)
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+
+        val agentEmail = "testagent@gmail.com"
+        val permissions = AgentPermissions(canCreateSalesInvoices = true, canCreateDisbursements = false)
+
+        val agentEntry = authManager.createOrUpdateAgentInviteCode(
+            agentName = "Test Agent",
+            agentEmail = agentEmail,
+            permissions = permissions,
+            networkId = "NET_123",
+            networkName = "My Test Net"
+        )
+
+        val result = syncManager.syncAccessCodeToCloud("NET_123", agentEntry)
+        assertTrue(result.isSuccess)
+
+        // Verify it was written to global_role_directory
+        val globalPayload = adapter.docs["global_role_directory/$agentEmail"]
+        assertNotNull(globalPayload)
+        assertEquals(agentEmail, (globalPayload as Map<String, Any?>)["email"])
+        assertEquals("DISTRIBUTOR_AGENT", globalPayload["role"])
+        assertEquals("NET_123", globalPayload["networkId"])
+        assertEquals(true, globalPayload["isActive"])
+
+        val savedPerms = globalPayload["permissions"] as Map<String, Any?>
+        assertEquals(true, savedPerms["canCreateSalesInvoices"])
+        assertEquals(false, savedPerms["canCreateDisbursements"])
+        
+        // Authenticate with that email
+        val cleanAuthManager = AuthManager(context)
+        val res = cleanAuthManager.recoverOrBindSessionByEmail(
+            email = agentEmail,
+            cloudIdentityLookup = { syncManager.fetchUserEmailIdentityFromCloud(it) }
+        )
+        assertTrue(res.isSuccess)
+
+        val resolution = res.getOrThrow()
+        assertTrue(resolution is com.example.data.auth.EmailIdentityResolution.RestoredFromCloud)
+
+        val restoredSession = (resolution as com.example.data.auth.EmailIdentityResolution.RestoredFromCloud).session
+        assertEquals(AppUserRole.DISTRIBUTOR_AGENT, restoredSession.role)
+        assertEquals("NET_123", restoredSession.networkId)
+        
+        // Disable the agent in cloud
+        val disabledPayload = globalPayload.toMutableMap()
+        disabledPayload["isActive"] = false
+        adapter.docs["global_role_directory/$agentEmail"] = disabledPayload
+        
+        val freshAuth = AuthManager(context)
+        val res2 = freshAuth.recoverOrBindSessionByEmail(
+            email = agentEmail,
+            cloudIdentityLookup = { syncManager.fetchUserEmailIdentityFromCloud(it) }
+        )
+        assertTrue(res2.isFailure)
+        assertEquals("تم إيقاف صلاحية هذا البريد من قبل مالك الشبكة", res2.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun `Editing and Deleting Agent Updates and Revokes Email Authorization`() = runBlocking {
+        val adapter = InMemoryFirestoreAdapter()
+        val authManager = AuthManager(context)
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+
+        val oldEmail = "oldagent@gmail.com"
+        val newEmail = "newagent@gmail.com"
+
+        // 1. Create agent with old email
+        val entry1 = authManager.createOrUpdateAgentInviteCode(
+            agentName = "Agent One",
+            agentEmail = oldEmail,
+            networkId = "NET_TEST"
+        )
+        syncManager.syncAccessCodeToCloud("NET_TEST", entry1)
+
+        val oldGlobalPayload = adapter.docs["global_role_directory/$oldEmail"] as Map<String, Any?>
+        assertNotNull(oldGlobalPayload)
+        assertEquals(true, oldGlobalPayload["isActive"])
+
+        // 2. Edit agent to update to new email
+        val entry2 = authManager.createOrUpdateAgentInviteCode(
+            agentName = "Agent One Updated",
+            agentEmail = newEmail,
+            existingCode = entry1.code,
+            networkId = "NET_TEST"
+        )
+        // Simulate what ViewModel does: revoke old email & sync new entry
+        syncManager.revokeAccessCodeInCloud("NET_TEST", entry1.code, oldEmail)
+        syncManager.syncAccessCodeToCloud("NET_TEST", entry2)
+
+        val revokedOldPayload = adapter.docs["global_role_directory/$oldEmail"] as Map<String, Any?>
+        assertEquals(false, revokedOldPayload["isActive"])
+
+        val newGlobalPayload = adapter.docs["global_role_directory/$newEmail"] as Map<String, Any?>
+        assertNotNull(newGlobalPayload)
+        assertEquals(true, newGlobalPayload["isActive"])
+
+        // 3. Delete agent
+        val deleted = authManager.deleteAccessCode(entry2.code)
+        assertNotNull(deleted)
+        syncManager.revokeAccessCodeInCloud("NET_TEST", deleted!!.code, deleted.email)
+
+        val deletedPayload = adapter.docs["global_role_directory/$newEmail"] as Map<String, Any?>
+        assertEquals(false, deletedPayload["isActive"])
+    }
+
+    @Test
+    fun `Full database backup and restore is strictly blocked for AGENT and POS roles`() = runBlocking {
+        val adapter = InMemoryFirestoreAdapter()
+        var currentRole = AppUserRole.DISTRIBUTOR_AGENT
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter,
+            activeRoleProvider = { currentRole }
+        )
+
+        // 1. Agent role push/pull/checkRemoteBackup should be blocked
+        val checkRes = syncManager.checkRemoteBackup("UID_123", "agent@gmail.com")
+        assertNull(checkRes)
+
+        val pushRes = syncManager.syncPush("UID_123", "agent@gmail.com")
+        assertTrue(pushRes.isFailure)
+        assertTrue(pushRes.exceptionOrNull()?.message?.contains("مالك الشبكة") == true)
+
+        val pullRes = syncManager.syncPull("UID_123", "agent@gmail.com")
+        assertTrue(pullRes.isFailure)
+        assertTrue(pullRes.exceptionOrNull()?.message?.contains("مالك الشبكة") == true)
+
+        // 2. POS role push/pull should also be blocked
+        currentRole = AppUserRole.POS_MERCHANT
+        val posPushRes = syncManager.syncPush("UID_456", "pos@gmail.com")
+        assertTrue(posPushRes.isFailure)
+
+        // 3. NETWORK_OWNER should be allowed
+        currentRole = AppUserRole.NETWORK_OWNER
+        val ownerPushRes = syncManager.syncPush("UID_789", "owner@gmail.com")
+        // Will proceed past role guard
+        assertFalse(ownerPushRes.exceptionOrNull()?.message?.contains("مالك الشبكة") == true)
     }
 
     @Test

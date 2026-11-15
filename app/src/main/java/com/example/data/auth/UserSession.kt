@@ -181,6 +181,7 @@ data class AccessCodeEntry(
     val role: AppUserRole,
     val networkId: String,
     val networkName: String,
+    val email: String = "",
     val agentId: String? = null,
     val agentName: String = "",
     val agentPin: String = "",
@@ -197,6 +198,7 @@ data class AccessCodeEntry(
         "role" to role.name,
         "networkId" to networkId,
         "networkName" to networkName,
+        "email" to email,
         "agentId" to agentId,
         "agentName" to agentName,
         "agentPin" to agentPin,
@@ -305,6 +307,7 @@ data class AccessCodeEntry(
                 role = role,
                 networkId = map["networkId"]?.toString().orEmpty().ifBlank { "DEFAULT_ORG" },
                 networkName = map["networkName"]?.toString().orEmpty(),
+                email = map["email"]?.toString()?.lowercase()?.trim().orEmpty(),
                 agentId = map["agentId"]?.toString()?.takeIf { it.isNotBlank() },
                 agentName = map["agentName"]?.toString().orEmpty(),
                 agentPin = map["agentPin"]?.toString().orEmpty(),
@@ -787,7 +790,8 @@ data class CloudUserIdentityBinding(
     val permissions: AgentPermissions = AgentPermissions(),
     val displayName: String = "",
     val uid: String = "",
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isActive: Boolean = true
 ) {
     val sanitizedEmail: String
         get() = sanitizeEmailKey(email)
@@ -810,7 +814,8 @@ data class CloudUserIdentityBinding(
         "permissions" to permissions.toMap(),
         "displayName" to displayName,
         "uid" to uid,
-        "updatedAt" to updatedAt
+        "updatedAt" to updatedAt,
+        "isActive" to isActive
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -829,6 +834,7 @@ data class CloudUserIdentityBinding(
         put("displayName", displayName)
         put("uid", uid)
         put("updatedAt", updatedAt)
+        put("isActive", isActive)
     }
 
     companion object {
@@ -866,7 +872,8 @@ data class CloudUserIdentityBinding(
                 permissions = if (permsMap != null) AgentPermissions.fromMap(permsMap) else defaultPerms,
                 displayName = map["displayName"]?.toString()?.trim().orEmpty().ifBlank { rawEmail.substringBefore("@") },
                 uid = map["uid"]?.toString()?.trim().orEmpty().ifBlank { sanitizeEmailKey(rawEmail) },
-                updatedAt = (map["updatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                updatedAt = (map["updatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis(),
+                isActive = (map["isActive"] as? Boolean) ?: true
             )
         }
 
@@ -895,7 +902,8 @@ data class CloudUserIdentityBinding(
                 permissions = if (permsJson != null) AgentPermissions.fromJson(permsJson) else defaultPerms,
                 displayName = json.optString("displayName", "").trim().ifBlank { rawEmail.substringBefore("@") },
                 uid = json.optString("uid", "").trim().ifBlank { sanitizeEmailKey(rawEmail) },
-                updatedAt = json.optLong("updatedAt", System.currentTimeMillis())
+                updatedAt = json.optLong("updatedAt", System.currentTimeMillis()),
+                isActive = json.optBoolean("isActive", true)
             )
         }
     }
