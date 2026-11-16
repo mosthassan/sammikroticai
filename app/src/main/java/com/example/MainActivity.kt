@@ -235,6 +235,7 @@ class MainActivity : ComponentActivity() {
                 var showQuickCardGeneratorScreen by rememberSaveable { mutableStateOf(false) }
                 var showDeviceMonitorScreen by rememberSaveable { mutableStateOf(false) }
                 var showHotspotUsersScreen by rememberSaveable { mutableStateOf(false) }
+                var showSmartEngineerScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterLoginScreen by rememberSaveable { mutableStateOf(false) }
                 var isRouterSessionLoggedIn by rememberSaveable {
                     mutableStateOf(appViewModel.isOnboardingComplete.value && appViewModel.currentUser.value != null)
@@ -248,6 +249,7 @@ class MainActivity : ComponentActivity() {
                     appViewModel.logoutAndReturnToRoleGateway {
                         showCloudAccountMenuDialog = false
                         showRouterLoginScreen = false
+                        showSmartEngineerScreen = false
                         isRouterSessionLoggedIn = false
                         skipSplashAnimation = true
                         showSplashScreen = true
@@ -396,6 +398,11 @@ class MainActivity : ComponentActivity() {
                     com.example.ui.screens.HotspotUsersScreen(
                         viewModel = appViewModel,
                         onNavigateBack = { showHotspotUsersScreen = false }
+                    )
+                } else if (showSmartEngineerScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    com.example.ui.screens.SmartEngineerScreen(
+                        viewModel = appViewModel,
+                        onNavigateBack = { showSmartEngineerScreen = false }
                     )
                 } else {
                     Scaffold(
@@ -734,6 +741,7 @@ class MainActivity : ComponentActivity() {
                             onNavigateToCloudSync = { showCloudSyncSheet = true },
                             onNavigateToRouterLogin = { showRouterLoginScreen = true },
                             onNavigateToHotspotUsers = { showHotspotUsersScreen = true },
+                            onNavigateToSmartEngineer = { showSmartEngineerScreen = true },
                             modifier = modifier
                         )
                         1 -> DashboardScreen(

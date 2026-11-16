@@ -27,7 +27,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeviceThermostat
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Lan
+import androidx.compose.material.icons.rounded.Engineering
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Receipt
@@ -106,6 +106,7 @@ fun MikrotikOperationsScreen(
     onNavigateToCloudSync: () -> Unit,
     onNavigateToRouterLogin: () -> Unit = {},
     onNavigateToHotspotUsers: () -> Unit = {},
+    onNavigateToSmartEngineer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val telemetry by networkRepository.telemetry.collectAsState()
@@ -174,12 +175,12 @@ fun MikrotikOperationsScreen(
             onClick = onNavigateToCardStudio
         ),
         ServiceGridItem(
-            title = "الأكتف والمستخدمون النشطون",
-            icon = Icons.Default.Lan,
-            iconColor = SemanticWarningAmber,
-            iconBgColor = Color(0xFF451A03),
-            tag = "service_active_users",
-            onClick = onNavigateToDeviceMonitor
+            title = "مهندس سام الذكي",
+            icon = Icons.Rounded.Engineering,
+            iconColor = MikroTikCyan,
+            iconBgColor = Color(0xFF0B2B3E),
+            tag = "service_smart_engineer",
+            onClick = onNavigateToSmartEngineer
         ),
         ServiceGridItem(
             title = "النسخ الاحتياطي السحابي",

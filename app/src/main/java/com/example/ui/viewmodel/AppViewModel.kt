@@ -108,6 +108,20 @@ enum class PeriodFilter(val title: String) {
     ALL_TIME("الكل")
 }
 
+data class SmartEngineerUiState(
+    val isAuditing: Boolean = false,
+    val isAutoFixing: Boolean = false,
+    val runningTool: com.example.data.network.SmartEngineerToolType? = null,
+    val auditReport: com.example.data.network.RouterHealthAuditReport? = null,
+    val routerInterfaces: List<com.example.data.network.RouterInterfaceOption> = emptyList(),
+    val executionLogs: List<com.example.data.network.SmartEngineerExecutionLogEntry> = emptyList(),
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
+) {
+    val isBusy: Boolean
+        get() = isAuditing || isAutoFixing || runningTool != null
+}
+
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val db = AppDatabase.getInstance(application)
     val repository = AccountingRepository(db)
@@ -3877,5 +3891,195 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             onError(err)
         }
     }
+
+    private val _smartEngineerState = MutableStateFlow(SmartEngineerUiState())
+    val smartEngineerState: StateFlow<SmartEngineerUiState> = _smartEngineerState.asStateFlow()
+
+    private fun buildSmartEngineerService(): com.example.data.network.MikrotikSmartEngineerService? {
+        val active = activeRouterProfile.value ?: return null
+        val client = com.example.data.network.MikrotikApiClient(
+            host = active.host,
+            apiPort = active.apiPort,
+            httpPort = active.webPort,
+            username = active.username,
+            password = active.password
+        )
+        return com.example.data.network.MikrotikSmartEngineerService(client)
+    }
+
+    fun runSmartEngineerHealthAudit() {
+        val service = buildSmartEngineerService()
+        if (service == null) {
+            _smartEngineerState.value = _smartEngineerState.value.copy(
+                isAuditing = false,
+                errorMessage = "لا يوجد راوتر نشط متصل. يرجى تسجيل الدخول إلى الراوتر أولاً من بوابة الراوترات."
+            )
+            return
+        }
+        if (_smartEngineerState.value.isBusy) return
+        _smartEngineerState.value = _smartEngineerState.value.copy(
+            isAuditing = true,
+            errorMessage = null,
+            statusMessage = "جاري فحص صحة الراوتر وقراءة البيانات الحقيقية..."
+        )
+        viewModelScope.launch {
+            val result = service.runHealthAudit()
+            result.fold(
+                onSuccess = { (report, interfaces) ->
+                    val auditLog = com.example.data.network.SmartEngineerExecutionLogEntry(
+                        id = java.util.UUID.randomUUID().toString(),
+                        timestampMillis = System.currentTimeMillis(),
+                        toolTitle = "فحص صحة الشبكة الشامل",
+                        commandText = "/system/resource/print & /ip/hotspot/user/print & /system/ntp/client/print & /ip/service/print",
+                        success = true,
+                        messageAr = "اكتمل الفحص (${report.majorVersion.labelAr}): CPU ${report.cpuLoadPercent}%، كروت عالقة ${report.exhaustedHotspotUsersCount}، منافذ مفتوحة ${report.insecureEnabledServices.size}."
+                    )
+                    _smartEngineerState.value = _smartEngineerState.value.copy(
+                        isAuditing = false,
+                        auditReport = report,
+                        routerInterfaces = interfaces,
+                        executionLogs = (listOf(auditLog) + _smartEngineerState.value.executionLogs).take(60),
+                        statusMessage = "تم تحديث تقرير صحة الشبكة (${report.routerOsVersionRaw})",
+                        errorMessage = null
+                    )
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "تعذر قراءة بيانات الصحة من الراوتر"
+                    val failLog = com.example.data.network.SmartEngineerExecutionLogEntry(
+                        id = java.util.UUID.randomUUID().toString(),
+                        timestampMillis = System.currentTimeMillis(),
+                        toolTitle = "فحص صحة الشبكة الشامل",
+                        commandText = "/system/resource/print",
+                        success = false,
+                        messageAr = errMsg
+                    )
+                    _smartEngineerState.value = _smartEngineerState.value.copy(
+                        isAuditing = false,
+                        executionLogs = (listOf(failLog) + _smartEngineerState.value.executionLogs).take(60),
+                        errorMessage = errMsg,
+                        statusMessage = null
+                    )
+                }
+            )
+        }
+    }
+
+    fun autoFixSmartEngineerAuditIssues() {
+        val currentReport = _smartEngineerState.value.auditReport ?: return
+        val service = buildSmartEngineerService()
+        if (service == null) {
+            _smartEngineerState.value = _smartEngineerState.value.copy(
+                errorMessage = "لا يوجد راوتر نشط متصل لتنفيذ الإصلاح التلقائي."
+            )
+            return
+        }
+        if (_smartEngineerState.value.isBusy) return
+        _smartEngineerState.value = _smartEngineerState.value.copy(
+            isAutoFixing = true,
+            errorMessage = null,
+            statusMessage = "جاري إصلاح المشاكل المكتشفة تلقائياً على الراوتر..."
+        )
+        viewModelScope.launch {
+            val result = service.autoFixAuditIssues(currentReport)
+            result.fold(
+                onSuccess = { (updatedAudit, newLogs) ->
+                    val allSucceeded = newLogs.all { it.success }
+                    val msg = if (allSucceeded) {
+                        "تم إصلاح المشاكل المكتشفة وتحديث تقرير الراوتر بنجاح"
+                    } else {
+                        "تم تنفيذ الإصلاح مع وجود ملاحظات؛ راجع سجل التنفيذ"
+                    }
+                    _smartEngineerState.value = _smartEngineerState.value.copy(
+                        isAutoFixing = false,
+                        auditReport = updatedAudit,
+                        executionLogs = (newLogs.reversed() + _smartEngineerState.value.executionLogs).take(60),
+                        statusMessage = msg,
+                        errorMessage = if (allSucceeded) null else msg
+                    )
+                    _userMessage.emit(msg)
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "فشل الإصلاح التلقائي على الراوتر"
+                    val failLog = com.example.data.network.SmartEngineerExecutionLogEntry(
+                        id = java.util.UUID.randomUUID().toString(),
+                        timestampMillis = System.currentTimeMillis(),
+                        toolTitle = "الإصلاح التلقائي لمشاكل الفحص",
+                        commandText = "auto-fix",
+                        success = false,
+                        messageAr = errMsg
+                    )
+                    _smartEngineerState.value = _smartEngineerState.value.copy(
+                        isAutoFixing = false,
+                        executionLogs = (listOf(failLog) + _smartEngineerState.value.executionLogs).take(60),
+                        errorMessage = errMsg,
+                        statusMessage = null
+                    )
+                    _userMessage.emit(errMsg)
+                }
+            )
+        }
+    }
+
+    fun executeSmartEngineerTool(
+        tool: com.example.data.network.SmartEngineerToolType,
+        wan1: String? = null,
+        wan2: String? = null
+    ) {
+        val service = buildSmartEngineerService()
+        if (service == null) {
+            _smartEngineerState.value = _smartEngineerState.value.copy(
+                errorMessage = "لا يوجد راوتر نشط متصل لتنفيذ (${tool.titleAr})."
+            )
+            return
+        }
+        if (_smartEngineerState.value.isBusy) return
+        _smartEngineerState.value = _smartEngineerState.value.copy(
+            runningTool = tool,
+            errorMessage = null,
+            statusMessage = "جاري تنفيذ: ${tool.titleAr}..."
+        )
+        viewModelScope.launch {
+            val result = service.executeTool(tool = tool, wan1 = wan1, wan2 = wan2)
+            result.fold(
+                onSuccess = { exec ->
+                    _smartEngineerState.value = _smartEngineerState.value.copy(
+                        runningTool = null,
+                        auditReport = exec.updatedAudit ?: _smartEngineerState.value.auditReport,
+                        executionLogs = (exec.logs.reversed() + _smartEngineerState.value.executionLogs).take(60),
+                        statusMessage = exec.summaryAr,
+                        errorMessage = if (exec.success) null else exec.summaryAr
+                    )
+                    _userMessage.emit(exec.summaryAr)
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "تعذر تنفيذ (${tool.titleAr})"
+                    val failLog = com.example.data.network.SmartEngineerExecutionLogEntry(
+                        id = java.util.UUID.randomUUID().toString(),
+                        timestampMillis = System.currentTimeMillis(),
+                        toolTitle = tool.titleAr,
+                        commandText = tool.subtitleEn,
+                        success = false,
+                        messageAr = errMsg
+                    )
+                    _smartEngineerState.value = _smartEngineerState.value.copy(
+                        runningTool = null,
+                        executionLogs = (listOf(failLog) + _smartEngineerState.value.executionLogs).take(60),
+                        errorMessage = errMsg,
+                        statusMessage = null
+                    )
+                    _userMessage.emit(errMsg)
+                }
+            )
+        }
+    }
+
+    fun clearSmartEngineerExecutionLogs() {
+        _smartEngineerState.value = _smartEngineerState.value.copy(
+            executionLogs = emptyList(),
+            statusMessage = null,
+            errorMessage = null
+        )
+    }
 }
+
 

@@ -1179,4 +1179,32 @@ class MikrotikApiClient(
 
     private fun saturatingAdd(left: Long, right: Long): Long =
         if (left < 0L || right < 0L || Long.MAX_VALUE - left < right) Long.MAX_VALUE else left + right
+
+    internal fun <T> withAuthenticatedApiSocket(
+        readTimeoutMs: Int = BULK_API_READ_TIMEOUT_MS,
+        block: (InputStream, OutputStream) -> T
+    ): T {
+        val socket = Socket()
+        socket.connect(InetSocketAddress(host, apiPort), API_CONNECT_TIMEOUT_MS)
+        socket.soTimeout = readTimeoutMs
+        val inStream = socket.getInputStream()
+        val outStream = socket.getOutputStream()
+        try {
+            loginRouterOs(inStream, outStream)
+            return block(inStream, outStream)
+        } finally {
+            runCatching { inStream.close() }
+            runCatching { outStream.close() }
+            runCatching { socket.close() }
+        }
+    }
+
+    internal fun runApiCommand(
+        inStream: InputStream,
+        outStream: OutputStream,
+        words: List<String>
+    ): List<Map<String, String>> = executeCommand(inStream, outStream, words)
+
+    internal fun routerHostLabel(): String = host
 }
+
