@@ -88,20 +88,24 @@ import com.example.data.network.SubnetRange
 import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
+import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
+import com.example.ui.theme.LocalAppThemeMode
 import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.MikroTikNavy
 import com.example.ui.theme.MikroTikPrimary
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.StatusOffline
 import com.example.ui.theme.StatusOnline
+import com.example.ui.theme.StatusOnlineBg
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
+import com.example.ui.theme.ThemeAppearanceSelectorCard
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -226,9 +230,13 @@ fun NetworkHubScreen(
         // Content
         Box(modifier = Modifier.weight(1f)) {
             when (activeTab) {
-                0 -> NetworkConfigTab(
-                    config = config,
-                    onSave = { updated ->
+                0 -> {
+                    val activeThemeMode = LocalAppThemeMode.current
+                    NetworkConfigTab(
+                        config = config,
+                        currentThemeMode = activeThemeMode,
+                        onSelectThemeMode = { mode -> viewModel?.setThemeMode(mode) },
+                        onSave = { updated ->
                         scope.launch {
                             networkRepository.saveConfig(updated)
                             val today = com.example.core.time.AppClock.todayEpochDay()
@@ -251,7 +259,8 @@ fun NetworkHubScreen(
                             Toast.makeText(context, "تم حفظ بيانات تهيئة الشبكة بنجاح!", Toast.LENGTH_SHORT).show()
                         }
                     }
-                )
+                    )
+                }
                 1 -> NetworkSecurityTab(config = config)
                 2 -> NetworkDevicesTab(
                     devices = devices,
@@ -390,7 +399,7 @@ fun NetworkHubScreen(
                         tint = SemanticExpenseRed
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("تنبيه الحد الأقصى للخطة المجانية", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("تنبيه الحد الأقصى للخطة المجانية", fontWeight = FontWeight.Bold, color = TextPrimaryDark)
                 }
             },
             text = {
@@ -398,11 +407,11 @@ fun NetworkHubScreen(
                     Text(
                         text = "لقد وصلت للحد الأقصى المسموح به في الخطة المجانية (100 فاتورة / 50 جهازاً). يرجى ترقية اشتراكك للاستمرار.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.LightGray
+                        color = TextSecondaryDark
                     )
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = Color(0xFF0F2417),
+                        color = StatusOnlineBg,
                         border = BorderStroke(1.dp, Color(0xFF25D366)),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -436,7 +445,7 @@ fun NetworkHubScreen(
                                 )
                                 Text(
                                     text = "انقر للمراسلة الفورية عبر واتساب",
-                                    color = Color.LightGray,
+                                    color = TextSecondaryDark,
                                     fontSize = 10.sp
                                 )
                             }
@@ -594,6 +603,8 @@ private fun HubTabItem(
 @Composable
 private fun NetworkConfigTab(
     config: NetworkConfig,
+    currentThemeMode: AppThemeMode,
+    onSelectThemeMode: (AppThemeMode) -> Unit,
     onSave: (NetworkConfig) -> Unit
 ) {
     var networkName by remember(config) { mutableStateOf(config.networkName) }
@@ -619,6 +630,12 @@ private fun NetworkConfigTab(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        item {
+            ThemeAppearanceSelectorCard(
+                currentMode = currentThemeMode,
+                onSelectMode = onSelectThemeMode
+            )
+        }
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),

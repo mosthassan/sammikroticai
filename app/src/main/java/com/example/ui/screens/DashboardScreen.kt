@@ -88,10 +88,15 @@ import com.example.ui.theme.MikroTikPrimary
 import com.example.ui.theme.StatusOnline
 import com.example.ui.theme.TextPrimaryDark
 import androidx.compose.runtime.remember
+import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.BrandCyanPrimary
+import com.example.ui.theme.SamPrimaryBlue
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
+import com.example.ui.theme.StatusOfflineBg
+import com.example.ui.theme.StatusOnlineBg
+import com.example.ui.theme.StatusWarningBg
 import com.example.ui.viewmodel.AppViewModel
 import com.example.ui.viewmodel.PeriodFilter
 import com.example.util.findActivity
@@ -162,12 +167,12 @@ fun DashboardScreen(
                                     CyberBorder,
                                     RoundedCornerShape(14.dp)
                                 )
-                                .background(Color(0xFF0B1426)),
+                                .background(SamPrimaryBlue),
                             contentAlignment = Alignment.Center
                         ) {
                             Image(
                                 painter = painterResource(id = R.drawable.app_logo),
-                                contentDescription = "شعار سام ميكروتك الرسمي",
+                                contentDescription = "شعار SAM MikroTik الرسمي",
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .clip(RoundedCornerShape(14.dp)),
@@ -209,8 +214,8 @@ fun DashboardScreen(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFF0F1E36),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF1E355B)),
+                            color = BrandCyanPrimary.copy(alpha = 0.12f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f)),
                             modifier = Modifier.weight(1f)
                         ) {
                             Row(
@@ -235,8 +240,8 @@ fun DashboardScreen(
 
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFF0B291B),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF165437)),
+                            color = StatusOnlineBg,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, StatusOnline.copy(alpha = 0.4f)),
                             modifier = Modifier.weight(1f)
                         ) {
                             Row(
@@ -261,8 +266,8 @@ fun DashboardScreen(
 
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFF1A1A2E),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF32325A)),
+                            color = AiGeminiPurple.copy(alpha = 0.12f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, AiGeminiPurple.copy(alpha = 0.35f)),
                             modifier = Modifier.weight(1f)
                         ) {
                             Row(
@@ -326,7 +331,7 @@ fun DashboardScreen(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFF0C243C)),
+                                    .background(BrandCyanContainer),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
@@ -366,10 +371,10 @@ fun DashboardScreen(
                         val hasLocalEmail = currentUser != null
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = if (isSyncing) Color(0xFF0C243C)
-                                    else if (isOnline) Color(0xFF0B291B)
-                                    else if (hasLocalEmail) Color(0xFF332005)
-                                    else Color(0xFF380D15),
+                            color = if (isSyncing) BrandCyanContainer
+                                    else if (isOnline) StatusOnlineBg
+                                    else if (hasLocalEmail) StatusWarningBg
+                                    else StatusOfflineBg,
                             border = androidx.compose.foundation.BorderStroke(
                                 1.dp,
                                 if (isSyncing) MikroTikCyan.copy(alpha = 0.5f)
@@ -572,7 +577,7 @@ fun DashboardScreen(
                         modifier = Modifier
                             .size(46.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF0C2A4D)),
+                            .background(MikroTikPrimary.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -594,7 +599,7 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = Color(0xFF0C2A4D),
+                                color = MikroTikPrimary.copy(alpha = 0.12f),
                                 border = androidx.compose.foundation.BorderStroke(1.dp, MikroTikPrimary.copy(alpha = 0.4f))
                             ) {
                                 Text(
@@ -648,7 +653,7 @@ fun DashboardScreen(
                         modifier = Modifier
                             .size(46.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF042F2E)),
+                            .background(MikroTikCyan.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -670,7 +675,7 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = Color(0xFF332405),
+                                color = StatusWarningBg,
                                 border = androidx.compose.foundation.BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.5f))
                             ) {
                                 Text(
@@ -724,7 +729,7 @@ fun DashboardScreen(
                         modifier = Modifier
                             .size(46.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF2E1065)),
+                            .background(AiGeminiPurple.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -738,7 +743,7 @@ fun DashboardScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "مساعد سامي الذكي (ERP AI Copilot)",
+                                text = "سام الذكي (SAM ERP AI)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -746,7 +751,7 @@ fun DashboardScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = Color(0xFF2E1065),
+                                color = AiGeminiPurple.copy(alpha = 0.14f),
                                 border = androidx.compose.foundation.BorderStroke(1.dp, AiGeminiPurple.copy(alpha = 0.5f))
                             ) {
                                 Text(
@@ -892,8 +897,8 @@ fun DashboardScreen(
                         )
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = Color(0xFF0F1E36),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF1E355B))
+                            color = BrandCyanPrimary.copy(alpha = 0.12f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f))
                         ) {
                             Text(
                                 text = "مباشر من دفتر الأستاذ",

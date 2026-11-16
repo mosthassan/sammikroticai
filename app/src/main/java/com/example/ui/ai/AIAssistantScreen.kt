@@ -148,7 +148,7 @@ fun AIAssistantScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = "مساعد سامي الذكي",
+                                    text = "سام الذكي",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface

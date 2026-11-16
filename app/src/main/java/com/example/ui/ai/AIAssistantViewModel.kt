@@ -327,7 +327,7 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
             ChatMessage(
                 role = MessageRole.ASSISTANT,
                 content = """
-                    أهلاً بك! أنا **مساعد سامي الذكي (Sammi ERP Assistant)**.
+                    أهلاً بك! أنا **سام الذكي (SAM ERP AI)**.
                     
                     أنا مهيأ للارتباط المباشر بالنظام المحاسبي وشبكة الميكروتك لتقديم تقارير دقيقة بصيغة جداول ونسب مالية رسمية.
                     

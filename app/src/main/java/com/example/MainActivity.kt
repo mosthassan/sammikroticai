@@ -70,11 +70,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
+import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
+import com.example.ui.theme.InterFontFamily
+import com.example.ui.theme.StatusOnlineBg
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
+import com.example.ui.theme.TopBarThemePickerButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -131,9 +135,10 @@ import com.example.ui.screens.TeamAccessCodesScreen
 import com.example.ui.viewmodel.AppViewModel
 
 object AppBrand {
-    const val NAME = "سام ميكروتك"
-    const val DASHBOARD_TITLE = "سام ميكروتك نظام ادارة الشبكات"
-    const val TAGLINE = "تحكم بشبكتك وحساباتك المالية وفق أعلى المعايير المحاسبية"
+    const val NAME = "SAM MikroTik"
+    const val NAME_AR = "سام ميكروتك"
+    const val DASHBOARD_TITLE = "SAM MikroTik • نظام إدارة الشبكات"
+    const val TAGLINE = "منصة إدارة متكاملة لشركات ومزودي خدمات الإنترنت"
 }
 
 sealed class MainTab(val title: String, val icon: ImageVector, val tag: String) {
@@ -204,7 +209,8 @@ class MainActivity : ComponentActivity() {
         com.example.core.firebase.FirebaseInitializer.ensureInitialized(this)
         enableEdgeToEdge()
         setContent {
-            SamMikrotikTheme {
+            val currentThemeMode by this@MainActivity.appViewModel.themeMode.collectAsState()
+            SamMikrotikTheme(themeMode = currentThemeMode) {
                 val appViewModel: AppViewModel = this@MainActivity.appViewModel
                 val inspectorViewModel: InspectorViewModel = viewModel()
                 val snackbarHostState = remember { SnackbarHostState() }
@@ -426,12 +432,14 @@ class MainActivity : ComponentActivity() {
                                         Column {
                                             Text(
                                                 text = AppBrand.NAME,
-                                                style = MaterialTheme.typography.titleMedium,
+                                                style = MaterialTheme.typography.titleMedium.copy(
+                                                    fontFamily = InterFontFamily
+                                                ),
                                                 fontWeight = FontWeight.ExtraBold,
                                                 color = TextPrimaryDark
                                             )
                                             Text(
-                                                text = MainTab.displayTitleForRole(MainTab.all[selectedTabIndex.coerceIn(0, MainTab.all.lastIndex)], activeRole),
+                                                text = "${AppBrand.NAME_AR} • ${MainTab.displayTitleForRole(MainTab.all[selectedTabIndex.coerceIn(0, MainTab.all.lastIndex)], activeRole)}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = BrandCyanPrimary
                                             )
@@ -477,6 +485,11 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
+
+                                    TopBarThemePickerButton(
+                                        currentMode = currentThemeMode,
+                                        onSelectMode = { appViewModel.setThemeMode(it) }
+                                    )
 
                                     if (activeRole == AppUserRole.DISTRIBUTOR_AGENT) {
                                         val agentLabel = currentUser?.agentName?.takeIf { it.isNotBlank() }
@@ -569,7 +582,7 @@ class MainActivity : ComponentActivity() {
 
                                         val activeRouter by appViewModel.activeRouterProfile.collectAsState()
                                         Surface(
-                                            color = Color(0xFF0F3A47),
+                                            color = BrandCyanContainer,
                                             shape = RoundedCornerShape(12.dp),
                                             border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.5f)),
                                             modifier = Modifier
@@ -648,7 +661,7 @@ class MainActivity : ComponentActivity() {
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.AutoAwesome,
-                                                contentDescription = "مساعد سامي الذكي (ERP AI)",
+                                                contentDescription = "سام الذكي (ERP AI)",
                                                 tint = BrandCyanPrimary,
                                                 modifier = Modifier.size(22.dp)
                                             )
@@ -857,7 +870,7 @@ class MainActivity : ComponentActivity() {
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = Color(0xFF0F2417),
+                                    color = StatusOnlineBg,
                                     border = BorderStroke(1.dp, Color(0xFF25D366)),
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -892,7 +905,7 @@ class MainActivity : ComponentActivity() {
                                             )
                                             Text(
                                                 text = "انقر هنا لفتح المحادثة ومراسلتنا مباشرة",
-                                                color = Color.LightGray,
+                                                color = TextSecondaryDark,
                                                 fontSize = 11.sp
                                             )
                                         }

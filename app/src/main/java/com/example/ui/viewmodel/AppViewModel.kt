@@ -128,6 +128,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val writer = repository.ledgerWriter
     val invariants = repository.invariants
     val networkRepository = NetworkRepository(application)
+    val themePreferencesRepository = com.example.ui.theme.ThemePreferencesRepository(application)
+    private val _themeMode = MutableStateFlow(themePreferencesRepository.getInitialThemeMode())
+    val themeMode: StateFlow<com.example.ui.theme.AppThemeMode> = _themeMode.asStateFlow()
+
+    init {
+        com.example.ui.theme.SamThemeController.applyMode(_themeMode.value)
+        viewModelScope.launch {
+            themePreferencesRepository.themeModeFlow.collect { mode ->
+                _themeMode.value = mode
+                com.example.ui.theme.SamThemeController.applyMode(mode)
+            }
+        }
+    }
+
+    fun setThemeMode(mode: com.example.ui.theme.AppThemeMode) {
+        _themeMode.value = mode
+        com.example.ui.theme.SamThemeController.applyMode(mode)
+        viewModelScope.launch {
+            themePreferencesRepository.setThemeMode(mode)
+        }
+    }
+
     val routerProfilesRepository = com.example.data.network.RouterProfilesRepository(application)
     val routerProfiles: StateFlow<List<com.example.data.network.RouterConnectionProfile>> = routerProfilesRepository.profiles
     val activeRouterProfile: StateFlow<com.example.data.network.RouterConnectionProfile?> = routerProfilesRepository.activeProfile

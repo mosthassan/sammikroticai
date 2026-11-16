@@ -86,11 +86,18 @@ import com.example.data.auth.AccessCodeEntry
 import com.example.data.auth.AppUserRole
 import com.example.data.auth.EmailIdentityResolution
 import com.example.data.auth.UserSession
+import com.example.ui.theme.BrandCyanOnPrimary
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
+import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.MikroTikCyan
+import com.example.ui.theme.SamAccentCyan
+import com.example.ui.theme.SamAccentGreen
+import com.example.ui.theme.SamDarkBackground
+import com.example.ui.theme.SamPrimaryBlue
+import com.example.ui.theme.SamSecondaryBlue
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
@@ -242,9 +249,9 @@ fun SplashScreen(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF030712),
-                        Color(0xFF061426),
-                        Color(0xFF041E26)
+                        SamDarkBackground,
+                        SamPrimaryBlue,
+                        Color(0xFF071D3D)
                     )
                 )
             )
@@ -254,13 +261,13 @@ fun SplashScreen(
         // Decorative background blur circles
         Box(
             modifier = Modifier
-                .size(240.dp)
+                .size(260.dp)
                 .scale(glowScale)
                 .background(
                     Brush.radialGradient(
                         colors = listOf(
-                            BrandCyanPrimary.copy(alpha = 0.25f),
-                            Color(0xFF10B981).copy(alpha = 0.15f),
+                            SamAccentCyan.copy(alpha = 0.28f),
+                            SamAccentGreen.copy(alpha = 0.16f),
                             Color.Transparent
                         )
                     ),
@@ -289,9 +296,9 @@ fun SplashScreen(
                     width = 2.dp,
                     brush = Brush.linearGradient(
                         colors = listOf(
-                            BrandCyanPrimary,
-                            Color(0xFF10B981),
-                            Color(0xFF2563EB)
+                            SamAccentCyan,
+                            SamAccentGreen,
+                            SamSecondaryBlue
                         )
                     )
                 ),
@@ -303,7 +310,7 @@ fun SplashScreen(
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.app_logo),
-                        contentDescription = "شعار سام ميكروتك الرسمي",
+                        contentDescription = "شعار SAM MikroTik الرسمي",
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(RoundedCornerShape(26.dp)),
@@ -320,25 +327,26 @@ fun SplashScreen(
                 modifier = Modifier.alpha(textAlpha.value)
             ) {
                 Text(
-                    text = "سام ميكروتك",
+                    text = "SAM MikroTik",
                     style = MaterialTheme.typography.headlineMedium.copy(
-                        fontSize = if (isInitComplete && isFirstTimeOrLoggedOut) 24.sp else 28.sp,
+                        fontFamily = InterFontFamily,
+                        fontSize = if (isInitComplete && isFirstTimeOrLoggedOut) 25.sp else 30.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.5.sp
+                        letterSpacing = 0.8.sp
                     ),
                     color = Color.White
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
-                    text = "تحكم بشبكتك وحساباتك المالية وفق أعلى المعايير المحاسبية",
+                    text = "منصة إدارة متكاملة لشركات ومزودي خدمات الإنترنت",
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         fontWeight = FontWeight.Medium
                     ),
-                    color = Color(0xFF67E8F9),
+                    color = Color(0xFF7DD3FC),
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 12.dp)
                 )
@@ -371,7 +379,7 @@ fun SplashScreen(
                             .fillMaxWidth()
                             .height(3.dp)
                             .clip(RoundedCornerShape(2.dp)),
-                        color = BrandCyanPrimary,
+                        color = SamAccentCyan,
                         trackColor = Color(0xFF1E293B)
                     )
 
@@ -941,7 +949,7 @@ private fun SplashRoleEmailOnboardingCard(
                     onClick = onGoogleOneTapRecoverOrBind,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = accentColor,
-                        contentColor = Color(0xFF03252E)
+                        contentColor = BrandCyanOnPrimary
                     ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -1100,7 +1108,7 @@ private fun SplashRoleEmailOnboardingCard(
                     onClick = { onSubmitRoleOnboarding(false) },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = accentColor,
-                        contentColor = Color(0xFF03252E)
+                        contentColor = BrandCyanOnPrimary
                     ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -1137,14 +1145,14 @@ private fun SplashRoleEmailOnboardingCard(
 private fun SplashPill(text: String) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF0F2636),
-        border = BorderStroke(0.8.dp, BrandCyanPrimary.copy(alpha = 0.4f))
+        color = Color(0xFF0F254A),
+        border = BorderStroke(0.8.dp, SamAccentCyan.copy(alpha = 0.45f))
     ) {
         Text(
             text = text,
             fontSize = 10.5.sp,
             fontWeight = FontWeight.SemiBold,
-            color = Color(0xFFA5F3FC),
+            color = Color(0xFFE0F2FE),
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
         )
     }

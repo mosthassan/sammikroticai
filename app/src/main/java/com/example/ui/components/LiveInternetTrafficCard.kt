@@ -80,14 +80,19 @@ import androidx.compose.ui.unit.sp
 import com.example.data.network.CardAndQuotaTelemetry
 import com.example.data.network.InterfaceCategory
 import com.example.data.network.NetworkInterfaceTraffic
+import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.CyberBorder
+import com.example.ui.theme.CyberBorderSubtle
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.MikroTikCyan
+import com.example.ui.theme.SamSecondaryBlue
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.StatusOnline
+import com.example.ui.theme.StatusOnlineBg
+import com.example.ui.theme.StatusWarningBg
 import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
@@ -134,8 +139,8 @@ fun LiveInternetTrafficCard(
             .fillMaxWidth()
             .testTag("live_internet_traffic_card"),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F1B2B)),
-        border = BorderStroke(1.dp, if (isLiveConnected) MikroTikCyan.copy(alpha = 0.45f) else Color(0xFFD97706).copy(alpha = 0.35f))
+        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+        border = BorderStroke(1.dp, if (isLiveConnected) MikroTikCyan.copy(alpha = 0.45f) else SemanticWarningAmber.copy(alpha = 0.35f))
     ) {
         Column(
             modifier = Modifier
@@ -168,7 +173,7 @@ fun LiveInternetTrafficCard(
                     )
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = if (isLiveConnected) Color(0xFF064E3B).copy(alpha = 0.7f) else Color(0xFF451A03).copy(alpha = 0.7f),
+                        color = if (isLiveConnected) StatusOnlineBg else StatusWarningBg,
                         border = BorderStroke(1.dp, if (isLiveConnected) StatusOnline.copy(alpha = 0.6f) else SemanticWarningAmber.copy(alpha = 0.6f)),
                         modifier = Modifier.clickable { onRefreshFromRouter() }
                     ) {
@@ -332,7 +337,7 @@ private fun WaveformBox(
     Surface(
         modifier = modifier.height(78.dp),
         shape = RoundedCornerShape(10.dp),
-        color = Color(0xFF091420),
+        color = CyberDarkSurface,
         border = BorderStroke(1.dp, waveColor.copy(alpha = 0.25f))
     ) {
         Column(
@@ -396,24 +401,24 @@ private fun WaveformBox(
                     val w = size.width
                     val h = size.height
 
-                    // Draw reference dashed horizontal grid lines
+                    val gridColor = CyberBorderSubtle
                     val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
                     drawLine(
-                        color = Color(0xFF1E293B),
+                        color = gridColor,
                         start = Offset(0f, 0f),
                         end = Offset(w, 0f),
                         strokeWidth = 1f,
                         pathEffect = dashEffect
                     )
                     drawLine(
-                        color = Color(0xFF1E293B),
+                        color = gridColor,
                         start = Offset(0f, h / 2f),
                         end = Offset(w, h / 2f),
                         strokeWidth = 1f,
                         pathEffect = dashEffect
                     )
                     drawLine(
-                        color = Color(0xFF1E293B),
+                        color = gridColor,
                         start = Offset(0f, h),
                         end = Offset(w, h),
                         strokeWidth = 1f
@@ -488,7 +493,7 @@ fun CardQuotaAndExpiredDetailsCard(
             .fillMaxWidth()
             .testTag("card_quota_and_expired_details_card"),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F1B2B)),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
         border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.35f))
     ) {
         Column(
@@ -522,7 +527,7 @@ fun CardQuotaAndExpiredDetailsCard(
                 }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFF0C243C)
+                    color = BrandCyanContainer
                 ) {
                     Text(
                         text = "إجمالي: ${df.format(telemetry.totalQuotaMb)} MB",
@@ -659,8 +664,8 @@ fun MkCardsLiveTelemetryQuadRow(
                 title = "المتصلين الآن",
                 value = "${telemetry.onlineUsersNow}",
                 icon = Icons.Default.Bolt,
-                iconTint = Color(0xFFF59E0B),
-                iconBg = Color(0xFF3D2506),
+                iconTint = SemanticWarningAmber,
+                iconBg = SemanticWarningAmber.copy(alpha = 0.14f),
                 modifier = Modifier.weight(1f)
             )
 
@@ -670,7 +675,7 @@ fun MkCardsLiveTelemetryQuadRow(
                 value = telemetry.broadbandUsers,
                 icon = Icons.Default.People,
                 iconTint = Color(0xFFA855F7),
-                iconBg = Color(0xFF2E1065),
+                iconBg = Color(0xFFA855F7).copy(alpha = 0.14f),
                 modifier = Modifier.weight(1f)
             )
         }
@@ -685,8 +690,8 @@ fun MkCardsLiveTelemetryQuadRow(
                 title = "يوزرات هوتسبوت",
                 value = "${telemetry.hotspotUsers}",
                 icon = Icons.Default.Person,
-                iconTint = Color(0xFF38BDF8),
-                iconBg = Color(0xFF0C243C),
+                iconTint = MikroTikCyan,
+                iconBg = MikroTikCyan.copy(alpha = 0.14f),
                 modifier = Modifier.weight(1f),
                 onClick = onHotspotUsersClick
             )
@@ -696,8 +701,8 @@ fun MkCardsLiveTelemetryQuadRow(
                 title = "يوزرات المانجر",
                 value = "${telemetry.userManagerUsers}",
                 icon = Icons.Default.Security,
-                iconTint = Color(0xFF60A5FA),
-                iconBg = Color(0xFF1E3A8A),
+                iconTint = SamSecondaryBlue,
+                iconBg = SamSecondaryBlue.copy(alpha = 0.14f),
                 modifier = Modifier.weight(1f)
             )
         }
@@ -716,7 +721,7 @@ private fun QuotaMiniCard(
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF091420),
+        color = CyberDarkSurface,
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
     ) {
         Column(
@@ -750,7 +755,7 @@ private fun MkQuickStatCard(
     Card(
         modifier = modifier.height(105.dp).clickable(onClick = onClick),
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F1B2B)),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
         border = BorderStroke(1.dp, CyberBorder)
     ) {
         Row(
@@ -763,7 +768,8 @@ private fun MkQuickStatCard(
             // Left Action / Navigate Arrow
             Surface(
                 shape = CircleShape,
-                color = Color(0xFF172538),
+                color = CyberDarkSurface,
+                border = BorderStroke(1.dp, CyberBorder),
                 modifier = Modifier.size(32.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -923,13 +929,13 @@ fun MikrotikInterfaceSelectorDialog(
                         Surface(
                             modifier = Modifier.clickable { selectedCategory = cat },
                             shape = RoundedCornerShape(8.dp),
-                            color = if (isCatSelected) Color(0xFF0E5B6E) else CyberDarkSurface,
+                            color = if (isCatSelected) MikroTikCyan.copy(alpha = 0.16f) else CyberDarkSurface,
                             border = BorderStroke(1.dp, if (isCatSelected) MikroTikCyan else CyberBorder)
                         ) {
                             Text(
                                 text = "${cat.labelArabic} ($count)",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isCatSelected) TextPrimaryDark else TextSecondaryDark,
+                                color = if (isCatSelected) MikroTikCyan else TextSecondaryDark,
                                 fontWeight = if (isCatSelected) FontWeight.Bold else FontWeight.Normal,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                             )
@@ -970,7 +976,7 @@ fun MikrotikInterfaceSelectorDialog(
                                     .testTag("iface_item_${iface.id}"),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = CardDefaults.cardColors(
-                                    containerColor = if (isSelected) Color(0xFF0C2B34) else CyberDarkSurface
+                                    containerColor = if (isSelected) BrandCyanContainer else CyberDarkSurface
                                 ),
                                 border = BorderStroke(
                                     width = if (isSelected) 1.5.dp else 1.dp,
@@ -993,12 +999,12 @@ fun MikrotikInterfaceSelectorDialog(
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = when (iface.category) {
-                                                InterfaceCategory.ETHERNET -> Color(0xFF0C243C)
-                                                InterfaceCategory.BRIDGE -> Color(0xFF451A03)
-                                                InterfaceCategory.VLAN -> Color(0xFF2E1065)
-                                                InterfaceCategory.WIRELESS -> Color(0xFF064E3B)
-                                                InterfaceCategory.PPP_VPN -> Color(0xFF1E3A8A)
-                                                else -> Color(0xFF1E293B)
+                                                InterfaceCategory.ETHERNET -> MikroTikCyan.copy(alpha = 0.14f)
+                                                InterfaceCategory.BRIDGE -> SemanticWarningAmber.copy(alpha = 0.14f)
+                                                InterfaceCategory.VLAN -> Color(0xFF7C3AED).copy(alpha = 0.14f)
+                                                InterfaceCategory.WIRELESS -> StatusOnline.copy(alpha = 0.14f)
+                                                InterfaceCategory.PPP_VPN -> SamSecondaryBlue.copy(alpha = 0.14f)
+                                                else -> CyberDarkCardElevated
                                             },
                                             modifier = Modifier.size(34.dp)
                                         ) {

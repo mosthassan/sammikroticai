@@ -55,11 +55,18 @@ import androidx.compose.material.icons.filled.CurrencyExchange
 import androidx.compose.material3.OutlinedButton
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
+import com.example.ui.theme.CyberBorderSubtle
+import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
+import com.example.ui.theme.CyberDarkSurface
+import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
+import com.example.ui.theme.StatusOfflineBg
+import com.example.ui.theme.StatusOnlineBg
 import com.example.ui.theme.TextMutedDark
+import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
 
 enum class AmountSemanticType {
@@ -398,7 +405,7 @@ fun InvariantBanner(
     val icon = if (isValid) Icons.Default.CheckCircle else Icons.Default.Error
 
     Surface(
-        color = if (isValid) Color(0xFF0C1F1D) else Color(0xFF260D14),
+        color = if (isValid) StatusOnlineBg else StatusOfflineBg,
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(1.dp, borderColor),
         modifier = modifier
@@ -428,7 +435,7 @@ fun InvariantBanner(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = statusText,
-                    color = Color.White,
+                    color = TextPrimaryDark,
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.5.sp
                 )
@@ -436,7 +443,7 @@ fun InvariantBanner(
                     text = "إجمالي المدين: ${Money(debitTotal, CurrencyCode.FUNCTIONAL).format()} | الدائن: ${Money(creditTotal, CurrencyCode.FUNCTIONAL).format()}",
                     color = TextSecondaryDark,
                     fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = InterFontFamily
                 )
             }
         }
@@ -526,8 +533,8 @@ fun ModernFintechSegmentedTabs(
     onTabSelected: (Int) -> Unit,
     modifier: Modifier = Modifier,
     activeColor: Color = MaterialTheme.colorScheme.primary,
-    containerColor: Color = Color(0xFF0F172A),
-    borderColor: Color = Color(0xFF1E293B)
+    containerColor: Color = CyberDarkSurface,
+    borderColor: Color = CyberBorder
 ) {
     Surface(
         modifier = modifier
@@ -570,14 +577,14 @@ fun ModernFintechSegmentedTabs(
                             Icon(
                                 imageVector = item.icon,
                                 contentDescription = null,
-                                tint = if (isSelected) itemAccent else Color(0xFF94A3B8),
+                                tint = if (isSelected) itemAccent else TextSecondaryDark,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                         }
                         Text(
                             text = item.title,
-                            color = if (isSelected) Color(0xFFF8FAFC) else Color(0xFF94A3B8),
+                            color = if (isSelected) TextPrimaryDark else TextSecondaryDark,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                             fontSize = 12.sp,
                             maxLines = 1
@@ -585,12 +592,12 @@ fun ModernFintechSegmentedTabs(
                         if (item.count != null) {
                             Spacer(modifier = Modifier.width(6.dp))
                             Surface(
-                                color = if (isSelected) itemAccent.copy(alpha = 0.25f) else Color(0xFF1E293B),
+                                color = if (isSelected) itemAccent.copy(alpha = 0.25f) else CyberDarkCardElevated,
                                 shape = CircleShape
                             ) {
                                 Text(
                                     text = item.count.toString(),
-                                    color = if (isSelected) itemAccent else Color(0xFF94A3B8),
+                                    color = if (isSelected) itemAccent else TextSecondaryDark,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -614,8 +621,8 @@ fun ModernFintechScrollableTabs(
     onTabSelected: (Int) -> Unit,
     modifier: Modifier = Modifier,
     activeColor: Color = MaterialTheme.colorScheme.primary,
-    containerColor: Color = Color(0xFF0F172A),
-    borderColor: Color = Color(0xFF1E293B)
+    containerColor: Color = CyberDarkSurface,
+    borderColor: Color = CyberBorder
 ) {
     Surface(
         modifier = modifier
@@ -655,26 +662,26 @@ fun ModernFintechScrollableTabs(
                             Icon(
                                 imageVector = item.icon,
                                 contentDescription = null,
-                                tint = if (isSelected) itemAccent else Color(0xFF94A3B8),
+                                tint = if (isSelected) itemAccent else TextSecondaryDark,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                         }
                         Text(
                             text = item.title,
-                            color = if (isSelected) Color(0xFFF8FAFC) else Color(0xFF94A3B8),
+                            color = if (isSelected) TextPrimaryDark else TextSecondaryDark,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                             fontSize = 12.sp
                         )
                         if (item.count != null) {
                             Spacer(modifier = Modifier.width(6.dp))
                             Surface(
-                                color = if (isSelected) itemAccent.copy(alpha = 0.25f) else Color(0xFF1E293B),
+                                color = if (isSelected) itemAccent.copy(alpha = 0.25f) else CyberDarkCardElevated,
                                 shape = CircleShape
                             ) {
                                 Text(
                                     text = item.count.toString(),
-                                    color = if (isSelected) itemAccent else Color(0xFF94A3B8),
+                                    color = if (isSelected) itemAccent else TextSecondaryDark,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)

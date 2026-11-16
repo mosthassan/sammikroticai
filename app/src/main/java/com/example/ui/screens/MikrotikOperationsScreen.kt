@@ -71,8 +71,13 @@ import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
+import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.MikroTikPrimary
+import com.example.ui.theme.SamAccentCyan
+import com.example.ui.theme.SamAccentGreen
+import com.example.ui.theme.SamPrimaryBlue
+import com.example.ui.theme.SamSecondaryBlue
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.StatusOnline
@@ -122,7 +127,7 @@ fun MikrotikOperationsScreen(
             title = "بوابة تسجيل ودخول الراوترات",
             icon = Icons.Default.VpnKey,
             iconColor = SemanticWarningAmber,
-            iconBgColor = Color(0xFF451A03),
+            iconBgColor = SemanticWarningAmber.copy(alpha = 0.14f),
             tag = "service_router_login",
             onClick = onNavigateToRouterLogin
         ),
@@ -130,71 +135,71 @@ fun MikrotikOperationsScreen(
             title = "مراقبة الأجهزة والـ ARP",
             icon = Icons.Default.Router,
             iconColor = MikroTikCyan,
-            iconBgColor = Color(0xFF042F2E),
+            iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
             tag = "service_device_monitor",
             onClick = onNavigateToDeviceMonitor
         ),
         ServiceGridItem(
             title = "تصاميم واستوديو الكروت",
             icon = Icons.Default.Style,
-            iconColor = Color(0xFF38BDF8),
-            iconBgColor = Color(0xFF0C243C),
+            iconColor = SamSecondaryBlue,
+            iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
             tag = "service_card_studio",
             onClick = onNavigateToCardStudio
         ),
         ServiceGridItem(
             title = "طيف وقنوات WiFi الميداني",
             icon = Icons.Default.WifiTethering,
-            iconColor = Color(0xFF818CF8),
-            iconBgColor = Color(0xFF1E1B4B),
+            iconColor = Color(0xFF6366F1),
+            iconBgColor = Color(0xFF6366F1).copy(alpha = 0.14f),
             tag = "service_wifi_spectrum",
             onClick = onNavigateToWifiSpectrum
         ),
         ServiceGridItem(
-            title = "مساعد سامي الذكي (AI)",
+            title = "سام الذكي (AI)",
             icon = Icons.Default.AutoAwesome,
             iconColor = AiGeminiPurple,
-            iconBgColor = Color(0xFF2E1065),
+            iconBgColor = AiGeminiPurple.copy(alpha = 0.14f),
             tag = "service_ai_assistant",
             onClick = onNavigateToAiAssistant
         ),
         ServiceGridItem(
             title = "توليد الكروت ⚡",
             icon = Icons.Default.Bolt,
-            iconColor = Color(0xFF00F0FF),
-            iconBgColor = Color(0xFF0B2B3E),
+            iconColor = MikroTikCyan,
+            iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
             tag = "service_card_generator",
             onClick = onNavigateToQuickCardGenerator
         ),
         ServiceGridItem(
             title = "نظام اليوزرمجر (UserManager)",
             icon = Icons.Default.People,
-            iconColor = Color(0xFF60A5FA),
-            iconBgColor = Color(0xFF1E3A8A),
+            iconColor = SamSecondaryBlue,
+            iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
             tag = "service_user_manager",
             onClick = onNavigateToCardStudio
         ),
         ServiceGridItem(
             title = "مهندس سام الذكي",
             icon = Icons.Rounded.Engineering,
-            iconColor = MikroTikCyan,
-            iconBgColor = Color(0xFF0B2B3E),
+            iconColor = StatusOnline,
+            iconBgColor = StatusOnline.copy(alpha = 0.14f),
             tag = "service_smart_engineer",
             onClick = onNavigateToSmartEngineer
         ),
         ServiceGridItem(
             title = "النسخ الاحتياطي السحابي",
             icon = Icons.Default.CloudUpload,
-            iconColor = Color(0xFF2DD4BF),
-            iconBgColor = Color(0xFF134E4A),
+            iconColor = Color(0xFF0D9488),
+            iconBgColor = Color(0xFF0D9488).copy(alpha = 0.14f),
             tag = "service_backup",
             onClick = onNavigateToCloudSync
         ),
         ServiceGridItem(
             title = "سجل الأنشطة الحديثة",
             icon = Icons.Default.History,
-            iconColor = Color(0xFFF472B6),
-            iconBgColor = Color(0xFF500724),
+            iconColor = Color(0xFFEC4899),
+            iconBgColor = Color(0xFFEC4899).copy(alpha = 0.14f),
             tag = "service_activity_log",
             onClick = onNavigateToDeviceMonitor
         )
@@ -214,8 +219,8 @@ fun MikrotikOperationsScreen(
                     .fillMaxWidth()
                     .testTag("banner_active_router_telemetry"),
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF062C24)),
-                border = BorderStroke(1.dp, Color(0xFF0F5A47))
+                colors = CardDefaults.cardColors(containerColor = SamPrimaryBlue),
+                border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.45f))
             ) {
                 Box(
                     modifier = Modifier
@@ -223,8 +228,8 @@ fun MikrotikOperationsScreen(
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
-                                    Color(0xFF0A3B30),
-                                    Color(0xFF05221B)
+                                    SamPrimaryBlue,
+                                    Color(0xFF0A1F44)
                                 )
                             )
                         )
@@ -249,13 +254,13 @@ fun MikrotikOperationsScreen(
                                     modifier = Modifier
                                         .size(32.dp)
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(Color(0xFF0E5343)),
+                                        .background(SamSecondaryBlue.copy(alpha = 0.35f)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Router,
                                         contentDescription = null,
-                                        tint = Color(0xFF34D399),
+                                        tint = SamAccentCyan,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
@@ -263,7 +268,7 @@ fun MikrotikOperationsScreen(
                                     Text(
                                         text = if (activeRouter != null) activeRouter?.host ?: "10.0.0.1" else "10.0.0.1",
                                         color = Color.White,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = InterFontFamily,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 15.sp
                                     )
@@ -278,13 +283,13 @@ fun MikrotikOperationsScreen(
 
                             // Connected devices badge
                             Surface(
-                                color = Color(0xFF0D4638),
+                                color = Color(0xFF123166),
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, Color(0xFF156955))
+                                border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.45f))
                             ) {
                                 Text(
                                     text = "${telemetry.totalDiscoveredDevices} الأجهزة المتصلة",
-                                    color = Color(0xFFE2E8F0),
+                                    color = Color(0xFFE0F2FE),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -303,20 +308,20 @@ fun MikrotikOperationsScreen(
                                     Icon(
                                         imageVector = Icons.Default.Refresh,
                                         contentDescription = "تحديث القياسات من الراوتر",
-                                        tint = if (isLiveConnected) Color(0xFF6EE7B7) else SemanticWarningAmber,
+                                        tint = if (isLiveConnected) SamAccentGreen else SemanticWarningAmber,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = Color(0xFF0D3E33),
-                                    border = BorderStroke(1.dp, Color(0xFF16604E)),
+                                    color = Color(0xFF123166),
+                                    border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.4f)),
                                     modifier = Modifier.clickable { onNavigateToRouterLogin() }
                                 ) {
                                     Text(
                                         text = "تبديل ▾",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFFE2E8F0),
+                                        color = Color(0xFFE0F2FE),
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                                     )
@@ -330,16 +335,16 @@ fun MikrotikOperationsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Surface(
-                                color = Color(0xFF0B2D24),
+                                color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, Color(0xFF165243)),
+                                border = BorderStroke(1.dp, SamSecondaryBlue.copy(alpha = 0.45f)),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.Schedule, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(14.dp))
+                                    Icon(Icons.Default.Schedule, contentDescription = null, tint = SamAccentCyan, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = "مدة التشغيل ${telemetry.uptime}",
@@ -351,16 +356,16 @@ fun MikrotikOperationsScreen(
                             }
 
                             Surface(
-                                color = Color(0xFF0B2D24),
+                                color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, Color(0xFF165243)),
+                                border = BorderStroke(1.dp, SamSecondaryBlue.copy(alpha = 0.45f)),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.Speed, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(14.dp))
+                                    Icon(Icons.Default.Speed, contentDescription = null, tint = SamAccentCyan, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = "إصدار الراوتر ${telemetry.routerOsVersion}",
@@ -378,16 +383,16 @@ fun MikrotikOperationsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Surface(
-                                color = Color(0xFF0B2D24),
+                                color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, Color(0xFF165243)),
+                                border = BorderStroke(1.dp, SamSecondaryBlue.copy(alpha = 0.45f)),
                                 modifier = Modifier.weight(0.45f)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.Memory, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(14.dp))
+                                    Icon(Icons.Default.Memory, contentDescription = null, tint = SamAccentCyan, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = "المعالج ${telemetry.cpuLoadPercent}%",
@@ -399,9 +404,9 @@ fun MikrotikOperationsScreen(
                             }
 
                             Surface(
-                                color = Color(0xFF0B2D24),
+                                color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, Color(0xFF165243)),
+                                border = BorderStroke(1.dp, SamSecondaryBlue.copy(alpha = 0.45f)),
                                 modifier = Modifier.weight(0.55f)
                             ) {
                                 Row(
@@ -422,13 +427,13 @@ fun MikrotikOperationsScreen(
 
                                     if (telemetry.needsCoolingFanAlert) {
                                         Surface(
-                                            color = Color(0xFF114234),
+                                            color = Color(0xFF163D82),
                                             shape = RoundedCornerShape(4.dp),
-                                            border = BorderStroke(0.5.dp, Color(0xFF1E6C56))
+                                            border = BorderStroke(0.5.dp, SamAccentCyan.copy(alpha = 0.6f))
                                         ) {
                                             Text(
                                                 text = "تفعيل مروحة التبريد",
-                                                color = Color(0xFF6EE7B7),
+                                                color = SamAccentCyan,
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
@@ -447,9 +452,9 @@ fun MikrotikOperationsScreen(
                         ) {
                             // Active Users Count (المستخدمون النشطون)
                             Surface(
-                                color = Color(0xFF0B2D24),
+                                color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, Color(0xFF165243)),
+                                border = BorderStroke(1.dp, SamSecondaryBlue.copy(alpha = 0.45f)),
                                 modifier = Modifier.weight(0.45f)
                             ) {
                                 Row(
@@ -469,9 +474,9 @@ fun MikrotikOperationsScreen(
 
                             // RAM usage progress bar with clean MB formatting
                             Surface(
-                                color = Color(0xFF0B2D24),
+                                color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, Color(0xFF165243)),
+                                border = BorderStroke(1.dp, SamSecondaryBlue.copy(alpha = 0.45f)),
                                 modifier = Modifier.weight(0.55f)
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
@@ -479,7 +484,7 @@ fun MikrotikOperationsScreen(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text("الذاكرة", fontSize = 10.sp, color = Color(0xFF94A3B8))
+                                        Text("الذاكرة", fontSize = 10.sp, color = Color(0xFFCBD5E1))
                                         val formattedRam = String.format(java.util.Locale.US, "%.1f MB / 1 GB", telemetry.memoryUsedMb)
                                         Text(
                                             text = formattedRam,
@@ -495,8 +500,8 @@ fun MikrotikOperationsScreen(
                                             .fillMaxWidth()
                                             .height(4.dp)
                                             .clip(RoundedCornerShape(2.dp)),
-                                        color = Color(0xFF10B981),
-                                        trackColor = Color(0xFF06221A),
+                                        color = SamAccentGreen,
+                                        trackColor = Color(0xFF1E3A6E),
                                     )
                                 }
                             }

@@ -50,6 +50,7 @@ import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
+import com.example.ui.theme.TopBarThemePickerButton
 import com.example.ui.viewmodel.AppViewModel
 import com.example.util.PdfDocumentGenerator
 import com.example.util.WhatsAppDispatcher
@@ -94,6 +95,7 @@ fun PosMerchantPortalScreen(
     val cloudPortalSnapshot by viewModel.cloudPortalSnapshot.collectAsStateWithLifecycle()
     val isLinkingPosNetwork by viewModel.isLinkingPosNetwork.collectAsStateWithLifecycle()
     val networkConfig by viewModel.networkRepository.config.collectAsStateWithLifecycle()
+    val currentThemeMode by viewModel.themeMode.collectAsStateWithLifecycle()
 
     val currentNetworkId = session?.networkId?.takeIf { it.isNotBlank() } ?: "DEFAULT_ORG"
     val boundPartyId = session?.boundPartyId.orEmpty()
@@ -328,6 +330,10 @@ fun PosMerchantPortalScreen(
                     }
                 },
                 actions = {
+                    TopBarThemePickerButton(
+                        currentMode = currentThemeMode,
+                        onSelectMode = { viewModel.setThemeMode(it) }
+                    )
                     IconButton(
                         onClick = {
                             if (boundPartyId.isNotBlank()) {

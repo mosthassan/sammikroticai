@@ -1,66 +1,134 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
+import android.app.Activity
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.core.view.WindowCompat
 
-private val SamDarkColorScheme = darkColorScheme(
-    primary = BrandCyanPrimary,
-    onPrimary = Color(0xFF090D16),
-    primaryContainer = Color(0xFF0C243C),
-    onPrimaryContainer = Color(0xFFBAE6FD),
-    secondary = BrandBlueSecondary,
+val LocalAppThemeMode = compositionLocalOf { AppThemeMode.SAM_DARK }
+val LocalSamPalette = compositionLocalOf { SamExecutiveDarkPalette }
+
+private val SamExecutiveDarkColorScheme = darkColorScheme(
+    primary = SamAccentCyan,
+    onPrimary = Color(0xFF041428),
+    primaryContainer = SamPrimaryBlue,
+    onPrimaryContainer = Color(0xFFE0F2FE),
+    secondary = SamSecondaryBlue,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFF132A4A),
-    onSecondaryContainer = Color(0xFFE0F2FE),
-    background = CyberDarkCanvas,
-    onBackground = TextPrimaryDark,
-    surface = CyberDarkSurface,
-    onSurface = TextPrimaryDark,
-    surfaceVariant = CyberDarkCardElevated,
-    onSurfaceVariant = TextSecondaryDark,
-    outline = CyberBorder,
-    outlineVariant = CyberBorderSubtle,
-    error = SemanticExpenseRed,
+    secondaryContainer = Color(0xFF163D82),
+    onSecondaryContainer = Color(0xFFDBEAFE),
+    tertiary = SamAccentGreen,
+    onTertiary = Color(0xFF071A06),
+    background = SamDarkBackground,
+    onBackground = Color(0xFFF8FAFC),
+    surface = SamDarkSurface,
+    onSurface = Color(0xFFF8FAFC),
+    surfaceVariant = SamDarkElevated,
+    onSurfaceVariant = Color(0xFFCBD5E1),
+    outline = SamDarkBorder,
+    outlineVariant = Color(0xFF273549),
+    error = Color(0xFFF43F5E),
     onError = Color.White,
     errorContainer = Color(0xFF4C0519),
     onErrorContainer = Color(0xFFFFD1DC)
 )
 
-private val SamLightColorScheme = lightColorScheme(
-    primary = BrandCyanPrimary,
+private val SamExecutiveLightColorScheme = lightColorScheme(
+    primary = SamPrimaryBlue,
     onPrimary = Color.White,
     primaryContainer = Color(0xFFE0F2FE),
-    onPrimaryContainer = Color(0xFF0369A1),
-    secondary = BrandBlueSecondary,
+    onPrimaryContainer = SamPrimaryBlue,
+    secondary = SamSecondaryBlue,
     onSecondary = Color.White,
-    background = LightBackground,
-    onBackground = LightOnBackground,
-    surface = LightSurface,
-    onSurface = LightOnSurface,
-    surfaceVariant = LightSurfaceVariant,
-    onSurfaceVariant = LightOnSurfaceVariant,
-    outline = LightSurfaceBorder,
+    secondaryContainer = Color(0xFFDBEAFE),
+    onSecondaryContainer = SamPrimaryBlue,
+    tertiary = Color(0xFF3E8E12),
+    onTertiary = Color.White,
+    background = SamLightBackground,
+    onBackground = SamLightTextPrimary,
+    surface = SamLightSurface,
+    onSurface = SamLightTextPrimary,
+    surfaceVariant = Color(0xFFF1F5F9),
+    onSurfaceVariant = SamLightTextSecondary,
+    outline = Color(0xFFCBD5E1),
     outlineVariant = Color(0xFFE2E8F0),
-    error = SemanticExpenseRed,
-    onError = Color.White
+    error = Color(0xFFDC2626),
+    onError = Color.White,
+    errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF7F1D1D)
 )
+
+private val ClassicDarkColorScheme = darkColorScheme(
+    primary = Color(0xFF00D4E6),
+    onPrimary = Color(0xFF090D16),
+    primaryContainer = Color(0xFF0C243C),
+    onPrimaryContainer = Color(0xFFBAE6FD),
+    secondary = Color(0xFF0284C7),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFF132A4A),
+    onSecondaryContainer = Color(0xFFE0F2FE),
+    tertiary = Color(0xFF10B981),
+    onTertiary = Color(0xFF052E16),
+    background = Color(0xFF090D16),
+    onBackground = Color(0xFFF9FAFB),
+    surface = Color(0xFF111827),
+    onSurface = Color(0xFFF9FAFB),
+    surfaceVariant = Color(0xFF162032),
+    onSurfaceVariant = Color(0xFF9CA3AF),
+    outline = Color(0xFF263756),
+    outlineVariant = Color(0xFF1E293B),
+    error = Color(0xFFF43F5E),
+    onError = Color.White,
+    errorContainer = Color(0xFF4C0519),
+    onErrorContainer = Color(0xFFFFD1DC)
+)
+
+fun colorSchemeForMode(mode: AppThemeMode): ColorScheme = when (mode) {
+    AppThemeMode.SAM_DARK -> SamExecutiveDarkColorScheme
+    AppThemeMode.SAM_LIGHT -> SamExecutiveLightColorScheme
+    AppThemeMode.CLASSIC_DARK -> ClassicDarkColorScheme
+}
 
 @Composable
 fun SamMikrotikTheme(
-    darkTheme: Boolean = true, // Dark theme is default for high-tech ISP operations
-    layoutDirection: LayoutDirection = LayoutDirection.Rtl, // Arabic RTL first
+    themeMode: AppThemeMode? = null,
+    darkTheme: Boolean = true,
+    layoutDirection: LayoutDirection = LayoutDirection.Rtl,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) SamDarkColorScheme else SamLightColorScheme
+    val resolvedMode = themeMode ?: if (darkTheme) AppThemeMode.SAM_DARK else AppThemeMode.SAM_LIGHT
+    val resolvedPalette = SamThemeController.paletteFor(resolvedMode)
+    SamThemeController.applyMode(resolvedMode)
 
-    CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !resolvedMode.isDark
+                controller.isAppearanceLightNavigationBars = !resolvedMode.isDark
+            }
+        }
+    }
+
+    val colorScheme = colorSchemeForMode(resolvedMode)
+
+    CompositionLocalProvider(
+        LocalLayoutDirection provides layoutDirection,
+        LocalAppThemeMode provides resolvedMode,
+        LocalSamPalette provides resolvedPalette
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,
