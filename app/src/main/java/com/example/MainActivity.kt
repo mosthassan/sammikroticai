@@ -384,7 +384,8 @@ class MainActivity : ComponentActivity() {
                         onNavigateToCardStudio = {
                             showQuickCardGeneratorScreen = false
                             selectedTabIndex = 6 // Tab: الكروت والباقات
-                        }
+                        },
+                        appViewModel = appViewModel
                     )
                 } else if (showDeviceMonitorScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                     com.example.ui.screens.NetworkDevicesScreen(

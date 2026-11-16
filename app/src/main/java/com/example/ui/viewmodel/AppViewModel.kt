@@ -3157,6 +3157,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val fromHolderRole = resolveCurrentWalletHolderRole()
 
         viewModelScope.launch {
+            val matchedPkg = runCatching {
+                val allPkgs = db.cardPackageDao().getAllPackagesSync()
+                allPkgs.firstOrNull { packageId.isNotBlank() && it.id == packageId }
+                    ?: allPkgs.firstOrNull { it.name.equals(profileName.trim(), ignoreCase = true) }
+            }.getOrNull()
+            val effectiveAccountingUnitPriceMinor = matchedPkg?.wholesalePriceMinor?.takeIf { it > 0L }
+                ?: matchedPkg?.retailPriceMinor?.takeIf { it > 0L }
+                ?: (unitPrice * 100L)
+            val effectiveTransferUnitPrice = (effectiveAccountingUnitPriceMinor / 100L).takeIf { it > 0L } ?: unitPrice
+
             val res = syncManager.distributeWalletVouchersInCloud(
                 networkId = netId,
                 fromHolderId = fromHolderId,
@@ -3166,16 +3176,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 toHolderName = toHolderName,
                 toHolderRole = toHolderRole,
                 partyId = partyId,
-                packageId = packageId,
+                packageId = matchedPkg?.id ?: packageId,
                 profileName = profileName,
-                unitPrice = unitPrice,
+                unitPrice = effectiveTransferUnitPrice,
                 quantity = quantity,
                 paymentMode = paymentMode
             )
             if (res.isSuccess) {
                 val record = res.getOrThrow()
-                // Link transfer with IFRS accounting ledger & party statement if unitPrice > 0
-                if (unitPrice > 0L) {
+                // Link transfer with IFRS accounting ledger & party statement if effectiveAccountingUnitPriceMinor > 0
+                if (effectiveAccountingUnitPriceMinor > 0L) {
                     runCatching {
                         val now = getLocalNow()
                         val fiscalYear = now.year
@@ -3199,17 +3209,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             targetParty = newParty
                         }
 
-                        val unitPriceMinor = unitPrice * 100L
+                        val resolvedPkgId = matchedPkg?.id ?: packageId
+                        val unitPriceMinor = effectiveAccountingUnitPriceMinor
                         val totalMinor = unitPriceMinor * quantity
-                        val hasLocalPackageStock = if (packageId.isNotBlank()) {
-                            db.cardPackageDao().getStockBalance(packageId) >= quantity
+                        val hasLocalPackageStock = if (resolvedPkgId.isNotBlank()) {
+                            db.cardPackageDao().getStockBalance(resolvedPkgId) >= quantity
                         } else false
 
                         val itemSpec = SalesItemSpec(
                             description = "تغذية محفظة كروت ($profileName) - ${toHolderName}",
                             quantity = quantity,
                             unitPriceMinor = unitPriceMinor,
-                            packageId = if (hasLocalPackageStock) packageId else null
+                            packageId = if (hasLocalPackageStock) resolvedPkgId else null
                         )
 
                         val doc = writer.postSalesInvoice(
@@ -3245,6 +3256,255 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess(record)
             } else {
                 val err = res.exceptionOrNull()?.message ?: "تعذر تحويل الكروت إلى المحفظة"
+                _userMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    /**
+     * Post-Injection Digital Wallet Workflow for Quick Card Generator:
+     * 1. Receives a batch that has already been injected into the MikroTik router (`addBatchStockToInventory` completed).
+     * 2. Saves the generated vouchers in a single batch (`Firestore WriteBatch`) to `wallet_vouchers` with the target
+     *    recipient (`ADMIN` vault, `AGENT` wallet, or `POS` wallet), using the local offline retry queue if internet drops.
+     * 3. If the target recipient is an Agent (`AGENT`) or POS (`POS`), fetches `wholesalePriceMinor` of the selected
+     *    package from Room (`cardPackageDao`), calculates `quantity * wholesalePriceMinor`, and posts an automatic
+     *    IFRS accounting entry (`postSalesInvoice` + `postCustomerReceipt` if `CASH`, or Accounts Receivable debt if `CREDIT`).
+     */
+    fun completeInjectedBatchToDigitalWallet(
+        batch: com.example.data.card.CardBatch,
+        stockPackageId: String,
+        recipientHolderId: String,
+        recipientHolderName: String,
+        recipientHolderRole: com.example.data.wallet.WalletHolderRole,
+        recipientPartyId: String? = null,
+        recipientPhone: String = "",
+        paymentMode: com.example.data.wallet.VoucherTransferPaymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CREDIT,
+        treasuryId: String = "TR_MAIN_YER",
+        onSuccess: (com.example.data.wallet.DigitalWalletGenerationSummary) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        viewModelScope.launch {
+            try {
+                val allPkgs = db.cardPackageDao().getAllPackagesSync()
+                val targetPackageName = batch.templateSnapshot.targetPackageName
+                    .ifBlank { batch.templateSnapshot.name.ifBlank { batch.profileName } }
+                val matchedPkg = allPkgs.firstOrNull { stockPackageId.isNotBlank() && it.id == stockPackageId }
+                    ?: allPkgs.firstOrNull { !batch.inventoryPackageId.isNullOrBlank() && it.id == batch.inventoryPackageId }
+                    ?: allPkgs.firstOrNull { it.name.equals(targetPackageName, ignoreCase = true) }
+                    ?: allPkgs.firstOrNull { it.durationOrQuota.contains(batch.profileName, ignoreCase = true) }
+
+                val resolvedPackageId = matchedPkg?.id ?: stockPackageId.ifBlank { batch.inventoryPackageId.orEmpty() }
+                val resolvedPackageName = matchedPkg?.name ?: targetPackageName
+
+                val plan = batch.getEffectivePlan()
+                val parsedTemplatePriceMinor = batch.templateSnapshot.priceText
+                    .filter { it in '0'..'9' }
+                    .toLongOrNull()
+                    ?.times(100L) ?: 0L
+
+                val retailPriceMinor = matchedPkg?.retailPriceMinor?.takeIf { it > 0L }
+                    ?: plan.retailPriceMinor.takeIf { it > 0L }
+                    ?: parsedTemplatePriceMinor
+                val retailUnitPriceMajor = retailPriceMinor / 100L
+
+                val wholesalePriceMinor = matchedPkg?.wholesalePriceMinor?.takeIf { it > 0L }
+                    ?: plan.wholesalePriceMinor.takeIf { it > 0L }
+                    ?: retailPriceMinor
+                val wholesaleUnitPriceMajor = wholesalePriceMinor / 100L
+
+                val injectedCards = if (batch.injectedCardIds.isNotEmpty()) {
+                    val injectedSet = batch.injectedCardIds.toSet()
+                    batch.cards.filter { it.id in injectedSet }.ifEmpty { batch.cards }
+                } else {
+                    batch.cards
+                }
+
+                val candidates = injectedCards.mapIndexed { idx, card ->
+                    com.example.data.wallet.ParsedVoucherCandidate(
+                        code = card.username.trim(),
+                        password = if (card.password.trim() == card.username.trim()) "" else card.password.trim(),
+                        lineIndex = idx + 1
+                    )
+                }
+
+                if (candidates.isEmpty()) {
+                    val err = "لا توجد كروت مولّدة في الدفعة لحفظها في المحفظة"
+                    _userMessage.emit(err)
+                    onError(err)
+                    return@launch
+                }
+
+                val isOwnerVault = recipientHolderRole == com.example.data.wallet.WalletHolderRole.ADMIN
+                val cleanRecipientId = if (isOwnerVault) {
+                    "ADMIN"
+                } else {
+                    recipientHolderId.trim().ifBlank { recipientPartyId?.trim().orEmpty() }.ifBlank { "AGENT" }
+                }
+                val cleanRecipientName = if (isOwnerVault) {
+                    "خزينة المالك الرئيسية"
+                } else {
+                    recipientHolderName.trim().ifBlank { "محفظة مستلم" }
+                }
+
+                val quantity = candidates.size
+                val totalWholesaleMinor = Math.multiplyExact(wholesalePriceMinor, quantity.toLong())
+
+                val transferRecord = if (!isOwnerVault) {
+                    com.example.data.wallet.VoucherTransferRecord(
+                        networkId = netId,
+                        fromHolderId = "ADMIN",
+                        fromHolderName = resolveCurrentWalletHolderName(),
+                        fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+                        toHolderId = cleanRecipientId,
+                        toHolderName = cleanRecipientName,
+                        toHolderRole = recipientHolderRole,
+                        partyId = recipientPartyId,
+                        packageId = resolvedPackageId,
+                        profileName = batch.profileName,
+                        unitPrice = wholesaleUnitPriceMajor,
+                        unitPriceMinor = wholesalePriceMinor,
+                        quantity = quantity,
+                        totalAmountMinor = totalWholesaleMinor,
+                        paymentMode = paymentMode,
+                        createdAt = System.currentTimeMillis()
+                    )
+                } else null
+
+                val saveRes = syncManager.saveWalletVouchersBatchToCloud(
+                    networkId = netId,
+                    candidates = candidates,
+                    profileName = batch.profileName,
+                    packageId = resolvedPackageId,
+                    unitPrice = retailUnitPriceMajor,
+                    holderId = cleanRecipientId,
+                    holderName = cleanRecipientName,
+                    holderRole = recipientHolderRole,
+                    transferRecord = transferRecord,
+                    enqueueOnOfflineFailure = true
+                )
+
+                if (saveRes.isFailure) {
+                    val err = saveRes.exceptionOrNull()?.message ?: "تعذر حفظ الكروت في المحفظة الرقمية"
+                    _userMessage.emit(err)
+                    onError(err)
+                    return@launch
+                }
+
+                val queuedOffline = syncManager.lastWalletSaveQueuedOffline
+
+                // Ensure RECEIVE stock movement exists if batch wasn't marked stock-added yet
+                if (!batch.isStockAdded && resolvedPackageId.isNotBlank()) {
+                    runCatching {
+                        val stockDocId = "CARD_BATCH_INJECTION:${batch.id}"
+                        val existingMovement = db.cardPackageDao().getStockMovementByDocId(stockDocId)
+                        if (existingMovement == null) {
+                            val today = getLocalNow().toEpochDay()
+                            writer.receiveCardStock(
+                                packageId = resolvedPackageId,
+                                quantity = quantity,
+                                dateEpochDay = today,
+                                notes = "توليد وحقن دفعة كروت رقمية #${batch.batchNumber} (${batch.profileName})"
+                            )
+                        }
+                    }
+                }
+
+                var postedDocNumber: Long? = null
+
+                // If recipient is an Agent or POS, post automatic IFRS accounting entry at Wholesale Price
+                if (!isOwnerVault && wholesalePriceMinor > 0L) {
+                    val now = getLocalNow()
+                    val fiscalYear = now.year
+                    val today = now.toEpochDay()
+
+                    val allLocalParties = db.partyDao().getAllPartiesSync()
+                    var targetParty = allLocalParties.firstOrNull { p ->
+                        (!recipientPartyId.isNullOrBlank() && p.id == recipientPartyId) ||
+                            p.id == cleanRecipientId ||
+                            p.name.trim().equals(cleanRecipientName, ignoreCase = true)
+                    }
+                    if (targetParty == null) {
+                        val newParty = PartyEntity(
+                            id = recipientPartyId?.takeIf { it.isNotBlank() } ?: UuidUtils.newTimeOrderedId(),
+                            name = cleanRecipientName,
+                            phone = recipientPhone.trim(),
+                            isCustomer = true,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        db.partyDao().insertParty(newParty)
+                        targetParty = newParty
+                    }
+
+                    val hasLocalPackageStock = if (resolvedPackageId.isNotBlank()) {
+                        db.cardPackageDao().getStockBalance(resolvedPackageId) >= quantity
+                    } else false
+
+                    val itemSpec = SalesItemSpec(
+                        description = "توليد وتغذية محفظة رقمية ($resolvedPackageName / ${batch.profileName}) - $cleanRecipientName",
+                        quantity = quantity,
+                        unitPriceMinor = wholesalePriceMinor,
+                        packageId = if (hasLocalPackageStock) resolvedPackageId else null
+                    )
+
+                    val doc = writer.postSalesInvoice(
+                        partyId = targetParty.id,
+                        fiscalYear = fiscalYear,
+                        dateEpochDay = today,
+                        currency = CurrencyCode.YER,
+                        exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                        cardItems = if (hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                        serviceItems = if (!hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                        notes = "توليد كروت رقمية للمحفظة دفعة #${batch.batchNumber} بسعر الجملة (${paymentMode.labelAr})"
+                    )
+                    postedDocNumber = doc.docNumber
+
+                    if (paymentMode == com.example.data.wallet.VoucherTransferPaymentMode.CASH && totalWholesaleMinor > 0L) {
+                        writer.postCustomerReceipt(
+                            partyId = targetParty.id,
+                            treasuryId = treasuryId,
+                            fiscalYear = fiscalYear,
+                            dateEpochDay = today,
+                            amountOrigMinor = totalWholesaleMinor,
+                            currency = CurrencyCode.YER,
+                            exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                            allocations = listOf(InvoiceAllocationSpec(doc.id, totalWholesaleMinor)),
+                            notes = "تحصيل نقدي فوري لتغذية المحفظة الرقمية دفعة #${batch.batchNumber}"
+                        )
+                    }
+                }
+
+                refreshDashboard()
+
+                val summary = com.example.data.wallet.DigitalWalletGenerationSummary(
+                    batchId = batch.id,
+                    quantity = quantity,
+                    packageId = resolvedPackageId,
+                    packageName = resolvedPackageName,
+                    profileName = batch.profileName,
+                    recipientId = cleanRecipientId,
+                    recipientName = cleanRecipientName,
+                    recipientRole = recipientHolderRole,
+                    recipientPhone = recipientPhone.trim(),
+                    retailUnitPriceMinor = retailPriceMinor,
+                    wholesaleUnitPriceMinor = wholesalePriceMinor,
+                    totalWholesaleAmountMinor = if (isOwnerVault) 0L else totalWholesaleMinor,
+                    paymentMode = paymentMode,
+                    isQueuedOffline = queuedOffline,
+                    accountingDocNumber = postedDocNumber
+                )
+
+                _userMessage.emit(
+                    if (queuedOffline) {
+                        "✅ تم حقن $quantity كرت في الميكروتك وحفظها في طابور المزامنة المحلي لمحفظة ($cleanRecipientName)"
+                    } else {
+                        "✅ تم حقن $quantity كرت في الميكروتك وإيداعها في محفظة ($cleanRecipientName) بنجاح"
+                    }
+                )
+                onSuccess(summary)
+            } catch (e: Exception) {
+                val err = "تعذر إتمام إيداع الدفعة في المحفظة الرقمية أو القيد المحاسبي: ${e.message}"
                 _userMessage.emit(err)
                 onError(err)
             }

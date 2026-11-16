@@ -1,8 +1,5 @@
 package com.example.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -28,16 +25,21 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.CreditScore
 import androidx.compose.material.icons.filled.Inventory
+import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Router
-import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
@@ -62,10 +64,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,14 +83,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.model.CurrencyCode
+import com.example.core.model.Money
+import com.example.data.auth.AppUserRole
 import com.example.data.card.CardCharacterSet
-import com.example.data.card.CardTemplate
 import com.example.data.card.PasswordPattern
 import com.example.data.card.profileName
 import com.example.data.card.quotaMb
 import com.example.data.card.uptimeHours
-import com.example.data.local.entity.CardPackageEntity
-import com.example.ui.cardstudio.CardStudioTab
+import com.example.data.wallet.CardGenerationDestinationMode
+import com.example.data.wallet.SmartVoucherParser
+import com.example.data.wallet.VoucherTransferPaymentMode
+import com.example.data.wallet.WalletHolderRole
 import com.example.ui.cardstudio.CardStudioViewModel
 import com.example.ui.cardstudio.CardSystemTarget
 import com.example.ui.theme.BrandCyanPrimary
@@ -94,10 +103,24 @@ import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
+import com.example.ui.viewmodel.AppViewModel
+import com.example.util.WhatsAppDispatcher
+
+private data class WalletRecipientChoice(
+    val holderId: String,
+    val holderName: String,
+    val holderRole: WalletHolderRole,
+    val partyId: String? = null,
+    val phone: String = "",
+    val badge: String = ""
+)
 
 /**
  * Dedicated Clutter-Free Card Generator Screen (توليد الكروت السريع ⚡)
- * Separated from visual card design and canvas layout to maximize speed, simplicity, and user focus.
+ * Supports:
+ * 1. Print Mode (PDF / Paper A4 sheets) - 100% preserved behavior.
+ * 2. Digital Wallet Mode (`wallet_vouchers`) - Direct MikroTik injection + cloud wallet deposit +
+ *    automatic IFRS accounting entry at Wholesale Price (`wholesalePriceMinor`) + 1-Tap WhatsApp notification.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -105,14 +128,117 @@ fun QuickCardGeneratorScreen(
     viewModel: CardStudioViewModel,
     onNavigateBack: () -> Unit,
     onNavigateToCardStudio: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    appViewModel: AppViewModel? = null
 ) {
+    val resolvedAppViewModel: AppViewModel = appViewModel ?: viewModel()
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val availablePackages by viewModel.availablePackages.collectAsState()
     val templates by viewModel.templates.collectAsState()
+    val accessCodes by resolvedAppViewModel.accessCodes.collectAsState()
+    val allParties by resolvedAppViewModel.allParties.collectAsState()
 
     var showAdvancedDetails by remember { mutableStateOf(false) }
+
+    val isDigitalWalletMode = uiState.generationDestinationMode == CardGenerationDestinationMode.DIGITAL_WALLET
+    var selectedWalletRole by rememberSaveable { mutableStateOf(WalletHolderRole.ADMIN) }
+    var selectedRecipientId by rememberSaveable { mutableStateOf("") }
+    var selectedPaymentMode by rememberSaveable { mutableStateOf(VoucherTransferPaymentMode.CREDIT) }
+
+    val recipientChoices: List<WalletRecipientChoice> = remember(accessCodes, allParties) {
+        buildList {
+            // Agents from accessCodes
+            accessCodes
+                .filter { it.role == AppUserRole.DISTRIBUTOR_AGENT && it.isActive }
+                .forEach { agentCode ->
+                    val hId = agentCode.agentId?.takeIf { it.isNotBlank() } ?: agentCode.code
+                    val matchedPartyPhone = allParties.firstOrNull {
+                        (!agentCode.partyId.isNullOrBlank() && it.id == agentCode.partyId) ||
+                            it.name.equals(agentCode.agentName, ignoreCase = true)
+                    }?.phone.orEmpty()
+                    add(
+                        WalletRecipientChoice(
+                            holderId = hId,
+                            holderName = agentCode.agentName.ifBlank { "وكيل ${agentCode.code}" },
+                            holderRole = WalletHolderRole.AGENT,
+                            partyId = agentCode.partyId,
+                            phone = agentCode.agentPhone.ifBlank { matchedPartyPhone },
+                            badge = "وكيل (${agentCode.code})"
+                        )
+                    )
+                }
+
+            // POS from accessCodes
+            accessCodes
+                .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive }
+                .forEach { posCode ->
+                    val hId = posCode.partyId?.takeIf { it.isNotBlank() } ?: posCode.code
+                    val matchedPartyPhone = allParties.firstOrNull {
+                        (!posCode.partyId.isNullOrBlank() && it.id == posCode.partyId) ||
+                            it.name.equals(posCode.partyName, ignoreCase = true)
+                    }?.phone.orEmpty()
+                    add(
+                        WalletRecipientChoice(
+                            holderId = hId,
+                            holderName = posCode.partyName.ifBlank { "نقطة بيع ${posCode.code}" },
+                            holderRole = WalletHolderRole.POS,
+                            partyId = posCode.partyId,
+                            phone = matchedPartyPhone,
+                            badge = "نقطة بيع (${posCode.code})"
+                        )
+                    )
+                }
+
+            // Customer parties not already in list
+            val existingIds = mapNotNull { it.partyId }.toSet() + map { it.holderId }.toSet()
+            allParties
+                .filter { it.isCustomer && it.id !in existingIds }
+                .forEach { party ->
+                    add(
+                        WalletRecipientChoice(
+                            holderId = party.id,
+                            holderName = party.name,
+                            holderRole = WalletHolderRole.POS,
+                            partyId = party.id,
+                            phone = party.phone,
+                            badge = "نقطة بيع / عميل"
+                        )
+                    )
+                }
+        }
+    }
+
+    val filteredRecipients = remember(recipientChoices, selectedWalletRole) {
+        recipientChoices.filter { it.holderRole == selectedWalletRole }
+    }
+
+    LaunchedEffect(filteredRecipients, selectedWalletRole) {
+        if (selectedWalletRole == WalletHolderRole.ADMIN) {
+            selectedRecipientId = "ADMIN"
+        } else if (selectedRecipientId.isBlank() || filteredRecipients.none { it.holderId == selectedRecipientId }) {
+            selectedRecipientId = filteredRecipients.firstOrNull()?.holderId.orEmpty()
+        }
+    }
+
+    val selectedRecipient = remember(filteredRecipients, selectedRecipientId) {
+        filteredRecipients.firstOrNull { it.holderId == selectedRecipientId }
+    }
+
+    val selectedPackage = remember(availablePackages, uiState.batchProfileInput, uiState.editingTemplate) {
+        availablePackages.firstOrNull {
+            it.profileName == uiState.batchProfileInput || it.name == uiState.editingTemplate.targetPackageName
+        } ?: availablePackages.firstOrNull()
+    }
+
+    val effectiveRetailMinor = remember(selectedPackage, uiState.editingTemplate) {
+        selectedPackage?.retailPriceMinor?.takeIf { it > 0L }
+            ?: (uiState.editingTemplate.priceText.filter { it.isDigit() }.toLongOrNull()?.times(100L) ?: 0L)
+    }
+    val effectiveWholesaleMinor = remember(selectedPackage, effectiveRetailMinor) {
+        selectedPackage?.wholesalePriceMinor?.takeIf { it > 0L } ?: effectiveRetailMinor
+    }
+    val totalWholesaleMinor = effectiveWholesaleMinor * uiState.batchCountInput.toLong()
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -130,7 +256,11 @@ fun QuickCardGeneratorScreen(
                             )
                         }
                         Text(
-                            text = "إنشاء كروت وحقنها فوراً في الراوتر أو تجهيزها للطباعة",
+                            text = if (isDigitalWalletMode) {
+                                "توليد وحقن مباشر في الميكروتك والمحفظة الرقمية السحابية"
+                            } else {
+                                "إنشاء كروت وحقنها فوراً في الراوتر أو تجهيزها للطباعة"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF94A3B8)
                         )
@@ -146,7 +276,6 @@ fun QuickCardGeneratorScreen(
                     }
                 },
                 actions = {
-                    // Quick shortcut to Card Studio designer
                     Surface(
                         color = Color(0xFF1E293B),
                         shape = RoundedCornerShape(8.dp),
@@ -179,6 +308,111 @@ fun QuickCardGeneratorScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // ==========================================
+            // 0. وجهة التوليد (للطباعة PDF vs لمحفظة رقمية)
+            // ==========================================
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, Color(0xFF1E293B))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "وجهة التوليد (نوع الكروت):",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // Mode 1: Print PDF / Paper
+                        val isPrintMode = !isDigitalWalletMode
+                        Surface(
+                            color = if (isPrintMode) Color(0xFF0F2B48) else Color(0xFF1E293B),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.5.dp, if (isPrintMode) BrandCyanPrimary else Color(0xFF334155)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    viewModel.selectGenerationDestinationMode(CardGenerationDestinationMode.PRINT_PDF)
+                                }
+                                .testTag("mode_print_pdf")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Print,
+                                    contentDescription = null,
+                                    tint = if (isPrintMode) BrandCyanPrimary else Color.LightGray,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column {
+                                    Text(
+                                        text = "توليد للطباعة (PDF)",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isPrintMode) Color.White else Color.LightGray
+                                    )
+                                    Text(
+                                        text = "ورق A4 / قوالب طباعة",
+                                        fontSize = 9.5.sp,
+                                        color = if (isPrintMode) Color(0xFFBAE6FD) else Color.Gray
+                                    )
+                                }
+                            }
+                        }
+
+                        // Mode 2: Digital Wallet
+                        Surface(
+                            color = if (isDigitalWalletMode) Color(0xFF064E3B) else Color(0xFF1E293B),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.5.dp, if (isDigitalWalletMode) SemanticIncomeGreen else Color(0xFF334155)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    viewModel.selectGenerationDestinationMode(CardGenerationDestinationMode.DIGITAL_WALLET)
+                                }
+                                .testTag("mode_digital_wallet")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AccountBalanceWallet,
+                                    contentDescription = null,
+                                    tint = if (isDigitalWalletMode) SemanticIncomeGreen else Color.LightGray,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column {
+                                    Text(
+                                        text = "توليد رقمي لمحفظة",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isDigitalWalletMode) Color.White else Color.LightGray
+                                    )
+                                    Text(
+                                        text = "خزينة / وكيل / نقطة بيع",
+                                        fontSize = 9.5.sp,
+                                        color = if (isDigitalWalletMode) Color(0xFFA7F3D0) else Color.Gray
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ==========================================
             // 1. نظام التشغيل المستهدف (هوتسبوت أو يوزرمانجر)
             // ==========================================
             Card(
@@ -199,7 +433,6 @@ fun QuickCardGeneratorScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // Option A: Hotspot
                         val isHotspot = uiState.selectedSystemTarget == CardSystemTarget.HOTSPOT
                         Surface(
                             color = if (isHotspot) Color(0xFF064E3B) else Color(0xFF1E293B),
@@ -239,7 +472,6 @@ fun QuickCardGeneratorScreen(
                             }
                         }
 
-                        // Option B: UserManager
                         val isUserMgr = uiState.selectedSystemTarget == CardSystemTarget.USER_MANAGER
                         Surface(
                             color = if (isUserMgr) Color(0xFF1E3A8A) else Color(0xFF1E293B),
@@ -341,7 +573,7 @@ fun QuickCardGeneratorScreen(
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.5.dp, if (isSelected) BrandCyanPrimary else Color(0xFF334155)),
                                     modifier = Modifier
-                                        .width(170.dp)
+                                        .width(178.dp)
                                         .clickable { viewModel.selectPackageForGeneration(pkg) }
                                 ) {
                                     Column(modifier = Modifier.padding(10.dp)) {
@@ -363,13 +595,26 @@ fun QuickCardGeneratorScreen(
                                         }
 
                                         Spacer(modifier = Modifier.height(4.dp))
-                                        val priceVal = pkg.retailPriceMinor / 100L
-                                        Text(
-                                            text = "$priceVal ر.ي",
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = SemanticIncomeGreen
-                                        )
+                                        val retailVal = pkg.retailPriceMinor / 100L
+                                        val wholesaleVal = (pkg.wholesalePriceMinor.takeIf { it > 0L } ?: pkg.retailPriceMinor) / 100L
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "بيع: $retailVal ر.ي",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = SemanticIncomeGreen
+                                            )
+                                            Text(
+                                                text = "جملة: $wholesaleVal",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = BrandCyanPrimary
+                                            )
+                                        }
 
                                         Spacer(modifier = Modifier.height(2.dp))
                                         val quotaVal = pkg.quotaMb
@@ -394,97 +639,364 @@ fun QuickCardGeneratorScreen(
             }
 
             // ==========================================
-            // 3. اختيار قالب الكرت (Template Selection)
+            // 3. في وضع الطباعة: اختيار قالب الطباعة (A4)
+            //    في وضع المحفظة الرقمية: تحديد المحفظة المستلمة ونوع العملية المالية
             // ==========================================
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, Color(0xFF1E293B))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+            if (!isDigitalWalletMode) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFF1E293B))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "3. اختيار مظهر وقالب الكرت (للطباعة A4):",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "القالب النشط: ${uiState.editingTemplate.name}",
+                                fontSize = 11.sp,
+                                color = BrandCyanPrimary,
+                                maxLines = 1
+                            )
+                        }
+
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(templates, key = { it.id }) { tpl ->
+                                val isSelected = uiState.editingTemplate.id == tpl.id
+                                Surface(
+                                    color = if (isSelected) Color(0xFF0B243B) else Color(0xFF1E293B),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.5.dp, if (isSelected) BrandCyanPrimary else Color(0xFF334155)),
+                                    modifier = Modifier
+                                        .width(160.dp)
+                                        .clickable { viewModel.selectTemplate(tpl) }
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = tpl.name,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                maxLines = 1
+                                            )
+                                            if (isSelected) {
+                                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(15.dp))
+                                            }
+                                        }
+
+                                        Spacer(modifier = Modifier.height(6.dp))
+
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(28.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(
+                                                    Brush.horizontalGradient(
+                                                        listOf(Color(tpl.backgroundColorHex), Color(tpl.gradientEndColorHex))
+                                                    )
+                                                )
+                                                .border(0.5.dp, Color(tpl.primaryColorHex), RoundedCornerShape(4.dp)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "820001",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = Color.White
+                                            )
+                                        }
+
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = if (!tpl.customBackgroundImagePath.isNullOrBlank()) "🖼️ قالب استديو مخصص" else "🎨 سمة ${tpl.themePreset.name}",
+                                            fontSize = 9.sp,
+                                            color = Color.LightGray
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Digital Wallet Destination Card
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.45f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
-                            text = "3. اختيار مظهر وقالب الكرت:",
+                            text = "3. تحديد المحفظة المستلمة 👛:",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
-                        Text(
-                            text = "القالب النشط: ${uiState.editingTemplate.name}",
-                            fontSize = 11.sp,
-                            color = BrandCyanPrimary,
-                            maxLines = 1
-                        )
-                    }
 
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        items(templates, key = { it.id }) { tpl ->
-                            val isSelected = uiState.editingTemplate.id == tpl.id
-                            Surface(
-                                color = if (isSelected) Color(0xFF0B243B) else Color(0xFF1E293B),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.5.dp, if (isSelected) BrandCyanPrimary else Color(0xFF334155)),
-                                modifier = Modifier
-                                    .width(160.dp)
-                                    .clickable { viewModel.selectTemplate(tpl) }
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                        // 3 Role Destinations: ADMIN, AGENT, POS
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val roleOptions = listOf(
+                                Triple(WalletHolderRole.ADMIN, "خزينة المالك", Icons.Default.AccountBalanceWallet),
+                                Triple(WalletHolderRole.AGENT, "محفظة وكيل", Icons.Default.LocalShipping),
+                                Triple(WalletHolderRole.POS, "نقطة بيع", Icons.Default.Storefront)
+                            )
+                            roleOptions.forEach { (role, title, icon) ->
+                                val isRoleSelected = selectedWalletRole == role
+                                val tag = when (role) {
+                                    WalletHolderRole.ADMIN -> "wallet_dest_admin"
+                                    WalletHolderRole.AGENT -> "wallet_dest_agent"
+                                    WalletHolderRole.POS -> "wallet_dest_pos"
+                                }
+                                Surface(
+                                    color = if (isRoleSelected) Color(0xFF064E3B) else Color(0xFF1E293B),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.5.dp,
+                                        if (isRoleSelected) SemanticIncomeGreen else Color(0xFF334155)
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { selectedWalletRole = role }
+                                        .testTag(tag)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = if (isRoleSelected) SemanticIncomeGreen else Color.LightGray,
+                                            modifier = Modifier.size(18.dp)
+                                        )
                                         Text(
-                                            text = tpl.name,
-                                            fontSize = 12.sp,
+                                            text = title,
+                                            fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
-                                            color = Color.White,
+                                            color = if (isRoleSelected) Color.White else Color.LightGray,
                                             maxLines = 1
                                         )
-                                        if (isSelected) {
-                                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(15.dp))
-                                        }
                                     }
+                                }
+                            }
+                        }
 
-                                    Spacer(modifier = Modifier.height(6.dp))
+                        if (selectedWalletRole == WalletHolderRole.ADMIN) {
+                            Surface(
+                                color = Color(0xFF0F172A),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, Color(0xFF334155)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = SemanticIncomeGreen, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = "سيتم إيداع الكروت مباشرة في خزينة المالك الرئيسية (ADMIN) وإضافتها لعداد المخزن دون تسجيل مديونية على الوكلاء.",
+                                        fontSize = 11.5.sp,
+                                        color = Color.LightGray
+                                    )
+                                }
+                            }
+                        } else {
+                            // Agent or POS selection + Payment Mode (CASH / CREDIT)
+                            Text(
+                                text = if (selectedWalletRole == WalletHolderRole.AGENT) "اختر الوكيل المستلم:" else "اختر نقطة البيع المستلمة:",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BrandCyanPrimary
+                            )
 
-                                    // Mini Theme Preview Strip
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(28.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(
-                                                Brush.horizontalGradient(
-                                                    listOf(Color(tpl.backgroundColorHex), Color(tpl.gradientEndColorHex))
+                            if (filteredRecipients.isEmpty()) {
+                                Surface(
+                                    color = SemanticWarningAmber.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.5f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (selectedWalletRole == WalletHolderRole.AGENT) {
+                                            "لا يوجد وكلاء نشطون حالياً. يرجى إضافة وكيل من شاشة الفريق أولاً."
+                                        } else {
+                                            "لا توجد نقاط بيع أو عملاء مسجلون حالياً. يرجى إضافتهم أولاً."
+                                        },
+                                        color = SemanticWarningAmber,
+                                        fontSize = 11.5.sp,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    filteredRecipients.forEach { rec ->
+                                        val isRecSelected = selectedRecipientId == rec.holderId
+                                        FilterChip(
+                                            selected = isRecSelected,
+                                            onClick = { selectedRecipientId = rec.holderId },
+                                            label = {
+                                                Text(
+                                                    text = "${rec.holderName} • ${rec.badge}",
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = if (isRecSelected) FontWeight.ExtraBold else FontWeight.Medium
                                                 )
-                                            )
-                                            .border(0.5.dp, Color(tpl.primaryColorHex), RoundedCornerShape(4.dp)),
-                                        contentAlignment = Alignment.Center
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = BrandCyanPrimary,
+                                                selectedLabelColor = Color.Black
+                                            ),
+                                            modifier = Modifier.testTag("wallet_recipient_${rec.holderId}")
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = "نوع العملية المالية (بسعر الجملة):",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                val isCredit = selectedPaymentMode == VoucherTransferPaymentMode.CREDIT
+                                val isCash = selectedPaymentMode == VoucherTransferPaymentMode.CASH
+
+                                Surface(
+                                    color = if (isCredit) SemanticWarningAmber.copy(alpha = 0.18f) else Color(0xFF1E293B),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.2.dp,
+                                        if (isCredit) SemanticWarningAmber else Color(0xFF334155)
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { selectedPaymentMode = VoucherTransferPaymentMode.CREDIT }
+                                        .testTag("wallet_payment_credit")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
                                     ) {
+                                        Icon(
+                                            Icons.Default.CreditScore,
+                                            contentDescription = null,
+                                            tint = if (isCredit) SemanticWarningAmber else Color.LightGray,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = "820001",
-                                            fontFamily = FontFamily.Monospace,
+                                            text = "آجل / دين (CREDIT)",
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (isCredit) SemanticWarningAmber else Color.LightGray,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    color = if (isCash) SemanticIncomeGreen.copy(alpha = 0.18f) else Color(0xFF1E293B),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.2.dp,
+                                        if (isCash) SemanticIncomeGreen else Color(0xFF334155)
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { selectedPaymentMode = VoucherTransferPaymentMode.CASH }
+                                        .testTag("wallet_payment_cash")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Payments,
+                                            contentDescription = null,
+                                            tint = if (isCash) SemanticIncomeGreen else Color.LightGray,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "نقداً (CASH)",
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (isCash) SemanticIncomeGreen else Color.LightGray,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Wholesale Accounting Preview Box
+                            Surface(
+                                color = Color(0xFF0F172A),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.4f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("سعر الجملة للكرت الواحد:", fontSize = 11.5.sp, color = Color.LightGray)
+                                        Text(
+                                            text = Money(effectiveWholesaleMinor, CurrencyCode.FUNCTIONAL).format(),
+                                            fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 11.sp,
                                             color = Color.White
                                         )
                                     }
-
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = if (!tpl.customBackgroundImagePath.isNullOrBlank()) "🖼️ قالب استديو مخصص" else "🎨 سمة ${tpl.themePreset.name}",
-                                        fontSize = 9.sp,
-                                        color = Color.LightGray
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("إجمالي القيد المحاسبي (${uiState.batchCountInput} كرت):", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.LightGray)
+                                        Text(
+                                            text = Money(totalWholesaleMinor, CurrencyCode.FUNCTIONAL).format(),
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = BrandCyanPrimary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -503,28 +1015,38 @@ fun QuickCardGeneratorScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "4. عدد الكروت المطلوبة للتوليد:",
+                        text = if (isDigitalWalletMode) {
+                            "4. عدد الكروت الرقمية المطلوبة للتوليد:"
+                        } else {
+                            "4. عدد الكروت المطلوبة للتوليد:"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
 
-                    // Quick Chips
+                    // Quick Chips: In Digital Wallet mode replace paper presets (24, 42) with commercial presets (50, 100, 200)
+                    val presetCounts = if (isDigitalWalletMode) {
+                        listOf(50, 100, 200)
+                    } else {
+                        listOf(24, 42, 50, 100, 200)
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf(24, 42, 50, 100, 200).forEach { cnt ->
+                        presetCounts.forEach { cnt ->
                             FilterChip(
                                 selected = uiState.batchCountInput == cnt,
                                 onClick = { viewModel.updateBatchConfig(count = cnt) },
                                 label = {
                                     Text(
-                                        text = when (cnt) {
-                                            24 -> "24 كرت (ورقة A4 كاملة 3×8) ⭐"
-                                            42 -> "42 كرت (ورقة A4 شريط 3×14)"
+                                        text = when {
+                                            !isDigitalWalletMode && cnt == 24 -> "24 كرت (ورقة A4 كاملة 3×8) ⭐"
+                                            !isDigitalWalletMode && cnt == 42 -> "42 كرت (ورقة A4 شريط 3×14)"
                                             else -> "$cnt كرت"
                                         },
                                         fontSize = 11.sp
@@ -533,7 +1055,8 @@ fun QuickCardGeneratorScreen(
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = BrandCyanPrimary,
                                     selectedLabelColor = Color.Black
-                                )
+                                ),
+                                modifier = Modifier.testTag("qty_preset_$cnt")
                             )
                         }
                     }
@@ -650,7 +1173,6 @@ fun QuickCardGeneratorScreen(
                     if (showAdvancedDetails) {
                         HorizontalDividerClean()
 
-                        // Title / Batch Comment
                         OutlinedTextField(
                             value = uiState.batchTitleInput,
                             onValueChange = {},
@@ -684,7 +1206,6 @@ fun QuickCardGeneratorScreen(
                             )
                         )
 
-                        // Prefix & Length
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -703,7 +1224,6 @@ fun QuickCardGeneratorScreen(
                                 )
                             )
 
-                            // Length Stepper
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("طول الكود: ${uiState.batchUserLengthInput} خانات", fontSize = 11.sp, color = Color.LightGray)
                                 Row(
@@ -750,7 +1270,6 @@ fun QuickCardGeneratorScreen(
                             }
                         }
 
-                        // Pattern Options
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -769,7 +1288,6 @@ fun QuickCardGeneratorScreen(
                             )
                         }
 
-                        // Character Set
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -794,78 +1312,152 @@ fun QuickCardGeneratorScreen(
             // ==========================================
             // 6. Action Execution Buttons (أزرار التنفيذ)
             // ==========================================
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                // Button 1: Direct Injection to RouterOS
+            if (isDigitalWalletMode) {
                 Button(
                     onClick = {
-                        viewModel.generateBatchWithAction(andInjectToRouter = true)
+                        if (selectedWalletRole != WalletHolderRole.ADMIN && selectedRecipient == null) {
+                            Toast.makeText(
+                                context,
+                                "يرجى اختيار المستلم (الوكيل أو نقطة البيع) أولاً",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return@Button
+                        }
+                        val targetHolderId = if (selectedWalletRole == WalletHolderRole.ADMIN) {
+                            "ADMIN"
+                        } else {
+                            selectedRecipient?.holderId.orEmpty()
+                        }
+                        val targetHolderName = if (selectedWalletRole == WalletHolderRole.ADMIN) {
+                            "خزينة المالك الرئيسية"
+                        } else {
+                            selectedRecipient?.holderName.orEmpty()
+                        }
+                        val targetPartyId = selectedRecipient?.partyId
+                        val targetPhone = selectedRecipient?.phone.orEmpty()
+                        val targetRole = selectedWalletRole
+                        val targetPayMode = selectedPaymentMode
+
+                        viewModel.generateBatchWithAction(
+                            andInjectToRouter = true,
+                            switchToBatchesTab = false,
+                            onInjectedToRouter = { injectedBatch, stockResult ->
+                                resolvedAppViewModel.completeInjectedBatchToDigitalWallet(
+                                    batch = injectedBatch,
+                                    stockPackageId = stockResult.packageId,
+                                    recipientHolderId = targetHolderId,
+                                    recipientHolderName = targetHolderName,
+                                    recipientHolderRole = targetRole,
+                                    recipientPartyId = targetPartyId,
+                                    recipientPhone = targetPhone,
+                                    paymentMode = targetPayMode,
+                                    onSuccess = { summary ->
+                                        viewModel.showDigitalWalletSummary(summary)
+                                    }
+                                )
+                            }
+                        )
                     },
                     enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("btn_generate_and_inject")
+                        .height(54.dp)
+                        .testTag("btn_generate_and_inject_wallet")
                 ) {
-                    if (uiState.isGenerating) {
+                    if (uiState.isGenerating || uiState.isInjectingToRouter) {
                         CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("جاري توليد الكروت وحقن الراوتر...", color = Color.Black, fontWeight = FontWeight.Bold)
+                        Text("جاري التوليد والحقن وتغذية المحفظة...", color = Color.Black, fontWeight = FontWeight.Bold)
                     } else {
-                        Icon(Icons.Default.Bolt, contentDescription = null, tint = Color.Black, modifier = Modifier.size(22.dp))
+                        Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = Color.Black, modifier = Modifier.size(22.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        val sysLabel = if (uiState.selectedSystemTarget == CardSystemTarget.USER_MANAGER) "اليوزرمانجر" else "الهوتسبوت"
+                        val destLabel = when (selectedWalletRole) {
+                            WalletHolderRole.ADMIN -> "خزينة المالك"
+                            WalletHolderRole.AGENT -> selectedRecipient?.holderName ?: "محفظة الوكيل"
+                            WalletHolderRole.POS -> selectedRecipient?.holderName ?: "محفظة نقطة البيع"
+                        }
                         Text(
-                            text = "توليد وحقن مباشر في $sysLabel ⚡",
+                            text = "توليد وحقن وإيداع في ($destLabel) ⚡",
                             color = Color.Black,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 14.sp
                         )
                     }
                 }
-
-                // Button 2: Generate for Print & PDF
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = {
-                            viewModel.generateBatchWithAction(andInjectToRouter = false) { batch ->
-                                onNavigateToCardStudio()
-                            }
+                            viewModel.generateBatchWithAction(andInjectToRouter = true)
                         },
                         enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
-                        colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
-                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp)
-                            .testTag("btn_generate_for_print")
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("btn_generate_and_inject")
                     ) {
-                        Icon(Icons.Default.Print, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("توليد للطباعة (PDF) 🖨️", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        if (uiState.isGenerating) {
+                            CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("جاري توليد الكروت وحقن الراوتر...", color = Color.Black, fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Default.Bolt, contentDescription = null, tint = Color.Black, modifier = Modifier.size(22.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            val sysLabel = if (uiState.selectedSystemTarget == CardSystemTarget.USER_MANAGER) "اليوزرمانجر" else "الهوتسبوت"
+                            Text(
+                                text = "توليد وحقن مباشر في $sysLabel ⚡",
+                                color = Color.Black,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 14.sp
+                            )
+                        }
                     }
 
-                    Button(
-                        onClick = {
-                            viewModel.generateBatchWithAction(andInjectToRouter = false) { batch ->
-                                viewModel.shareMikrotikScript(context, batch)
-                            }
-                        },
-                        enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("سكربت RSC 📜", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Button(
+                            onClick = {
+                                viewModel.generateBatchWithAction(andInjectToRouter = false) { _ ->
+                                    onNavigateToCardStudio()
+                                }
+                            },
+                            enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
+                            colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("btn_generate_for_print")
+                        ) {
+                            Icon(Icons.Default.Print, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("توليد للطباعة (PDF) 🖨️", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+
+                        Button(
+                            onClick = {
+                                viewModel.generateBatchWithAction(andInjectToRouter = false) { batch ->
+                                    viewModel.shareMikrotikScript(context, batch)
+                                }
+                            },
+                            enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("سكربت RSC 📜", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -958,7 +1550,108 @@ fun QuickCardGeneratorScreen(
         )
     }
 
-    // Router Direct Injection: Success Confirmation Dialog
+    // Digital Wallet Generation Success & WhatsApp Dispatch Dialog
+    val walletSummary = uiState.digitalWalletSummaryDialog
+    if (walletSummary != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissDigitalWalletSummaryDialog() },
+            containerColor = CyberDarkCardElevated,
+            icon = {
+                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = SemanticIncomeGreen, modifier = Modifier.size(38.dp))
+            },
+            title = {
+                Text(
+                    text = "تم الحقن وتغذية المحفظة بنجاح ⚡🎉",
+                    color = Color.White,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "✅ تم توليد وحقن ${walletSummary.quantity} كرت لباقة (${walletSummary.packageName}) وإيداعها في محفظة (${walletSummary.recipientName}).",
+                        color = Color.LightGray,
+                        fontSize = 13.sp
+                    )
+                    if (walletSummary.recipientRole != WalletHolderRole.ADMIN && walletSummary.wholesaleUnitPriceMinor > 0L) {
+                        Surface(
+                            color = Color(0xFF0F172A),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "📊 القيد المحاسبي المسجل (بسعر الجملة):",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BrandCyanPrimary
+                                )
+                                Text(
+                                    text = "• سعر الجملة للكرت: ${Money(walletSummary.wholesaleUnitPriceMinor, CurrencyCode.FUNCTIONAL).format()}",
+                                    fontSize = 11.5.sp,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "• الإجمالي: ${Money(walletSummary.totalWholesaleAmountMinor, CurrencyCode.FUNCTIONAL).format()} (${walletSummary.paymentMode.labelAr})",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = SemanticIncomeGreen
+                                )
+                            }
+                        }
+                    }
+                    if (walletSummary.isQueuedOffline) {
+                        Surface(
+                            color = SemanticWarningAmber.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "⏳ تم حفظ الكروت في طابور المزامنة المحلي وسيتم رفعها تلقائياً للسحابة فور عودة الاتصال بالإنترنت.",
+                                color = SemanticWarningAmber,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val netConfig = resolvedAppViewModel.networkRepository.config.value
+                        val msg = SmartVoucherParser.buildWalletRechargeWhatsAppMessage(
+                            summary = walletSummary,
+                            networkName = resolvedAppViewModel.resolveCurrentNetworkName(),
+                            supportPhone = netConfig.supportPhone
+                        )
+                        WhatsAppDispatcher.sendTextMessage(
+                            context = context,
+                            phoneNumber = walletSummary.recipientPhone,
+                            message = msg
+                        )
+                        viewModel.dismissDigitalWalletSummaryDialog()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
+                    modifier = Modifier.testTag("btn_wallet_gen_whatsapp")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("إشعار عبر واتساب 💬", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissDigitalWalletSummaryDialog() }) {
+                    Text("تم", color = Color.LightGray, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // Router Direct Injection: Standard Success Confirmation Dialog (Print Mode)
     val injectSuccessCount = uiState.injectSuccessDialogCount
     if (injectSuccessCount != null) {
         AlertDialog(

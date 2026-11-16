@@ -947,4 +947,114 @@ class AgentCloudSyncAndRulesTest {
         )
         assertTrue(thirdSale.isFailure)
     }
+
+    // -------------------------------------------------------------------------
+    // 14. Quick Card Generator -> Digital Wallet Direct Deposit, Wholesale Pricing & Offline Retry Queue
+    // -------------------------------------------------------------------------
+    @Test
+    fun `14 quick generator digital wallet saves directly to agent or pos with wholesale transfer and offline retry queue`() = runBlocking {
+        val fakeFirestore = RulesSimulatingFirestoreAdapter(
+            authUid = "OWNER_UID_1",
+            authEmail = "owner@isp.com"
+        )
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = fakeFirestore
+        )
+
+        val netId = "OWNER_UID_1"
+        val wholesalePriceMinor = 420_00L // 420 YER wholesale vs 500 YER retail
+        val retailPriceMajor = 500L
+        val quantity = 50
+        val totalWholesaleMinor = wholesalePriceMinor * quantity
+
+        val generatedCandidates = (1..quantity).map { i ->
+            com.example.data.wallet.ParsedVoucherCandidate(
+                code = String.format(java.util.Locale.US, "85%04d", i),
+                password = "",
+                lineIndex = i
+            )
+        }
+
+        val transferRecord = com.example.data.wallet.VoucherTransferRecord(
+            networkId = netId,
+            fromHolderId = "ADMIN",
+            fromHolderName = "خزينة المالك",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+            toHolderId = "AGT_1EB3EA4F",
+            toHolderName = "اثير",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            partyId = "PARTY_ATHEER",
+            packageId = "PKG_500",
+            profileName = "2700M_35H",
+            unitPrice = wholesalePriceMinor / 100L,
+            unitPriceMinor = wholesalePriceMinor,
+            quantity = quantity,
+            totalAmountMinor = totalWholesaleMinor,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CREDIT
+        )
+
+        // Simulate temporary internet drop right after MikroTik router injection succeeds
+        fakeFirestore.simulateOffline = true
+        val offlineSaveRes = syncManager.saveWalletVouchersBatchToCloud(
+            networkId = netId,
+            candidates = generatedCandidates,
+            profileName = "2700M_35H",
+            packageId = "PKG_500",
+            unitPrice = retailPriceMajor,
+            holderId = "AGT_1EB3EA4F",
+            holderName = "اثير",
+            holderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            transferRecord = transferRecord,
+            enqueueOnOfflineFailure = true
+        )
+        assertTrue("Offline save with enqueueOnOfflineFailure must succeed via local retry queue", offlineSaveRes.isSuccess)
+        assertEquals(50, offlineSaveRes.getOrThrow())
+        assertTrue("lastWalletSaveQueuedOffline flag must be true when offline", syncManager.lastWalletSaveQueuedOffline)
+        assertEquals(50, syncManager.getPendingQueuedWalletVouchersCount())
+
+        // Reconnect internet and refresh -> must auto-flush all 50 vouchers + transferRecord to cloud
+        fakeFirestore.simulateOffline = false
+        val refreshRes = syncManager.refreshWalletVouchersFromCloud(netId)
+        assertTrue(refreshRes.isSuccess)
+        assertEquals("Local retry queue must be empty after auto-flush", 0, syncManager.getPendingQueuedWalletVouchersCount())
+
+        val agentVouchers = syncManager.walletVouchersFlow.value.filter { it.holderId == "AGT_1EB3EA4F" }
+        assertEquals(50, agentVouchers.size)
+        assertTrue(agentVouchers.all { it.holderRole == com.example.data.wallet.WalletHolderRole.AGENT })
+        assertTrue(agentVouchers.all { it.price == 500L })
+
+        val savedTransfer = syncManager.voucherTransfersFlow.value.firstOrNull { it.transferId == transferRecord.transferId }
+        assertNotNull("Wholesale transfer record must be flushed to cloud", savedTransfer)
+        assertEquals(totalWholesaleMinor, savedTransfer!!.totalAmountMinor)
+
+        // Verify WhatsApp recharge notification message includes wholesale pricing & recipient details
+        val summary = com.example.data.wallet.DigitalWalletGenerationSummary(
+            batchId = "batch_test_50",
+            quantity = 50,
+            packageId = "PKG_500",
+            packageName = "باقة 500",
+            profileName = "2700M_35H",
+            recipientId = "AGT_1EB3EA4F",
+            recipientName = "اثير",
+            recipientRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            recipientPhone = "777123456",
+            retailUnitPriceMinor = 500_00L,
+            wholesaleUnitPriceMinor = wholesalePriceMinor,
+            totalWholesaleAmountMinor = totalWholesaleMinor,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CREDIT
+        )
+        val waNotification = com.example.data.wallet.SmartVoucherParser.buildWalletRechargeWhatsAppMessage(
+            summary = summary,
+            networkName = "شبكة طلقة نت",
+            supportPhone = "770000000"
+        )
+        assertTrue(waNotification.contains("اثير"))
+        assertTrue(waNotification.contains("50 كرت"))
+        assertTrue(waNotification.contains("420 ريال"))
+        assertTrue(waNotification.contains("21000 ريال"))
+    }
 }
+

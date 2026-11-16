@@ -256,7 +256,8 @@ fun CardsAndPackagesMainScreen(
                     QuickCardGeneratorScreen(
                         viewModel = cardStudioViewModel,
                         onNavigateBack = { subTab = 0 },
-                        onNavigateToCardStudio = { subTab = 5 }
+                        onNavigateToCardStudio = { subTab = 5 },
+                        appViewModel = viewModel
                     )
                 }
                 else -> {

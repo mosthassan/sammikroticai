@@ -2118,23 +2118,182 @@ class FirestoreSyncManager(
         listeningWalletNetworkId = null
     }
 
+    var lastWalletSaveQueuedOffline: Boolean = false
+        private set
+
+    private val pendingVouchersQueueFile: java.io.File
+        get() = java.io.File(context.filesDir, "pending_wallet_vouchers_queue.json")
+
+    private val pendingTransfersQueueFile: java.io.File
+        get() = java.io.File(context.filesDir, "pending_voucher_transfers_queue.json")
+
+    private fun readPendingQueuedVouchers(): List<com.example.data.wallet.WalletVoucher> {
+        return runCatching {
+            val file = pendingVouchersQueueFile
+            if (!file.exists()) return emptyList()
+            val arr = JSONArray(file.readText())
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val map = mutableMapOf<String, Any?>()
+                    obj.keys().forEach { key ->
+                        map[key] = if (obj.isNull(key)) null else obj.get(key)
+                    }
+                    com.example.data.wallet.WalletVoucher.fromMap(map)?.let { add(it) }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writePendingQueuedVouchers(list: List<com.example.data.wallet.WalletVoucher>) {
+        runCatching {
+            val file = pendingVouchersQueueFile
+            if (list.isEmpty()) {
+                if (file.exists()) file.delete()
+                return
+            }
+            val arr = JSONArray()
+            list.forEach { v ->
+                val obj = JSONObject()
+                v.toMap().forEach { (k, value) -> obj.put(k, value ?: JSONObject.NULL) }
+                arr.put(obj)
+            }
+            file.writeText(arr.toString())
+        }
+    }
+
+    private fun readPendingQueuedTransfers(): List<com.example.data.wallet.VoucherTransferRecord> {
+        return runCatching {
+            val file = pendingTransfersQueueFile
+            if (!file.exists()) return emptyList()
+            val arr = JSONArray(file.readText())
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val map = mutableMapOf<String, Any?>()
+                    obj.keys().forEach { key ->
+                        map[key] = if (obj.isNull(key)) null else obj.get(key)
+                    }
+                    com.example.data.wallet.VoucherTransferRecord.fromMap(map)?.let { add(it) }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writePendingQueuedTransfers(list: List<com.example.data.wallet.VoucherTransferRecord>) {
+        runCatching {
+            val file = pendingTransfersQueueFile
+            if (list.isEmpty()) {
+                if (file.exists()) file.delete()
+                return
+            }
+            val arr = JSONArray()
+            list.forEach { t ->
+                val obj = JSONObject()
+                t.toMap().forEach { (k, value) -> obj.put(k, value ?: JSONObject.NULL) }
+                arr.put(obj)
+            }
+            file.writeText(arr.toString())
+        }
+    }
+
+    fun getPendingQueuedWalletVouchersCount(): Int = readPendingQueuedVouchers().size
+
+    private fun enqueuePendingWalletVouchers(
+        vouchers: List<com.example.data.wallet.WalletVoucher>,
+        transferRecord: com.example.data.wallet.VoucherTransferRecord?
+    ) {
+        val mergedVouchers = (vouchers + readPendingQueuedVouchers()).distinctBy { it.id }
+        writePendingQueuedVouchers(mergedVouchers)
+        if (transferRecord != null) {
+            val mergedTransfers = (listOf(transferRecord) + readPendingQueuedTransfers()).distinctBy { it.transferId }
+            writePendingQueuedTransfers(mergedTransfers)
+        }
+    }
+
+    /**
+     * Flushes any locally queued digital wallet vouchers & transfers that failed to upload due to
+     * temporary offline state after MikroTik router injection.
+     */
+    suspend fun flushPendingWalletVouchersQueue(): Int = withContext(Dispatchers.IO) {
+        val queuedVouchers = readPendingQueuedVouchers()
+        val queuedTransfers = readPendingQueuedTransfers()
+        if (queuedVouchers.isEmpty() && queuedTransfers.isEmpty()) return@withContext 0
+
+        try {
+            if (firestoreAdapter != null) {
+                if (!firestoreAdapter.isAvailable()) return@withContext 0
+                queuedVouchers.forEach { v ->
+                    firestoreAdapter.set("wallet_vouchers/${v.id}", v.toMap(), false)
+                }
+                queuedTransfers.forEach { t ->
+                    firestoreAdapter.set("voucher_transfers/${t.transferId}", t.toMap(), false)
+                }
+                writePendingQueuedVouchers(emptyList())
+                writePendingQueuedTransfers(emptyList())
+                return@withContext queuedVouchers.size
+            }
+
+            val fs = firestore ?: return@withContext 0
+            queuedVouchers.chunked(400).forEach { chunk ->
+                val batch = fs.batch()
+                chunk.forEach { voucher ->
+                    val docRef = fs.collection("wallet_vouchers").document(voucher.id)
+                    batch.set(docRef, voucher.toMap())
+                }
+                batch.commit().await()
+            }
+            queuedTransfers.chunked(400).forEach { chunk ->
+                val batch = fs.batch()
+                chunk.forEach { transfer ->
+                    val docRef = fs.collection("voucher_transfers").document(transfer.transferId)
+                    batch.set(docRef, transfer.toMap())
+                }
+                batch.commit().await()
+            }
+            writePendingQueuedVouchers(emptyList())
+            writePendingQueuedTransfers(emptyList())
+            queuedVouchers.size
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "flushPendingWalletVouchersQueue deferred (still offline): ${e.message}")
+            0
+        }
+    }
+
     /**
      * Force-fetches all `wallet_vouchers` and `voucher_transfers` for [networkId] directly from the server.
      */
     suspend fun refreshWalletVouchersFromCloud(networkId: String): Result<List<com.example.data.wallet.WalletVoucher>> = withContext(Dispatchers.IO) {
         val safeNetId = sanitizeNetworkId(networkId)
         try {
+            // Attempt to flush any locally queued offline vouchers first
+            flushPendingWalletVouchersQueue()
+            val pendingLocalVouchers = readPendingQueuedVouchers().filter { it.networkId == safeNetId }
+            val pendingLocalTransfers = readPendingQueuedTransfers().filter { it.networkId == safeNetId }
+
             if (firestoreAdapter != null) {
+                if (!firestoreAdapter.isAvailable() && pendingLocalVouchers.isNotEmpty()) {
+                    val mergedOffline = (pendingLocalVouchers + _walletVouchersFlow.value)
+                        .distinctBy { it.id }
+                        .sortedByDescending { it.createdAt }
+                    _walletVouchersFlow.value = mergedOffline
+                    if (pendingLocalTransfers.isNotEmpty()) {
+                        _voucherTransfersFlow.value = (pendingLocalTransfers + _voucherTransfersFlow.value)
+                            .distinctBy { it.transferId }
+                            .sortedByDescending { it.createdAt }
+                    }
+                    return@withContext Result.success(mergedOffline)
+                }
                 val rawDocs = firestoreAdapter.listCollection("wallet_vouchers")
-                val vouchers = rawDocs.mapNotNull { (_, map) ->
+                val vouchers = (pendingLocalVouchers + rawDocs.mapNotNull { (_, map) ->
                     com.example.data.wallet.WalletVoucher.fromMap(map)
-                }.filter { it.networkId == safeNetId }.sortedByDescending { it.createdAt }
+                }.filter { it.networkId == safeNetId }).distinctBy { it.id }.sortedByDescending { it.createdAt }
                 _walletVouchersFlow.value = vouchers
 
                 val rawTransfers = firestoreAdapter.listCollection("voucher_transfers")
-                val transfers = rawTransfers.mapNotNull { (_, map) ->
+                val transfers = (pendingLocalTransfers + rawTransfers.mapNotNull { (_, map) ->
                     com.example.data.wallet.VoucherTransferRecord.fromMap(map)
-                }.filter { it.networkId == safeNetId }.sortedByDescending { it.createdAt }
+                }.filter { it.networkId == safeNetId }).distinctBy { it.transferId }.sortedByDescending { it.createdAt }
                 _voucherTransfersFlow.value = transfers
                 return@withContext Result.success(vouchers)
             }
@@ -2157,9 +2316,9 @@ class FirestoreSyncManager(
                     throw e
                 }
             }
-            val vouchers = snap.documents.mapNotNull { doc ->
+            val vouchers = (pendingLocalVouchers + snap.documents.mapNotNull { doc ->
                 com.example.data.wallet.WalletVoucher.fromMap(doc.data)
-            }.sortedByDescending { it.createdAt }
+            }).distinctBy { it.id }.sortedByDescending { it.createdAt }
             _walletVouchersFlow.value = vouchers
 
             val transfersSnap = runCatching {
@@ -2168,10 +2327,13 @@ class FirestoreSyncManager(
                     .get(com.google.firebase.firestore.Source.SERVER)
                     .await()
             }.getOrNull()
-            if (transfersSnap != null) {
-                _voucherTransfersFlow.value = transfersSnap.documents.mapNotNull { doc ->
+            if (transfersSnap != null || pendingLocalTransfers.isNotEmpty()) {
+                val cloudTransfers = transfersSnap?.documents?.mapNotNull { doc ->
                     com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
-                }.sortedByDescending { it.createdAt }
+                }.orEmpty()
+                _voucherTransfersFlow.value = (pendingLocalTransfers + cloudTransfers)
+                    .distinctBy { it.transferId }
+                    .sortedByDescending { it.createdAt }
             }
 
             Result.success(vouchers)
@@ -2216,20 +2378,31 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Wizard Step 3: Saves all ready vouchers in batch (`Firestore WriteBatch`) to `wallet_vouchers`
-     * under the Network Owner's vault (`holderId = "ADMIN"`, `holderRole = "ADMIN"`, `status = "AVAILABLE"`).
+     * Saves all ready vouchers in batch (`Firestore WriteBatch`) to `wallet_vouchers`
+     * under the specified recipient (`ADMIN` vault, `AGENT` wallet, or `POS` wallet).
+     * When [enqueueOnOfflineFailure] is true (e.g. after MikroTik router injection succeeded),
+     * any cloud connectivity failure automatically persists the vouchers in the local retry queue
+     * so injected cards are never lost.
      */
     suspend fun saveWalletVouchersBatchToCloud(
         networkId: String,
         candidates: List<com.example.data.wallet.ParsedVoucherCandidate>,
         profileName: String,
         packageId: String,
-        unitPrice: Long
+        unitPrice: Long,
+        holderId: String = "ADMIN",
+        holderName: String = "خزينة المالك",
+        holderRole: com.example.data.wallet.WalletHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+        transferRecord: com.example.data.wallet.VoucherTransferRecord? = null,
+        enqueueOnOfflineFailure: Boolean = false
     ): Result<Int> = withContext(Dispatchers.IO) {
+        lastWalletSaveQueuedOffline = false
         if (candidates.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("لا توجد كروت جاهزة للحفظ"))
         }
         val safeNetId = sanitizeNetworkId(networkId)
+        val cleanHolderId = holderId.trim().ifBlank { "ADMIN" }
+        val cleanHolderName = holderName.trim().ifBlank { "خزينة المالك" }
         val now = System.currentTimeMillis()
         val vouchersToSave = candidates.map { item ->
             val docId = com.example.data.wallet.WalletVoucher.buildDocumentId(safeNetId, item.code)
@@ -2242,33 +2415,45 @@ class FirestoreSyncManager(
                 price = unitPrice,
                 priceMinor = unitPrice * 100L,
                 networkId = safeNetId,
-                holderId = "ADMIN",
-                holderName = "خزينة المالك",
-                holderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+                holderId = cleanHolderId,
+                holderName = cleanHolderName,
+                holderRole = holderRole,
                 status = com.example.data.wallet.WalletVoucherStatus.AVAILABLE,
                 createdAt = now
             )
         }
 
         try {
+            flushPendingWalletVouchersQueue()
+
             if (firestoreAdapter != null) {
+                if (!firestoreAdapter.isAvailable()) {
+                    throw IllegalStateException("لا يتوفر اتصال بالإنترنت حالياً لرفع الكروت إلى السحابة")
+                }
                 vouchersToSave.forEach { voucher ->
                     firestoreAdapter.set("wallet_vouchers/${voucher.id}", voucher.toMap(), false)
+                }
+                if (transferRecord != null) {
+                    firestoreAdapter.set("voucher_transfers/${transferRecord.transferId}", transferRecord.toMap(), false)
                 }
                 refreshWalletVouchersFromCloud(safeNetId)
                 return@withContext Result.success(vouchersToSave.size)
             }
 
-            val fs = firestore ?: return@withContext Result.failure(
-                IllegalStateException("خدمة Firebase السحابية غير متصلة. تأكد من الاتصال بالإنترنت.")
+            val fs = firestore ?: throw IllegalStateException(
+                "خدمة Firebase السحابية غير متصلة. تأكد من الاتصال بالإنترنت."
             )
 
             // Firestore WriteBatch supports up to 500 operations per batch
-            vouchersToSave.chunked(400).forEach { chunk ->
+            vouchersToSave.chunked(400).forEachIndexed { idx, chunk ->
                 val batch = fs.batch()
                 chunk.forEach { voucher ->
                     val docRef = fs.collection("wallet_vouchers").document(voucher.id)
                     batch.set(docRef, voucher.toMap())
+                }
+                if (idx == 0 && transferRecord != null) {
+                    val transferRef = fs.collection("voucher_transfers").document(transferRecord.transferId)
+                    batch.set(transferRef, transferRecord.toMap())
                 }
                 batch.commit().await()
             }
@@ -2278,15 +2463,32 @@ class FirestoreSyncManager(
                 .distinctBy { it.id }
                 .sortedByDescending { it.createdAt }
             _walletVouchersFlow.value = merged
+            if (transferRecord != null) {
+                _voucherTransfersFlow.value = (listOf(transferRecord) + _voucherTransfersFlow.value)
+                    .distinctBy { it.transferId }
+            }
             logSync(
-                action = "تغذية خزينة الكروت",
-                email = "ADMIN",
+                action = "تغذية محفظة الكروت",
+                email = cleanHolderId,
                 records = vouchersToSave.size,
                 isSuccess = true,
-                summary = "حفظ ${vouchersToSave.size} كرت (${profileName}) في الخزينة السحابية"
+                summary = "حفظ ${vouchersToSave.size} كرت (${profileName}) في محفظة ($cleanHolderName)"
             )
             Result.success(vouchersToSave.size)
         } catch (e: Exception) {
+            if (enqueueOnOfflineFailure) {
+                Log.w("FirestoreSyncManager", "Cloud save offline after router injection; queueing ${vouchersToSave.size} vouchers locally: ${e.message}")
+                enqueuePendingWalletVouchers(vouchersToSave, transferRecord)
+                lastWalletSaveQueuedOffline = true
+                _walletVouchersFlow.value = (vouchersToSave + _walletVouchersFlow.value)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.createdAt }
+                if (transferRecord != null) {
+                    _voucherTransfersFlow.value = (listOf(transferRecord) + _voucherTransfersFlow.value)
+                        .distinctBy { it.transferId }
+                }
+                return@withContext Result.success(vouchersToSave.size)
+            }
             Log.e("FirestoreSyncManager", "saveWalletVouchersBatchToCloud failed: ${e.message}", e)
             Result.failure(e)
         }

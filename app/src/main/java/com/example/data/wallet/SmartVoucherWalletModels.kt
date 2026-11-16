@@ -41,6 +41,37 @@ enum class VoucherTransferPaymentMode(val code: String, val labelAr: String) {
 }
 
 /**
+ * Destination mode in QuickCardGeneratorScreen:
+ * - PRINT_PDF: Standard generation for A4 PDF printing / paper sheets.
+ * - DIGITAL_WALLET: Direct router injection + cloud wallet storage + wholesale accounting entry.
+ */
+enum class CardGenerationDestinationMode(val code: String, val labelAr: String) {
+    PRINT_PDF("PRINT_PDF", "توليد للطباعة (PDF / ورق)"),
+    DIGITAL_WALLET("DIGITAL_WALLET", "توليد رقمي لمحفظة (Digital Wallet)")
+}
+
+/**
+ * Result summary after generating & injecting a batch directly into a Digital Wallet.
+ */
+data class DigitalWalletGenerationSummary(
+    val batchId: String,
+    val quantity: Int,
+    val packageId: String,
+    val packageName: String,
+    val profileName: String,
+    val recipientId: String,
+    val recipientName: String,
+    val recipientRole: WalletHolderRole,
+    val recipientPhone: String = "",
+    val retailUnitPriceMinor: Long,
+    val wholesaleUnitPriceMinor: Long,
+    val totalWholesaleAmountMinor: Long,
+    val paymentMode: VoucherTransferPaymentMode,
+    val isQueuedOffline: Boolean = false,
+    val accountingDocNumber: Long? = null
+)
+
+/**
  * Represents a single digital voucher stored in Firestore collection `wallet_vouchers`.
  */
 data class WalletVoucher(
@@ -378,6 +409,37 @@ object SmartVoucherParser {
             if (supportPhone.isNotBlank()) {
                 appendLine("━━━━━━━━━━━━━━━━━━")
                 append("📞 خدمة العملاء: $supportPhone")
+            }
+        }.trim()
+    }
+
+    /**
+     * Formats a WhatsApp notification message when recharging a Digital Wallet (Owner Vault, Agent, or POS)
+     * directly from Quick Card Generator.
+     */
+    fun buildWalletRechargeWhatsAppMessage(
+        summary: DigitalWalletGenerationSummary,
+        networkName: String,
+        supportPhone: String = ""
+    ): String {
+        val wholesaleMajor = summary.wholesaleUnitPriceMinor / 100L
+        val totalWholesaleMajor = summary.totalWholesaleAmountMinor / 100L
+        return buildString {
+            appendLine("🌐 *${networkName.ifBlank { "شبكة الإنترنت" }}*")
+            appendLine("━━━━━━━━━━━━━━━━━━")
+            appendLine("⚡ *إشعار تغذية محفظة الكروت الرقمية*")
+            appendLine("👤 المستلم: *${summary.recipientName}* (${summary.recipientRole.labelAr})")
+            appendLine("📦 الباقة: *${summary.packageName}* (${summary.profileName})")
+            appendLine("🔢 الكمية المضافة: *${summary.quantity} كرت*")
+            if (summary.recipientRole != WalletHolderRole.ADMIN && summary.wholesaleUnitPriceMinor > 0L) {
+                appendLine("💵 سعر الجملة للكرت: *$wholesaleMajor ريال*")
+                appendLine("💰 إجمالي القيمة: *$totalWholesaleMajor ريال*")
+                appendLine("💳 نوع العملية المالية: *${summary.paymentMode.labelAr}*")
+            }
+            appendLine("━━━━━━━━━━━━━━━━━━")
+            appendLine("✅ الكروت مفعلة في الميكروتك ومتاحة الآن في محفظتك الرقمية داخل التطبيق وجاهزة للبيع الفوري.")
+            if (supportPhone.isNotBlank()) {
+                append("📞 الإدارة / الدعم: $supportPhone")
             }
         }.trim()
     }

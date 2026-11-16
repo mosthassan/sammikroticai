@@ -82,6 +82,7 @@ enum class CardSystemTarget(val displayNameAr: String) {
 data class CardStudioUiState(
     val activeTab: CardStudioTab = CardStudioTab.GENERATOR,
     val selectedSystemTarget: CardSystemTarget = CardSystemTarget.HOTSPOT,
+    val generationDestinationMode: com.example.data.wallet.CardGenerationDestinationMode = com.example.data.wallet.CardGenerationDestinationMode.PRINT_PDF,
     val editingTemplate: CardTemplate = CardTemplate(),
     val previewMode: CardPreviewMode = CardPreviewMode.A4_FULL_SHEET,
     val isGenerating: Boolean = false,
@@ -103,6 +104,7 @@ data class CardStudioUiState(
     val activeInjectionBatchId: String? = null,
     val injectProgress: Pair<Int, Int>? = null,
     val injectSuccessDialogCount: Int? = null,
+    val digitalWalletSummaryDialog: com.example.data.wallet.DigitalWalletGenerationSummary? = null,
     val missingProfileWarning: Pair<CardBatch, String>? = null
 )
 
@@ -129,7 +131,32 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     private val isCreatingPdf = AtomicBoolean(false)
     private val isAnyBatchInjecting = AtomicBoolean(false)
     private val activeInjectionIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingPostInjectionCallbacks = ConcurrentHashMap<String, (CardBatch, com.example.data.card.BatchStockInResult) -> Unit>()
     private var initialTemplateLoaded = false
+
+    fun selectGenerationDestinationMode(mode: com.example.data.wallet.CardGenerationDestinationMode) {
+        _uiState.update { current ->
+            val adjustedCount = when {
+                mode == com.example.data.wallet.CardGenerationDestinationMode.DIGITAL_WALLET &&
+                    (current.batchCountInput == 24 || current.batchCountInput == 42) -> 50
+                mode == com.example.data.wallet.CardGenerationDestinationMode.PRINT_PDF &&
+                    current.batchCountInput == 50 -> 24
+                else -> current.batchCountInput
+            }
+            current.copy(
+                generationDestinationMode = mode,
+                batchCountInput = adjustedCount
+            )
+        }
+    }
+
+    fun showDigitalWalletSummary(summary: com.example.data.wallet.DigitalWalletGenerationSummary) {
+        _uiState.update { it.copy(digitalWalletSummaryDialog = summary) }
+    }
+
+    fun dismissDigitalWalletSummaryDialog() {
+        _uiState.update { it.copy(digitalWalletSummaryDialog = null) }
+    }
 
     fun selectPackageForGeneration(pkg: CardPackageEntity) {
         val q = pkg.quotaMb
@@ -417,7 +444,12 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         generateBatchWithAction(andInjectToRouter = false)
     }
 
-    fun generateBatchWithAction(andInjectToRouter: Boolean = false, onSuccess: ((CardBatch) -> Unit)? = null) {
+    fun generateBatchWithAction(
+        andInjectToRouter: Boolean = false,
+        switchToBatchesTab: Boolean = true,
+        onInjectedToRouter: ((CardBatch, com.example.data.card.BatchStockInResult) -> Unit)? = null,
+        onSuccess: ((CardBatch) -> Unit)? = null
+    ) {
         if (!isCreatingBatch.compareAndSet(false, true)) return
         val state = _uiState.value
         if (state.batchCountInput <= 0) {
@@ -447,14 +479,14 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.value = _uiState.value.copy(
                     isGenerating = false,
                     selectedBatchForPreview = batch,
-                    activeTab = CardStudioTab.BATCHES,
+                    activeTab = if (switchToBatchesTab) CardStudioTab.BATCHES else _uiState.value.activeTab,
                     batchTitleInput = batch.displayTitle,
                     mikrotikCommentPreview = batch.technicalMikrotikComment
                 )
                 _userMessage.emit("تم توليد ${batch.cardCount} كرت بنجاح مع رموز QR الذكية!")
                 onSuccess?.invoke(batch)
                 if (andInjectToRouter) {
-                    injectBatchToRouter(batch)
+                    injectBatchToRouter(batch, onInjectedToRouter = onInjectedToRouter)
                 }
             } catch (e: Exception) {
                 _uiState.value = _uiState.value.copy(isGenerating = false)
@@ -760,10 +792,15 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun injectBatchToRouter(
         batch: CardBatch,
         skipProfileCheck: Boolean = false,
-        recheckOnly: Boolean = false
+        recheckOnly: Boolean = false,
+        onInjectedToRouter: ((CardBatch, com.example.data.card.BatchStockInResult) -> Unit)? = null
     ) {
+        if (onInjectedToRouter != null) {
+            pendingPostInjectionCallbacks[batch.id] = onInjectedToRouter
+        }
         val active = routerProfilesRepository.activeProfile.value
         if (active == null) {
+            pendingPostInjectionCallbacks.remove(batch.id)
             viewModelScope.launch {
                 _userMessage.emit("لا يوجد راوتر متصل حالياً! يرجى الاتصال بالراوتر أولاً من شاشة تسجيل الدخول ⚠️")
             }
@@ -846,6 +883,7 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 }
 
                 if (result.isFailure) {
+                    pendingPostInjectionCallbacks.remove(batch.id)
                     val error = result.exceptionOrNull()?.message ?: "فشل غير معروف"
                     repository.finishBatchInjection(batch.id, active.host, failed = true)
                     val current = batches.value.firstOrNull { it.id == batch.id } ?: batch
@@ -862,15 +900,22 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 repository.finishBatchInjection(batch.id, active.host, failed = false)
                 routerInjectionSucceeded = true
                 val stock = repository.addBatchStockToInventory(batch.id)
-                _uiState.update { it.copy(injectSuccessDialogCount = stock.quantity) }
-                _userMessage.emit(
-                    if (stock.alreadyAdded) {
-                        "✅ تم التحقق من الدفعة؛ مخزون (${stock.quantity}) كرت لباقة (${stock.packageName}) مسجل مسبقاً دون تكرار"
-                    } else {
-                        "✅ تم حقن الدفعة في الميكروتك وإضافة (${stock.quantity}) كرت إلى مخزن باقة (${stock.packageName}) بنجاح"
-                    }
-                )
+                val updatedBatch = batches.value.firstOrNull { it.id == batch.id } ?: batch
+                val postInjectionCallback = pendingPostInjectionCallbacks.remove(batch.id) ?: onInjectedToRouter
+                if (postInjectionCallback != null) {
+                    postInjectionCallback.invoke(updatedBatch, stock)
+                } else {
+                    _uiState.update { it.copy(injectSuccessDialogCount = stock.quantity) }
+                    _userMessage.emit(
+                        if (stock.alreadyAdded) {
+                            "✅ تم التحقق من الدفعة؛ مخزون (${stock.quantity}) كرت لباقة (${stock.packageName}) مسجل مسبقاً دون تكرار"
+                        } else {
+                            "✅ تم حقن الدفعة في الميكروتك وإضافة (${stock.quantity}) كرت إلى مخزن باقة (${stock.packageName}) بنجاح"
+                        }
+                    )
+                }
             } catch (error: Exception) {
+                pendingPostInjectionCallbacks.remove(batch.id)
                 if (injectionStarted && !routerInjectionSucceeded) {
                     runCatching { repository.finishBatchInjection(batch.id, active.host, failed = true) }
                 }
@@ -890,6 +935,10 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun dismissMissingProfileWarning() {
+        val pendingBatchId = _uiState.value.missingProfileWarning?.first?.id
+        if (pendingBatchId != null) {
+            pendingPostInjectionCallbacks.remove(pendingBatchId)
+        }
         _uiState.update { it.copy(missingProfileWarning = null) }
     }
 
