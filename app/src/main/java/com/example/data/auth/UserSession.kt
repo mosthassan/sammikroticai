@@ -1,6 +1,7 @@
 package com.example.data.auth
 
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
@@ -185,14 +186,35 @@ data class AccessCodeEntry(
     val agentId: String? = null,
     val agentName: String = "",
     val agentPin: String = "",
+    val agentPinHash: String = "",
     val agentPhone: String = "",
     val partyId: String? = null,
     val partyName: String = "",
     val partyPhone: String = "",
     val permissions: AgentPermissions = AgentPermissions(),
     val isActive: Boolean = true,
-    val createdAtEpochMs: Long = System.currentTimeMillis()
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val ownerUid: String = ""
 ) {
+    val effectivePinHash: String
+        get() = agentPinHash.ifBlank { computePinHash(code, agentPin) }
+
+    fun requiresPinVerification(): Boolean = agentPinHash.isNotBlank() || agentPin.isNotBlank()
+
+    fun matchesPinOrName(input: String): Boolean {
+        val cleanInput = input.trim()
+        if (!requiresPinVerification()) return true
+        if (agentName.isNotBlank() && cleanInput.equals(agentName.trim(), ignoreCase = true)) {
+            return true
+        }
+        if (cleanInput.isBlank()) return false
+        return if (agentPinHash.isNotBlank()) {
+            computePinHash(code, cleanInput).equals(agentPinHash, ignoreCase = true)
+        } else {
+            cleanInput == agentPin
+        }
+    }
+
     fun toMap(): Map<String, Any?> = mapOf(
         "code" to code,
         "role" to role.name,
@@ -202,13 +224,34 @@ data class AccessCodeEntry(
         "agentId" to agentId,
         "agentName" to agentName,
         "agentPin" to agentPin,
+        "agentPinHash" to effectivePinHash,
         "agentPhone" to agentPhone,
         "partyId" to partyId,
         "partyName" to partyName,
         "partyPhone" to partyPhone,
         "permissions" to permissions.toMap(),
         "isActive" to isActive,
-        "createdAtEpochMs" to createdAtEpochMs
+        "createdAtEpochMs" to createdAtEpochMs,
+        "ownerUid" to ownerUid
+    )
+
+    fun toPublicCloudMap(): Map<String, Any?> = mapOf(
+        "code" to code,
+        "role" to role.name,
+        "networkId" to networkId,
+        "networkName" to networkName,
+        "email" to email,
+        "agentId" to agentId,
+        "agentName" to agentName,
+        "agentPinHash" to effectivePinHash,
+        "agentPhone" to agentPhone,
+        "partyId" to partyId,
+        "partyName" to partyName,
+        "partyPhone" to partyPhone,
+        "permissions" to permissions.toMap(),
+        "isActive" to isActive,
+        "createdAtEpochMs" to createdAtEpochMs,
+        "ownerUid" to ownerUid
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -219,6 +262,7 @@ data class AccessCodeEntry(
         put("agentId", agentId ?: "")
         put("agentName", agentName)
         put("agentPin", agentPin)
+        put("agentPinHash", effectivePinHash)
         put("agentPhone", agentPhone)
         put("partyId", partyId ?: "")
         put("partyName", partyName)
@@ -226,11 +270,21 @@ data class AccessCodeEntry(
         put("permissions", permissions.toJson())
         put("isActive", isActive)
         put("createdAtEpochMs", createdAtEpochMs)
+        put("ownerUid", ownerUid)
     }
 
     companion object {
         private const val CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
         private val secureRandom = SecureRandom()
+
+        fun computePinHash(code: String, pin: String): String {
+            val cleanPin = pin.trim()
+            if (cleanPin.isBlank()) return ""
+            val cleanCode = code.trim().uppercase()
+            val digest = MessageDigest.getInstance("SHA-256")
+            val bytes = digest.digest((cleanCode + cleanPin).toByteArray(Charsets.UTF_8))
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
 
         /**
          * Generates a unique Agent Invite Code in `AGT-XXXX` format (or `AGT-XXXX-XXXX` if 8 chars requested).
@@ -303,6 +357,10 @@ data class AccessCodeEntry(
             val roleStr = map["role"]?.toString()
             val role = AppUserRole.fromNameOrDefault(roleStr)
             val permsMap = map["permissions"] as? Map<String, Any?>
+            val plainPin = map["agentPin"]?.toString().orEmpty()
+            val pinHash = map["agentPinHash"]?.toString().orEmpty().ifBlank {
+                computePinHash(code, plainPin)
+            }
             return AccessCodeEntry(
                 code = code,
                 role = role,
@@ -311,14 +369,16 @@ data class AccessCodeEntry(
                 email = map["email"]?.toString()?.lowercase()?.trim().orEmpty(),
                 agentId = map["agentId"]?.toString()?.takeIf { it.isNotBlank() },
                 agentName = (map["agentName"] ?: map["displayName"])?.toString().orEmpty(),
-                agentPin = map["agentPin"]?.toString().orEmpty(),
+                agentPin = plainPin,
+                agentPinHash = pinHash,
                 agentPhone = map["agentPhone"]?.toString().orEmpty(),
                 partyId = map["partyId"]?.toString()?.takeIf { it.isNotBlank() },
                 partyName = (map["partyName"] ?: map["displayName"])?.toString().orEmpty(),
                 partyPhone = map["partyPhone"]?.toString().orEmpty(),
                 permissions = AgentPermissions.fromMap(permsMap),
                 isActive = (map["isActive"] as? Boolean) ?: true,
-                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis(),
+                ownerUid = map["ownerUid"]?.toString().orEmpty()
             )
         }
 
@@ -327,6 +387,10 @@ data class AccessCodeEntry(
             val code = json.optString("code", "").trim().uppercase()
             if (code.isBlank()) return null
             val role = AppUserRole.fromNameOrDefault(json.optString("role", AppUserRole.DISTRIBUTOR_AGENT.name))
+            val plainPin = json.optString("agentPin", "")
+            val pinHash = json.optString("agentPinHash", "").ifBlank {
+                computePinHash(code, plainPin)
+            }
             return AccessCodeEntry(
                 code = code,
                 role = role,
@@ -334,14 +398,16 @@ data class AccessCodeEntry(
                 networkName = json.optString("networkName", ""),
                 agentId = json.optString("agentId", "").takeIf { it.isNotBlank() },
                 agentName = json.optString("agentName", ""),
-                agentPin = json.optString("agentPin", ""),
+                agentPin = plainPin,
+                agentPinHash = pinHash,
                 agentPhone = json.optString("agentPhone", ""),
                 partyId = json.optString("partyId", "").takeIf { it.isNotBlank() },
                 partyName = json.optString("partyName", ""),
                 partyPhone = json.optString("partyPhone", ""),
                 permissions = AgentPermissions.fromJson(json.optJSONObject("permissions")),
                 isActive = json.optBoolean("isActive", true),
-                createdAtEpochMs = json.optLong("createdAtEpochMs", System.currentTimeMillis())
+                createdAtEpochMs = json.optLong("createdAtEpochMs", System.currentTimeMillis()),
+                ownerUid = json.optString("ownerUid", "")
             )
         }
     }

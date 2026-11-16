@@ -2434,7 +2434,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _userMessage.emit("تم حفظ ملف الوكيل (${entry.agentName}) وإصدار الكود: ${entry.code}")
                 }
             } else {
-                _userMessage.emit("❌ خطأ في تفعيل السحابة: ${res.exceptionOrNull()?.message}")
+                val reason = res.exceptionOrNull()?.message ?: "تعذر حفظ بيانات الوكيل سحابياً"
+                _userMessage.emit("❌ خطأ في تفعيل السحابة: $reason")
             }
         }
     }
@@ -2452,8 +2453,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val updated = authManager.updateAgentPermissions(code, permissions) ?: return
         val netId = resolveCurrentNetworkId()
         viewModelScope.launch {
-            syncManager.syncAccessCodeToCloud(netId, updated)
-            _userMessage.emit("تم تحديث صلاحيات الوكيل (${updated.agentName}) بنجاح")
+            val res = syncManager.syncAccessCodeToCloud(netId, updated)
+            if (res.isSuccess) {
+                _userMessage.emit("تم تحديث صلاحيات الوكيل (${updated.agentName}) بنجاح")
+            } else {
+                val reason = res.exceptionOrNull()?.message ?: "تعذر تحديث الصلاحيات سحابياً"
+                _userMessage.emit("❌ خطأ في تفعيل السحابة: $reason")
+            }
         }
     }
 
@@ -2492,7 +2498,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _userMessage.emit("كود الشفافية الرقمية لنقطة البيع (${entry.partyName}): ${entry.code}")
                 }
             } else {
-                _userMessage.emit("❌ خطأ في تفعيل السحابة: ${res.exceptionOrNull()?.message}")
+                val reason = res.exceptionOrNull()?.message ?: "تعذر حفظ كود نقطة البيع سحابياً"
+                _userMessage.emit("❌ خطأ في تفعيل السحابة: $reason")
             }
         }
         return entry
@@ -2552,6 +2559,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 emailInput = emailInput,
                 cloudLookup = { cleanCode ->
                     syncManager.fetchAccessCodeFromCloud(netId, cleanCode)
+                },
+                cloudResultLookup = { cleanCode ->
+                    syncManager.fetchAccessCodeResultFromCloud(netId, cleanCode)
                 }
             )
             if (res.isSuccess) {
@@ -2583,6 +2593,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 emailInput = emailInput,
                 cloudLookup = { cleanCode ->
                     syncManager.fetchAccessCodeFromCloud(netId, cleanCode)
+                },
+                cloudResultLookup = { cleanCode ->
+                    syncManager.fetchAccessCodeResultFromCloud(netId, cleanCode)
                 }
             )
             if (res.isSuccess) {
@@ -2632,6 +2645,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 },
                 cloudAccessCodeLookup = { netId, code ->
                     syncManager.fetchAccessCodeFromCloud(netId, code)
+                },
+                cloudIdentityResultLookup = { cleanEmail ->
+                    syncManager.fetchUserEmailIdentityResultFromCloud(cleanEmail)
+                },
+                cloudAccessCodeResultLookup = { netId, code ->
+                    syncManager.fetchAccessCodeResultFromCloud(netId, code)
                 }
             )
             if (res.isSuccess) {

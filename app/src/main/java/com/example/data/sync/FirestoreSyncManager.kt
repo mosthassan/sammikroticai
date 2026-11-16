@@ -18,6 +18,7 @@ import com.example.util.NetworkProfileBackupDto
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +29,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+
+sealed class CloudResult<out T> {
+    data class Found<T>(val value: T) : CloudResult<T>()
+    object NotFound : CloudResult<Nothing>()
+    object PermissionDenied : CloudResult<Nothing>()
+    object Offline : CloudResult<Nothing>()
+    data class Failure(val message: String) : CloudResult<Nothing>()
+}
 
 data class CloudBackupMeta(
     val uid: String,
@@ -54,7 +63,14 @@ data class CloudBackupMeta(
 
 interface FirestoreAdapter {
     fun isAvailable(): Boolean = true
+    fun isAuthRequired(): Boolean = false
+    fun currentAuthUid(): String? = null
     suspend fun get(path: String): Map<String, Any?>?
+    suspend fun getResult(path: String): CloudResult<Map<String, Any?>> {
+        if (!isAvailable()) return CloudResult.Offline
+        val data = get(path)
+        return if (data != null) CloudResult.Found(data) else CloudResult.NotFound
+    }
     suspend fun set(path: String, data: Map<String, Any?>, merge: Boolean = true)
     suspend fun delete(path: String) {}
     suspend fun listCollection(collectionPath: String): List<Pair<String, Map<String, Any?>>> = emptyList()
@@ -64,6 +80,8 @@ interface FirestoreAdapter {
 
 class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFirestore?) : FirestoreAdapter {
     override fun isAvailable(): Boolean = firestoreProvider() != null
+    override fun isAuthRequired(): Boolean = true
+    override fun currentAuthUid(): String? = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
 
     override suspend fun get(path: String): Map<String, Any?>? {
         val fs = firestoreProvider() ?: return null
@@ -73,6 +91,30 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "Firestore get error at $path: ${e.message}")
             null
+        }
+    }
+
+    override suspend fun getResult(path: String): CloudResult<Map<String, Any?>> {
+        val fs = firestoreProvider() ?: return CloudResult.Offline
+        return try {
+            val snap = getDocRef(fs, path).get().await()
+            if (snap.exists()) {
+                val data = snap.data
+                if (data != null) CloudResult.Found(data) else CloudResult.NotFound
+            } else {
+                CloudResult.NotFound
+            }
+        } catch (e: FirebaseFirestoreException) {
+            Log.w("FirestoreSyncManager", "Firestore getResult error [code=${e.code}] at $path")
+            when (e.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED -> CloudResult.PermissionDenied
+                FirebaseFirestoreException.Code.UNAVAILABLE -> CloudResult.Offline
+                FirebaseFirestoreException.Code.NOT_FOUND -> CloudResult.NotFound
+                else -> CloudResult.Failure(e.message ?: "Firestore error: ${e.code}")
+            }
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "Firestore getResult unexpected error at $path: ${e::class.java.simpleName}")
+            CloudResult.Failure(e.message ?: "خطأ غير متوقع في قراءة السحابة")
         }
     }
 
@@ -166,8 +208,12 @@ class FirestoreSyncManager(
     private val networkRepository: NetworkRepository? = null,
     private val deviceDao: DeviceDao? = null,
     private val firestoreAdapter: FirestoreAdapter? = null,
-    var activeRoleProvider: (() -> com.example.data.auth.AppUserRole)? = null
+    var activeRoleProvider: (() -> com.example.data.auth.AppUserRole)? = null,
+    var authUidProvider: (() -> String?)? = null
 ) {
+    var lastCloudBindWarning: String? = null
+        private set
+
     private val effectiveAdapter: FirestoreAdapter
         get() = firestoreAdapter ?: DefaultFirestoreAdapter { firestore }
     private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
@@ -1156,6 +1202,18 @@ class FirestoreSyncManager(
         return code.trim().uppercase().replace("/", "_")
     }
 
+    private fun resolveOwnerAuthUid(adapter: FirestoreAdapter, fallbackOwnerUid: String, safeNetId: String): String {
+        return when {
+            authUidProvider != null -> authUidProvider?.invoke()?.trim().orEmpty()
+            adapter.isAuthRequired() -> adapter.currentAuthUid()?.trim().orEmpty()
+            else -> fallbackOwnerUid.trim().ifBlank {
+                runCatching {
+                    if (FirebaseApp.getApps(context).isNotEmpty()) FirebaseAuth.getInstance().currentUser?.uid else null
+                }.getOrNull()?.trim().orEmpty().ifBlank { safeNetId }
+            }
+        }
+    }
+
     suspend fun syncAccessCodeToCloud(
         networkId: String,
         entry: com.example.data.auth.AccessCodeEntry
@@ -1169,33 +1227,79 @@ class FirestoreSyncManager(
         if (cleanCode.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("كود الدخول غير صالح"))
         }
-        try {
-            val payload = entry.copy(networkId = safeNetId, code = cleanCode).toMap()
-            adapter.set("networks/$safeNetId/access_codes/$cleanCode", payload, true)
-            
-            val email = entry.email.trim().lowercase()
-            if (email.isNotBlank()) {
-                val globalPayload = mapOf(
-                    "email" to email,
-                    "role" to entry.role.name,
-                    "networkId" to safeNetId,
-                    "networkName" to entry.networkName,
-                    "displayName" to (if (entry.role == com.example.data.auth.AppUserRole.POS_MERCHANT) entry.partyName else entry.agentName),
-                    "agentId" to entry.agentId,
-                    "partyId" to entry.partyId,
-                    "inviteCode" to cleanCode,
-                    "permissions" to entry.permissions.toMap(),
-                    "isActive" to entry.isActive,
-                    "updatedAtEpochMs" to System.currentTimeMillis()
-                )
-                adapter.set("global_role_directory/$email", globalPayload, true)
-            }
-            
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Log.w("FirestoreSyncManager", "syncAccessCodeToCloud error: ${e.message}")
-            Result.failure(e)
+        val ownerUid = resolveOwnerAuthUid(adapter, entry.ownerUid, safeNetId)
+        if (ownerUid.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("سجّل دخولك بحساب Google أولاً لتفعيل الوكلاء سحابياً")
+            )
         }
+
+        val resolvedEntry = entry.copy(
+            networkId = safeNetId,
+            code = cleanCode,
+            ownerUid = ownerUid,
+            agentPinHash = entry.effectivePinHash
+        )
+
+        val failedPaths = mutableListOf<String>()
+        var firstError: Exception? = null
+
+        // 1. Direct index document: access_codes_index/{CODE} (with ownerUid & agentPinHash, WITHOUT plain agentPin)
+        try {
+            adapter.set("access_codes_index/$cleanCode", resolvedEntry.toPublicCloudMap(), true)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "syncAccessCodeToCloud error at access_codes_index/$cleanCode: ${e.message}")
+            failedPaths.add("access_codes_index/$cleanCode")
+            if (firstError == null) firstError = e
+        }
+
+        // 2. Network-scoped document: networks/{safeNetId}/access_codes/{CODE} (full doc with ownerUid)
+        try {
+            adapter.set("networks/$safeNetId/access_codes/$cleanCode", resolvedEntry.toMap(), true)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "syncAccessCodeToCloud error at networks/$safeNetId/access_codes/$cleanCode: ${e.message}")
+            failedPaths.add("networks/$safeNetId/access_codes/$cleanCode")
+            if (firstError == null) firstError = e
+        }
+
+        // 3. Global role directory: global_role_directory/{emailLowercase} (only when email is not blank, WITHOUT plain agentPin)
+        val email = resolvedEntry.email.trim().lowercase()
+        if (email.isNotBlank()) {
+            val globalPayload = mapOf(
+                "email" to email,
+                "role" to resolvedEntry.role.name,
+                "networkId" to safeNetId,
+                "networkName" to resolvedEntry.networkName,
+                "displayName" to (if (resolvedEntry.role == com.example.data.auth.AppUserRole.POS_MERCHANT) resolvedEntry.partyName else resolvedEntry.agentName),
+                "agentName" to resolvedEntry.agentName,
+                "partyName" to resolvedEntry.partyName,
+                "agentId" to resolvedEntry.agentId,
+                "partyId" to resolvedEntry.partyId,
+                "code" to cleanCode,
+                "inviteCode" to cleanCode,
+                "agentPinHash" to resolvedEntry.effectivePinHash,
+                "permissions" to resolvedEntry.permissions.toMap(),
+                "isActive" to resolvedEntry.isActive,
+                "ownerUid" to ownerUid,
+                "updatedAtEpochMs" to System.currentTimeMillis()
+            )
+            try {
+                adapter.set("global_role_directory/$email", globalPayload, true)
+            } catch (e: Exception) {
+                Log.w("FirestoreSyncManager", "syncAccessCodeToCloud error at global_role_directory/$email: ${e.message}")
+                failedPaths.add("global_role_directory/$email")
+                if (firstError == null) firstError = e
+            }
+        }
+
+        if (failedPaths.isNotEmpty()) {
+            val detail = firstError?.message?.let { " ($it)" }.orEmpty()
+            return@withContext Result.failure(
+                IllegalStateException("فشل تحديث المسارات السحابية [${failedPaths.joinToString(", ")}]$detail", firstError)
+            )
+        }
+
+        Result.success(Unit)
     }
 
     suspend fun revokeAccessCodeInCloud(
@@ -1212,58 +1316,117 @@ class FirestoreSyncManager(
         if (cleanCode.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("كود الدخول غير صالح"))
         }
-        try {
-            adapter.set(
-                "networks/$safeNetId/access_codes/$cleanCode",
-                mapOf("isActive" to false, "revokedAtEpochMs" to System.currentTimeMillis()),
-                true
-            )
-            
-            val cleanEmail = email?.trim()?.lowercase()
-            if (!cleanEmail.isNullOrBlank()) {
-                adapter.set(
-                    "global_role_directory/$cleanEmail",
-                    mapOf("isActive" to false, "updatedAtEpochMs" to System.currentTimeMillis()),
-                    true
-                )
-            }
-            
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Log.w("FirestoreSyncManager", "revokeAccessCodeInCloud error: ${e.message}")
-            Result.failure(e)
+        val ownerUid = resolveOwnerAuthUid(adapter, "", safeNetId)
+        val now = System.currentTimeMillis()
+        val failedPaths = mutableListOf<String>()
+        var firstError: Exception? = null
+
+        val indexRevokeMap = mutableMapOf<String, Any?>(
+            "code" to cleanCode,
+            "isActive" to false,
+            "revokedAtEpochMs" to now
+        )
+        if (ownerUid.isNotBlank()) {
+            indexRevokeMap["ownerUid"] = ownerUid
         }
+        try {
+            adapter.set("access_codes_index/$cleanCode", indexRevokeMap, true)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "revokeAccessCodeInCloud error at access_codes_index/$cleanCode: ${e.message}")
+            failedPaths.add("access_codes_index/$cleanCode")
+            if (firstError == null) firstError = e
+        }
+
+        val netRevokeMap = mutableMapOf<String, Any?>(
+            "code" to cleanCode,
+            "isActive" to false,
+            "revokedAtEpochMs" to now
+        )
+        if (ownerUid.isNotBlank()) {
+            netRevokeMap["ownerUid"] = ownerUid
+        }
+        try {
+            adapter.set("networks/$safeNetId/access_codes/$cleanCode", netRevokeMap, true)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "revokeAccessCodeInCloud error at networks/$safeNetId/access_codes/$cleanCode: ${e.message}")
+            failedPaths.add("networks/$safeNetId/access_codes/$cleanCode")
+            if (firstError == null) firstError = e
+        }
+
+        val cleanEmail = email?.trim()?.lowercase()
+        if (!cleanEmail.isNullOrBlank()) {
+            val globalRevokeMap = mutableMapOf<String, Any?>(
+                "email" to cleanEmail,
+                "isActive" to false,
+                "updatedAtEpochMs" to now
+            )
+            if (ownerUid.isNotBlank()) {
+                globalRevokeMap["ownerUid"] = ownerUid
+            }
+            try {
+                adapter.set("global_role_directory/$cleanEmail", globalRevokeMap, true)
+            } catch (e: Exception) {
+                Log.w("FirestoreSyncManager", "revokeAccessCodeInCloud error at global_role_directory/$cleanEmail: ${e.message}")
+                failedPaths.add("global_role_directory/$cleanEmail")
+                if (firstError == null) firstError = e
+            }
+        }
+
+        if (failedPaths.isNotEmpty()) {
+            val detail = firstError?.message?.let { " ($it)" }.orEmpty()
+            return@withContext Result.failure(
+                IllegalStateException("فشل إيقاف الكود في المسارات السحابية [${failedPaths.joinToString(", ")}]$detail", firstError)
+            )
+        }
+
+        Result.success(Unit)
+    }
+
+    private fun <T> mapCloudErrorOrNotFound(result: CloudResult<*>): CloudResult<T> {
+        return when (result) {
+            is CloudResult.PermissionDenied -> CloudResult.PermissionDenied
+            is CloudResult.Offline -> CloudResult.Offline
+            is CloudResult.Failure -> CloudResult.Failure(result.message)
+            else -> CloudResult.NotFound
+        }
+    }
+
+    suspend fun fetchAccessCodeResultFromCloud(
+        networkId: String,
+        code: String
+    ): CloudResult<com.example.data.auth.AccessCodeEntry> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext CloudResult.Offline
+        val safeNetId = sanitizeNetworkId(networkId)
+        val cleanCode = sanitizeAccessCode(code)
+        if (cleanCode.isBlank()) return@withContext CloudResult.NotFound
+
+        // 1. Direct get on access_codes_index/{CODE}
+        val indexResult = adapter.getResult("access_codes_index/$cleanCode")
+        if (indexResult is CloudResult.Found) {
+            val entry = com.example.data.auth.AccessCodeEntry.fromMap(indexResult.value)
+            if (entry != null) return@withContext CloudResult.Found(entry)
+        }
+
+        // 2. If networkId is known and != "DEFAULT_ORG", direct get on networks/{net}/access_codes/{CODE}
+        if (safeNetId.isNotBlank() && safeNetId != "DEFAULT_ORG") {
+            val netResult = adapter.getResult("networks/$safeNetId/access_codes/$cleanCode")
+            if (netResult is CloudResult.Found) {
+                val entry = com.example.data.auth.AccessCodeEntry.fromMap(netResult.value)
+                if (entry != null) return@withContext CloudResult.Found(entry)
+            }
+            val chosen = if (indexResult !is CloudResult.NotFound) indexResult else netResult
+            return@withContext mapCloudErrorOrNotFound(chosen)
+        }
+
+        mapCloudErrorOrNotFound(indexResult)
     }
 
     suspend fun fetchAccessCodeFromCloud(
         networkId: String,
         code: String
     ): com.example.data.auth.AccessCodeEntry? = withContext(Dispatchers.IO) {
-        val adapter = effectiveAdapter
-        if (!adapter.isAvailable()) return@withContext null
-        val safeNetId = sanitizeNetworkId(networkId)
-        val cleanCode = sanitizeAccessCode(code)
-        if (cleanCode.isBlank()) return@withContext null
-        try {
-            var doc = if (safeNetId.isNotBlank() && safeNetId != "DEFAULT_ORG") {
-                adapter.get("networks/$safeNetId/access_codes/$cleanCode")
-            } else null
-
-            if (doc == null) {
-                // Read directly from global_role_directory as requested by user
-                val globalResults = adapter.queryCollection("global_role_directory", "inviteCode", cleanCode)
-                doc = globalResults.firstOrNull()
-            }
-            if (doc == null) {
-                // Global fallback across networks if networkId is unknown (e.g. from SplashScreen)
-                val fallbackResults = adapter.queryCollectionGroup("access_codes", "code", cleanCode)
-                doc = fallbackResults.firstOrNull()
-            }
-            com.example.data.auth.AccessCodeEntry.fromMap(doc)
-        } catch (e: Exception) {
-            Log.w("FirestoreSyncManager", "fetchAccessCodeFromCloud error: ${e.message}")
-            null
-        }
+        (fetchAccessCodeResultFromCloud(networkId, code) as? CloudResult.Found)?.value
     }
 
     suspend fun pullAllAccessCodes(
@@ -1672,37 +1835,145 @@ class FirestoreSyncManager(
             updatedAt = binding.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
         )
         saveLocalEmailIdentityFallback(normalized)
+        lastCloudBindWarning = null
 
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) {
-            return@withContext Result.success(normalized)
+            lastCloudBindWarning = "خدمة السحابة غير متاحة حالياً، تم الحفظ محلياً فقط"
+            Log.w("FirestoreSyncManager", "bindUserEmailIdentityToCloud: adapter unavailable, kept local fallback only")
+            return@withContext Result.failure(IllegalStateException(lastCloudBindWarning))
         }
         try {
-            val globalPayload = mapOf(
-                "email" to cleanEmail,
-                "role" to normalized.role.name,
-                "networkId" to normalized.networkId,
-                "networkName" to normalized.networkName,
-                "displayName" to normalized.displayName,
-                "agentId" to normalized.agentId,
-                "partyId" to normalized.partyId,
-                "inviteCode" to (normalized.agentCode ?: normalized.posCode ?: ""),
-                "permissions" to normalized.permissions.toMap(),
-                "isActive" to true,
-                "updatedAtEpochMs" to normalized.updatedAt,
-                "uid" to normalized.uid
-            )
+            val existingGlobal = adapter.get("global_role_directory/$cleanEmail")
+            val globalPayload: Map<String, Any?> = if (existingGlobal != null && normalized.role != com.example.data.auth.AppUserRole.NETWORK_OWNER) {
+                mapOf(
+                    "uid" to normalized.uid,
+                    "displayName" to normalized.displayName,
+                    "updatedAtEpochMs" to normalized.updatedAt
+                )
+            } else {
+                val ownerUid = resolveOwnerAuthUid(adapter, normalized.uid, normalized.networkId)
+                mapOf(
+                    "email" to cleanEmail,
+                    "role" to normalized.role.name,
+                    "networkId" to normalized.networkId,
+                    "networkName" to normalized.networkName,
+                    "displayName" to normalized.displayName,
+                    "agentId" to normalized.agentId,
+                    "partyId" to normalized.partyId,
+                    "inviteCode" to (normalized.agentCode ?: normalized.posCode ?: ""),
+                    "permissions" to normalized.permissions.toMap(),
+                    "isActive" to true,
+                    "updatedAtEpochMs" to normalized.updatedAt,
+                    "uid" to normalized.uid,
+                    "ownerUid" to ownerUid
+                )
+            }
             adapter.set("global_role_directory/$cleanEmail", globalPayload, true)
-            
-            // For backward compatibility also write to users_by_email
+
             val path = "users_by_email/$safeKey"
-            adapter.set(path, normalized.toMap(), true)
-            
+            val existingUserByEmail = adapter.get(path)
+            val userPayload: Map<String, Any?> = if (existingUserByEmail != null && normalized.role != com.example.data.auth.AppUserRole.NETWORK_OWNER) {
+                mapOf(
+                    "uid" to normalized.uid,
+                    "displayName" to normalized.displayName,
+                    "updatedAt" to normalized.updatedAt,
+                    "sanitizedEmail" to safeKey
+                )
+            } else {
+                normalized.toMap()
+            }
+            adapter.set(path, userPayload, true)
+
             Result.success(normalized)
         } catch (e: Exception) {
-            Log.w("FirestoreSyncManager", "bindUserEmailIdentityToCloud offline fallback used: ${e.message}")
-            Result.success(normalized)
+            lastCloudBindWarning = e.message ?: "تعذر حفظ ربط البريد سحابياً"
+            Log.w("FirestoreSyncManager", "bindUserEmailIdentityToCloud cloud write failed (local fallback kept): ${e.message}")
+            Result.failure(e)
         }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseCloudIdentityMap(
+        cleanEmail: String,
+        map: Map<String, Any?>?
+    ): com.example.data.auth.CloudUserIdentityBinding? {
+        if (map == null || !map.containsKey("networkId")) return null
+        val rawRole = map["role"] as? String
+        val inviteCodeStr = (map["inviteCode"] as? String ?: map["code"] as? String ?: map["agentCode"] as? String ?: map["posCode"] as? String).orEmpty()
+        val role = when {
+            !rawRole.isNullOrBlank() -> com.example.data.auth.AppUserRole.fromNameOrDefault(rawRole)
+            inviteCodeStr.startsWith("POS", ignoreCase = true) -> com.example.data.auth.AppUserRole.POS_MERCHANT
+            else -> com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT
+        }
+        val isActive = map["isActive"] as? Boolean ?: true
+        if (!isActive) {
+            Log.w("FirestoreSyncManager", "fetchUserEmailIdentityFromCloud: Account is inactive.")
+        }
+        return com.example.data.auth.CloudUserIdentityBinding(
+            email = map["email"] as? String ?: cleanEmail,
+            role = role,
+            networkId = map["networkId"] as? String ?: "DEFAULT_ORG",
+            networkName = map["networkName"] as? String ?: "",
+            agentCode = if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT) inviteCodeStr else null,
+            posCode = if (role == com.example.data.auth.AppUserRole.POS_MERCHANT) inviteCodeStr else null,
+            partyId = map["partyId"] as? String,
+            partyName = map["partyName"] as? String ?: map["displayName"] as? String,
+            agentId = map["agentId"] as? String,
+            agentName = map["agentName"] as? String ?: map["displayName"] as? String,
+            permissions = com.example.data.auth.AgentPermissions.fromMap(map["permissions"] as? Map<String, Any?>),
+            displayName = map["displayName"] as? String ?: "",
+            uid = map["uid"] as? String ?: "",
+            updatedAt = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: (map["updatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis(),
+            isActive = isActive
+        )
+    }
+
+    suspend fun fetchUserEmailIdentityResultFromCloud(
+        email: String
+    ): CloudResult<com.example.data.auth.CloudUserIdentityBinding> = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim().lowercase()
+        val safeKey = com.example.data.auth.CloudUserIdentityBinding.sanitizeEmailKey(cleanEmail)
+        if (cleanEmail.isBlank() || safeKey.isBlank()) return@withContext CloudResult.NotFound
+
+        val local = getLocalEmailIdentityFallback(cleanEmail)
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext if (local != null) CloudResult.Found(local) else CloudResult.Offline
+        }
+
+        // 1. Direct get on global_role_directory/{email}
+        val globalResult = adapter.getResult("global_role_directory/$cleanEmail")
+        if (globalResult is CloudResult.Found) {
+            val remote = parseCloudIdentityMap(cleanEmail, globalResult.value)
+            if (remote != null) {
+                if (local == null || remote.updatedAt >= local.updatedAt) {
+                    saveLocalEmailIdentityFallback(remote)
+                    return@withContext CloudResult.Found(remote)
+                }
+                return@withContext CloudResult.Found(local)
+            }
+        }
+
+        // 2. Direct get on users_by_email/{key} (no collectionGroup fallback on login path)
+        val userByEmailResult = adapter.getResult("users_by_email/$safeKey")
+        if (userByEmailResult is CloudResult.Found) {
+            val remote = parseCloudIdentityMap(cleanEmail, userByEmailResult.value)
+            if (remote != null) {
+                if (local == null || remote.updatedAt >= local.updatedAt) {
+                    saveLocalEmailIdentityFallback(remote)
+                    return@withContext CloudResult.Found(remote)
+                }
+                return@withContext CloudResult.Found(local)
+            }
+        }
+
+        if (local != null) {
+            return@withContext CloudResult.Found(local)
+        }
+
+        val chosen = if (globalResult !is CloudResult.NotFound) globalResult else userByEmailResult
+        mapCloudErrorOrNotFound(chosen)
     }
 
     /**
@@ -1712,64 +1983,7 @@ class FirestoreSyncManager(
     suspend fun fetchUserEmailIdentityFromCloud(
         email: String
     ): com.example.data.auth.CloudUserIdentityBinding? = withContext(Dispatchers.IO) {
-        val cleanEmail = email.trim().lowercase()
-        val safeKey = com.example.data.auth.CloudUserIdentityBinding.sanitizeEmailKey(cleanEmail)
-        if (cleanEmail.isBlank() || safeKey.isBlank()) return@withContext null
-
-        val local = getLocalEmailIdentityFallback(cleanEmail)
-        val adapter = effectiveAdapter
-        if (adapter.isAvailable()) {
-            try {
-                var map = adapter.get("global_role_directory/$cleanEmail")
-                    ?: adapter.get("users_by_email/$safeKey")
-                
-                if (map == null) {
-                    val fallbackResults = adapter.queryCollectionGroup("access_codes", "email", cleanEmail)
-                    map = fallbackResults.firstOrNull()
-                }
-
-                if (map != null && map.containsKey("networkId")) {
-                    val rawRole = map["role"] as? String
-                    val inviteCodeStr = (map["inviteCode"] as? String ?: map["agentCode"] as? String ?: map["posCode"] as? String).orEmpty()
-                    val inferredRole = when {
-                        !rawRole.isNullOrBlank() -> com.example.data.auth.AppUserRole.fromNameOrDefault(rawRole)
-                        inviteCodeStr.startsWith("POS", ignoreCase = true) -> com.example.data.auth.AppUserRole.POS_MERCHANT
-                        else -> com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT
-                    }
-                    val role = inferredRole
-                    val isActive = map["isActive"] as? Boolean ?: true
-                    if (!isActive) {
-                        Log.w("FirestoreSyncManager", "fetchUserEmailIdentityFromCloud: Account is inactive.")
-                    }
-
-                    val remote = com.example.data.auth.CloudUserIdentityBinding(
-                        email = map["email"] as? String ?: cleanEmail,
-                        role = role,
-                        networkId = map["networkId"] as? String ?: "DEFAULT_ORG",
-                        networkName = map["networkName"] as? String ?: "",
-                        agentCode = if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT) inviteCodeStr else null,
-                        posCode = if (role == com.example.data.auth.AppUserRole.POS_MERCHANT) inviteCodeStr else null,
-                        partyId = map["partyId"] as? String,
-                        partyName = map["displayName"] as? String ?: map["partyName"] as? String,
-                        agentId = map["agentId"] as? String,
-                        agentName = map["displayName"] as? String ?: map["agentName"] as? String,
-                        permissions = com.example.data.auth.AgentPermissions.fromMap(map["permissions"] as? Map<String, Any?>),
-                        displayName = map["displayName"] as? String ?: "",
-                        uid = map["uid"] as? String ?: "",
-                        updatedAt = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: (map["updatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis(),
-                        isActive = isActive
-                    )
-
-                    if (local == null || remote.updatedAt >= local.updatedAt) {
-                        saveLocalEmailIdentityFallback(remote)
-                        return@withContext remote
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w("FirestoreSyncManager", "fetchUserEmailIdentityFromCloud error: ${e.message}")
-            }
-        }
-        local
+        (fetchUserEmailIdentityResultFromCloud(email) as? CloudResult.Found)?.value
     }
 
     private fun logSync(

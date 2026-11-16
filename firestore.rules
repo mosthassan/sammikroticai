@@ -2,30 +2,72 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ---------- Helpers ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+    // Is the signed-in user the owner recorded inside the given document data?
+    function ownerOf(data) {
+      return signedIn() && data.get('ownerUid', '') == request.auth.uid;
+    }
+    // Does the signed-in Google account email equal the given (lowercase) address?
+    function emailIs(addr) {
+      return signedIn() && request.auth.token.email.lower() == addr;
+    }
+
     // 1. Private User Backups, Subscriptions & Network Profiles (Owner Only)
     match /users/{userId}/{document=**} {
       allow read, write: if request.auth != null && request.auth.uid == userId;
     }
 
-    // 2. Primary Cloud Email-Indexed Role Directory
+    // 2. Primary Cloud Email-Indexed Role Directory (doc id = lowercase email)
     match /global_role_directory/{emailKey} {
       allow get: if true;
       allow list: if false;
-      allow create: if request.auth != null;
-      allow update, delete: if request.auth != null
-        && (resource.data.ownerUid == request.auth.uid
-            || request.auth.token.email == resource.data.email);
+
+      // Created either by the network owner (ownerUid == own uid) or by the
+      // person themself (their Google email == the document's email).
+      // The document id must equal the email, so nobody can squat another email.
+      allow create: if signedIn()
+        && request.resource.data.get('email', '').lower() == emailKey.lower()
+        && (request.resource.data.get('ownerUid', '') == request.auth.uid
+            || emailIs(request.resource.data.get('email', '').lower()));
+
+      // Owner: full control (but cannot hand the document to someone else).
+      // The person themself: only harmless profile fields, unless they are a
+      // NETWORK_OWNER. This stops an agent from raising their own permissions
+      // or re-activating a revoked account.
+      allow update: if signedIn() && (
+        (ownerOf(resource.data)
+          && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', ''))
+        || (emailIs(resource.data.get('email', '').lower())
+          && (resource.data.get('role', '') == 'NETWORK_OWNER'
+              || request.resource.data.diff(resource.data).affectedKeys()
+                   .hasOnly(['uid', 'displayName', 'updatedAtEpochMs', 'updatedAt'])))
+      );
+
+      allow delete: if signedIn() && (
+        ownerOf(resource.data)
+        || (emailIs(resource.data.get('email', '').lower())
+            && resource.data.get('role', '') == 'NETWORK_OWNER')
+      );
     }
 
     // 3. Global Direct-Lookup Access Code Directory (AGT-XXXX / POS-XXXXXX)
+    //    Public single-document read (so a new phone can verify a code),
+    //    no listing, owner-only writes.
     match /access_codes_index/{code} {
       allow get: if true;
       allow list: if false;
-      allow create: if request.auth != null
-        && request.resource.data.code == code
-        && request.resource.data.ownerUid == request.auth.uid;
-      allow update, delete: if request.auth != null
-        && resource.data.ownerUid == request.auth.uid;
+      allow create: if signedIn()
+        && request.resource.data.get('code', '') == code
+        && request.resource.data.get('ownerUid', '') == request.auth.uid;
+      allow update: if signedIn()
+        && resource.data.get('ownerUid', '') == request.auth.uid
+        && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', '')
+        && request.resource.data.get('code', '') == code;
+      allow delete: if signedIn()
+        && resource.data.get('ownerUid', '') == request.auth.uid;
     }
 
     // 4. CollectionGroup fallback for access_codes (Prevent public list scraping)
@@ -35,14 +77,25 @@ service cloud.firestore {
         && resource.data.ownerUid == request.auth.uid;
     }
 
-    // 5. Cloud Email-to-Role Identity Mapping
+    // 5. Cloud Email-to-Role Identity Mapping (doc id = sanitized email)
     match /users_by_email/{emailKey} {
       allow get: if true;
       allow list: if false;
-      allow create: if request.auth != null;
-      allow update, delete: if request.auth != null
-        && (resource.data.uid == request.auth.uid
-            || request.auth.token.email == resource.data.email);
+
+      allow create: if signedIn()
+        && request.resource.data.get('sanitizedEmail', '') == emailKey
+        && emailIs(request.resource.data.get('email', '').lower());
+
+      allow update: if signedIn()
+        && (resource.data.get('uid', '') == request.auth.uid
+            || emailIs(resource.data.get('email', '').lower()))
+        && (resource.data.get('role', '') == 'NETWORK_OWNER'
+            || request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['uid', 'displayName', 'updatedAt', 'sanitizedEmail']));
+
+      allow delete: if signedIn()
+        && (resource.data.get('uid', '') == request.auth.uid
+            || emailIs(resource.data.get('email', '').lower()));
     }
 
     // 6. Network-Scoped SaaS Multi-Role Collaboration Collections
@@ -50,10 +103,12 @@ service cloud.firestore {
       allow get: if true;
       allow list: if request.auth != null
         && (resource.data.ownerUid == request.auth.uid || request.auth.uid == networkId);
-      allow create: if request.auth != null
-        && (request.resource.data.ownerUid == request.auth.uid || request.auth.uid == networkId);
-      allow update, delete: if request.auth != null
-        && (resource.data.ownerUid == request.auth.uid || request.auth.uid == networkId);
+      allow create: if signedIn()
+        && (request.resource.data.get('ownerUid', '') == request.auth.uid
+            || request.auth.uid == networkId);
+      allow update, delete: if signedIn()
+        && (resource.data.get('ownerUid', '') == request.auth.uid
+            || request.auth.uid == networkId);
     }
 
     match /networks/{networkId}/parties/{partyId}/verifications/{documentId} {

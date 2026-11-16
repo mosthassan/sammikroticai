@@ -1,0 +1,725 @@
+package com.example
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.auth.AccessCodeEntry
+import com.example.data.auth.AgentPermissions
+import com.example.data.auth.AppUserRole
+import com.example.data.auth.AuthManager
+import com.example.data.auth.EmailIdentityResolution
+import com.example.data.local.AppDatabase
+import com.example.data.sync.CloudResult
+import com.example.data.sync.FirestoreAdapter
+import com.example.data.sync.FirestoreSyncManager
+import com.example.domain.usecase.BackupRestoreUseCase
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Rules-simulating in-memory FirestoreAdapter that enforces the actual security rules
+ * defined in `firestore.rules` (authUid, authEmail, ownerUid checks, and get-vs-list rules).
+ */
+class RulesSimulatingFirestoreAdapter(
+    var authUid: String? = null,
+    var authEmail: String? = null
+) : FirestoreAdapter {
+
+    val docs = mutableMapOf<String, Map<String, Any?>>()
+    var simulateOffline: Boolean = false
+    var simulatePermissionDeniedOnGet: Boolean = false
+    val failingWritePaths = mutableSetOf<String>()
+
+    var queryCollectionCallCount = 0
+        private set
+    var queryCollectionGroupCallCount = 0
+        private set
+    val getResultCalls = mutableListOf<String>()
+
+    fun resetCallCounters() {
+        queryCollectionCallCount = 0
+        queryCollectionGroupCallCount = 0
+        getResultCalls.clear()
+    }
+
+    override fun isAvailable(): Boolean = !simulateOffline
+    override fun isAuthRequired(): Boolean = true
+    override fun currentAuthUid(): String? = authUid
+
+    override suspend fun get(path: String): Map<String, Any?>? {
+        return when (val res = getResult(path)) {
+            is CloudResult.Found -> res.value
+            else -> null
+        }
+    }
+
+    override suspend fun getResult(path: String): CloudResult<Map<String, Any?>> {
+        val cleanPath = path.trim('/')
+        getResultCalls.add(cleanPath)
+        if (simulateOffline) return CloudResult.Offline
+        if (simulatePermissionDeniedOnGet) return CloudResult.PermissionDenied
+
+        val segments = cleanPath.split("/").filter { it.isNotBlank() }
+        // Verify single-document read rules from firestore.rules
+        when {
+            segments.size == 2 && segments[0] == "access_codes_index" -> {
+                // allow get: if true
+            }
+            segments.size == 2 && segments[0] == "global_role_directory" -> {
+                // allow get: if true
+            }
+            segments.size == 2 && segments[0] == "users_by_email" -> {
+                // allow get: if true
+            }
+            segments.size == 4 && segments[0] == "networks" && segments[2] == "access_codes" -> {
+                // allow get: if true
+            }
+            else -> return CloudResult.PermissionDenied
+        }
+
+        val doc = docs[cleanPath]
+        return if (doc != null) CloudResult.Found(doc) else CloudResult.NotFound
+    }
+
+    override suspend fun set(path: String, data: Map<String, Any?>, merge: Boolean) {
+        if (simulateOffline) {
+            throw IllegalStateException("UNAVAILABLE: Firestore is offline")
+        }
+        val cleanPath = path.trim('/')
+        if (cleanPath in failingWritePaths) {
+            throw SecurityException("PERMISSION_DENIED: forced failure on $cleanPath")
+        }
+
+        val existing = docs[cleanPath]
+        val merged: Map<String, Any?> = if (merge && existing != null) {
+            existing + data
+        } else {
+            data.toMap()
+        }
+
+        val segments = cleanPath.split("/").filter { it.isNotBlank() }
+        when {
+            // 1. access_codes_index/{code}
+            segments.size == 2 && segments[0] == "access_codes_index" -> {
+                val code = segments[1]
+                val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                if (existing == null) {
+                    val reqCode = merged["code"] as? String ?: ""
+                    val reqOwner = merged["ownerUid"] as? String ?: ""
+                    if (reqCode != code || reqOwner != uid) {
+                        throw SecurityException("PERMISSION_DENIED: access_codes_index create rule failed (code=$reqCode, ownerUid=$reqOwner, authUid=$uid)")
+                    }
+                } else {
+                    val existingOwner = existing["ownerUid"] as? String ?: ""
+                    val reqOwner = merged["ownerUid"] as? String ?: ""
+                    val reqCode = merged["code"] as? String ?: ""
+                    if (existingOwner != uid || reqOwner != existingOwner || reqCode != code) {
+                        throw SecurityException("PERMISSION_DENIED: access_codes_index update rule failed (existingOwner=$existingOwner, reqOwner=$reqOwner, authUid=$uid)")
+                    }
+                }
+            }
+
+            // 2. networks/{networkId}/access_codes/{code}
+            segments.size == 4 && segments[0] == "networks" && segments[2] == "access_codes" -> {
+                val netId = segments[1]
+                val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                if (existing == null) {
+                    val reqOwner = merged["ownerUid"] as? String ?: ""
+                    if (reqOwner != uid && uid != netId) {
+                        throw SecurityException("PERMISSION_DENIED: networks/$netId/access_codes create rule failed (ownerUid=$reqOwner, authUid=$uid)")
+                    }
+                } else {
+                    val existingOwner = existing["ownerUid"] as? String ?: ""
+                    if (existingOwner != uid && uid != netId) {
+                        throw SecurityException("PERMISSION_DENIED: networks/$netId/access_codes update rule failed (existingOwner=$existingOwner, authUid=$uid)")
+                    }
+                }
+            }
+
+            // 3. global_role_directory/{emailKey}
+            segments.size == 2 && segments[0] == "global_role_directory" -> {
+                val emailKey = segments[1].lowercase()
+                val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                val tokenEmail = authEmail?.trim()?.lowercase()
+                if (existing == null) {
+                    val docEmail = (merged["email"] as? String)?.trim()?.lowercase().orEmpty()
+                    val reqOwner = merged["ownerUid"] as? String ?: ""
+                    val allowed = docEmail == emailKey && (reqOwner == uid || (tokenEmail != null && tokenEmail == docEmail))
+                    if (!allowed) {
+                        throw SecurityException("PERMISSION_DENIED: global_role_directory create rule failed for $emailKey")
+                    }
+                } else {
+                    val existingOwner = existing["ownerUid"] as? String ?: ""
+                    val reqOwner = merged["ownerUid"] as? String ?: ""
+                    val existingEmail = (existing["email"] as? String)?.trim()?.lowercase().orEmpty()
+                    val existingRole = existing["role"] as? String ?: ""
+                    val affectedKeys = merged.keys.filter { merged[it] != existing[it] }.toSet()
+                    val isOwnerAllowed = existingOwner.isNotBlank() && existingOwner == uid && reqOwner == existingOwner
+                    val isSelfAllowed = tokenEmail != null && tokenEmail == existingEmail && (
+                        existingRole == "NETWORK_OWNER" ||
+                            affectedKeys.all { it in setOf("uid", "displayName", "updatedAtEpochMs", "updatedAt") }
+                        )
+                    if (!isOwnerAllowed && !isSelfAllowed) {
+                        throw SecurityException("PERMISSION_DENIED: global_role_directory update rule failed for $emailKey (affectedKeys=$affectedKeys)")
+                    }
+                }
+            }
+
+            // 4. users_by_email/{emailKey}
+            segments.size == 2 && segments[0] == "users_by_email" -> {
+                val emailKey = segments[1]
+                val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                val tokenEmail = authEmail?.trim()?.lowercase()
+                if (existing == null) {
+                    val sanitized = merged["sanitizedEmail"] as? String ?: ""
+                    val docEmail = (merged["email"] as? String)?.trim()?.lowercase().orEmpty()
+                    if (sanitized != emailKey || tokenEmail == null || tokenEmail != docEmail) {
+                        throw SecurityException("PERMISSION_DENIED: users_by_email create rule failed for $emailKey")
+                    }
+                } else {
+                    val existingUid = existing["uid"] as? String ?: ""
+                    val existingEmail = (existing["email"] as? String)?.trim()?.lowercase().orEmpty()
+                    val existingRole = existing["role"] as? String ?: ""
+                    val affectedKeys = merged.keys.filter { merged[it] != existing[it] }.toSet()
+                    val isIdentityMatch = (existingUid.isNotBlank() && existingUid == uid) || (tokenEmail != null && tokenEmail == existingEmail)
+                    val isFieldAllowed = existingRole == "NETWORK_OWNER" ||
+                        affectedKeys.all { it in setOf("uid", "displayName", "updatedAt", "sanitizedEmail") }
+                    if (!isIdentityMatch || !isFieldAllowed) {
+                        throw SecurityException("PERMISSION_DENIED: users_by_email update rule failed for $emailKey")
+                    }
+                }
+            }
+
+            else -> throw SecurityException("PERMISSION_DENIED: default deny on $cleanPath")
+        }
+
+        docs[cleanPath] = merged
+    }
+
+    override suspend fun listCollection(collectionPath: String): List<Pair<String, Map<String, Any?>>> {
+        val cleanCol = collectionPath.trim('/')
+        val segments = cleanCol.split("/").filter { it.isNotBlank() }
+        if (segments.size == 1 && segments[0] in setOf("global_role_directory", "access_codes_index", "users_by_email")) {
+            throw SecurityException("PERMISSION_DENIED: list is forbidden on $cleanCol")
+        }
+        if (segments.size == 3 && segments[0] == "networks" && segments[2] == "access_codes") {
+            val netId = segments[1]
+            val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated list on $cleanCol")
+            val prefix = "$cleanCol/"
+            return docs.entries
+                .filter { (k, v) ->
+                    k.startsWith(prefix) &&
+                        !k.removePrefix(prefix).contains("/") &&
+                        (v["ownerUid"] == uid || uid == netId)
+                }
+                .map { (k, v) -> k.removePrefix(prefix) to v }
+        }
+        throw SecurityException("PERMISSION_DENIED: list forbidden on $cleanCol")
+    }
+
+    override suspend fun queryCollection(collectionPath: String, field: String, value: Any): List<Map<String, Any?>> {
+        queryCollectionCallCount++
+        throw SecurityException("PERMISSION_DENIED: queryCollection (list) is forbidden on $collectionPath")
+    }
+
+    override suspend fun queryCollectionGroup(collectionId: String, field: String, value: Any): List<Map<String, Any?>> {
+        queryCollectionGroupCallCount++
+        val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated collectionGroup query on $collectionId")
+        val matches = docs.entries
+            .filter { (k, _) ->
+                val segs = k.split("/")
+                segs.size >= 2 && segs[segs.size - 2] == collectionId
+            }
+            .map { it.value }
+            .filter { it[field] == value }
+        if (matches.any { it["ownerUid"] != uid }) {
+            throw SecurityException("PERMISSION_DENIED: collectionGroup query rejected because resource.data.ownerUid != request.auth.uid")
+        }
+        return matches
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AgentCloudSyncAndRulesTest {
+
+    private lateinit var context: Context
+    private lateinit var db: AppDatabase
+
+    @Before
+    fun setup() {
+        context = ApplicationProvider.getApplicationContext()
+        context.getSharedPreferences("sammikrotik_auth_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        context.getSharedPreferences("sammikrotik_sync_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    private fun clearDevicePrefs() {
+        context.getSharedPreferences("sammikrotik_auth_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        context.getSharedPreferences("sammikrotik_sync_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
+    @Test
+    fun `1 - Owner NOT signed in to Firebase fails syncAccessCodeToCloud with Arabic message and writes zero docs`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(authUid = null, authEmail = null)
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+        val entry = ownerAuth.createOrUpdateAgentInviteCode(
+            agentName = "وكيل بدون تسجيل جوجل",
+            agentEmail = "agent1@gmail.com",
+            agentPin = "1234",
+            networkId = "owner_at_gmail_com"
+        )
+
+        val result = syncManager.syncAccessCodeToCloud("owner_at_gmail_com", entry)
+        assertTrue(result.isFailure)
+        assertEquals(
+            "سجّل دخولك بحساب Google أولاً لتفعيل الوكلاء سحابياً",
+            result.exceptionOrNull()?.message
+        )
+        assertTrue(adapter.docs.isEmpty())
+    }
+
+    @Test
+    fun `2 & 3 - Owner signed in creates Agent with email+PIN+permissions and Device 2 restores by email automatically`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(
+            authUid = "uid_owner_1",
+            authEmail = "owner@isp.com"
+        )
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+        // Owner networkId is email-derived (not equal to Firebase authUid) to reproduce Root Cause A
+        val emailDerivedNetId = "owner_at_isp_com"
+        val expectedPerms = AgentPermissions(
+            canCreateSalesInvoices = true,
+            canCollectReceipts = true,
+            canCreateDisbursements = false,
+            canViewAssignedStock = true,
+            canGeneratePosCodes = true
+        )
+
+        val agentEntry = ownerAuth.createOrUpdateAgentInviteCode(
+            agentName = "مصطفى الموزع",
+            agentEmail = "mosthassan.ye3@gmail.com",
+            agentPin = "5678",
+            agentPhone = "770011223",
+            permissions = expectedPerms,
+            networkId = emailDerivedNetId,
+            networkName = "شبكة سام اللاسلكية"
+        )
+
+        val syncRes = syncManager.syncAccessCodeToCloud(emailDerivedNetId, agentEntry)
+        assertTrue("Expected syncAccessCodeToCloud to succeed: ${syncRes.exceptionOrNull()?.message}", syncRes.isSuccess)
+
+        // Verify all THREE documents exist with ownerUid == "uid_owner_1"
+        val indexDoc = adapter.docs["access_codes_index/${agentEntry.code}"]
+        val netDoc = adapter.docs["networks/$emailDerivedNetId/access_codes/${agentEntry.code}"]
+        val globalDoc = adapter.docs["global_role_directory/mosthassan.ye3@gmail.com"]
+
+        assertNotNull(indexDoc)
+        assertNotNull(netDoc)
+        assertNotNull(globalDoc)
+
+        assertEquals("uid_owner_1", indexDoc!!["ownerUid"])
+        assertEquals("uid_owner_1", netDoc!!["ownerUid"])
+        assertEquals("uid_owner_1", globalDoc!!["ownerUid"])
+
+        // Verify plain agentPin is NOT stored in public index or global_role_directory, while agentPinHash IS stored
+        assertFalse(indexDoc.containsKey("agentPin"))
+        assertFalse(globalDoc.containsKey("agentPin"))
+        assertTrue((indexDoc["agentPinHash"] as? String).orEmpty().isNotBlank())
+        assertTrue((globalDoc["agentPinHash"] as? String).orEmpty().isNotBlank())
+
+        // Device 2: brand new phone (wiped SharedPreferences, networkId == DEFAULT_ORG)
+        clearDevicePrefs()
+        adapter.authUid = "uid_agent_device2"
+        adapter.authEmail = "mosthassan.ye3@gmail.com"
+        adapter.resetCallCounters()
+
+        val device2Auth = AuthManager(context)
+        val recoveryRes = device2Auth.recoverOrBindSessionByEmail(
+            email = "mosthassan.ye3@gmail.com",
+            selectedRole = AppUserRole.DISTRIBUTOR_AGENT,
+            networkIdHint = "DEFAULT_ORG",
+            cloudIdentityResultLookup = { email -> syncManager.fetchUserEmailIdentityResultFromCloud(email) },
+            cloudAccessCodeResultLookup = { netId, code -> syncManager.fetchAccessCodeResultFromCloud(netId, code) }
+        )
+
+        assertTrue(recoveryRes.isSuccess)
+        val resolution = recoveryRes.getOrThrow()
+        assertTrue("Expected RestoredFromCloud but got $resolution", resolution is EmailIdentityResolution.RestoredFromCloud)
+
+        val restoredSession = (resolution as EmailIdentityResolution.RestoredFromCloud).session
+        assertEquals(AppUserRole.DISTRIBUTOR_AGENT, restoredSession.role)
+        assertEquals(emailDerivedNetId, restoredSession.networkId)
+        assertEquals(agentEntry.code, restoredSession.accessCode)
+        assertEquals(expectedPerms, restoredSession.agentPermissions)
+        assertEquals(0, adapter.queryCollectionCallCount)
+        assertEquals(0, adapter.queryCollectionGroupCallCount)
+    }
+
+    @Test
+    fun `4 - Device 2 agent login with code when owner created agent WITHOUT email uses direct access_codes_index lookup`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(authUid = "uid_owner_1", authEmail = "owner@isp.com")
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+        val agentEntry = ownerAuth.createOrUpdateAgentInviteCode(
+            agentName = "وكيل بالكود فقط",
+            agentEmail = "",
+            agentPin = "9876",
+            networkId = "owner_custom_net_id",
+            networkName = "شبكة النور"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("owner_custom_net_id", agentEntry).isSuccess)
+        assertNull(adapter.docs["global_role_directory/"])
+
+        // Device 2: fresh phone where networkId is DEFAULT_ORG
+        clearDevicePrefs()
+        adapter.authUid = null
+        adapter.authEmail = null
+        adapter.resetCallCounters()
+
+        val device2Auth = AuthManager(context)
+        val loginRes = device2Auth.loginWithAgentInviteCode(
+            codeInput = agentEntry.code,
+            nameOrPinInput = "9876",
+            emailInput = "newagent@gmail.com",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+
+        assertTrue("Expected loginWithAgentInviteCode to succeed: ${loginRes.exceptionOrNull()?.message}", loginRes.isSuccess)
+        val session = loginRes.getOrThrow()
+        assertEquals(AppUserRole.DISTRIBUTOR_AGENT, session.role)
+        assertEquals("owner_custom_net_id", session.networkId)
+        assertEquals(agentEntry.code, session.accessCode)
+        assertEquals(0, adapter.queryCollectionCallCount)
+        assertEquals(0, adapter.queryCollectionGroupCallCount)
+        assertTrue(adapter.getResultCalls.contains("access_codes_index/${agentEntry.code}"))
+    }
+
+    @Test
+    fun `5 & 6 & 7 - Device 2 distinguishes NotFound, PermissionDenied, and Offline error messages`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(authUid = "uid_owner_1", authEmail = "owner@isp.com")
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+
+        clearDevicePrefs()
+        val device2Auth = AuthManager(context)
+
+        // Case 5: Wrong code (NotFound)
+        val notFoundRes = device2Auth.loginWithAgentInviteCode(
+            codeInput = "AGT-ZZZZ",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(notFoundRes.isFailure)
+        assertEquals("الكود غير موجود، تأكد منه مع مالك الشبكة", notFoundRes.exceptionOrNull()?.message)
+
+        // Case 6: PermissionDenied on getResult
+        adapter.simulatePermissionDeniedOnGet = true
+        val permDeniedRes = device2Auth.loginWithAgentInviteCode(
+            codeInput = "AGT-ZZZZ",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(permDeniedRes.isFailure)
+        assertEquals(
+            "تعذر التحقق من الكود بسبب صلاحيات السحابة، أبلغ مالك الشبكة",
+            permDeniedRes.exceptionOrNull()?.message
+        )
+        adapter.simulatePermissionDeniedOnGet = false
+
+        // Case 7: Offline on getResult
+        adapter.simulateOffline = true
+        val offlineRes = device2Auth.loginWithAgentInviteCode(
+            codeInput = "AGT-ZZZZ",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(offlineRes.isFailure)
+        assertEquals("لا يوجد اتصال بالإنترنت، حاول لاحقاً", offlineRes.exceptionOrNull()?.message)
+        adapter.simulateOffline = false
+    }
+
+    @Test
+    fun `8 - Owner revokes code updates access_codes_index and global_role_directory and blocks login`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(authUid = "uid_owner_1", authEmail = "owner@isp.com")
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+        val entry = ownerAuth.createOrUpdateAgentInviteCode(
+            agentName = "وكيل سيتم إيقافه",
+            agentEmail = "revoked.agent@gmail.com",
+            agentPin = "1111",
+            networkId = "NET_OWNER_1"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("NET_OWNER_1", entry).isSuccess)
+
+        // Owner revokes code
+        val revokeRes = syncManager.revokeAccessCodeInCloud("NET_OWNER_1", entry.code, entry.email)
+        assertTrue("Expected revokeAccessCodeInCloud to succeed: ${revokeRes.exceptionOrNull()?.message}", revokeRes.isSuccess)
+
+        assertEquals(false, adapter.docs["access_codes_index/${entry.code}"]?.get("isActive"))
+        assertEquals(false, adapter.docs["networks/NET_OWNER_1/access_codes/${entry.code}"]?.get("isActive"))
+        assertEquals(false, adapter.docs["global_role_directory/revoked.agent@gmail.com"]?.get("isActive"))
+
+        // Device 2: attempt login by code and by email
+        clearDevicePrefs()
+        val device2Auth = AuthManager(context)
+
+        val codeLoginRes = device2Auth.loginWithAgentInviteCode(
+            codeInput = entry.code,
+            nameOrPinInput = "1111",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(codeLoginRes.isFailure)
+        assertEquals(
+            "كود الوكيل (${entry.code}) موقوف حالياً من قبل مالك الشبكة.",
+            codeLoginRes.exceptionOrNull()?.message
+        )
+
+        val emailLoginRes = device2Auth.recoverOrBindSessionByEmail(
+            email = "revoked.agent@gmail.com",
+            selectedRole = AppUserRole.DISTRIBUTOR_AGENT,
+            cloudIdentityResultLookup = { email -> syncManager.fetchUserEmailIdentityResultFromCloud(email) },
+            cloudAccessCodeResultLookup = { netId, code -> syncManager.fetchAccessCodeResultFromCloud(netId, code) }
+        )
+        assertTrue(emailLoginRes.isFailure)
+        assertEquals(
+            "تم إيقاف صلاحية هذا البريد من قبل مالك الشبكة",
+            emailLoginRes.exceptionOrNull()?.message
+        )
+    }
+
+    @Test
+    fun `9 - Attacker user cannot overwrite owner access_codes_index or global_role_directory`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(authUid = "uid_owner_1", authEmail = "owner@isp.com")
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+        val entry = ownerAuth.createOrUpdateAgentInviteCode(
+            agentName = "وكيل محمي",
+            agentEmail = "protected.agent@gmail.com",
+            agentPin = "2222",
+            permissions = AgentPermissions(canCreateSalesInvoices = true, canCreateDisbursements = false),
+            networkId = "NET_OWNER_1"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("NET_OWNER_1", entry).isSuccess)
+
+        // Attacker signs in with different uid & email and tries to overwrite the code or directory entry
+        adapter.authUid = "uid_attacker"
+        adapter.authEmail = "attacker@evil.com"
+
+        var indexAttackRejected = false
+        try {
+            adapter.set(
+                "access_codes_index/${entry.code}",
+                mapOf("code" to entry.code, "ownerUid" to "uid_attacker", "isActive" to true),
+                true
+            )
+        } catch (_: SecurityException) {
+            indexAttackRejected = true
+        }
+        assertTrue("Expected attacker write to access_codes_index to be rejected", indexAttackRejected)
+
+        var globalAttackRejected = false
+        try {
+            adapter.set(
+                "global_role_directory/protected.agent@gmail.com",
+                mapOf("email" to "protected.agent@gmail.com", "ownerUid" to "uid_attacker", "isActive" to true),
+                true
+            )
+        } catch (_: SecurityException) {
+            globalAttackRejected = true
+        }
+        assertTrue("Expected attacker write to global_role_directory to be rejected", globalAttackRejected)
+
+        // Syncing the same code under attacker's session must also fail
+        val attackerSyncRes = syncManager.syncAccessCodeToCloud("NET_OWNER_1", entry)
+        assertTrue(attackerSyncRes.isFailure)
+    }
+
+    @Test
+    fun `10 - POS_MERCHANT code sync, email auto-recovery, and direct code login on Device 2`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(authUid = "uid_owner_1", authEmail = "owner@isp.com")
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+
+        // POS with email
+        val posWithEmail = ownerAuth.generateOrGetPosCode(
+            partyId = "PARTY_POS_10",
+            partyName = "سوبرماركت الوفاء",
+            partyPhone = "773344556",
+            partyEmail = "wafa.pos@gmail.com",
+            networkId = "owner_net_pos",
+            networkName = "شبكة الوفاء"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("owner_net_pos", posWithEmail).isSuccess)
+        assertEquals("uid_owner_1", adapter.docs["access_codes_index/${posWithEmail.code}"]?.get("ownerUid"))
+        assertEquals("uid_owner_1", adapter.docs["networks/owner_net_pos/access_codes/${posWithEmail.code}"]?.get("ownerUid"))
+        assertEquals("uid_owner_1", adapter.docs["global_role_directory/wafa.pos@gmail.com"]?.get("ownerUid"))
+
+        // POS without email (direct code login on Device 2)
+        val posCodeOnly = ownerAuth.generateOrGetPosCode(
+            partyId = "PARTY_POS_20",
+            partyName = "بقالة السلام",
+            partyEmail = "",
+            networkId = "owner_net_pos",
+            networkName = "شبكة الوفاء"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("owner_net_pos", posCodeOnly).isSuccess)
+
+        // Device 2: POS auto-recovery by email
+        clearDevicePrefs()
+        adapter.authUid = "uid_pos_1"
+        adapter.authEmail = "wafa.pos@gmail.com"
+
+        val device2Auth = AuthManager(context)
+        val emailRecovery = device2Auth.recoverOrBindSessionByEmail(
+            email = "wafa.pos@gmail.com",
+            selectedRole = AppUserRole.POS_MERCHANT,
+            networkIdHint = "DEFAULT_ORG",
+            cloudIdentityResultLookup = { email -> syncManager.fetchUserEmailIdentityResultFromCloud(email) },
+            cloudAccessCodeResultLookup = { netId, code -> syncManager.fetchAccessCodeResultFromCloud(netId, code) }
+        )
+        assertTrue(emailRecovery.isSuccess)
+        val posRes = emailRecovery.getOrThrow() as EmailIdentityResolution.RestoredFromCloud
+        assertEquals(AppUserRole.POS_MERCHANT, posRes.session.role)
+        assertEquals("PARTY_POS_10", posRes.session.boundPartyId)
+        assertEquals("owner_net_pos", posRes.session.networkId)
+        assertEquals(posWithEmail.code, posRes.session.accessCode)
+
+        // Device 2: POS direct login by code when networkId is DEFAULT_ORG
+        clearDevicePrefs()
+        val device3Auth = AuthManager(context)
+        val codeLogin = device3Auth.loginWithPosTransparencyCode(
+            codeInput = posCodeOnly.code,
+            emailInput = "salam.pos@gmail.com",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(codeLogin.isSuccess)
+        assertEquals(AppUserRole.POS_MERCHANT, codeLogin.getOrThrow().role)
+        assertEquals("PARTY_POS_20", codeLogin.getOrThrow().boundPartyId)
+        assertEquals("owner_net_pos", codeLogin.getOrThrow().networkId)
+    }
+
+    @Test
+    fun `11 - Phase 6 PIN Hardening verifies SHA-256 hash, blocks wrong PIN when plain PIN stripped, supports legacy PIN and agentName`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(authUid = "uid_owner_1", authEmail = "owner@isp.com")
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+        val entry = ownerAuth.createOrUpdateAgentInviteCode(
+            agentName = "خالد المندوب",
+            agentPin = "7788",
+            networkId = "NET_PIN_TEST"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("NET_PIN_TEST", entry).isSuccess)
+
+        // Confirm access_codes_index has NO plain agentPin, only agentPinHash
+        val indexMap = adapter.docs["access_codes_index/${entry.code}"]!!
+        assertNull(indexMap["agentPin"])
+        assertEquals(AccessCodeEntry.computePinHash(entry.code, "7788"), indexMap["agentPinHash"])
+
+        // 1. Wrong PIN on Device 2 MUST fail even though plain agentPin is absent from access_codes_index
+        clearDevicePrefs()
+        val device2Auth = AuthManager(context)
+        val wrongPinRes = device2Auth.loginWithAgentInviteCode(
+            codeInput = entry.code,
+            nameOrPinInput = "0000",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(wrongPinRes.isFailure)
+        assertEquals("رمز التحقق (PIN) أو اسم الوكيل غير مطابق للكود المدخل.", wrongPinRes.exceptionOrNull()?.message)
+
+        // 2. Blank PIN on Device 2 MUST also fail when owner set a PIN
+        clearDevicePrefs()
+        val blankPinRes = AuthManager(context).loginWithAgentInviteCode(
+            codeInput = entry.code,
+            nameOrPinInput = "",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(blankPinRes.isFailure)
+
+        // 3. Correct PIN on Device 2 succeeds via SHA-256 hash comparison
+        clearDevicePrefs()
+        val correctPinRes = AuthManager(context).loginWithAgentInviteCode(
+            codeInput = entry.code,
+            nameOrPinInput = "7788",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(correctPinRes.isSuccess)
+
+        // 4. Entering agentName instead of PIN still succeeds
+        clearDevicePrefs()
+        val nameMatchRes = AuthManager(context).loginWithAgentInviteCode(
+            codeInput = entry.code,
+            nameOrPinInput = "خالد المندوب",
+            cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
+        )
+        assertTrue(nameMatchRes.isSuccess)
+
+        // 5. Legacy plain agentPin (without agentPinHash in map) still works
+        val legacyEntry = AccessCodeEntry(
+            code = "AGT-LEGC",
+            role = AppUserRole.DISTRIBUTOR_AGENT,
+            networkId = "NET_LEGACY",
+            networkName = "شبكة قديمة",
+            agentName = "وكيل قديم",
+            agentPin = "4321",
+            agentPinHash = ""
+        )
+        assertTrue(legacyEntry.matchesPinOrName("4321"))
+        assertFalse(legacyEntry.matchesPinOrName("9999"))
+    }
+}

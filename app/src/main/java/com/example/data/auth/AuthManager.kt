@@ -591,6 +591,7 @@ class AuthManager(private val context: Context) {
             "AGT_${UUID.randomUUID().toString().take(8).uppercase()}"
         }
 
+        val cleanPin = agentPin.trim()
         val entry = AccessCodeEntry(
             code = targetCode,
             role = AppUserRole.DISTRIBUTOR_AGENT,
@@ -599,7 +600,8 @@ class AuthManager(private val context: Context) {
             email = agentEmail.trim().lowercase(),
             agentId = agentId,
             agentName = cleanName,
-            agentPin = agentPin.trim(),
+            agentPin = cleanPin,
+            agentPinHash = AccessCodeEntry.computePinHash(targetCode, cleanPin),
             agentPhone = agentPhone.trim(),
             permissions = permissions,
             isActive = true,
@@ -760,6 +762,23 @@ class AuthManager(private val context: Context) {
         saveAccessCodesToPrefs(byCode.values.toList())
     }
 
+    private fun formatCloudLookupError(
+        outcome: com.example.data.sync.CloudResult<*>?
+    ): String {
+        return when (outcome) {
+            is com.example.data.sync.CloudResult.PermissionDenied ->
+                "تعذر التحقق من الكود بسبب صلاحيات السحابة، أبلغ مالك الشبكة"
+            is com.example.data.sync.CloudResult.Offline ->
+                "لا يوجد اتصال بالإنترنت، حاول لاحقاً"
+            is com.example.data.sync.CloudResult.Failure ->
+                "تعذر التحقق من الكود سحابياً: ${outcome.message}"
+            is com.example.data.sync.CloudResult.NotFound, null ->
+                "الكود غير موجود، تأكد منه مع مالك الشبكة"
+            is com.example.data.sync.CloudResult.Found ->
+                "الكود غير موجود، تأكد منه مع مالك الشبكة"
+        }
+    }
+
     /**
      * Authenticates a Field Distributor/Agent using their `AGT-XXXX` invite code and optional Name/PIN,
      * binding their [emailInput] (if provided) to the role session.
@@ -768,7 +787,8 @@ class AuthManager(private val context: Context) {
         codeInput: String,
         nameOrPinInput: String = "",
         emailInput: String = "",
-        cloudLookup: (suspend (String) -> AccessCodeEntry?)? = null
+        cloudLookup: (suspend (String) -> AccessCodeEntry?)? = null,
+        cloudResultLookup: (suspend (String) -> com.example.data.sync.CloudResult<AccessCodeEntry>)? = null
     ): Result<UserSession> = withContext(Dispatchers.IO) {
         val cleanCode = codeInput.trim().uppercase()
         if (cleanCode.isBlank()) {
@@ -780,16 +800,42 @@ class AuthManager(private val context: Context) {
         var matched = _accessCodes.value.firstOrNull {
             it.code.equals(cleanCode, ignoreCase = true) && it.role == AppUserRole.DISTRIBUTOR_AGENT
         }
+        var cloudOutcome: com.example.data.sync.CloudResult<AccessCodeEntry>? = null
 
-        if (matched == null && cloudLookup != null) {
-            matched = runCatching { cloudLookup(cleanCode) }.getOrNull()
-            if (matched != null && matched.role == AppUserRole.DISTRIBUTOR_AGENT) {
-                mergeRemoteAccessCodes(listOf(matched))
+        if (matched == null) {
+            if (cloudResultLookup != null) {
+                cloudOutcome = try {
+                    cloudResultLookup(cleanCode)
+                } catch (e: Exception) {
+                    com.example.data.sync.CloudResult.Failure(e.message ?: "خطأ في الاتصال بالسحابة")
+                }
+                if (cloudOutcome is com.example.data.sync.CloudResult.Found) {
+                    val found = cloudOutcome.value
+                    if (found.role == AppUserRole.DISTRIBUTOR_AGENT) {
+                        matched = found
+                        mergeRemoteAccessCodes(listOf(found))
+                    } else {
+                        cloudOutcome = com.example.data.sync.CloudResult.NotFound
+                    }
+                }
+            } else if (cloudLookup != null) {
+                val found = try {
+                    cloudLookup(cleanCode)
+                } catch (e: Exception) {
+                    cloudOutcome = com.example.data.sync.CloudResult.Failure(e.message ?: "خطأ في الاتصال بالسحابة")
+                    null
+                }
+                if (found != null && found.role == AppUserRole.DISTRIBUTOR_AGENT) {
+                    matched = found
+                    mergeRemoteAccessCodes(listOf(found))
+                } else if (cloudOutcome == null) {
+                    cloudOutcome = com.example.data.sync.CloudResult.NotFound
+                }
             }
         }
 
         if (matched == null) {
-            val err = "كود الوكيل ($cleanCode) غير مسجل. تأكد من الكود الصادر من مالك الشبكة."
+            val err = formatCloudLookupError(cloudOutcome)
             _authError.value = err
             return@withContext Result.failure(IllegalArgumentException(err))
         }
@@ -801,10 +847,7 @@ class AuthManager(private val context: Context) {
         }
 
         val cleanPinInput = nameOrPinInput.trim()
-        if (matched.agentPin.isNotBlank() &&
-            cleanPinInput != matched.agentPin &&
-            !cleanPinInput.equals(matched.agentName, ignoreCase = true)
-        ) {
+        if (!matched.matchesPinOrName(cleanPinInput)) {
             val err = "رمز التحقق (PIN) أو اسم الوكيل غير مطابق للكود المدخل."
             _authError.value = err
             return@withContext Result.failure(IllegalArgumentException(err))
@@ -830,7 +873,8 @@ class AuthManager(private val context: Context) {
     suspend fun loginWithPosTransparencyCode(
         codeInput: String,
         emailInput: String = "",
-        cloudLookup: (suspend (String) -> AccessCodeEntry?)? = null
+        cloudLookup: (suspend (String) -> AccessCodeEntry?)? = null,
+        cloudResultLookup: (suspend (String) -> com.example.data.sync.CloudResult<AccessCodeEntry>)? = null
     ): Result<UserSession> = withContext(Dispatchers.IO) {
         val cleanCode = codeInput.trim().uppercase()
         if (cleanCode.isBlank()) {
@@ -842,16 +886,42 @@ class AuthManager(private val context: Context) {
         var matched = _accessCodes.value.firstOrNull {
             it.code.equals(cleanCode, ignoreCase = true) && it.role == AppUserRole.POS_MERCHANT
         }
+        var cloudOutcome: com.example.data.sync.CloudResult<AccessCodeEntry>? = null
 
-        if (matched == null && cloudLookup != null) {
-            matched = runCatching { cloudLookup(cleanCode) }.getOrNull()
-            if (matched != null && matched.role == AppUserRole.POS_MERCHANT) {
-                mergeRemoteAccessCodes(listOf(matched))
+        if (matched == null) {
+            if (cloudResultLookup != null) {
+                cloudOutcome = try {
+                    cloudResultLookup(cleanCode)
+                } catch (e: Exception) {
+                    com.example.data.sync.CloudResult.Failure(e.message ?: "خطأ في الاتصال بالسحابة")
+                }
+                if (cloudOutcome is com.example.data.sync.CloudResult.Found) {
+                    val found = cloudOutcome.value
+                    if (found.role == AppUserRole.POS_MERCHANT) {
+                        matched = found
+                        mergeRemoteAccessCodes(listOf(found))
+                    } else {
+                        cloudOutcome = com.example.data.sync.CloudResult.NotFound
+                    }
+                }
+            } else if (cloudLookup != null) {
+                val found = try {
+                    cloudLookup(cleanCode)
+                } catch (e: Exception) {
+                    cloudOutcome = com.example.data.sync.CloudResult.Failure(e.message ?: "خطأ في الاتصال بالسحابة")
+                    null
+                }
+                if (found != null && found.role == AppUserRole.POS_MERCHANT) {
+                    matched = found
+                    mergeRemoteAccessCodes(listOf(found))
+                } else if (cloudOutcome == null) {
+                    cloudOutcome = com.example.data.sync.CloudResult.NotFound
+                }
             }
         }
 
         if (matched == null) {
-            val err = "كود الشفافية الرقمية ($cleanCode) غير صالح أو غير مسجل."
+            val err = formatCloudLookupError(cloudOutcome)
             _authError.value = err
             return@withContext Result.failure(IllegalArgumentException(err))
         }
@@ -961,7 +1031,9 @@ class AuthManager(private val context: Context) {
         networkIdHint: String = "DEFAULT_ORG",
         networkNameHint: String = "",
         cloudIdentityLookup: (suspend (String) -> CloudUserIdentityBinding?)? = null,
-        cloudAccessCodeLookup: (suspend (String, String) -> AccessCodeEntry?)? = null
+        cloudAccessCodeLookup: (suspend (String, String) -> AccessCodeEntry?)? = null,
+        cloudIdentityResultLookup: (suspend (String) -> com.example.data.sync.CloudResult<CloudUserIdentityBinding>)? = null,
+        cloudAccessCodeResultLookup: (suspend (String, String) -> com.example.data.sync.CloudResult<AccessCodeEntry>)? = null
     ): Result<EmailIdentityResolution> = withContext(Dispatchers.IO) {
         val cleanEmail = email.trim().lowercase()
         if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
@@ -971,10 +1043,43 @@ class AuthManager(private val context: Context) {
         }
 
         val sanitizedKey = CloudUserIdentityBinding.sanitizeEmailKey(cleanEmail)
-        val remoteBinding = if (cloudIdentityLookup != null) {
-            runCatching { cloudIdentityLookup(cleanEmail) }.getOrNull()
-        } else null
+        var identityOutcome: com.example.data.sync.CloudResult<CloudUserIdentityBinding>? = null
+        val remoteBinding: CloudUserIdentityBinding? = when {
+            cloudIdentityResultLookup != null -> {
+                identityOutcome = try {
+                    cloudIdentityResultLookup(cleanEmail)
+                } catch (e: Exception) {
+                    com.example.data.sync.CloudResult.Failure(e.message ?: "خطأ في الاتصال بالسحابة")
+                }
+                (identityOutcome as? com.example.data.sync.CloudResult.Found)?.value
+            }
+            cloudIdentityLookup != null -> {
+                try {
+                    val b = cloudIdentityLookup(cleanEmail)
+                    identityOutcome = if (b != null) com.example.data.sync.CloudResult.Found(b) else com.example.data.sync.CloudResult.NotFound
+                    b
+                } catch (e: Exception) {
+                    identityOutcome = com.example.data.sync.CloudResult.Failure(e.message ?: "خطأ في الاتصال بالسحابة")
+                    null
+                }
+            }
+            else -> null
+        }
         val localBinding = _emailIdentityBindings.value[sanitizedKey]
+
+        if (remoteBinding == null && localBinding == null && identityOutcome != null && identityOutcome !is com.example.data.sync.CloudResult.NotFound) {
+            val err = when (val outcome = identityOutcome) {
+                is com.example.data.sync.CloudResult.PermissionDenied ->
+                    "تعذر التحقق من الكود بسبب صلاحيات السحابة، أبلغ مالك الشبكة"
+                is com.example.data.sync.CloudResult.Offline ->
+                    "لا يوجد اتصال بالإنترنت، حاول لاحقاً"
+                is com.example.data.sync.CloudResult.Failure ->
+                    "تعذر التحقق من البريد سحابياً: ${outcome.message}"
+                else -> "لا يوجد اتصال بالإنترنت، حاول لاحقاً"
+            }
+            _authError.value = err
+            return@withContext Result.failure(IllegalStateException(err))
+        }
 
         val existingBinding = when {
             remoteBinding != null && localBinding != null ->
@@ -989,15 +1094,37 @@ class AuthManager(private val context: Context) {
                 _authError.value = err
                 return@withContext Result.failure(IllegalStateException(err))
             }
-            
+
             // Check if there is an updated AccessCodeEntry in cloud for Agent or POS
             val boundCode = existingBinding.boundCode
-            val remoteCodeEntry = if (!boundCode.isNullOrBlank() && cloudAccessCodeLookup != null) {
-                runCatching { cloudAccessCodeLookup(existingBinding.networkId, boundCode) }.getOrNull()
+            val remoteCodeEntry: AccessCodeEntry? = if (!boundCode.isNullOrBlank()) {
+                when {
+                    cloudAccessCodeResultLookup != null -> {
+                        val res = try {
+                            cloudAccessCodeResultLookup(existingBinding.networkId, boundCode)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        (res as? com.example.data.sync.CloudResult.Found)?.value
+                    }
+                    cloudAccessCodeLookup != null -> {
+                        try {
+                            cloudAccessCodeLookup(existingBinding.networkId, boundCode)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    else -> null
+                }
             } else null
 
             if (remoteCodeEntry != null) {
                 mergeRemoteAccessCodes(listOf(remoteCodeEntry))
+                if (!remoteCodeEntry.isActive) {
+                    val err = "تم إيقاف صلاحية هذا البريد من قبل مالك الشبكة"
+                    _authError.value = err
+                    return@withContext Result.failure(IllegalStateException(err))
+                }
             }
 
             val effectivePerms = when (existingBinding.role) {
