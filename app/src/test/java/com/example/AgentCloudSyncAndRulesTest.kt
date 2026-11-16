@@ -722,4 +722,54 @@ class AgentCloudSyncAndRulesTest {
         assertTrue(legacyEntry.matchesPinOrName("4321"))
         assertFalse(legacyEntry.matchesPinOrName("9999"))
     }
+
+    @Test
+    fun `12 - Active FirebaseAuth session required before global_role_directory read and server record activates atheer without code prompt`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(
+            authUid = "APtW5ukYNoczO69G5HJPUMEg0B03",
+            authEmail = "owner@isp.com"
+        )
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val ownerAuth = AuthManager(context)
+        val atheerEntry = ownerAuth.createOrUpdateAgentInviteCode(
+            agentName = "اثير",
+            agentEmail = "atheer.ye1@gmail.com",
+            agentPin = "",
+            networkId = "APtW5ukYNoczO69G5HJPUMEg0B03",
+            networkName = "شبكة طلقة نت"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("APtW5ukYNoczO69G5HJPUMEg0B03", atheerEntry).isSuccess)
+
+        // Device 2 without active FirebaseAuth session (authUid = null) must fail email identity read
+        clearDevicePrefs()
+        adapter.authUid = null
+        adapter.authEmail = null
+        val unauthResult = syncManager.fetchUserEmailIdentityResultFromCloud("atheer.ye1@gmail.com")
+        assertTrue("Expected CloudResult.Failure when FirebaseAuth is null, got $unauthResult", unauthResult is CloudResult.Failure)
+
+        // Device 2 with active FirebaseAuth session (authUid = "uid_atheer_google") immediately restores session without asking for AGT-XXXX code
+        adapter.authUid = "uid_atheer_google"
+        adapter.authEmail = "atheer.ye1@gmail.com"
+        val device2Auth = AuthManager(context)
+        val recoveryRes = device2Auth.recoverOrBindSessionByEmail(
+            email = "atheer.ye1@gmail.com",
+            selectedRole = AppUserRole.DISTRIBUTOR_AGENT,
+            networkIdHint = "DEFAULT_ORG",
+            cloudIdentityResultLookup = { email -> syncManager.fetchUserEmailIdentityResultFromCloud(email) },
+            cloudAccessCodeResultLookup = { netId, code -> syncManager.fetchAccessCodeResultFromCloud(netId, code) }
+        )
+        assertTrue(recoveryRes.isSuccess)
+        val resolution = recoveryRes.getOrThrow()
+        assertTrue("Expected RestoredFromCloud without code prompt, got $resolution", resolution is EmailIdentityResolution.RestoredFromCloud)
+        val restored = (resolution as EmailIdentityResolution.RestoredFromCloud).session
+        assertEquals(AppUserRole.DISTRIBUTOR_AGENT, restored.role)
+        assertEquals("APtW5ukYNoczO69G5HJPUMEg0B03", restored.networkId)
+        assertEquals("شبكة طلقة نت", restored.networkName)
+        assertEquals(atheerEntry.code, restored.accessCode)
+    }
 }

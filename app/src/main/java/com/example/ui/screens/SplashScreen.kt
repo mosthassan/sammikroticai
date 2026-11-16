@@ -468,6 +468,8 @@ fun SplashScreen(
                         },
                         onGoogleOneTapRecoverOrBind = {
                             val role = selectedGatewayRole ?: AppUserRole.NETWORK_OWNER
+                            gatewayError = null
+                            gatewayNotice = null
                             viewModel?.signInWithGoogleForRoleGateway(
                                 context = context,
                                 selectedRole = role,
@@ -481,7 +483,17 @@ fun SplashScreen(
                                         }
                                         is EmailIdentityResolution.RequiresRoleCode -> {
                                             emailInput = resolution.email
-                                            gatewayNotice = "✅ تم التحقق من البريد (${resolution.email}). أدخل الكود لربطه بحسابك السحابي."
+                                            val currentFbUid = runCatching {
+                                                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+                                            }.getOrNull().orEmpty().ifBlank { "غير متوفر" }
+                                            gatewayError = buildString {
+                                                appendLine("❌ البريد (${resolution.email}) غير مفوّض بعد في السحابة.")
+                                                appendLine("• المسار المفحوص: global_role_directory/${resolution.email}")
+                                                appendLine("• نتيجة الخادم: NOT_FOUND (Source.SERVER)")
+                                                appendLine("• جلسة FirebaseAuth UID: $currentFbUid")
+                                                appendLine("• الإصدار: Build ${com.example.data.sync.CLOUD_AUTH_BUILD_VERSION}")
+                                                append("اطلب من مالك الشبكة إضافة هذا البريد في شاشة إدارة الوكلاء ونقاط البيع.")
+                                            }
                                         }
                                     }
                                 },
@@ -879,46 +891,148 @@ private fun SplashRoleEmailOnboardingCard(
 
             HorizontalDivider(color = CyberBorder)
 
-            // One-tap Google Sign-In button
-            OutlinedButton(
-                onClick = onGoogleOneTapRecoverOrBind,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.65f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp)
-                    .testTag("splash_role_google_btn")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AccountCircle,
-                    contentDescription = null,
-                    tint = accentColor,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "اختيار حساب Google بنقرة (ربط أو استرجاع تلقائي)",
-                    color = accentColor,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.5.sp
-                )
-            }
+            if (role == AppUserRole.DISTRIBUTOR_AGENT || role == AppUserRole.POS_MERCHANT) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = accentColor.copy(alpha = 0.10f),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (role == AppUserRole.DISTRIBUTOR_AGENT) {
+                                "☁️ الدخول الموحّد للوكيل الميداني عبر حساب Google"
+                            } else {
+                                "☁️ الدخول الموحّد لنقطة البيع عبر حساب Google"
+                            },
+                            color = accentColor,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "اختر حساب Google الذي أضافه مالك الشبكة لك. سيقوم النظام بمصادقة Firebase وقراءة صلاحياتك مباشرة من الخادم السحابي دون الحاجة لإدخال أي كود يدوي.",
+                            color = TextSecondaryDark,
+                            fontSize = 11.5.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
 
-            // Email field + Cloud Recovery Lookup
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+                Button(
+                    onClick = onGoogleOneTapRecoverOrBind,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accentColor,
+                        contentColor = Color(0xFF03252E)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("splash_role_google_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AccountCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "تسجيل الدخول بحساب Google (مصادقة Firebase السحابية)",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 13.5.sp
+                    )
+                }
+            } else {
+                // NETWORK_OWNER onboarding
+                OutlinedButton(
+                    onClick = onGoogleOneTapRecoverOrBind,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                        .testTag("splash_role_google_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AccountCircle,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "اختيار حساب Google بنقرة (ربط أو استرجاع تلقائي)",
+                        color = accentColor,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = emailInput,
+                        onValueChange = onEmailChange,
+                        label = { Text("البريد الإلكتروني للهوية السحابية") },
+                        placeholder = { Text("user@gmail.com") },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(Icons.Default.Email, contentDescription = null, tint = accentColor)
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = accentColor,
+                            unfocusedBorderColor = CyberBorder,
+                            focusedTextColor = TextPrimaryDark,
+                            unfocusedTextColor = TextPrimaryDark
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("splash_email_input")
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = accentColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .height(54.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onCheckEmailCloudRecovery() }
+                            .testTag("splash_check_email_recovery_btn")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudDone,
+                                contentDescription = "استرجاع تلقائي",
+                                tint = accentColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "فحص السحابة",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accentColor
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
-                    value = emailInput,
-                    onValueChange = onEmailChange,
-                    label = { Text("البريد الإلكتروني للهوية السحابية") },
-                    placeholder = { Text("user@gmail.com") },
+                    value = displayNameInput,
+                    onValueChange = onDisplayNameChange,
+                    label = { Text("اسم الشبكة أو المالك (اختياري)") },
+                    placeholder = { Text("مثال: شبكة المجد اللاسلكية") },
                     singleLine = true,
-                    leadingIcon = {
-                        Icon(Icons.Default.Email, contentDescription = null, tint = accentColor)
-                    },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = accentColor,
                         unfocusedBorderColor = CyberBorder,
@@ -926,189 +1040,9 @@ private fun SplashRoleEmailOnboardingCard(
                         unfocusedTextColor = TextPrimaryDark
                     ),
                     modifier = Modifier
-                        .weight(1f)
-                        .testTag("splash_email_input")
+                        .fillMaxWidth()
+                        .testTag("splash_owner_name_input")
                 )
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = accentColor.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .height(54.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onCheckEmailCloudRecovery() }
-                        .testTag("splash_check_email_recovery_btn")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 10.dp),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CloudDone,
-                            contentDescription = "استرجاع تلقائي",
-                            tint = accentColor,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "فحص السحابة",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = accentColor
-                        )
-                    }
-                }
-            }
-
-            // Role-specific fields
-            var isCodeFallbackExpanded by remember { mutableStateOf(false) }
-            val shouldShowCodes = role == AppUserRole.NETWORK_OWNER || isCodeFallbackExpanded
-
-            if (role != AppUserRole.NETWORK_OWNER && !shouldShowCodes) {
-                TextButton(
-                    onClick = { isCodeFallbackExpanded = true },
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                ) {
-                    Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp), tint = TextSecondaryDark)
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("لديك كود دعوة يدوي بدون بريد؟", color = TextSecondaryDark, fontSize = 12.sp)
-                }
-            }
-
-            AnimatedVisibility(visible = shouldShowCodes) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    when (role) {
-                        AppUserRole.NETWORK_OWNER -> {
-                            OutlinedTextField(
-                                value = displayNameInput,
-                                onValueChange = onDisplayNameChange,
-                                label = { Text("اسم الشبكة أو المالك (اختياري)") },
-                                placeholder = { Text("مثال: شبكة المجد اللاسلكية") },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = accentColor,
-                                    unfocusedBorderColor = CyberBorder,
-                                    focusedTextColor = TextPrimaryDark,
-                                    unfocusedTextColor = TextPrimaryDark
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("splash_owner_name_input")
-                            )
-                        }
-
-                        AppUserRole.DISTRIBUTOR_AGENT -> {
-                            OutlinedTextField(
-                                value = agentCodeInput,
-                                onValueChange = onAgentCodeChange,
-                                label = { Text("كود دعوة الوكيل (AGT-XXXX)") },
-                                placeholder = { Text("يُطلب أول مرة فقط ثم يُربط ببريدك") },
-                                singleLine = true,
-                                leadingIcon = {
-                                    Icon(Icons.Default.Key, contentDescription = null, tint = accentColor)
-                                },
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = accentColor,
-                                    unfocusedBorderColor = CyberBorder,
-                                    focusedTextColor = TextPrimaryDark,
-                                    unfocusedTextColor = TextPrimaryDark
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("splash_agent_code_input")
-                            )
-
-                            OutlinedTextField(
-                                value = agentPinInput,
-                                onValueChange = onAgentPinChange,
-                                label = { Text("اسم الوكيل أو رمز PIN") },
-                                placeholder = { Text("اختياري ما لم يحدد المالك رمز PIN") },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = accentColor,
-                                    unfocusedBorderColor = CyberBorder,
-                                    focusedTextColor = TextPrimaryDark,
-                                    unfocusedTextColor = TextPrimaryDark
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("splash_agent_pin_input")
-                            )
-
-                            if (availableAgentCodes.isNotEmpty()) {
-                                Text(
-                                    text = "أكواد الوكلاء المسجلة على الجهاز (اختيار سريع):",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TextSecondaryDark
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    availableAgentCodes.take(4).forEach { entry ->
-                                        OutlinedButton(
-                                            onClick = {
-                                                onAgentCodeChange(entry.code)
-                                                onAgentPinChange(entry.agentPin.ifBlank { entry.agentName })
-                                            },
-                                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
-                                        ) {
-                                            Text("${entry.agentName} (${entry.code})", color = accentColor, fontSize = 11.sp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        AppUserRole.POS_MERCHANT -> {
-                            OutlinedTextField(
-                                value = posCodeInput,
-                                onValueChange = onPosCodeChange,
-                                label = { Text("كود الشفافية الرقمية للبقالة (POS-XXXXXX)") },
-                                placeholder = { Text("يُطلب أول مرة فقط ثم يُربط ببريدك") },
-                                singleLine = true,
-                                leadingIcon = {
-                                    Icon(Icons.Default.Key, contentDescription = null, tint = accentColor)
-                                },
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = accentColor,
-                                    unfocusedBorderColor = CyberBorder,
-                                    focusedTextColor = TextPrimaryDark,
-                                    unfocusedTextColor = TextPrimaryDark
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("splash_pos_code_input")
-                            )
-
-                            if (availablePosCodes.isNotEmpty()) {
-                                Text(
-                                    text = "أكواد نقاط البيع المسجلة على الجهاز (اختيار سريع):",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TextSecondaryDark
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    availablePosCodes.take(4).forEach { entry ->
-                                        OutlinedButton(
-                                            onClick = { onPosCodeChange(entry.code) },
-                                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
-                                        ) {
-                                            Text("${entry.partyName} (${entry.code})", color = accentColor, fontSize = 11.sp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
             if (!noticeMessage.isNullOrBlank()) {
@@ -1132,7 +1066,9 @@ private fun SplashRoleEmailOnboardingCard(
                     shape = RoundedCornerShape(10.dp),
                     color = SemanticExpenseRed.copy(alpha = 0.15f),
                     border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("splash_role_error_box")
                 ) {
                     Text(
                         text = errorMessage,
@@ -1143,30 +1079,40 @@ private fun SplashRoleEmailOnboardingCard(
                 }
             }
 
-            Button(
-                onClick = { onSubmitRoleOnboarding(isCodeFallbackExpanded) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = accentColor,
-                    contentColor = Color(0xFF03252E)
-                ),
-                shape = RoundedCornerShape(12.dp),
+            if (role == AppUserRole.NETWORK_OWNER) {
+                Button(
+                    onClick = { onSubmitRoleOnboarding(false) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accentColor,
+                        contentColor = Color(0xFF03252E)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("splash_submit_role_onboarding_btn")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "حفظ الهوية والمتابعة لإعداد الميكروتك",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+
+            // Diagnostic Build & Server Direct Read Indicator
+            Text(
+                text = "Build ${com.example.data.sync.CLOUD_AUTH_BUILD_VERSION} • FirebaseAuth + Source.SERVER",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondaryDark.copy(alpha = 0.7f),
+                fontSize = 10.sp,
+                textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp)
-                    .testTag("splash_submit_role_onboarding_btn")
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = when (role) {
-                        AppUserRole.NETWORK_OWNER -> "حفظ الهوية والمتابعة لإعداد الميكروتك"
-                        AppUserRole.DISTRIBUTOR_AGENT -> "ربط البريد والدخول بوضع الوكيل الميداني"
-                        AppUserRole.POS_MERCHANT -> "ربط البريد وفتح بوابة نقطة البيع"
-                    },
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 14.sp
-                )
-            }
+                    .testTag("splash_diagnostic_build_badge")
+            )
         }
     }
 }

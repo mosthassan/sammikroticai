@@ -1081,14 +1081,14 @@ class AuthManager(private val context: Context) {
             return@withContext Result.failure(IllegalStateException(err))
         }
 
-        val existingBinding = when {
-            remoteBinding != null && localBinding != null ->
-                if (remoteBinding.updatedAt >= localBinding.updatedAt) remoteBinding else localBinding
-            remoteBinding != null -> remoteBinding
-            else -> localBinding
-        }
+        val existingBinding = remoteBinding ?: localBinding
 
-        if (existingBinding != null && (selectedRole == null || selectedRole == existingBinding.role)) {
+        if (existingBinding != null && (
+                selectedRole == null ||
+                    selectedRole == existingBinding.role ||
+                    (selectedRole != AppUserRole.NETWORK_OWNER && existingBinding.role != AppUserRole.NETWORK_OWNER)
+                )
+        ) {
             if (!existingBinding.isActive) {
                 val err = "تم إيقاف صلاحية هذا البريد من قبل مالك الشبكة"
                 _authError.value = err

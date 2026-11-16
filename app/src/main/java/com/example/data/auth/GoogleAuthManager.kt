@@ -136,27 +136,56 @@ class GoogleAuthManager(private val context: Context) {
 
             if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
-                val email = googleIdTokenCredential.id
-                val name = googleIdTokenCredential.displayName ?: email.substringBefore("@")
+                val rawEmail = googleIdTokenCredential.id.trim().lowercase()
+                val name = googleIdTokenCredential.displayName ?: rawEmail.substringBefore("@")
                 val photo = googleIdTokenCredential.profilePictureUri?.toString()
                 val idToken = googleIdTokenCredential.idToken
 
-                // Exchange Google idToken with Firebase Auth
-                var firebaseUid = ""
-                try {
-                    val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
-                    val authResult = auth?.signInWithCredential(firebaseCred)?.await()
-                    firebaseUid = authResult?.user?.uid ?: ""
-                } catch (e: Exception) {
-                    Log.w("GoogleAuthManager", "Firebase Auth sign-in: ${e.message}")
+                if (idToken.isBlank()) {
+                    val err = "تعذر الحصول على رمز مصادقة Google الرسمي (idToken فارغ)"
+                    _isLoading.value = false
+                    _authError.value = err
+                    return@withContext Result.failure(IllegalStateException(err))
                 }
 
+                // Strictly exchange Google idToken with official Firebase Authentication
+                com.example.core.firebase.FirebaseInitializer.ensureInitialized(context)
+                val firebaseAuth = auth ?: runCatching { FirebaseAuth.getInstance() }.getOrNull()
+                if (firebaseAuth == null) {
+                    val err = "تعذر تهيئة خدمة FirebaseAuth على هذا الجهاز"
+                    _isLoading.value = false
+                    _authError.value = err
+                    return@withContext Result.failure(IllegalStateException(err))
+                }
+
+                val fbUser = try {
+                    val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
+                    val authResult = firebaseAuth.signInWithCredential(firebaseCred).await()
+                    authResult?.user ?: firebaseAuth.currentUser
+                } catch (e: Exception) {
+                    Log.e("GoogleAuthManager", "Firebase Auth signInWithCredential failed: ${e.message}", e)
+                    val err = "فشل توثيق جلسة FirebaseAuth الرسمية: ${e.localizedMessage ?: e.message}"
+                    _isLoading.value = false
+                    _authError.value = err
+                    return@withContext Result.failure(IllegalStateException(err, e))
+                }
+
+                if (fbUser == null || fbUser.uid.isBlank()) {
+                    val err = "لم يتم إنشاء جلسة FirebaseAuth نشطة للحساب ($rawEmail)"
+                    _isLoading.value = false
+                    _authError.value = err
+                    return@withContext Result.failure(IllegalStateException(err))
+                }
+
+                val verifiedEmail = fbUser.email?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: rawEmail
+                val verifiedName = fbUser.displayName?.takeIf { it.isNotBlank() } ?: name
+
                 val profile = UserProfile(
-                    email = email,
-                    displayName = name,
-                    photoUrl = photo,
+                    email = verifiedEmail,
+                    displayName = verifiedName,
+                    photoUrl = photo ?: fbUser.photoUrl?.toString(),
                     idToken = idToken,
-                    uid = if (firebaseUid.isNotBlank()) firebaseUid else email.replace(".", "_").replace("@", "_at_"),
+                    uid = fbUser.uid,
                     isAuthenticated = true
                 )
 

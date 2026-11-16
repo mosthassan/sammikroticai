@@ -1856,6 +1856,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var pendingGatewayRole: AppUserRole? = null
+    private var pendingGatewayOnResult: ((com.example.data.auth.EmailIdentityResolution) -> Unit)? = null
+    private var pendingGatewayOnError: ((String) -> Unit)? = null
+    private var isPendingRoleGatewayGoogleSignIn: Boolean = false
+
     fun handleLegacyGoogleSignInResult(task: com.google.android.gms.tasks.Task<com.google.android.gms.auth.api.signin.GoogleSignInAccount>) {
         viewModelScope.launch {
             try {
@@ -1864,44 +1869,69 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (!idToken.isNullOrBlank()) {
                     com.example.core.firebase.FirebaseInitializer.ensureInitialized(getApplication())
                     val credential = com.google.firebase.auth.GoogleAuthProvider.getCredential(idToken, null)
-                    val authResult = runCatching {
-                        if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
-                            com.google.firebase.auth.FirebaseAuth.getInstance().signInWithCredential(credential).await()
-                        } else null
-                    }.getOrNull()
-                    val fbUser = authResult?.user
-                    val email = account.email ?: fbUser?.email ?: ""
-                    val displayName = account.displayName ?: fbUser?.displayName ?: email.substringBefore("@")
-                    val photoUrl = account.photoUrl?.toString() ?: fbUser?.photoUrl?.toString()
-                    val uid = fbUser?.uid ?: account.id ?: email.replace(".", "_").replace("@", "_at_")
+                    val authResult = if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                        com.google.firebase.auth.FirebaseAuth.getInstance().signInWithCredential(credential).await()
+                    } else null
+                    val fbUser = authResult?.user ?: com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+                    if (fbUser == null || fbUser.uid.isBlank()) {
+                        val err = "فشلت مصادقة الحساب في Firebase Authentication (currentUser=null). تحقق من شهادة SHA-1 واتصال الإنترنت."
+                        pendingGatewayOnError?.invoke(err)
+                        _userMessage.emit(err)
+                        return@launch
+                    }
+                    val email = (fbUser.email ?: account.email ?: "").trim().lowercase()
+                    val displayName = fbUser.displayName ?: account.displayName ?: email.substringBefore("@")
+                    val photoUrl = fbUser.photoUrl?.toString() ?: account.photoUrl?.toString()
+                    val uid = fbUser.uid
 
-                    val session = UserSession(
-                        email = email,
-                        displayName = displayName,
-                        photoUrl = photoUrl,
-                        uid = uid,
-                        isSignedIn = true
-                    )
-                    authManager.saveSessionDirectly(session)
                     googleAuthManager.signInDirectWithEmail(email, displayName, uid)
-                    triggerInitialCloudSyncOnLogin(session)
-                    _userMessage.emit("تم تسجيل الدخول بنجاح بحساب Google: $email")
+
+                    if (isPendingRoleGatewayGoogleSignIn || !authManager.isOnboardingComplete.value) {
+                        isPendingRoleGatewayGoogleSignIn = false
+                        val targetRole = pendingGatewayRole
+                        val resultCb = pendingGatewayOnResult
+                        val errorCb = pendingGatewayOnError
+                        recoverOrBindEmailIdentity(
+                            email = email,
+                            displayName = displayName,
+                            selectedRole = targetRole,
+                            onResult = { res -> resultCb?.invoke(res) },
+                            onError = { err -> errorCb?.invoke(err) }
+                        )
+                    } else {
+                        val session = UserSession(
+                            email = email,
+                            displayName = displayName,
+                            photoUrl = photoUrl,
+                            uid = uid,
+                            isSignedIn = true
+                        )
+                        authManager.saveSessionDirectly(session)
+                        triggerInitialCloudSyncOnLogin(session)
+                        _userMessage.emit("تم تسجيل الدخول بنجاح بحساب Google: $email")
+                    }
                 } else {
-                    _userMessage.emit("تعذر الحصول على رمز Google ID Token")
+                    val err = "تعذر الحصول على رمز Google ID Token لمصادقة Firebase"
+                    pendingGatewayOnError?.invoke(err)
+                    _userMessage.emit(err)
                 }
             } catch (e: com.google.android.gms.common.api.ApiException) {
                 val statusCode = e.statusCode
                 android.util.Log.w("AppViewModel", "GoogleSignIn ApiException statusCode=$statusCode: ${e.message}")
-                if (statusCode == 10 || statusCode == 12500) {
-                    _userMessage.emit("تنبيه: فشل مطابقة شهادة SHA-1 في Firebase Console (Error $statusCode). يمكنك استخدام الدخول البديل بالبريد في بيئة الاختبار.")
+                val err = if (statusCode == 10 || statusCode == 12500) {
+                    "فشل مطابقة شهادة SHA-1 في Firebase Console (Error $statusCode)."
                 } else if (statusCode == 12501) {
-                    _userMessage.emit("تم إلغاء اختيار الحساب")
+                    "تم إلغاء اختيار حساب Google"
                 } else {
-                    _userMessage.emit("فشل تسجيل الدخول عبر Google: ${e.message ?: "خطأ $statusCode"}")
+                    "فشل تسجيل الدخول عبر Google: ${e.message ?: "خطأ $statusCode"}"
                 }
+                pendingGatewayOnError?.invoke(err)
+                _userMessage.emit(err)
             } catch (e: Exception) {
                 android.util.Log.e("AppViewModel", "GoogleSignIn error: ${e.message}", e)
-                _userMessage.emit("خطأ في تسجيل الدخول: ${e.localizedMessage ?: e.message}")
+                val err = "خطأ في مصادقة Firebase عبر Google: ${e.localizedMessage ?: e.message}"
+                pendingGatewayOnError?.invoke(err)
+                _userMessage.emit(err)
             }
         }
     }
@@ -2698,12 +2728,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         onResult: (com.example.data.auth.EmailIdentityResolution) -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
+        pendingGatewayRole = selectedRole
+        pendingGatewayOnResult = onResult
+        pendingGatewayOnError = onError
+        isPendingRoleGatewayGoogleSignIn = true
         viewModelScope.launch {
             try {
                 val res = googleAuthManager.signInWithGoogleOneTap(context)
                 if (res.isSuccess) {
+                    isPendingRoleGatewayGoogleSignIn = false
                     val profile = res.getOrNull()
-                    if (profile != null) {
+                    if (profile != null && profile.uid.isNotBlank()) {
                         recoverOrBindEmailIdentity(
                             email = profile.email,
                             displayName = profile.displayName,
@@ -2711,13 +2746,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             onResult = onResult,
                             onError = onError
                         )
+                    } else {
+                        onError("لم يتم العثور على جلسة FirebaseAuth صالحة بعد تسجيل دخول Google.")
                     }
                 } else {
-                    val err = res.exceptionOrNull()?.localizedMessage ?: "تعذر اختيار حساب Google، يمكنك إدخال البريد يدوياً"
-                    onError(err)
+                    val err = res.exceptionOrNull()?.localizedMessage ?: "تعذر تسجيل الدخول بحساب Google عبر FirebaseAuth"
+                    if (!err.contains("جاري فتح نافذة اختيار حساب Google")) {
+                        isPendingRoleGatewayGoogleSignIn = false
+                        onError(err)
+                    }
                 }
             } catch (e: Exception) {
-                val err = e.localizedMessage ?: "تعذر اختيار حساب Google، يمكنك إدخال البريد يدوياً"
+                isPendingRoleGatewayGoogleSignIn = false
+                val err = e.localizedMessage ?: "تعذر تسجيل الدخول بحساب Google عبر FirebaseAuth"
                 onError(err)
             }
         }

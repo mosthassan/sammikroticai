@@ -30,6 +30,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+const val CLOUD_AUTH_BUILD_VERSION = "v2.5-server-direct"
+
 sealed class CloudResult<out T> {
     data class Found<T>(val value: T) : CloudResult<T>()
     object NotFound : CloudResult<Nothing>()
@@ -86,7 +88,16 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
     override suspend fun get(path: String): Map<String, Any?>? {
         val fs = firestoreProvider() ?: return null
         return try {
-            val snap = getDocRef(fs, path).get().await()
+            val docRef = getDocRef(fs, path)
+            val snap = try {
+                docRef.get(com.google.firebase.firestore.Source.SERVER).await()
+            } catch (serverEx: FirebaseFirestoreException) {
+                if (serverEx.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
+                    docRef.get(com.google.firebase.firestore.Source.DEFAULT).await()
+                } else {
+                    throw serverEx
+                }
+            }
             if (snap.exists()) snap.data else null
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "Firestore get error at $path: ${e.message}")
@@ -97,7 +108,8 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
     override suspend fun getResult(path: String): CloudResult<Map<String, Any?>> {
         val fs = firestoreProvider() ?: return CloudResult.Offline
         return try {
-            val snap = getDocRef(fs, path).get().await()
+            val docRef = getDocRef(fs, path)
+            val snap = docRef.get(com.google.firebase.firestore.Source.SERVER).await()
             if (snap.exists()) {
                 val data = snap.data
                 if (data != null) CloudResult.Found(data) else CloudResult.NotFound
@@ -105,7 +117,7 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
                 CloudResult.NotFound
             }
         } catch (e: FirebaseFirestoreException) {
-            Log.w("FirestoreSyncManager", "Firestore getResult error [code=${e.code}] at $path")
+            Log.w("FirestoreSyncManager", "Firestore getResult(SERVER) error [code=${e.code}] at $path")
             when (e.code) {
                 FirebaseFirestoreException.Code.PERMISSION_DENIED -> CloudResult.PermissionDenied
                 FirebaseFirestoreException.Code.UNAVAILABLE -> CloudResult.Offline
@@ -1942,33 +1954,38 @@ class FirestoreSyncManager(
             return@withContext if (local != null) CloudResult.Found(local) else CloudResult.Offline
         }
 
-        // 1. Direct get on global_role_directory/{email}
+        val activeAuthUid = resolveOwnerAuthUid(adapter, "", "")
+        if (adapter.isAuthRequired() && activeAuthUid.isBlank()) {
+            return@withContext CloudResult.Failure(
+                "لا توجد جلسة FirebaseAuth نشطة. يرجى تسجيل الدخول بحساب Google الرسمي أولاً [$CLOUD_AUTH_BUILD_VERSION]"
+            )
+        }
+
+        // 1. Direct get on global_role_directory/{email} from SERVER (authoritative over local cache)
         val globalResult = adapter.getResult("global_role_directory/$cleanEmail")
         if (globalResult is CloudResult.Found) {
-            val remote = parseCloudIdentityMap(cleanEmail, globalResult.value)
+            val remote = parseCloudIdentityMap(cleanEmail, globalResult.value)?.let { parsed ->
+                if (parsed.uid.isBlank() && activeAuthUid.isNotBlank()) parsed.copy(uid = activeAuthUid) else parsed
+            }
             if (remote != null) {
-                if (local == null || remote.updatedAt >= local.updatedAt) {
-                    saveLocalEmailIdentityFallback(remote)
-                    return@withContext CloudResult.Found(remote)
-                }
-                return@withContext CloudResult.Found(local)
+                saveLocalEmailIdentityFallback(remote)
+                return@withContext CloudResult.Found(remote)
             }
         }
 
-        // 2. Direct get on users_by_email/{key} (no collectionGroup fallback on login path)
+        // 2. Direct get on users_by_email/{key} from SERVER (authoritative over local cache)
         val userByEmailResult = adapter.getResult("users_by_email/$safeKey")
         if (userByEmailResult is CloudResult.Found) {
-            val remote = parseCloudIdentityMap(cleanEmail, userByEmailResult.value)
+            val remote = parseCloudIdentityMap(cleanEmail, userByEmailResult.value)?.let { parsed ->
+                if (parsed.uid.isBlank() && activeAuthUid.isNotBlank()) parsed.copy(uid = activeAuthUid) else parsed
+            }
             if (remote != null) {
-                if (local == null || remote.updatedAt >= local.updatedAt) {
-                    saveLocalEmailIdentityFallback(remote)
-                    return@withContext CloudResult.Found(remote)
-                }
-                return@withContext CloudResult.Found(local)
+                saveLocalEmailIdentityFallback(remote)
+                return@withContext CloudResult.Found(remote)
             }
         }
 
-        if (local != null) {
+        if (local != null && (globalResult is CloudResult.Offline || userByEmailResult is CloudResult.Offline)) {
             return@withContext CloudResult.Found(local)
         }
 
