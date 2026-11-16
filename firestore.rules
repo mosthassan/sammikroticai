@@ -123,6 +123,15 @@ service cloud.firestore {
       allow read, write: if request.auth != null;
     }
 
+    // 7. Smart Hierarchical Voucher Wallet & Transfers (Online-First Vault, Distribution & Atomic Pop-and-Burn)
+    match /wallet_vouchers/{voucherId} {
+      allow read, write: if signedIn();
+    }
+
+    match /voucher_transfers/{transferId} {
+      allow read, write: if signedIn();
+    }
+
     // Default deny for everything else
     match /{document=**} {
       allow read, write: if false;

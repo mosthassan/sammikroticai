@@ -3016,4 +3016,298 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
         }
     }
+
+    // =========================================================================
+    // SMART HIERARCHICAL VOUCHER WALLET & 1-TAP WHATSAPP DISPATCH
+    // =========================================================================
+
+    val walletVouchers: StateFlow<List<com.example.data.wallet.WalletVoucher>> = syncManager.walletVouchersFlow
+    val voucherTransfers: StateFlow<List<com.example.data.wallet.VoucherTransferRecord>> = syncManager.voucherTransfersFlow
+
+    fun resolveCurrentWalletHolderId(): String {
+        val session = currentUser.value
+        return when (activeRole.value) {
+            AppUserRole.NETWORK_OWNER -> "ADMIN"
+            AppUserRole.DISTRIBUTOR_AGENT -> {
+                session?.agentId?.takeIf { it.isNotBlank() }
+                    ?: session?.accessCode?.takeIf { it.isNotBlank() }
+                    ?: "AGENT"
+            }
+            AppUserRole.POS_MERCHANT -> {
+                session?.boundPartyId?.takeIf { it.isNotBlank() }
+                    ?: session?.accessCode?.takeIf { it.isNotBlank() }
+                    ?: "POS"
+            }
+        }
+    }
+
+    fun resolveCurrentWalletHolderRole(): com.example.data.wallet.WalletHolderRole {
+        return when (activeRole.value) {
+            AppUserRole.NETWORK_OWNER -> com.example.data.wallet.WalletHolderRole.ADMIN
+            AppUserRole.DISTRIBUTOR_AGENT -> com.example.data.wallet.WalletHolderRole.AGENT
+            AppUserRole.POS_MERCHANT -> com.example.data.wallet.WalletHolderRole.POS
+        }
+    }
+
+    fun resolveCurrentWalletHolderName(): String {
+        val session = currentUser.value
+        return when (activeRole.value) {
+            AppUserRole.NETWORK_OWNER -> "خزينة المالك (${resolveCurrentNetworkName()})"
+            AppUserRole.DISTRIBUTOR_AGENT -> session?.agentName?.takeIf { it.isNotBlank() }
+                ?: session?.displayName?.takeIf { it.isNotBlank() }
+                ?: "محفظة الوكيل"
+            AppUserRole.POS_MERCHANT -> session?.boundPartyName?.takeIf { it.isNotBlank() }
+                ?: session?.displayName?.takeIf { it.isNotBlank() }
+                ?: "محفظة نقطة البيع"
+        }
+    }
+
+    fun startSmartWalletRealtimeSync() {
+        val netId = resolveCurrentNetworkId()
+        syncManager.attachWalletRealtimeListeners(netId)
+        viewModelScope.launch {
+            syncManager.refreshWalletVouchersFromCloud(netId)
+        }
+    }
+
+    fun inspectVoucherCandidates(
+        rawText: String,
+        profileName: String,
+        packageId: String,
+        unitPrice: Long,
+        onResult: (com.example.data.wallet.VoucherInspectionReport) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netId = resolveCurrentNetworkId()
+        viewModelScope.launch {
+            val res = syncManager.inspectVoucherCandidatesInCloud(
+                networkId = netId,
+                rawText = rawText,
+                profileName = profileName,
+                packageId = packageId,
+                unitPrice = unitPrice
+            )
+            if (res.isSuccess) {
+                onResult(res.getOrThrow())
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر فحص الكروت سحابياً"
+                _userMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun saveVouchersBatchToVault(
+        candidates: List<com.example.data.wallet.ParsedVoucherCandidate>,
+        profileName: String,
+        packageId: String,
+        unitPrice: Long,
+        onSuccess: (Int) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netId = resolveCurrentNetworkId()
+        viewModelScope.launch {
+            val res = syncManager.saveWalletVouchersBatchToCloud(
+                networkId = netId,
+                candidates = candidates,
+                profileName = profileName,
+                packageId = packageId,
+                unitPrice = unitPrice
+            )
+            if (res.isSuccess) {
+                val savedCount = res.getOrThrow()
+                if (packageId.isNotBlank()) {
+                    runCatching {
+                        val today = getLocalNow().toEpochDay()
+                        writer.receiveCardStock(
+                            packageId = packageId,
+                            quantity = savedCount,
+                            dateEpochDay = today,
+                            notes = "تغذية خزينة الكروت السحابية ($profileName)"
+                        )
+                    }
+                }
+                _userMessage.emit("✅ تم حفظ $savedCount كرت ($profileName) في الخزينة السحابية بنجاح")
+                onSuccess(savedCount)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل حفظ الكروت في الخزينة السحابية"
+                _userMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun distributeVouchersToHolder(
+        toHolderId: String,
+        toHolderName: String,
+        toHolderRole: com.example.data.wallet.WalletHolderRole,
+        partyId: String?,
+        packageId: String,
+        profileName: String,
+        unitPrice: Long,
+        quantity: Int,
+        paymentMode: com.example.data.wallet.VoucherTransferPaymentMode,
+        treasuryId: String = "TR_MAIN_YER",
+        onSuccess: (com.example.data.wallet.VoucherTransferRecord) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val fromHolderId = resolveCurrentWalletHolderId()
+        val fromHolderName = resolveCurrentWalletHolderName()
+        val fromHolderRole = resolveCurrentWalletHolderRole()
+
+        viewModelScope.launch {
+            val res = syncManager.distributeWalletVouchersInCloud(
+                networkId = netId,
+                fromHolderId = fromHolderId,
+                fromHolderName = fromHolderName,
+                fromHolderRole = fromHolderRole,
+                toHolderId = toHolderId,
+                toHolderName = toHolderName,
+                toHolderRole = toHolderRole,
+                partyId = partyId,
+                packageId = packageId,
+                profileName = profileName,
+                unitPrice = unitPrice,
+                quantity = quantity,
+                paymentMode = paymentMode
+            )
+            if (res.isSuccess) {
+                val record = res.getOrThrow()
+                // Link transfer with IFRS accounting ledger & party statement if unitPrice > 0
+                if (unitPrice > 0L) {
+                    runCatching {
+                        val now = getLocalNow()
+                        val fiscalYear = now.year
+                        val today = now.toEpochDay()
+
+                        // Resolve or create local PartyEntity for accounting statement
+                        val allLocalParties = db.partyDao().getAllPartiesSync()
+                        var targetParty = allLocalParties.firstOrNull { p ->
+                            (!partyId.isNullOrBlank() && p.id == partyId) ||
+                                p.id == toHolderId ||
+                                p.name.trim().equals(toHolderName.trim(), ignoreCase = true)
+                        }
+                        if (targetParty == null) {
+                            val newParty = PartyEntity(
+                                id = partyId?.takeIf { it.isNotBlank() } ?: UuidUtils.newTimeOrderedId(),
+                                name = toHolderName.trim().ifBlank { "مستلم محفظة كروت" },
+                                isCustomer = true,
+                                createdAt = System.currentTimeMillis()
+                            )
+                            db.partyDao().insertParty(newParty)
+                            targetParty = newParty
+                        }
+
+                        val unitPriceMinor = unitPrice * 100L
+                        val totalMinor = unitPriceMinor * quantity
+                        val hasLocalPackageStock = if (packageId.isNotBlank()) {
+                            db.cardPackageDao().getStockBalance(packageId) >= quantity
+                        } else false
+
+                        val itemSpec = SalesItemSpec(
+                            description = "تغذية محفظة كروت ($profileName) - ${toHolderName}",
+                            quantity = quantity,
+                            unitPriceMinor = unitPriceMinor,
+                            packageId = if (hasLocalPackageStock) packageId else null
+                        )
+
+                        val doc = writer.postSalesInvoice(
+                            partyId = targetParty.id,
+                            fiscalYear = fiscalYear,
+                            dateEpochDay = today,
+                            currency = CurrencyCode.YER,
+                            exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                            cardItems = if (hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                            serviceItems = if (!hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                            notes = "تحويل محفظة كروت رقم #${record.transferId} (${paymentMode.labelAr})"
+                        )
+
+                        if (paymentMode == com.example.data.wallet.VoucherTransferPaymentMode.CASH) {
+                            writer.postCustomerReceipt(
+                                partyId = targetParty.id,
+                                treasuryId = treasuryId,
+                                fiscalYear = fiscalYear,
+                                dateEpochDay = today,
+                                amountOrigMinor = totalMinor,
+                                currency = CurrencyCode.YER,
+                                exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                                allocations = listOf(InvoiceAllocationSpec(doc.id, totalMinor)),
+                                notes = "سداد نقدي لتغذية محفظة الكروت #${record.transferId}"
+                            )
+                        }
+                        refreshDashboard()
+                    }.onFailure { ledgerErr ->
+                        android.util.Log.w("AppViewModel", "Ledger link on voucher transfer warning: ${ledgerErr.message}")
+                    }
+                }
+                _userMessage.emit("🔄 تم تحويل $quantity كرت ($profileName) إلى محفظة ($toHolderName) بنجاح")
+                onSuccess(record)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تحويل الكروت إلى المحفظة"
+                _userMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun sellAndDispatchVoucherViaWhatsApp(
+        context: Context,
+        profileName: String,
+        packageId: String = "",
+        customerPhone: String = "",
+        onSold: (com.example.data.wallet.WalletVoucher, String) -> Unit = { _, _ -> },
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val sellerId = resolveCurrentWalletHolderId()
+        val sellerName = resolveCurrentWalletHolderName()
+        val netConfig = networkRepository.config.value
+        val netName = resolveCurrentNetworkName()
+
+        viewModelScope.launch {
+            val res = syncManager.popAndSellVoucherAtomically(
+                networkId = netId,
+                sellerHolderId = sellerId,
+                sellerName = sellerName,
+                profileName = profileName,
+                packageId = packageId,
+                customerPhone = customerPhone
+            )
+            if (res.isSuccess) {
+                val soldVoucher = res.getOrThrow()
+                // 1. Copy voucher code automatically to system Clipboard
+                runCatching {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    val clip = android.content.ClipData.newPlainText("Voucher Code", soldVoucher.code)
+                    clipboard?.setPrimaryClip(clip)
+                }
+
+                // 2. Build formatted WhatsApp message with Network Name, Package, Code & Hotspot Login URL
+                val message = com.example.data.wallet.SmartVoucherParser.buildWhatsAppVoucherMessage(
+                    voucher = soldVoucher,
+                    networkName = netName,
+                    hotspotDomain = netConfig.hotspotDomain,
+                    supportPhone = netConfig.supportPhone
+                )
+
+                // 3. Dispatch directly to WhatsApp
+                runCatching {
+                    com.example.util.WhatsAppDispatcher.sendTextMessage(
+                        context = context,
+                        phoneNumber = customerPhone,
+                        message = message
+                    )
+                }
+
+                _userMessage.emit("✅ تم بيع الكرت (${soldVoucher.code}) ونسخه للحافظة وفتح واتساب")
+                onSold(soldVoucher, message)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل سحب الكرت من المحفظة السحابية"
+                _userMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
 }
+

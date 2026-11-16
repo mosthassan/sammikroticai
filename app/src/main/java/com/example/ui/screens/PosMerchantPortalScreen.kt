@@ -473,6 +473,18 @@ fun PosMerchantPortalScreen(
                         )
                     }
                 )
+                Tab(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    modifier = Modifier.testTag("pos_tab_wallet"),
+                    text = {
+                        Text(
+                            text = "محفظة البيع واتساب ⚡",
+                            fontWeight = if (selectedTab == 3) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selectedTab == 3) SemanticIncomeGreen else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                )
             }
 
             // =========================================================================
@@ -833,6 +845,9 @@ fun PosMerchantPortalScreen(
                             }
                         }
                     }
+                }
+                3 -> {
+                    PosWalletScreen(viewModel = viewModel)
                 }
             }
         }

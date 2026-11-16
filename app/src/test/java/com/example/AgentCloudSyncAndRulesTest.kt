@@ -200,6 +200,13 @@ class RulesSimulatingFirestoreAdapter(
                 }
             }
 
+            // 5. wallet_vouchers/{voucherId} and voucher_transfers/{transferId}
+            segments.size == 2 && segments[0] in setOf("wallet_vouchers", "voucher_transfers") -> {
+                if (authUid.isNullOrBlank()) {
+                    throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                }
+            }
+
             else -> throw SecurityException("PERMISSION_DENIED: default deny on $cleanPath")
         }
 
@@ -211,6 +218,15 @@ class RulesSimulatingFirestoreAdapter(
         val segments = cleanCol.split("/").filter { it.isNotBlank() }
         if (segments.size == 1 && segments[0] in setOf("global_role_directory", "access_codes_index", "users_by_email")) {
             throw SecurityException("PERMISSION_DENIED: list is forbidden on $cleanCol")
+        }
+        if (segments.size == 1 && segments[0] in setOf("wallet_vouchers", "voucher_transfers")) {
+            if (authUid.isNullOrBlank()) {
+                throw SecurityException("PERMISSION_DENIED: unauthenticated list on $cleanCol")
+            }
+            val prefix = "$cleanCol/"
+            return docs.entries
+                .filter { (k, _) -> k.startsWith(prefix) && !k.removePrefix(prefix).contains("/") }
+                .map { (k, v) -> k.removePrefix(prefix) to v }
         }
         if (segments.size == 3 && segments[0] == "networks" && segments[2] == "access_codes") {
             val netId = segments[1]
@@ -771,5 +787,164 @@ class AgentCloudSyncAndRulesTest {
         assertEquals("APtW5ukYNoczO69G5HJPUMEg0B03", restored.networkId)
         assertEquals("شبكة طلقة نت", restored.networkName)
         assertEquals(atheerEntry.code, restored.accessCode)
+    }
+
+    @Test
+    fun `13 - Smart Voucher Wallet 3-Step Wizard, Hierarchical Distribution (Admin to Agent to POS), and Atomic Pop-and-Burn WhatsApp Sale`() = runBlocking {
+        val adapter = RulesSimulatingFirestoreAdapter(
+            authUid = "uid_owner_vault",
+            authEmail = "owner@isp.com"
+        )
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter
+        )
+        val netId = "NET_SMART_WALLET"
+
+        // Seed 1 existing voucher in cloud to test Orange "Existing in Cloud" detection
+        val preExisting = com.example.data.wallet.ParsedVoucherCandidate(code = "770001", password = "111", lineIndex = 1)
+        assertTrue(
+            syncManager.saveWalletVouchersBatchToCloud(
+                networkId = netId,
+                candidates = listOf(preExisting),
+                profileName = "فئة 200",
+                packageId = "PKG_200",
+                unitPrice = 200L
+            ).isSuccess
+        )
+
+        // Step 1 & 2: Inspect raw input containing Ready, Existing in Cloud, Duplicate in Input, and Invalid lines
+        val rawInput = """
+            username,password
+            770001,111
+            770002,222
+            770003,333
+            770004
+            770002,222
+            
+            bad code with spaces
+        """.trimIndent()
+
+        val inspectRes = syncManager.inspectVoucherCandidatesInCloud(
+            networkId = netId,
+            rawText = rawInput,
+            profileName = "فئة 200",
+            packageId = "PKG_200",
+            unitPrice = 200L
+        )
+        assertTrue(inspectRes.isSuccess)
+        val report = inspectRes.getOrThrow()
+        assertEquals(3, report.readyCount) // 770002, 770003, 770004
+        assertEquals(1, report.existingInCloudCount) // 770001
+        assertEquals(1, report.duplicateInInputCount) // second 770002
+        assertEquals(2, report.invalidCount) // blank line + "bad code with spaces"
+
+        // Step 3: Save ready vouchers to Admin Vault
+        val saveRes = syncManager.saveWalletVouchersBatchToCloud(
+            networkId = netId,
+            candidates = report.readyItems,
+            profileName = "فئة 200",
+            packageId = "PKG_200",
+            unitPrice = 200L
+        )
+        assertTrue(saveRes.isSuccess)
+        assertEquals(3, saveRes.getOrThrow())
+
+        // Admin Vault now has 4 AVAILABLE vouchers (770001, 770002, 770003, 770004)
+        val adminAvailableBefore = syncManager.walletVouchersFlow.value.count {
+            it.holderId == "ADMIN" && it.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE
+        }
+        assertEquals(4, adminAvailableBefore)
+
+        // Step 4: Admin distributes 3 vouchers to Agent (AGENT_1) on CREDIT
+        val distToAgent = syncManager.distributeWalletVouchersInCloud(
+            networkId = netId,
+            fromHolderId = "ADMIN",
+            fromHolderName = "خزينة المالك",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+            toHolderId = "AGENT_1",
+            toHolderName = "وكيل التوزيع",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            partyId = "PARTY_AGENT_1",
+            packageId = "PKG_200",
+            profileName = "فئة 200",
+            unitPrice = 200L,
+            quantity = 3,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CREDIT
+        )
+        assertTrue(distToAgent.isSuccess)
+
+        // Agent distributes 2 vouchers to POS Merchant (POS_SHOP_1) on CASH
+        val distToPos = syncManager.distributeWalletVouchersInCloud(
+            networkId = netId,
+            fromHolderId = "AGENT_1",
+            fromHolderName = "وكيل التوزيع",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            toHolderId = "POS_SHOP_1",
+            toHolderName = "بقالة الأمل",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            partyId = "PARTY_POS_1",
+            packageId = "PKG_200",
+            profileName = "فئة 200",
+            unitPrice = 200L,
+            quantity = 2,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CASH
+        )
+        assertTrue(distToPos.isSuccess)
+        assertEquals(2, syncManager.voucherTransfersFlow.value.size)
+
+        // Verify balances: Admin = 1, Agent = 1, POS = 2
+        val vouchersNow = syncManager.walletVouchersFlow.value
+        assertEquals(1, vouchersNow.count { it.holderId == "ADMIN" && it.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE })
+        assertEquals(1, vouchersNow.count { it.holderId == "AGENT_1" && it.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE })
+        assertEquals(2, vouchersNow.count { it.holderId == "POS_SHOP_1" && it.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE })
+
+        // Step 5: POS Merchant executes Atomic Pop & Burn Sale (1st voucher)
+        val firstSale = syncManager.popAndSellVoucherAtomically(
+            networkId = netId,
+            sellerHolderId = "POS_SHOP_1",
+            sellerName = "بقالة الأمل",
+            profileName = "فئة 200",
+            customerPhone = "777123456"
+        )
+        assertTrue(firstSale.isSuccess)
+        val sold1 = firstSale.getOrThrow()
+        assertEquals(com.example.data.wallet.WalletVoucherStatus.SOLD, sold1.status)
+        assertEquals("POS_SHOP_1", sold1.soldBy)
+        assertNotNull(sold1.soldAt)
+
+        // Verify WhatsApp formatted message contains Network Name, Package, Voucher Code, and Hotspot Login URL
+        val waMsg = com.example.data.wallet.SmartVoucherParser.buildWhatsAppVoucherMessage(
+            voucher = sold1,
+            networkName = "شبكة طلقة نت",
+            hotspotDomain = "login.net",
+            supportPhone = "770000000"
+        )
+        assertTrue(waMsg.contains("شبكة طلقة نت"))
+        assertTrue(waMsg.contains("فئة 200"))
+        assertTrue(waMsg.contains(sold1.code))
+        assertTrue(waMsg.contains("http://login.net/login?username=${sold1.code}"))
+
+        // 2nd sale from POS wallet succeeds and returns a DIFFERENT voucher code
+        val secondSale = syncManager.popAndSellVoucherAtomically(
+            networkId = netId,
+            sellerHolderId = "POS_SHOP_1",
+            sellerName = "بقالة الأمل",
+            profileName = "فئة 200"
+        )
+        assertTrue(secondSale.isSuccess)
+        val sold2 = secondSale.getOrThrow()
+        assertTrue("Second sold voucher must never equal first sold voucher", sold1.code != sold2.code)
+
+        // 3rd sale from POS wallet must fail because POS balance is now 0
+        val thirdSale = syncManager.popAndSellVoucherAtomically(
+            networkId = netId,
+            sellerHolderId = "POS_SHOP_1",
+            sellerName = "بقالة الأمل",
+            profileName = "فئة 200"
+        )
+        assertTrue(thirdSale.isFailure)
     }
 }

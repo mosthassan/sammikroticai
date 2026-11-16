@@ -2022,7 +2022,512 @@ class FirestoreSyncManager(
         val updated = listOf(item) + _syncHistory.value.take(19)
         _syncHistory.value = updated
     }
+
+    // =========================================================================
+    // SMART HIERARCHICAL VOUCHER WALLET (ONLINE-FIRST FIRESTORE ENGINE)
+    // Collections: `wallet_vouchers` & `voucher_transfers`
+    // =========================================================================
+
+    private val _walletVouchersFlow = MutableStateFlow<List<com.example.data.wallet.WalletVoucher>>(emptyList())
+    val walletVouchersFlow: StateFlow<List<com.example.data.wallet.WalletVoucher>> = _walletVouchersFlow.asStateFlow()
+
+    private val _voucherTransfersFlow = MutableStateFlow<List<com.example.data.wallet.VoucherTransferRecord>>(emptyList())
+    val voucherTransfersFlow: StateFlow<List<com.example.data.wallet.VoucherTransferRecord>> = _voucherTransfersFlow.asStateFlow()
+
+    private var vouchersListenerRegistration: com.google.firebase.firestore.ListenerRegistration? = null
+    private var transfersListenerRegistration: com.google.firebase.firestore.ListenerRegistration? = null
+    private var listeningWalletNetworkId: String? = null
+
+    /**
+     * Attaches real-time Firestore `SnapshotListener`s on `wallet_vouchers` and `voucher_transfers`
+     * scoped to [networkId] so Admin, Agent, and POS wallets update instantaneously.
+     */
+    fun attachWalletRealtimeListeners(networkId: String) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        if (firestoreAdapter != null) {
+            // In test/adapter mode, no real Firebase ListenerRegistration is needed
+            return
+        }
+        val fs = firestore ?: return
+        if (listeningWalletNetworkId == safeNetId && vouchersListenerRegistration != null) {
+            return
+        }
+        detachWalletRealtimeListeners()
+        listeningWalletNetworkId = safeNetId
+
+        try {
+            vouchersListenerRegistration = fs.collection("wallet_vouchers")
+                .whereEqualTo("networkId", safeNetId)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        Log.w("FirestoreSyncManager", "wallet_vouchers SnapshotListener error: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snapshot != null) {
+                        val list = snapshot.documents.mapNotNull { doc ->
+                            com.example.data.wallet.WalletVoucher.fromMap(doc.data)
+                        }.sortedByDescending { it.createdAt }
+                        _walletVouchersFlow.value = list
+                    }
+                }
+
+            transfersListenerRegistration = fs.collection("voucher_transfers")
+                .whereEqualTo("networkId", safeNetId)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        Log.w("FirestoreSyncManager", "voucher_transfers SnapshotListener error: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snapshot != null) {
+                        val list = snapshot.documents.mapNotNull { doc ->
+                            com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
+                        }.sortedByDescending { it.createdAt }
+                        _voucherTransfersFlow.value = list
+                    }
+                }
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "attachWalletRealtimeListeners failed: ${e.message}")
+        }
+    }
+
+    fun detachWalletRealtimeListeners() {
+        runCatching { vouchersListenerRegistration?.remove() }
+        runCatching { transfersListenerRegistration?.remove() }
+        vouchersListenerRegistration = null
+        transfersListenerRegistration = null
+        listeningWalletNetworkId = null
+    }
+
+    /**
+     * Force-fetches all `wallet_vouchers` and `voucher_transfers` for [networkId] directly from the server.
+     */
+    suspend fun refreshWalletVouchersFromCloud(networkId: String): Result<List<com.example.data.wallet.WalletVoucher>> = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        try {
+            if (firestoreAdapter != null) {
+                val rawDocs = firestoreAdapter.listCollection("wallet_vouchers")
+                val vouchers = rawDocs.mapNotNull { (_, map) ->
+                    com.example.data.wallet.WalletVoucher.fromMap(map)
+                }.filter { it.networkId == safeNetId }.sortedByDescending { it.createdAt }
+                _walletVouchersFlow.value = vouchers
+
+                val rawTransfers = firestoreAdapter.listCollection("voucher_transfers")
+                val transfers = rawTransfers.mapNotNull { (_, map) ->
+                    com.example.data.wallet.VoucherTransferRecord.fromMap(map)
+                }.filter { it.networkId == safeNetId }.sortedByDescending { it.createdAt }
+                _voucherTransfersFlow.value = transfers
+                return@withContext Result.success(vouchers)
+            }
+
+            val fs = firestore ?: return@withContext Result.failure(
+                IllegalStateException("لا يتوفر اتصال بخدمة Firebase السحابية حالياً")
+            )
+            val snap = try {
+                fs.collection("wallet_vouchers")
+                    .whereEqualTo("networkId", safeNetId)
+                    .get(com.google.firebase.firestore.Source.SERVER)
+                    .await()
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
+                    fs.collection("wallet_vouchers")
+                        .whereEqualTo("networkId", safeNetId)
+                        .get(com.google.firebase.firestore.Source.DEFAULT)
+                        .await()
+                } else {
+                    throw e
+                }
+            }
+            val vouchers = snap.documents.mapNotNull { doc ->
+                com.example.data.wallet.WalletVoucher.fromMap(doc.data)
+            }.sortedByDescending { it.createdAt }
+            _walletVouchersFlow.value = vouchers
+
+            val transfersSnap = runCatching {
+                fs.collection("voucher_transfers")
+                    .whereEqualTo("networkId", safeNetId)
+                    .get(com.google.firebase.firestore.Source.SERVER)
+                    .await()
+            }.getOrNull()
+            if (transfersSnap != null) {
+                _voucherTransfersFlow.value = transfersSnap.documents.mapNotNull { doc ->
+                    com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
+                }.sortedByDescending { it.createdAt }
+            }
+
+            Result.success(vouchers)
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "refreshWalletVouchersFromCloud error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Wizard Step 2: Inspects raw pasted or file-uploaded voucher lines against the cloud database (`wallet_vouchers`)
+     * and categorizes them into Ready, Existing in Cloud, Duplicate in Input, and Invalid.
+     */
+    suspend fun inspectVoucherCandidatesInCloud(
+        networkId: String,
+        rawText: String,
+        profileName: String,
+        packageId: String,
+        unitPrice: Long
+    ): Result<com.example.data.wallet.VoucherInspectionReport> = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        try {
+            val refreshRes = refreshWalletVouchersFromCloud(safeNetId)
+            val existingCodes: Set<String> = if (refreshRes.isSuccess) {
+                refreshRes.getOrThrow().map { it.code.trim() }.toSet()
+            } else {
+                _walletVouchersFlow.value.filter { it.networkId == safeNetId }.map { it.code.trim() }.toSet()
+            }
+
+            val report = com.example.data.wallet.SmartVoucherParser.inspectRawInput(
+                rawText = rawText,
+                profileName = profileName,
+                packageId = packageId,
+                unitPrice = unitPrice,
+                existingCloudCodes = existingCodes
+            )
+            Result.success(report)
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "inspectVoucherCandidatesInCloud error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Wizard Step 3: Saves all ready vouchers in batch (`Firestore WriteBatch`) to `wallet_vouchers`
+     * under the Network Owner's vault (`holderId = "ADMIN"`, `holderRole = "ADMIN"`, `status = "AVAILABLE"`).
+     */
+    suspend fun saveWalletVouchersBatchToCloud(
+        networkId: String,
+        candidates: List<com.example.data.wallet.ParsedVoucherCandidate>,
+        profileName: String,
+        packageId: String,
+        unitPrice: Long
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        if (candidates.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("لا توجد كروت جاهزة للحفظ"))
+        }
+        val safeNetId = sanitizeNetworkId(networkId)
+        val now = System.currentTimeMillis()
+        val vouchersToSave = candidates.map { item ->
+            val docId = com.example.data.wallet.WalletVoucher.buildDocumentId(safeNetId, item.code)
+            com.example.data.wallet.WalletVoucher(
+                id = docId,
+                code = item.code.trim(),
+                password = item.password.trim(),
+                packageId = packageId,
+                profileName = profileName.trim().ifBlank { "فئة $unitPrice" },
+                price = unitPrice,
+                priceMinor = unitPrice * 100L,
+                networkId = safeNetId,
+                holderId = "ADMIN",
+                holderName = "خزينة المالك",
+                holderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+                status = com.example.data.wallet.WalletVoucherStatus.AVAILABLE,
+                createdAt = now
+            )
+        }
+
+        try {
+            if (firestoreAdapter != null) {
+                vouchersToSave.forEach { voucher ->
+                    firestoreAdapter.set("wallet_vouchers/${voucher.id}", voucher.toMap(), false)
+                }
+                refreshWalletVouchersFromCloud(safeNetId)
+                return@withContext Result.success(vouchersToSave.size)
+            }
+
+            val fs = firestore ?: return@withContext Result.failure(
+                IllegalStateException("خدمة Firebase السحابية غير متصلة. تأكد من الاتصال بالإنترنت.")
+            )
+
+            // Firestore WriteBatch supports up to 500 operations per batch
+            vouchersToSave.chunked(400).forEach { chunk ->
+                val batch = fs.batch()
+                chunk.forEach { voucher ->
+                    val docRef = fs.collection("wallet_vouchers").document(voucher.id)
+                    batch.set(docRef, voucher.toMap())
+                }
+                batch.commit().await()
+            }
+
+            // Update local flow immediately
+            val merged = (vouchersToSave + _walletVouchersFlow.value)
+                .distinctBy { it.id }
+                .sortedByDescending { it.createdAt }
+            _walletVouchersFlow.value = merged
+            logSync(
+                action = "تغذية خزينة الكروت",
+                email = "ADMIN",
+                records = vouchersToSave.size,
+                isSuccess = true,
+                summary = "حفظ ${vouchersToSave.size} كرت (${profileName}) في الخزينة السحابية"
+            )
+            Result.success(vouchersToSave.size)
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "saveWalletVouchersBatchToCloud failed: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Transfers ownership (`holderId`, `holderName`, `holderRole`) of [quantity] available vouchers
+     * from [fromHolderId] (`ADMIN` or `AGENT`) to [toHolderId] (`AGENT` or `POS`) via `Firestore WriteBatch`
+     * and records the operation in `voucher_transfers`.
+     */
+    suspend fun distributeWalletVouchersInCloud(
+        networkId: String,
+        fromHolderId: String,
+        fromHolderName: String,
+        fromHolderRole: com.example.data.wallet.WalletHolderRole,
+        toHolderId: String,
+        toHolderName: String,
+        toHolderRole: com.example.data.wallet.WalletHolderRole,
+        partyId: String?,
+        packageId: String,
+        profileName: String,
+        unitPrice: Long,
+        quantity: Int,
+        paymentMode: com.example.data.wallet.VoucherTransferPaymentMode
+    ): Result<com.example.data.wallet.VoucherTransferRecord> = withContext(Dispatchers.IO) {
+        if (quantity <= 0) {
+            return@withContext Result.failure(IllegalArgumentException("يرجى تحديد كمية صحيحة أكبر من صفر"))
+        }
+        val safeNetId = sanitizeNetworkId(networkId)
+        val cleanSenderId = fromHolderId.trim().ifBlank { "ADMIN" }
+        val cleanReceiverId = toHolderId.trim()
+        if (cleanReceiverId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("يرجى اختيار المستلم (الوكيل أو نقطة البيع)"))
+        }
+
+        try {
+            // Ensure fresh state from cloud before selecting available vouchers
+            refreshWalletVouchersFromCloud(safeNetId)
+            val availablePool = _walletVouchersFlow.value.filter { v ->
+                v.networkId == safeNetId &&
+                    v.holderId == cleanSenderId &&
+                    v.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE &&
+                    (v.profileName.equals(profileName.trim(), ignoreCase = true) ||
+                        (packageId.isNotBlank() && v.packageId == packageId))
+            }.sortedBy { it.createdAt }
+
+            if (availablePool.size < quantity) {
+                return@withContext Result.failure(
+                    IllegalStateException("الرصيد المتاح في محفظتك للفئة ($profileName) هو ${availablePool.size} كرت فقط، والكمية المطلوبة $quantity")
+                )
+            }
+
+            val selectedVouchers = availablePool.take(quantity)
+            val transferRecord = com.example.data.wallet.VoucherTransferRecord(
+                networkId = safeNetId,
+                fromHolderId = cleanSenderId,
+                fromHolderName = fromHolderName,
+                fromHolderRole = fromHolderRole,
+                toHolderId = cleanReceiverId,
+                toHolderName = toHolderName,
+                toHolderRole = toHolderRole,
+                partyId = partyId,
+                packageId = packageId,
+                profileName = profileName,
+                unitPrice = unitPrice,
+                unitPriceMinor = unitPrice * 100L,
+                quantity = quantity,
+                totalAmountMinor = unitPrice * 100L * quantity,
+                paymentMode = paymentMode,
+                createdAt = System.currentTimeMillis()
+            )
+
+            if (firestoreAdapter != null) {
+                selectedVouchers.forEach { v ->
+                    val updated = v.copy(
+                        holderId = cleanReceiverId,
+                        holderName = toHolderName,
+                        holderRole = toHolderRole
+                    )
+                    firestoreAdapter.set("wallet_vouchers/${v.id}", updated.toMap(), true)
+                }
+                firestoreAdapter.set("voucher_transfers/${transferRecord.transferId}", transferRecord.toMap(), false)
+                refreshWalletVouchersFromCloud(safeNetId)
+                return@withContext Result.success(transferRecord)
+            }
+
+            val fs = firestore ?: return@withContext Result.failure(
+                IllegalStateException("خدمة Firebase السحابية غير متصلة. تأكد من الاتصال بالإنترنت.")
+            )
+
+            selectedVouchers.chunked(400).forEachIndexed { idx, chunk ->
+                val batch = fs.batch()
+                chunk.forEach { v ->
+                    val docRef = fs.collection("wallet_vouchers").document(v.id)
+                    batch.update(
+                        docRef,
+                        mapOf(
+                            "holderId" to cleanReceiverId,
+                            "holderName" to toHolderName,
+                            "holderRole" to toHolderRole.code
+                        )
+                    )
+                }
+                if (idx == 0) {
+                    val transferRef = fs.collection("voucher_transfers").document(transferRecord.transferId)
+                    batch.set(transferRef, transferRecord.toMap())
+                }
+                batch.commit().await()
+            }
+
+            // Update in-memory flows immediately
+            val selectedIds = selectedVouchers.map { it.id }.toSet()
+            _walletVouchersFlow.value = _walletVouchersFlow.value.map { v ->
+                if (v.id in selectedIds) {
+                    v.copy(
+                        holderId = cleanReceiverId,
+                        holderName = toHolderName,
+                        holderRole = toHolderRole
+                    )
+                } else v
+            }
+            _voucherTransfersFlow.value = listOf(transferRecord) + _voucherTransfersFlow.value
+            Result.success(transferRecord)
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "distributeWalletVouchersInCloud error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomic Pop & Burn (`Firestore Transaction` - Online-First):
+     * Atomically claims 1 `AVAILABLE` voucher from [sellerHolderId]'s wallet for [profileName],
+     * marks it `SOLD` with `soldAt` and `soldBy`, and returns it so it can NEVER be sold twice.
+     */
+    suspend fun popAndSellVoucherAtomically(
+        networkId: String,
+        sellerHolderId: String,
+        sellerName: String,
+        profileName: String,
+        packageId: String = "",
+        customerPhone: String = ""
+    ): Result<com.example.data.wallet.WalletVoucher> = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        val cleanSellerId = sellerHolderId.trim().ifBlank { "ADMIN" }
+        val now = System.currentTimeMillis()
+
+        try {
+            if (firestoreAdapter != null) {
+                refreshWalletVouchersFromCloud(safeNetId)
+                val candidate = _walletVouchersFlow.value.firstOrNull { v ->
+                    v.networkId == safeNetId &&
+                        v.holderId == cleanSellerId &&
+                        v.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE &&
+                        (v.profileName.equals(profileName.trim(), ignoreCase = true) ||
+                            (packageId.isNotBlank() && v.packageId == packageId))
+                } ?: return@withContext Result.failure(
+                    IllegalStateException("نفد رصيد الكروت المتاحة لهذه الباقة ($profileName) في محفظتك")
+                )
+
+                val soldVoucher = candidate.copy(
+                    status = com.example.data.wallet.WalletVoucherStatus.SOLD,
+                    soldAt = now,
+                    soldBy = cleanSellerId,
+                    soldByName = sellerName,
+                    customerPhone = customerPhone.trim().takeIf { it.isNotBlank() }
+                )
+                firestoreAdapter.set("wallet_vouchers/${soldVoucher.id}", soldVoucher.toMap(), true)
+                refreshWalletVouchersFromCloud(safeNetId)
+                return@withContext Result.success(soldVoucher)
+            }
+
+            val fs = firestore ?: return@withContext Result.failure(
+                IllegalStateException("يتطلب البيع الفوري اتصالاً مباشراً بالسحابة (Online-First). تحقق من الإنترنت.")
+            )
+
+            // Fetch candidate available documents directly from SERVER to avoid stale cache
+            val querySnap = fs.collection("wallet_vouchers")
+                .whereEqualTo("networkId", safeNetId)
+                .whereEqualTo("holderId", cleanSellerId)
+                .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
+                .get(com.google.firebase.firestore.Source.SERVER)
+                .await()
+
+            val matchingDocs = querySnap.documents.mapNotNull { doc ->
+                com.example.data.wallet.WalletVoucher.fromMap(doc.data)
+            }.filter { v ->
+                v.profileName.equals(profileName.trim(), ignoreCase = true) ||
+                    (packageId.isNotBlank() && v.packageId == packageId)
+            }.sortedBy { it.createdAt }
+
+            if (matchingDocs.isEmpty()) {
+                return@withContext Result.failure(
+                    IllegalStateException("نفد رصيد الكروت المتاحة لهذه الباقة ($profileName) في محفظتك")
+                )
+            }
+
+            // Try candidates in order using an atomic Firestore Transaction
+            var soldResult: com.example.data.wallet.WalletVoucher? = null
+            for (candidate in matchingDocs.take(5)) {
+                val docRef = fs.collection("wallet_vouchers").document(candidate.id)
+                try {
+                    val txVoucher = fs.runTransaction { transaction ->
+                        val freshSnap = transaction.get(docRef)
+                        if (!freshSnap.exists()) {
+                            throw IllegalStateException("VOUCHER_MISSING")
+                        }
+                        val currentStatus = freshSnap.getString("status").orEmpty()
+                        val currentHolder = freshSnap.getString("holderId").orEmpty()
+                        if (currentStatus != com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code ||
+                            currentHolder != cleanSellerId
+                        ) {
+                            throw IllegalStateException("VOUCHER_ALREADY_CLAIMED")
+                        }
+                        val soldMap = mutableMapOf<String, Any?>(
+                            "status" to com.example.data.wallet.WalletVoucherStatus.SOLD.code,
+                            "soldAt" to now,
+                            "soldBy" to cleanSellerId,
+                            "soldByName" to sellerName
+                        )
+                        if (customerPhone.isNotBlank()) {
+                            soldMap["customerPhone"] = customerPhone.trim()
+                        }
+                        transaction.update(docRef, soldMap)
+                        candidate.copy(
+                            status = com.example.data.wallet.WalletVoucherStatus.SOLD,
+                            soldAt = now,
+                            soldBy = cleanSellerId,
+                            soldByName = sellerName,
+                            customerPhone = customerPhone.trim().takeIf { it.isNotBlank() }
+                        )
+                    }.await()
+                    soldResult = txVoucher
+                    break
+                } catch (txEx: Exception) {
+                    if (txEx.message?.contains("VOUCHER_ALREADY_CLAIMED") == true ||
+                        txEx.message?.contains("VOUCHER_MISSING") == true
+                    ) {
+                        // Another concurrent request claimed this voucher; try next candidate
+                        continue
+                    } else {
+                        throw txEx
+                    }
+                }
+            }
+
+            val finalSold = soldResult ?: return@withContext Result.failure(
+                IllegalStateException("تعذر سحب الكرت بسبب التزاحم السحابي، حاول مرة أخرى")
+            )
+
+            // Update local flow immediately
+            _walletVouchersFlow.value = _walletVouchersFlow.value.map { v ->
+                if (v.id == finalSold.id) finalSold else v
+            }
+            Result.success(finalSold)
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "popAndSellVoucherAtomically error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
 }
+
 
 
 
