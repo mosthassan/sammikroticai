@@ -60,6 +60,133 @@ class CardStudioRepository(
         loadData()
     }
 
+    fun reloadFromDisk() {
+        loadData()
+    }
+
+    fun getTemplatesSync(): List<CardTemplate> = _templates.value
+
+    fun getBatchesSync(): List<CardBatch> = _batches.value
+
+    private fun ensureCustomBgBase64Populated(template: CardTemplate): CardTemplate {
+        val path = template.customBackgroundImagePath
+        if (!path.isNullOrBlank()) {
+            val file = File(path)
+            if (file.exists() && file.length() > 0L) {
+                val b64 = runCatching {
+                    android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
+                }.getOrNull()
+                if (!b64.isNullOrBlank()) {
+                    return template.copy(customBackgroundImageBase64 = b64)
+                }
+            }
+        }
+        return template
+    }
+
+    private fun materializeCustomBgFile(template: CardTemplate): CardTemplate {
+        val b64 = template.customBackgroundImageBase64
+        val dir = File(context.filesDir, "card_templates").apply { mkdirs() }
+        val expectedFile = File(dir, "template_${template.id}_bg.png")
+
+        if (!b64.isNullOrBlank()) {
+            val currentPath = template.customBackgroundImagePath
+            val currentFile = currentPath?.let { File(it) }
+            val targetFile = if (currentFile != null && currentFile.exists() && currentFile.length() > 0L) {
+                currentFile
+            } else {
+                runCatching {
+                    val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                    if (bytes.isNotEmpty()) {
+                        expectedFile.writeBytes(bytes)
+                    }
+                }
+                expectedFile
+            }
+            if (targetFile.exists() && targetFile.length() > 0L) {
+                return template.copy(customBackgroundImagePath = targetFile.absolutePath)
+            }
+        } else if (!template.customBackgroundImagePath.isNullOrBlank()) {
+            val currentFile = File(template.customBackgroundImagePath)
+            if (!currentFile.exists()) {
+                if (expectedFile.exists() && expectedFile.length() > 0L) {
+                    val recB64 = runCatching {
+                        android.util.Base64.encodeToString(expectedFile.readBytes(), android.util.Base64.NO_WRAP)
+                    }.getOrNull()
+                    return template.copy(
+                        customBackgroundImagePath = expectedFile.absolutePath,
+                        customBackgroundImageBase64 = recB64
+                    )
+                } else {
+                    return template.copy(customBackgroundImagePath = null)
+                }
+            }
+        }
+        return template
+    }
+
+    fun exportTemplatesJsonArray(): org.json.JSONArray {
+        return try {
+            val enriched = _templates.value.map { ensureCustomBgBase64Populated(it) }
+            val type = Types.newParameterizedType(List::class.java, CardTemplate::class.java)
+            val adapter = moshi.adapter<List<CardTemplate>>(type)
+            org.json.JSONArray(adapter.toJson(enriched))
+        } catch (_: Exception) {
+            org.json.JSONArray()
+        }
+    }
+
+    fun exportBatchesJsonArray(): org.json.JSONArray {
+        return try {
+            val enriched = _batches.value.map { batch ->
+                batch.copy(templateSnapshot = ensureCustomBgBase64Populated(batch.templateSnapshot))
+            }
+            val type = Types.newParameterizedType(List::class.java, CardBatch::class.java)
+            val adapter = moshi.adapter<List<CardBatch>>(type)
+            org.json.JSONArray(adapter.toJson(enriched))
+        } catch (_: Exception) {
+            org.json.JSONArray()
+        }
+    }
+
+    fun restoreTemplatesFromJsonArray(arr: org.json.JSONArray?): Int {
+        if (arr == null || arr.length() == 0) return 0
+        return try {
+            val type = Types.newParameterizedType(List::class.java, CardTemplate::class.java)
+            val adapter = moshi.adapter<List<CardTemplate>>(type)
+            val parsed = adapter.fromJson(arr.toString()) ?: emptyList()
+            if (parsed.isNotEmpty()) {
+                val materialized = parsed.map { ensureCustomBgBase64Populated(materializeCustomBgFile(it)) }
+                _templates.value = materialized
+                saveTemplatesSync(materialized)
+                materialized.size
+            } else 0
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    fun restoreBatchesFromJsonArray(arr: org.json.JSONArray?): Int {
+        if (arr == null) return 0
+        return try {
+            val type = Types.newParameterizedType(List::class.java, CardBatch::class.java)
+            val adapter = moshi.adapter<List<CardBatch>>(type)
+            val parsed = adapter.fromJson(arr.toString()) ?: emptyList()
+            val materialized = parsed.map { batch ->
+                batch.copy(
+                    templateSnapshot = ensureCustomBgBase64Populated(
+                        materializeCustomBgFile(batch.templateSnapshot)
+                    )
+                )
+            }
+            _batches.value = materialized
+            saveBatchesSync(materialized)
+            materialized.size
+        } catch (_: Exception) {
+            0
+        }
+    }
+
     private fun loadData() {
         try {
             if (templatesFile.exists()) {
@@ -67,7 +194,10 @@ class CardStudioRepository(
                 val type = Types.newParameterizedType(List::class.java, CardTemplate::class.java)
                 val adapter = moshi.adapter<List<CardTemplate>>(type)
                 val loaded = adapter.fromJson(json) ?: getInitialTemplates()
-                _templates.value = if (loaded.isEmpty()) getInitialTemplates() else loaded
+                val resolved = (if (loaded.isEmpty()) getInitialTemplates() else loaded).map {
+                    materializeCustomBgFile(it)
+                }
+                _templates.value = resolved
             } else {
                 _templates.value = getInitialTemplates()
                 saveTemplatesSync(_templates.value)
@@ -77,7 +207,10 @@ class CardStudioRepository(
                 val json = AtomicFile(batchesFile).openRead().bufferedReader().use { it.readText() }
                 val type = Types.newParameterizedType(List::class.java, CardBatch::class.java)
                 val adapter = moshi.adapter<List<CardBatch>>(type)
-                _batches.value = adapter.fromJson(json) ?: emptyList()
+                val loadedBatches = adapter.fromJson(json) ?: emptyList()
+                _batches.value = loadedBatches.map { batch ->
+                    batch.copy(templateSnapshot = materializeCustomBgFile(batch.templateSnapshot))
+                }
             }
             if (injectionJournalFile.exists()) {
                 val injectedByBatch = injectionJournalFile.useLines { lines ->
@@ -108,12 +241,13 @@ class CardStudioRepository(
     }
 
     suspend fun saveTemplate(template: CardTemplate) = withContext(ioDispatcher) {
+        val enriched = ensureCustomBgBase64Populated(template)
         val current = _templates.value.toMutableList()
-        val index = current.indexOfFirst { it.id == template.id }
+        val index = current.indexOfFirst { it.id == enriched.id }
         if (index >= 0) {
-            current[index] = template
+            current[index] = enriched
         } else {
-            current.add(0, template)
+            current.add(0, enriched)
         }
         _templates.value = current
         saveTemplatesSync(current)

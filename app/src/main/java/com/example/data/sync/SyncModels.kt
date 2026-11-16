@@ -19,6 +19,8 @@ data class SyncMetadata(
     val totalDevices: Int = 0,
     val totalNetworkDevices: Int = totalDevices,
     val totalCurrencyRates: Int = 0,
+    val totalCardTemplates: Int = 0,
+    val totalCardBatches: Int = 0,
     val networkName: String = "",
     val organizationName: String = "",
     val hasNetworkProfile: Boolean = false,

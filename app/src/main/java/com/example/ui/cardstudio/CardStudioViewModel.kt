@@ -156,12 +156,28 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     init {
         viewModelScope.launch {
             repository.templates.collect { list ->
-                if (list.isNotEmpty() && !initialTemplateLoaded) {
-                    initialTemplateLoaded = true
-                    val template = list.first()
-                    _uiState.update {
-                        it.copy(editingTemplate = template, batchProfileInput = template.targetPackageProfile)
-                            .withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber())
+                if (list.isNotEmpty()) {
+                    if (!initialTemplateLoaded) {
+                        initialTemplateLoaded = true
+                        val template = list.first()
+                        _uiState.update {
+                            it.copy(editingTemplate = template, batchProfileInput = template.targetPackageProfile)
+                                .withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber())
+                        }
+                    } else {
+                        val currentEditing = _uiState.value.editingTemplate
+                        val matchingInRepo = list.firstOrNull { it.id == currentEditing.id }
+                        if (matchingInRepo == null) {
+                            val first = list.first()
+                            _uiState.update {
+                                it.copy(editingTemplate = first, batchProfileInput = first.targetPackageProfile)
+                                    .withBatchIdentity(first, first.targetPackageProfile, nextBatchNumber())
+                            }
+                        } else if (matchingInRepo != currentEditing) {
+                            _uiState.update {
+                                it.copy(editingTemplate = matchingInRepo)
+                            }
+                        }
                     }
                 }
             }
@@ -326,9 +342,13 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                         input.copyTo(output)
                     }
                 }
+                val encodedB64 = runCatching {
+                    android.util.Base64.encodeToString(targetFile.readBytes(), android.util.Base64.NO_WRAP)
+                }.getOrNull()
                 val updated = _uiState.value.editingTemplate.copy(
                     customBackgroundImagePath = targetFile.absolutePath,
-                    customBackgroundImageUri = uri.toString()
+                    customBackgroundImageUri = uri.toString(),
+                    customBackgroundImageBase64 = encodedB64
                 )
                 _uiState.value = _uiState.value.copy(editingTemplate = updated)
                 repository.saveTemplate(updated)
@@ -347,7 +367,8 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
             }
             val updated = current.copy(
                 customBackgroundImagePath = null,
-                customBackgroundImageUri = null
+                customBackgroundImageUri = null,
+                customBackgroundImageBase64 = null
             )
             _uiState.value = _uiState.value.copy(editingTemplate = updated)
             repository.saveTemplate(updated)

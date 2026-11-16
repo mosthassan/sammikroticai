@@ -335,6 +335,27 @@ class BackupRestoreUseCase(
             root.put("networkProfile", profObj)
         }
 
+        // 17. Card Studio Templates & Custom Studio Designs (قوالب تصميم الكروت وخلفيات الاستديو)
+        // 18. Card Studio Batches (دفعات الكروت المولدة)
+        // 19. Saved Router Connection Profiles (ملفات اتصال الميكروتك)
+        context?.let { ctx ->
+            runCatching {
+                val studioRepo = com.example.data.card.CardStudioRepository.getInstance(ctx)
+                val templatesArr = studioRepo.exportTemplatesJsonArray()
+                root.put("card_templates", templatesArr)
+                root.put("cardTemplates", templatesArr)
+
+                val batchesArr = studioRepo.exportBatchesJsonArray()
+                root.put("card_batches", batchesArr)
+                root.put("cardBatches", batchesArr)
+            }
+            runCatching {
+                val routerRepo = com.example.data.network.RouterProfilesRepository(ctx)
+                val routerBackupJson = routerRepo.exportEncryptedBackup()
+                root.put("router_profiles", JSONObject(routerBackupJson))
+            }
+        }
+
         val rawJson = root.toString(2)
         val hash = sha256(rawJson)
         root.put("sha256", hash)
@@ -771,6 +792,26 @@ class BackupRestoreUseCase(
                 effectiveNetworkRepository?.restoreNetworkProfile(profileDto)
             }
 
+            // 17 & 18. Restore Card Studio Templates, Custom Studio Background Images & Batches
+            context?.let { ctx ->
+                val templatesArr = root.optJSONArray("card_templates") ?: root.optJSONArray("cardTemplates")
+                val batchesArr = root.optJSONArray("card_batches") ?: root.optJSONArray("cardBatches")
+                if (templatesArr != null || batchesArr != null) {
+                    val studioRepo = com.example.data.card.CardStudioRepository.getInstance(ctx)
+                    if (templatesArr != null && templatesArr.length() > 0) {
+                        studioRepo.restoreTemplatesFromJsonArray(templatesArr)
+                    }
+                    if (batchesArr != null) {
+                        studioRepo.restoreBatchesFromJsonArray(batchesArr)
+                    }
+                }
+                val routerProfilesObj = root.optJSONObject("router_profiles")
+                if (routerProfilesObj != null) {
+                    val routerRepo = com.example.data.network.RouterProfilesRepository(ctx)
+                    routerRepo.restoreEncryptedBackup(routerProfilesObj.toString())
+                }
+            }
+
             // Re-install SQLite triggers
             AppDatabase.installTriggers(sdb)
 
@@ -778,7 +819,7 @@ class BackupRestoreUseCase(
             invariants.verifyAll(failFast = true)
         }
 
-        "تمت استعادة البيانات بنجاح ومطابقة تسلسل المستندات والثوابت المحاسبية 100%"
+        "تمت استعادة كافة البيانات المحاسبية وقوالب تصميم الكروت والاستديو بنجاح 100%"
     }
 
     suspend fun createBackupPayload(): AppBackupData {

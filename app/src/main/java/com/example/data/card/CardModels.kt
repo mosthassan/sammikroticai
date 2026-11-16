@@ -200,6 +200,7 @@ data class CardTemplate(
     val codeBoxStyle: CodeBoxStyle = CodeBoxStyle.MODERN_BOX,
     val customBackgroundImagePath: String? = null,
     val customBackgroundImageUri: String? = null,
+    val customBackgroundImageBase64: String? = null,
     val overlayAlpha: Float = 0.12f,
     val showNetworkName: Boolean = true,
     val showCreationDate: Boolean = true,

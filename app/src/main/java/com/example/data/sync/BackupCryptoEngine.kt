@@ -266,6 +266,8 @@ object BackupCryptoEngine {
         val assetsArr = root.optJSONArray("assets")
         val ratesArr = root.optJSONArray("currency_rates")
         val devicesArr = root.optJSONArray("network_devices") ?: root.optJSONArray("networkDevices")
+        val cardTemplatesArr = root.optJSONArray("card_templates") ?: root.optJSONArray("cardTemplates")
+        val cardBatchesArr = root.optJSONArray("card_batches") ?: root.optJSONArray("cardBatches")
 
         val tableRowCounts = mapOf(
             "documents" to (docsArr?.length() ?: 0),
@@ -278,7 +280,9 @@ object BackupCryptoEngine {
             "allocations" to (allocArr?.length() ?: 0),
             "assets" to (assetsArr?.length() ?: 0),
             "currency_rates" to (ratesArr?.length() ?: 0),
-            "network_devices" to (devicesArr?.length() ?: 0)
+            "network_devices" to (devicesArr?.length() ?: 0),
+            "card_templates" to (cardTemplatesArr?.length() ?: 0),
+            "card_batches" to (cardBatchesArr?.length() ?: 0)
         )
 
         val totalRecords = tableRowCounts.values.sum() + (if (orgObj != null) 1 else 0) + (if (profileObj != null) 1 else 0)

@@ -794,7 +794,7 @@ fun CloudSyncSheet(
                     }
 
                     Text(
-                        text = "ملف نسخة احتياطية محلي كامل (.json) يحتوي على كامل القيود المحاسبية، السندات، الفواتير، أرصدة العملاء، وأجهزة الشبكة مع التوقيع الرقمي SHA-256.",
+                        text = "ملف نسخة احتياطية محلي كامل (.json) يحتوي على كامل القيود المحاسبية، السندات، الفواتير، أرصدة العملاء، أجهزة الشبكة، وقوالب تصميم الكروت وخلفيات الاستديو مع التوقيع الرقمي SHA-256.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         lineHeight = 16.sp
@@ -971,8 +971,8 @@ fun CloudSyncSheet(
                     ) {
                         SyncMetricItem(title = "أجهزة الشبكة", count = syncMeta?.totalDevices ?: syncMeta?.totalNetworkDevices ?: 0)
                         SyncMetricItem(title = "أسعار الصرف", count = syncMeta?.totalCurrencyRates ?: 0)
-                        SyncMetricItem(title = "الخزائن", count = syncMeta?.totalTreasuries ?: 0)
-                        SyncMetricItem(title = "هوية الشبكة", count = if (syncMeta?.hasNetworkProfile == true || !syncMeta?.networkName.isNullOrBlank()) 1 else 0)
+                        SyncMetricItem(title = "قوالب الاستديو", count = syncMeta?.totalCardTemplates ?: 0)
+                        SyncMetricItem(title = "دفعات الكروت", count = syncMeta?.totalCardBatches ?: 0)
                     }
                 }
             }
@@ -1254,6 +1254,7 @@ fun CloudSyncSheet(
                                 Text("إصدار التطبيق: ${meta.appVersionCode}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text("المستندات: ${meta.documentsCount} | القيود: ${meta.journalLinesCount}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text("الأجهزة: ${meta.networkDevicesCount} | أسعار الصرف: ${meta.currencyRatesCount}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("قوالب الكروت والاستديو: ${meta.cardTemplatesCount} | دفعات الكروت: ${meta.cardBatchesCount}", fontSize = 11.sp, color = BrandCyanPrimary, fontWeight = FontWeight.SemiBold)
                                 if (meta.isChunked) {
                                     val sizeKb = meta.totalCipherBytes / 1024
                                     Text("الهيكلية: مشفرة ومجزأة (${meta.chunkCount} أجزاء • $sizeKb ك.ب)", fontSize = 11.sp, color = BrandCyanPrimary, fontWeight = FontWeight.Bold)

@@ -541,4 +541,121 @@ class CloudBackupChunkedRestoreTest {
         assertEquals("Roundtrip of large dataset must match exactly", largeJson.length, roundtripJson.length)
         assertEquals("Roundtrip of large dataset content must match", largeJson, roundtripJson)
     }
+
+    // 9. Card Studio Templates, Custom Studio Background Images & Batches Cloud Backup & Cross-Device Restore
+    @Test
+    fun testCloudBackupAndRestoreIncludesCardStudioTemplatesCustomBackgroundsAndBatches() = runBlocking {
+        val passphrase = "StudioBackupPassphrase!2026"
+        val testUid = "user_studio_owner_01"
+        val testEmail = "mosthassan.ye@gmail.com"
+
+        val studioRepo = com.example.data.card.CardStudioRepository.getInstance(context)
+        studioRepo.resetToDefaultTemplates()
+
+        // 1. Create a fake custom studio background image on "Phone A"
+        val bgDir = java.io.File(context.filesDir, "card_templates").apply { mkdirs() }
+        val customTemplateId = "tpl_custom_studio_vip_777"
+        val bgFile = java.io.File(bgDir, "template_${customTemplateId}_bg.png")
+        val fakePngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x11, 0x22, 0x33, 0x44)
+        bgFile.writeBytes(fakePngBytes)
+
+        // 2. Save a custom CardTemplate with custom element coordinates, grid settings, and studio background image
+        val customTemplate = com.example.data.card.CardTemplate(
+            id = customTemplateId,
+            name = "قالب استديو طلقة نت المخصص 1000 ريال",
+            targetPackageProfile = "5G_30D_VIP",
+            targetPackageName = "باقة 1000 VIP",
+            networkName = "شبكة طلقة نت",
+            priceText = "1000 ر.ي",
+            quotaText = "5 جيجابايت",
+            validityText = "30 يوم",
+            supportPhone = "777027272",
+            customBackgroundImagePath = bgFile.absolutePath,
+            codeBoxLayout = com.example.data.card.ElementLayout(
+                xRatio = 0.55f,
+                yRatio = 0.62f,
+                widthRatio = 0.68f,
+                heightRatio = 0.28f,
+                isBold = true
+            ),
+            printGridSettings = com.example.data.card.CardPrintGridSettings(
+                isCustom = true,
+                columns = 4,
+                rows = 10
+            )
+        )
+        studioRepo.saveTemplate(customTemplate)
+
+        // 3. Generate a CardBatch using this custom template
+        val generatedBatch = studioRepo.generateBatch(
+            template = customTemplate,
+            profileName = "5G_30D_VIP",
+            count = 12,
+            prefix = "99",
+            usernameLength = 6,
+            passwordPattern = com.example.data.card.PasswordPattern.SAME_AS_USERNAME
+        )
+        assertEquals(12, generatedBatch.cards.size)
+
+        // 4. Push full backup to Firebase cloud from Phone A
+        val adapter = TestFirestoreAdapter()
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = backupRestoreUseCase,
+            networkRepository = networkRepository,
+            deviceDao = networkRepository,
+            firestoreAdapter = adapter
+        )
+
+        val pushRes = syncManager.syncPush(testUid, testEmail, passphrase)
+        assertTrue("Cloud backup push must succeed: ${pushRes.exceptionOrNull()?.message}", pushRes.isSuccess)
+
+        // Verify remote backup metadata reports cardTemplatesCount and cardBatchesCount
+        val remoteMeta = syncManager.checkRemoteBackup(testUid, testEmail)
+        assertNotNull("Remote backup metadata must exist", remoteMeta)
+        assertTrue("Remote backup must contain custom + default templates", (remoteMeta?.cardTemplatesCount ?: 0) >= 6)
+        assertTrue("Remote backup must contain generated batch", (remoteMeta?.cardBatchesCount ?: 0) >= 1)
+
+        // 5. Simulate switching to a brand-new "Phone B": wipe local templates, batches, and delete the studio PNG file!
+        studioRepo.resetToDefaultTemplates()
+        studioRepo.deleteBatch(generatedBatch.id)
+        bgFile.delete()
+        assertFalse("Background file must be deleted before restore", bgFile.exists())
+        assertFalse(
+            "Custom template must not exist locally before restore",
+            studioRepo.getTemplatesSync().any { it.id == customTemplateId }
+        )
+
+        // 6. Pull and restore from cloud on Phone B
+        val pullRes = syncManager.syncPull(testUid, testEmail, passphrase)
+        assertTrue("Cloud backup pull must succeed: ${pullRes.exceptionOrNull()?.message}", pullRes.isSuccess)
+
+        // 7. Verify custom Card Studio template, element layout, print grid, and studio background image file are 100% restored!
+        val restoredTemplate = studioRepo.getTemplatesSync().firstOrNull { it.id == customTemplateId }
+        assertNotNull("Custom studio template must be restored on new phone", restoredTemplate)
+        assertEquals("قالب استديو طلقة نت المخصص 1000 ريال", restoredTemplate?.name)
+        assertEquals("5G_30D_VIP", restoredTemplate?.targetPackageProfile)
+        assertEquals(0.55f, restoredTemplate?.codeBoxLayout?.xRatio ?: 0f, 0.001f)
+        assertEquals(0.62f, restoredTemplate?.codeBoxLayout?.yRatio ?: 0f, 0.001f)
+        assertEquals(4, restoredTemplate?.printGridSettings?.columns)
+        assertEquals(10, restoredTemplate?.printGridSettings?.rows)
+
+        // Verify the custom background image file was materialized back onto disk on Phone B
+        val restoredBgPath = restoredTemplate?.customBackgroundImagePath
+        assertNotNull("Restored template must have local customBackgroundImagePath", restoredBgPath)
+        val restoredBgFile = java.io.File(restoredBgPath!!)
+        assertTrue("Restored studio background image file must exist on disk", restoredBgFile.exists())
+        org.junit.Assert.assertArrayEquals(
+            "Restored studio background image bytes must match original PNG 100%",
+            fakePngBytes,
+            restoredBgFile.readBytes()
+        )
+
+        // Verify generated CardBatch was also restored
+        val restoredBatch = studioRepo.getBatchesSync().firstOrNull { it.id == generatedBatch.id }
+        assertNotNull("Generated card batch must be restored on new phone", restoredBatch)
+        assertEquals(12, restoredBatch?.cards?.size)
+        assertEquals(customTemplateId, restoredBatch?.templateId)
+    }
 }

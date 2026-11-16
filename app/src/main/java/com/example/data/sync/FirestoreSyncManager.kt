@@ -51,6 +51,8 @@ data class CloudBackupMeta(
     val checksum: String,
     val networkDevicesCount: Int = 0,
     val currencyRatesCount: Int = 0,
+    val cardTemplatesCount: Int = 0,
+    val cardBatchesCount: Int = 0,
     val networkName: String = "",
     val organizationName: String = "",
     val hasNetworkProfile: Boolean = false,
@@ -284,6 +286,8 @@ class FirestoreSyncManager(
                 totalDevices = prefs.getInt("last_sync_devices", 0),
                 totalNetworkDevices = prefs.getInt("last_sync_devices", 0),
                 totalCurrencyRates = prefs.getInt("last_sync_rates", 0),
+                totalCardTemplates = prefs.getInt("last_sync_card_templates", 0),
+                totalCardBatches = prefs.getInt("last_sync_card_batches", 0),
                 networkName = prefs.getString("last_sync_net_name", "") ?: "",
                 organizationName = prefs.getString("last_sync_org_name", "") ?: "",
                 hasNetworkProfile = prefs.getBoolean("last_sync_has_profile", false)
@@ -335,6 +339,8 @@ class FirestoreSyncManager(
                     val parties = latest.tableRowCounts["parties"] ?: 0
                     val devices = latest.tableRowCounts["network_devices"] ?: 0
                     val rates = latest.tableRowCounts["currency_rates"] ?: 0
+                    val templates = latest.tableRowCounts["card_templates"] ?: 0
+                    val batches = latest.tableRowCounts["card_batches"] ?: 0
 
                     return@withContext CloudBackupMeta(
                         uid = safeUid,
@@ -347,6 +353,8 @@ class FirestoreSyncManager(
                         checksum = latest.preEncryptionPayloadSha256,
                         networkDevicesCount = devices,
                         currencyRatesCount = rates,
+                        cardTemplatesCount = templates,
+                        cardBatchesCount = batches,
                         networkName = latest.networkName,
                         organizationName = latest.organizationName,
                         hasNetworkProfile = latest.networkName.isNotBlank(),
@@ -613,6 +621,8 @@ class FirestoreSyncManager(
             val treasuriesCount = manifest.tableRowCounts["treasuries"] ?: 0
             val devicesCount = manifest.tableRowCounts["network_devices"] ?: 0
             val ratesCount = manifest.tableRowCounts["currency_rates"] ?: 0
+            val cardTemplatesCount = manifest.tableRowCounts["card_templates"] ?: 0
+            val cardBatchesCount = manifest.tableRowCounts["card_batches"] ?: 0
 
             prefs.edit()
                 .putLong("last_sync_timestamp", now)
@@ -624,6 +634,8 @@ class FirestoreSyncManager(
                 .putInt("last_sync_treasuries", treasuriesCount)
                 .putInt("last_sync_devices", devicesCount)
                 .putInt("last_sync_rates", ratesCount)
+                .putInt("last_sync_card_templates", cardTemplatesCount)
+                .putInt("last_sync_card_batches", cardBatchesCount)
                 .putBoolean("last_sync_has_profile", manifest.networkName.isNotBlank())
                 .putString("last_sync_net_name", manifest.networkName)
                 .putString("last_sync_org_name", manifest.organizationName)
@@ -642,6 +654,8 @@ class FirestoreSyncManager(
                 totalDevices = devicesCount,
                 totalNetworkDevices = devicesCount,
                 totalCurrencyRates = ratesCount,
+                totalCardTemplates = cardTemplatesCount,
+                totalCardBatches = cardBatchesCount,
                 networkName = manifest.networkName,
                 organizationName = manifest.organizationName,
                 hasNetworkProfile = manifest.networkName.isNotBlank(),
@@ -819,12 +833,14 @@ class FirestoreSyncManager(
             val devJsonArr = restoredRoot.optJSONArray("network_devices") ?: restoredRoot.optJSONArray("networkDevices")
             val resDevCount = devJsonArr?.length() ?: 0
             val resRatesCount = restoredRoot.optJSONArray("currency_rates")?.length() ?: 0
+            val resTemplatesCount = (restoredRoot.optJSONArray("card_templates") ?: restoredRoot.optJSONArray("cardTemplates"))?.length() ?: 0
+            val resBatchesCount = (restoredRoot.optJSONArray("card_batches") ?: restoredRoot.optJSONArray("cardBatches"))?.length() ?: 0
             val resProfObj = restoredRoot.optJSONObject("network_profile") ?: restoredRoot.optJSONObject("networkProfile")
             val resOrgObj = restoredRoot.optJSONObject("organization")
             val resNetName = resProfObj?.optString("networkName", "").orEmpty()
             val resOrgName = resOrgObj?.optString("name", "").orEmpty()
 
-            val totalRecords = docsCount + linesCount + partiesCount + pkgsCount + treasuriesCount + resDevCount + resRatesCount + (if (resProfObj != null || resNetName.isNotBlank()) 1 else 0) + (if (resOrgObj != null) 1 else 0)
+            val totalRecords = docsCount + linesCount + partiesCount + pkgsCount + treasuriesCount + resDevCount + resRatesCount + resTemplatesCount + resBatchesCount + (if (resProfObj != null || resNetName.isNotBlank()) 1 else 0) + (if (resOrgObj != null) 1 else 0)
             val now = System.currentTimeMillis()
 
             prefs.edit()
@@ -837,6 +853,8 @@ class FirestoreSyncManager(
                 .putInt("last_sync_treasuries", treasuriesCount)
                 .putInt("last_sync_devices", resDevCount)
                 .putInt("last_sync_rates", resRatesCount)
+                .putInt("last_sync_card_templates", resTemplatesCount)
+                .putInt("last_sync_card_batches", resBatchesCount)
                 .putString("last_sync_net_name", resNetName)
                 .putString("last_sync_org_name", resOrgName)
                 .putBoolean("last_sync_has_profile", resProfObj != null)
@@ -854,13 +872,15 @@ class FirestoreSyncManager(
                 totalDevices = resDevCount,
                 totalNetworkDevices = resDevCount,
                 totalCurrencyRates = resRatesCount,
+                totalCardTemplates = resTemplatesCount,
+                totalCardBatches = resBatchesCount,
                 networkName = resNetName,
                 organizationName = resOrgName,
                 hasNetworkProfile = resProfObj != null,
                 isBalanced = true
             )
 
-            val successMsg = "تمت استعادة $totalRecords سجلاً من السحابة بنجاح وفك التشفير ومطابقة كافة الجداول ودفتر اليومية بنسبة 100%"
+            val successMsg = "تمت استعادة $totalRecords سجلاً (القيود المحاسبية + قوالب الكروت والاستديو) من السحابة بنجاح 100%"
             _syncState.value = SyncState.Success(
                 message = successMsg,
                 lastSyncEpochMs = now,
