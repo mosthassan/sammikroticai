@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.rounded.Engineering
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,6 +54,7 @@ import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
+import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
 import com.example.ui.viewmodel.AppViewModel
@@ -72,6 +74,7 @@ fun SmartEngineerScreen(
 
     var pendingConfirmTool by remember { mutableStateOf<SmartEngineerToolType?>(null) }
     var showMultiWanWizard by remember { mutableStateOf(false) }
+    var showSafeFixPreviewDialog by remember { mutableStateOf(false) }
 
     val availableInterfaces = remember(state.routerInterfaces, liveInterfaces) {
         if (state.routerInterfaces.isNotEmpty()) {
@@ -232,6 +235,45 @@ fun SmartEngineerScreen(
                         }
                     }
 
+                    // Mandatory Production Safety Backup Warning Banner
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = SemanticWarningAmber.copy(alpha = 0.14f),
+                            border = BorderStroke(1.5.dp, SemanticWarningAmber.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("smart_engineer_backup_warning_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = "تحذير النسخة الاحتياطية",
+                                    tint = SemanticWarningAmber,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "تنبيه هام قبل أي تعديل",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = SemanticWarningAmber
+                                    )
+                                    Text(
+                                        text = "يجب أخذ نسخة احتياطية للراوتر قبل إجراء أي أمر أو تعديل على الشبكة الحية.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextPrimaryDark
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Section 1: 1-Click AI Health Audit
                     item {
                         SmartEngineerAuditHeroCard(
@@ -241,7 +283,7 @@ fun SmartEngineerScreen(
                             isAutoFixing = state.isAutoFixing,
                             isBusy = state.isBusy,
                             onRunAudit = { viewModel.runSmartEngineerHealthAudit() },
-                            onAutoFix = { viewModel.autoFixSmartEngineerAuditIssues() }
+                            onAutoFix = { showSafeFixPreviewDialog = true }
                         )
                     }
 
@@ -316,5 +358,21 @@ fun SmartEngineerScreen(
             },
             onDismiss = { showMultiWanWizard = false }
         )
+    }
+
+    if (showSafeFixPreviewDialog) {
+        val proposals = state.auditReport?.buildSafeFixProposals().orEmpty()
+        if (proposals.isNotEmpty()) {
+            SafeFixPreviewDialog(
+                proposals = proposals,
+                onConfirmSelected = { selected ->
+                    showSafeFixPreviewDialog = false
+                    viewModel.executeSelectedSmartEngineerFixes(selected)
+                },
+                onDismiss = { showSafeFixPreviewDialog = false }
+            )
+        } else {
+            showSafeFixPreviewDialog = false
+        }
     }
 }

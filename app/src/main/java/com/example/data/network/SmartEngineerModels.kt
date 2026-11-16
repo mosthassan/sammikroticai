@@ -27,6 +27,20 @@ enum class AuditSeverity {
     CRITICAL
 }
 
+enum class SafeFixActionType {
+    DELETE_EXHAUSTED_HOTSPOT_USERS,
+    SYNC_NTP_AND_TIMEZONE,
+    DISABLE_TELNET_AND_FTP_ONLY
+}
+
+data class SafeFixProposalItem(
+    val actionType: SafeFixActionType,
+    val titleAr: String,
+    val detailAr: String,
+    val routerCommandsPreview: List<String>,
+    val isSelectedByDefault: Boolean = true
+)
+
 data class AuditMetricItem(
     val id: String,
     val title: String,
@@ -41,7 +55,8 @@ data class RogueIpFinding(
     val macAddress: String,
     val interfaceName: String,
     val source: String,
-    val reason: String
+    val reason: String,
+    val validServerMac: String = ""
 )
 
 data class RouterInterfaceOption(
@@ -75,6 +90,9 @@ data class RouterHealthAuditReport(
     val rogueDhcpServers: List<RogueIpFinding>,
     val foreignSubnetIps: List<RogueIpFinding>,
     val localSubnets: List<String>,
+    val excludedWanInterfaces: List<String> = emptyList(),
+    val hasActiveHotspotServer: Boolean = false,
+    val hasActiveSimpleOrTreeQueues: Boolean = false,
     val auditedAtMillis: Long = System.currentTimeMillis()
 ) {
     val hasAutoFixableIssues: Boolean
@@ -91,6 +109,56 @@ data class RouterHealthAuditReport(
                 cpuLoadPercent >= 65 -> AuditSeverity.WARNING
             else -> AuditSeverity.HEALTHY
         }
+
+    fun buildSafeFixProposals(): List<SafeFixProposalItem> {
+        val list = mutableListOf<SafeFixProposalItem>()
+        if (exhaustedHotspotUsersCount > 0) {
+            list.add(
+                SafeFixProposalItem(
+                    actionType = SafeFixActionType.DELETE_EXHAUSTED_HOTSPOT_USERS,
+                    titleAr = "حذف $exhaustedHotspotUsersCount كرت منتهي فقط",
+                    detailAr = "يحذف الكروت المستنفدة بالكامل فقط دون المساس بأي من المتصلين النشطين ($activeHotspotUsers متصل).",
+                    routerCommandsPreview = listOf(
+                        "/ip/hotspot/user/remove .id=<${exhaustedHotspotUsersCount}_exhausted_ids>"
+                    )
+                )
+            )
+        }
+        if (insecureEnabledServices.isNotEmpty()) {
+            val targets = insecureEnabledServices.joinToString(",")
+            list.add(
+                SafeFixProposalItem(
+                    actionType = SafeFixActionType.DISABLE_TELNET_AND_FTP_ONLY,
+                    titleAr = "تعطيل ${insecureEnabledServices.joinToString(" و ")} فقط",
+                    detailAr = "يعطل المنافذ الخطرة غير المشفرة فقط مع إبقاء خدمات api و www و winbox فعالة تماماً.",
+                    routerCommandsPreview = insecureEnabledServices.map { svc ->
+                        "/ip/service/set numbers=$svc disabled=yes"
+                    }.ifEmpty {
+                        listOf("/ip/service/set numbers=$targets disabled=yes")
+                    }
+                )
+            )
+        }
+        if (isClockInvalid1970 || !ntpEnabled) {
+            val ntpCmd = if (majorVersion == RouterOsMajorVersion.V6) {
+                "/system/ntp/client/set enabled=yes mode=unicast primary-ntp=<pool.ntp.org> secondary-ntp=<time.google.com>"
+            } else {
+                "/system/ntp/client/set enabled=yes servers=pool.ntp.org,time.google.com"
+            }
+            list.add(
+                SafeFixProposalItem(
+                    actionType = SafeFixActionType.SYNC_NTP_AND_TIMEZONE,
+                    titleAr = "ضبط المنطقة الزمنية وتفعيل NTP السحابي",
+                    detailAr = "يصلح ساعة الراوتر (${if (isClockInvalid1970) "متوقفة عند 1970" else routerClockDate}) ويمنع تعطل صلاحيات الكروت.",
+                    routerCommandsPreview = listOf(
+                        "/system/clock/set time-zone-name=Asia/Aden",
+                        ntpCmd
+                    )
+                )
+            )
+        }
+        return list
+    }
 
     fun toMetricItems(): List<AuditMetricItem> {
         val resourceSeverity = when {
@@ -140,16 +208,16 @@ data class RouterHealthAuditReport(
             ),
             AuditMetricItem(
                 id = "service_ports",
-                title = "أمان منافذ الخدمات",
+                title = "أمان منافذ الخدمات (telnet / ftp)",
                 summary = if (insecureEnabledServices.isEmpty()) {
-                    "جميع المنافذ غير الآمنة مغلقة"
+                    "منافذ telnet و ftp معطلة بأمان"
                 } else {
-                    "منافذ مفتوحة: ${insecureEnabledServices.joinToString(", ")}"
+                    "منافذ خطرة مفتوحة: ${insecureEnabledServices.joinToString(", ")}"
                 },
                 detail = if (insecureEnabledServices.isEmpty()) {
-                    "منافذ Telnet و FTP و WWW معطلة بأمان."
+                    "الخدمات الأساسية (api، www، winbox) محمية ولم يتم المساس بها."
                 } else {
-                    "يوصى بتعطيل المنافذ غير المشفرة فوراً لحماية الراوتر."
+                    "يوصى بتعطيل telnet و ftp فقط مع إبقاء خدمات api و www و winbox فعالة."
                 },
                 severity = serviceSeverity,
                 isFixable = insecureEnabledServices.isNotEmpty()
@@ -170,7 +238,7 @@ enum class SmartEngineerToolType(
         titleAr = "قاهر ارتفاع البنق والألعاب",
         subtitleEn = "Anti-Bufferbloat FQ_CODEL",
         problemDescAr = "عند التحميل الكثيف يرتفع البنق وتتقطع المكالمات والألعاب بسبب امتلاء طوابير التوجيه.",
-        actionSummaryAr = "تفعيل طابور FQ_CODEL (أو SFQ على v6) لتوزيع الحزم بإنصاف وتثبيت البنق.",
+        actionSummaryAr = "إنشاء طابور FQ_CODEL (أو SFQ على v6) بعد فحص تعارض Hotspot/Queues وبوسم SamSmartEngineer.",
         tag = "tool_anti_bufferbloat"
     ),
     DATABASE_CLEANER(
@@ -182,23 +250,23 @@ enum class SmartEngineerToolType(
     ),
     ROGUE_DHCP_RADAR(
         titleAr = "رادار كشف الآيبيهات الغريبة",
-        subtitleEn = "Rogue DHCP & Subnet Radar",
-        problemDescAr = "توصيل راوتر مقلوب بمنفذ LAN يوزع DHCP خاطئ أو وجود أجهزة بآيبيهات خارج النطاق.",
-        actionSummaryAr = "تفعيل تنبيه DHCP Alert على منافذ الشبكة ورصد كل عنوان غريب خارج نطاق السابنت.",
+        subtitleEn = "Rogue DHCP & LAN Radar",
+        problemDescAr = "توصيل راوتر مقلوب بمنفذ LAN يوزع DHCP خاطئ أو وجود أجهزة بآيبيهات غريبة داخل الشبكة المحلية.",
+        actionSummaryAr = "تفعيل DHCP Alert فقط على واجهات DHCP Server الداخلية وفحص الشبكة المحلية مع استبعاد WAN/Starlink.",
         tag = "tool_rogue_dhcp_radar"
     ),
     FASTTRACK_DNS_TURBO(
         titleAr = "تيربو التصفح وحماية المعالج",
         subtitleEn = "FastTrack & DNS Turbo",
         problemDescAr = "ضغط حزم الفايروول واستغلال منفذ DNS من الخارج يرفع حرارة وحمل المعالج.",
-        actionSummaryAr = "تفعيل FastTrack + توسيع ذاكرة DNS وإغلاق استعلامات DNS القادمة من الـ WAN.",
+        actionSummaryAr = "تحسين DNS وحماية WAN، وتفعيل FastTrack فقط إذا لم يكن هناك تعارض مع Hotspot أو Queues.",
         tag = "tool_fasttrack_dns_turbo"
     ),
     STEALTH_PORT_GUARD(
         titleAr = "الحارس الصامت ضد الاختراق",
         subtitleEn = "Stealth Port Guard & PSD",
-        problemDescAr = "محاولات الفحص والتخمين على Telnet و FTP و WWW تعرض الراوتر للاختراق.",
-        actionSummaryAr = "إغلاق المنافذ الضعيفة وتفعيل مصيدة Port Scan Detection وحظر المهاجمين.",
+        problemDescAr = "منافذ telnet و ftp غير المشفرة ومحاولات فحص المنافذ تعرض الراوتر للاختراق.",
+        actionSummaryAr = "تعطيل telnet و ftp فقط (دون المساس بـ api أو www أو winbox) وتفعيل مصيدة PSD بوسم SamSmartEngineer.",
         tag = "tool_stealth_port_guard"
     ),
     NTP_AUTO_SYNC(
@@ -212,7 +280,7 @@ enum class SmartEngineerToolType(
         titleAr = "معالج الموازنة بين الخطوط",
         subtitleEn = "Multi-WAN PCC & Failover",
         problemDescAr = "إعداد دمج خطين (PCC) والتحويل التلقائي عند الانقطاع معقد يدوياً وعرضة للأخطاء.",
-        actionSummaryAr = "اختيار WAN1 و WAN2 وتوليد قواعد Mangle PCC و NAT والمسارات بفحص Ping.",
+        actionSummaryAr = "اختيار WAN1 و WAN2 وتوليد قواعد Mangle PCC و NAT ومسارات Failover بوسم SamSmartEngineer.",
         tag = "tool_multi_wan_pcc",
         requiresWizard = true
     )
@@ -227,14 +295,6 @@ data class SmartEngineerExecutionLogEntry(
     val messageAr: String
 )
 
-data class MultiWanPccSetupResult(
-    val wan1: String,
-    val wan2: String,
-    val wan1Gateway: String,
-    val wan2Gateway: String,
-    val logs: List<SmartEngineerExecutionLogEntry>
-)
-
 data class SmartEngineerExecutionResult(
     val tool: SmartEngineerToolType,
     val success: Boolean,
@@ -244,6 +304,86 @@ data class SmartEngineerExecutionResult(
 )
 
 object SmartEngineerLogic {
+    const val UNIFIED_COMMENT = "SamSmartEngineer"
+
+    val INSECURE_SERVICE_PORTS = setOf("telnet", "ftp")
+    val PROTECTED_ESSENTIAL_SERVICES = setOf("api", "api-ssl", "www", "www-ssl", "winbox", "ssh")
+
+    private val WAN_KEYWORDS = listOf("wan", "starlink", "uplink", "isp", "pppoe-out", "lte")
+
+    fun isWanOrUplinkInterface(
+        interfaceName: String,
+        detectedWanInterfaces: Set<String> = emptySet(),
+        interfaceComment: String = "",
+        interfaceType: String = ""
+    ): Boolean {
+        val cleanName = interfaceName.trim()
+        if (cleanName.isEmpty()) return false
+        if (detectedWanInterfaces.any { it.equals(cleanName, ignoreCase = true) }) return true
+
+        val lowerName = cleanName.lowercase()
+        val lowerComment = interfaceComment.lowercase()
+        val lowerType = interfaceType.lowercase()
+
+        if (WAN_KEYWORDS.any { kw -> lowerName.contains(kw) || lowerComment.contains(kw) }) return true
+        if (lowerType.contains("pppoe-out") || lowerType == "lte") return true
+        return false
+    }
+
+    fun extractInterfaceFromRouteGateway(gatewayOrImmediateGw: String?): String? {
+        val raw = gatewayOrImmediateGw?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val percentIdx = raw.lastIndexOf('%')
+        if (percentIdx >= 0 && percentIdx < raw.length - 1) {
+            return raw.substring(percentIdx + 1).trim().takeIf(String::isNotEmpty)
+        }
+        // If gateway itself is an interface name (e.g. pppoe-out1) rather than an IPv4
+        if (parseIpv4ToLong(raw) == null && !raw.contains(':')) {
+            return raw
+        }
+        return null
+    }
+
+    fun filterLanArpForeignIps(
+        arpRows: List<Map<String, String>>,
+        excludedWanInterfaces: Set<String>,
+        allowedLanInterfaces: Set<String>,
+        localLanCidrs: List<String>
+    ): List<RogueIpFinding> {
+        if (localLanCidrs.isEmpty()) return emptyList()
+        val findings = mutableListOf<RogueIpFinding>()
+        val seen = mutableSetOf<String>()
+
+        for (row in arpRows) {
+            if (row["invalid"] == "true") continue
+            val iface = row["interface"].orEmpty().trim()
+            if (iface.isEmpty()) continue
+            if (isWanOrUplinkInterface(iface, excludedWanInterfaces)) continue
+            if (allowedLanInterfaces.isNotEmpty() && allowedLanInterfaces.none { it.equals(iface, ignoreCase = true) }) {
+                continue
+            }
+
+            val ip = row["address"].orEmpty().trim()
+            if (ip.isEmpty() || isIgnorableSystemIpv4(ip)) continue
+            if (!isIpInAnySubnet(ip, localLanCidrs)) {
+                val mac = row["mac-address"].orEmpty().ifBlank { "غير متوفر" }
+                val key = "$ip|$mac"
+                if (seen.add(key)) {
+                    findings.add(
+                        RogueIpFinding(
+                            ipAddress = ip,
+                            macAddress = mac,
+                            interfaceName = iface,
+                            source = "LAN ARP",
+                            reason = "عنوان IP داخلي غريب خارج نطاقات LAN المعرفة (${localLanCidrs.joinToString(", ")})"
+                        )
+                    )
+                }
+            }
+        }
+        return findings
+    }
+
     fun isExhaustedHotspotUser(
         record: Map<String, String>,
         activeUsernames: Set<String>
@@ -333,7 +473,6 @@ object SmartEngineerLogic {
     fun isIgnorableSystemIpv4(ip: String): Boolean {
         val ipLong = parseIpv4ToLong(ip) ?: return true
         if (ipLong == 0L || ipLong == 0xFFFFFFFFL) return true
-        // Multicast 224.0.0.0/4
         val firstOctet = (ipLong ushr 24) and 0xFFL
         if (firstOctet in 224L..239L) return true
         return false
@@ -435,17 +574,15 @@ object SmartEngineerLogic {
             commands.add(listOf("/routing/table/add", "=name=to_WAN2", "=fib="))
         }
 
-        // Accept traffic destined to connected WAN networks cleanly before PCC
         commands.add(
             listOf(
                 "/ip/firewall/mangle/add",
                 "=chain=prerouting",
                 "=dst-address-type=local",
                 "=action=accept",
-                "=comment=SamSmartEng-PCC-AcceptLocal"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
-        // Mark incoming connections to reply via same WAN
         commands.add(
             listOf(
                 "/ip/firewall/mangle/add",
@@ -455,7 +592,7 @@ object SmartEngineerLogic {
                 "=action=mark-connection",
                 "=new-connection-mark=WAN1_conn",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-In1"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -467,10 +604,9 @@ object SmartEngineerLogic {
                 "=action=mark-connection",
                 "=new-connection-mark=WAN2_conn",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-In2"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
-        // PCC 2/0 and 2/1 classifiers for outbound traffic
         commands.add(
             listOf(
                 "/ip/firewall/mangle/add",
@@ -481,7 +617,7 @@ object SmartEngineerLogic {
                 "=action=mark-connection",
                 "=new-connection-mark=WAN1_conn",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-Class1"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -494,10 +630,9 @@ object SmartEngineerLogic {
                 "=action=mark-connection",
                 "=new-connection-mark=WAN2_conn",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-Class2"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
-        // Routing mark rules
         commands.add(
             listOf(
                 "/ip/firewall/mangle/add",
@@ -506,7 +641,7 @@ object SmartEngineerLogic {
                 "=action=mark-routing",
                 "=new-routing-mark=to_WAN1",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-Route1"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -517,10 +652,9 @@ object SmartEngineerLogic {
                 "=action=mark-routing",
                 "=new-routing-mark=to_WAN2",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-Route2"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
-        // Output chain routing marks
         commands.add(
             listOf(
                 "/ip/firewall/mangle/add",
@@ -529,7 +663,7 @@ object SmartEngineerLogic {
                 "=action=mark-routing",
                 "=new-routing-mark=to_WAN1",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-Out1"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -540,17 +674,16 @@ object SmartEngineerLogic {
                 "=action=mark-routing",
                 "=new-routing-mark=to_WAN2",
                 "=passthrough=yes",
-                "=comment=SamSmartEng-PCC-Out2"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
-        // NAT masquerade
         commands.add(
             listOf(
                 "/ip/firewall/nat/add",
                 "=chain=srcnat",
                 "=out-interface=$safeWan1",
                 "=action=masquerade",
-                "=comment=SamSmartEng-NAT-WAN1"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -559,10 +692,9 @@ object SmartEngineerLogic {
                 "=chain=srcnat",
                 "=out-interface=$safeWan2",
                 "=action=masquerade",
-                "=comment=SamSmartEng-NAT-WAN2"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
-        // Routes with Failover (check-gateway=ping)
         commands.add(
             listOf(
                 "/ip/route/add",
@@ -571,7 +703,7 @@ object SmartEngineerLogic {
                 "=distance=1",
                 "=check-gateway=ping",
                 "${routeMarkField}to_WAN1",
-                "=comment=SamSmartEng-Route-WAN1-Primary"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -582,7 +714,7 @@ object SmartEngineerLogic {
                 "=distance=2",
                 "=check-gateway=ping",
                 "${routeMarkField}to_WAN1",
-                "=comment=SamSmartEng-Route-WAN1-Backup"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -593,7 +725,7 @@ object SmartEngineerLogic {
                 "=distance=1",
                 "=check-gateway=ping",
                 "${routeMarkField}to_WAN2",
-                "=comment=SamSmartEng-Route-WAN2-Primary"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -604,7 +736,7 @@ object SmartEngineerLogic {
                 "=distance=2",
                 "=check-gateway=ping",
                 "${routeMarkField}to_WAN2",
-                "=comment=SamSmartEng-Route-WAN2-Backup"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -614,7 +746,7 @@ object SmartEngineerLogic {
                 "=gateway=$safeGw1",
                 "=distance=1",
                 "=check-gateway=ping",
-                "=comment=SamSmartEng-Main-WAN1"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         commands.add(
@@ -624,7 +756,7 @@ object SmartEngineerLogic {
                 "=gateway=$safeGw2",
                 "=distance=2",
                 "=check-gateway=ping",
-                "=comment=SamSmartEng-Main-WAN2"
+                "=comment=$UNIFIED_COMMENT"
             )
         )
         return commands

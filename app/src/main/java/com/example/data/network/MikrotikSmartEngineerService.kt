@@ -13,7 +13,7 @@ import java.util.UUID
 class MikrotikSmartEngineerService(
     private val client: MikrotikApiClient
 ) {
-    private val insecureServices = setOf("telnet", "ftp", "www")
+    private val insecureServices = SmartEngineerLogic.INSECURE_SERVICE_PORTS
 
     suspend fun runHealthAudit(): Result<Pair<RouterHealthAuditReport, List<RouterInterfaceOption>>> =
         withContext(Dispatchers.IO) {
@@ -24,34 +24,35 @@ class MikrotikSmartEngineerService(
             }
         }
 
-    suspend fun autoFixAuditIssues(
-        report: RouterHealthAuditReport
+    suspend fun executeSelectedFixes(
+        report: RouterHealthAuditReport,
+        selectedActions: Set<SafeFixActionType>
     ): Result<Pair<RouterHealthAuditReport, List<SmartEngineerExecutionLogEntry>>> =
         withContext(Dispatchers.IO) {
             runCatching {
+                require(selectedActions.isNotEmpty()) {
+                    "يرجى اختيار إجراء واحد على الأقل للتنفيذ."
+                }
                 client.withAuthenticatedApiSocket { input, output ->
                     val logs = mutableListOf<SmartEngineerExecutionLogEntry>()
-                    val title = "الإصلاح التلقائي لمشاكل الفحص"
+                    val title = "تنفيذ الإجراءات الآمنة المحددة"
 
-                    if (report.exhaustedHotspotUsersCount > 0) {
+                    if (SafeFixActionType.DELETE_EXHAUSTED_HOTSPOT_USERS in selectedActions &&
+                        report.exhaustedHotspotUsersCount > 0
+                    ) {
                         runDatabaseCleanerInternal(input, output, title, logs)
                     }
-                    if (report.isClockInvalid1970 || !report.ntpEnabled) {
-                        runNtpAutoSyncInternal(input, output, report.majorVersion, title, logs)
-                    }
-                    if (report.insecureEnabledServices.isNotEmpty()) {
+                    if (SafeFixActionType.DISABLE_TELNET_AND_FTP_ONLY in selectedActions &&
+                        report.insecureEnabledServices.isNotEmpty()
+                    ) {
                         disableInsecureServicesInternal(input, output, title, logs)
                     }
-                    if (logs.isEmpty()) {
-                        logs.add(
-                            logEntry(
-                                toolTitle = title,
-                                command = "/system/resource/print",
-                                success = true,
-                                messageAr = "لم يتم العثور على مشاكل قابلة للإصلاح التلقائي؛ الراوتر في حالة سليمة."
-                            )
-                        )
+                    if (SafeFixActionType.SYNC_NTP_AND_TIMEZONE in selectedActions &&
+                        (report.isClockInvalid1970 || !report.ntpEnabled)
+                    ) {
+                        runNtpAutoSyncInternal(input, output, report.majorVersion, title, logs)
                     }
+
                     val (updatedAudit, _) = buildAuditAndInterfaces(input, output)
                     updatedAudit to logs
                 }
@@ -180,6 +181,7 @@ class MikrotikSmartEngineerService(
         val clockTz = clockMap["time-zone-name"].orEmpty().ifBlank { "manual" }
         val isClock1970 = SmartEngineerLogic.detectInvalid1970Clock(clockDate)
 
+        // Check ONLY telnet and ftp — never flag/disable api, www, or winbox
         val services = runCatching {
             client.runApiCommand(input, output, listOf("/ip/service/print"))
         }.getOrDefault(emptyList())
@@ -190,20 +192,18 @@ class MikrotikSmartEngineerService(
             name in insecureServices && !disabled && !invalid
         }.mapNotNull { it["name"] }.sorted()
 
-        val (rogueDhcpList, foreignIps, localCidrs) = scanRogueDhcpAndForeignIps(input, output)
+        val topology = discoverNetworkTopology(input, output)
+        val (rogueDhcpList, foreignIps, localCidrs) = scanRogueDhcpAndForeignIps(input, output, topology)
 
-        val ifacesRaw = runCatching {
-            client.runApiCommand(input, output, listOf("/interface/print", "=.proplist=name,type,running,mac-address"))
+        val hasActiveHotspot = topology.activeHotspotServers.isNotEmpty()
+        val simpleQueues = runCatching {
+            client.runApiCommand(input, output, listOf("/queue/simple/print", "=.proplist=.id,disabled,comment"))
         }.getOrDefault(emptyList())
-        val interfaces = ifacesRaw.mapNotNull { iface ->
-            val name = iface["name"]?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-            RouterInterfaceOption(
-                name = name,
-                type = iface["type"].orEmpty().ifBlank { "ether" },
-                running = iface["running"] == "true",
-                macAddress = iface["mac-address"].orEmpty()
-            )
-        }
+        val queueTrees = runCatching {
+            client.runApiCommand(input, output, listOf("/queue/tree/print", "=.proplist=.id,disabled"))
+        }.getOrDefault(emptyList())
+        val hasQueues = simpleQueues.any { it["disabled"] != "true" && it["comment"] != SmartEngineerLogic.UNIFIED_COMMENT } ||
+            queueTrees.any { it["disabled"] != "true" }
 
         val report = RouterHealthAuditReport(
             routerHost = client.routerHostLabel(),
@@ -228,94 +228,168 @@ class MikrotikSmartEngineerService(
             insecureEnabledServices = openInsecureServices,
             rogueDhcpServers = rogueDhcpList,
             foreignSubnetIps = foreignIps,
-            localSubnets = localCidrs
+            localSubnets = localCidrs,
+            excludedWanInterfaces = topology.excludedWanInterfaces.sorted(),
+            hasActiveHotspotServer = hasActiveHotspot,
+            hasActiveSimpleOrTreeQueues = hasQueues
         )
-        return report to interfaces
+        return report to topology.interfaces
+    }
+
+    private data class RouterTopologyContext(
+        val interfaces: List<RouterInterfaceOption>,
+        val excludedWanInterfaces: Set<String>,
+        val allowedLanInterfaces: Set<String>,
+        val dhcpServerInterfaces: List<String>,
+        val activeHotspotServers: List<Map<String, String>>
+    )
+
+    private fun discoverNetworkTopology(
+        input: InputStream,
+        output: OutputStream
+    ): RouterTopologyContext {
+        val ifacesRaw = runCatching {
+            client.runApiCommand(input, output, listOf("/interface/print", "=.proplist=name,type,running,mac-address,comment,disabled"))
+        }.getOrDefault(emptyList())
+
+        val dhcpClients = runCatching {
+            client.runApiCommand(input, output, listOf("/ip/dhcp-client/print", "=.proplist=interface,disabled,gateway"))
+        }.getOrDefault(emptyList())
+
+        val defaultRoutes = runCatching {
+            client.runApiCommand(input, output, listOf("/ip/route/print", "=.proplist=dst-address,gateway,immediate-gw,disabled"))
+        }.getOrDefault(emptyList())
+
+        val wanIfaces = mutableSetOf<String>()
+        for (clientRow in dhcpClients) {
+            if (clientRow["disabled"] == "true") continue
+            clientRow["interface"]?.takeIf(String::isNotBlank)?.let { wanIfaces.add(it) }
+        }
+        for (route in defaultRoutes) {
+            if (route["disabled"] == "true") continue
+            val dst = route["dst-address"].orEmpty()
+            if (dst == "0.0.0.0/0" || dst.isBlank()) {
+                SmartEngineerLogic.extractInterfaceFromRouteGateway(route["immediate-gw"])?.let { wanIfaces.add(it) }
+                SmartEngineerLogic.extractInterfaceFromRouteGateway(route["gateway"])?.let { wanIfaces.add(it) }
+            }
+        }
+        for (iface in ifacesRaw) {
+            val name = iface["name"].orEmpty()
+            if (SmartEngineerLogic.isWanOrUplinkInterface(
+                    interfaceName = name,
+                    detectedWanInterfaces = wanIfaces,
+                    interfaceComment = iface["comment"].orEmpty(),
+                    interfaceType = iface["type"].orEmpty()
+                )
+            ) {
+                if (name.isNotBlank()) wanIfaces.add(name)
+            }
+        }
+
+        val dhcpServers = runCatching {
+            client.runApiCommand(input, output, listOf("/ip/dhcp-server/print", "=.proplist=name,interface,disabled"))
+        }.getOrDefault(emptyList())
+        val dhcpServerIfaces = dhcpServers
+            .filter { it["disabled"] != "true" }
+            .mapNotNull { it["interface"]?.takeIf(String::isNotBlank) }
+            .filter { !SmartEngineerLogic.isWanOrUplinkInterface(it, wanIfaces) }
+            .distinct()
+
+        val hotspotServers = runCatching {
+            client.runApiCommand(input, output, listOf("/ip/hotspot/print", "=.proplist=name,interface,disabled"))
+        }.getOrDefault(emptyList()).filter { it["disabled"] != "true" }
+
+        val lanSet = mutableSetOf<String>()
+        lanSet.addAll(dhcpServerIfaces)
+        hotspotServers.mapNotNull { it["interface"]?.takeIf(String::isNotBlank) }
+            .filter { !SmartEngineerLogic.isWanOrUplinkInterface(it, wanIfaces) }
+            .forEach { lanSet.add(it) }
+
+        for (iface in ifacesRaw) {
+            if (iface["disabled"] == "true") continue
+            val name = iface["name"].orEmpty()
+            val type = iface["type"].orEmpty().lowercase()
+            if (name.isNotBlank() && !SmartEngineerLogic.isWanOrUplinkInterface(name, wanIfaces) &&
+                (type == "bridge" || name.contains("lan", ignoreCase = true) || name.contains("hotspot", ignoreCase = true))
+            ) {
+                lanSet.add(name)
+            }
+        }
+
+        val interfaceOptions = ifacesRaw.mapNotNull { iface ->
+            val name = iface["name"]?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            RouterInterfaceOption(
+                name = name,
+                type = iface["type"].orEmpty().ifBlank { "ether" },
+                running = iface["running"] == "true",
+                macAddress = iface["mac-address"].orEmpty()
+            )
+        }
+
+        return RouterTopologyContext(
+            interfaces = interfaceOptions,
+            excludedWanInterfaces = wanIfaces,
+            allowedLanInterfaces = lanSet,
+            dhcpServerInterfaces = dhcpServerIfaces,
+            activeHotspotServers = hotspotServers
+        )
     }
 
     private fun scanRogueDhcpAndForeignIps(
         input: InputStream,
-        output: OutputStream
+        output: OutputStream,
+        topology: RouterTopologyContext
     ): Triple<List<RogueIpFinding>, List<RogueIpFinding>, List<String>> {
         val alerts = runCatching {
             client.runApiCommand(input, output, listOf("/ip/dhcp-server/alert/print"))
         }.getOrDefault(emptyList())
+
         val rogueDhcpFindings = mutableListOf<RogueIpFinding>()
         for (alert in alerts) {
-            val unknownServer = alert["unknown-server"]?.takeIf(String::isNotBlank)
+            val unknownServerMac = alert["unknown-server"]?.takeIf(String::isNotBlank)
                 ?: alert["rogue-dhcp"]?.takeIf(String::isNotBlank)
                 ?: continue
+            val iface = alert["interface"].orEmpty().ifBlank { "LAN" }
+            val detectedIp = alert["address"].orEmpty().ifBlank { "خادم DHCP مجهول" }
             rogueDhcpFindings.add(
                 RogueIpFinding(
-                    ipAddress = alert["address"].orEmpty().ifBlank { "DHCP غير مصرح" },
-                    macAddress = unknownServer,
-                    interfaceName = alert["interface"].orEmpty().ifBlank { "LAN" },
+                    ipAddress = detectedIp,
+                    macAddress = unknownServerMac,
+                    interfaceName = iface,
                     source = "Rogue DHCP Alert",
-                    reason = "تم رصد خادم DHCP غريب يوزع عناوين على المنفذ ${alert["interface"].orEmpty()}"
+                    reason = "تم رصد خادم DHCP غريب (unknown-server: $unknownServerMac) يوزع عناوين على $iface",
+                    validServerMac = alert["valid-server"].orEmpty()
                 )
             )
         }
 
+        // Only collect LAN subnets (exclude WAN / Starlink / PPPoE-out / LTE interfaces)
         val ipAddresses = runCatching {
             client.runApiCommand(input, output, listOf("/ip/address/print", "=.proplist=address,interface,disabled,invalid"))
         }.getOrDefault(emptyList())
-        val localCidrs = ipAddresses
-            .filter { it["disabled"] != "true" && it["invalid"] != "true" }
+        val localLanCidrs = ipAddresses
+            .filter { row ->
+                val iface = row["interface"].orEmpty()
+                row["disabled"] != "true" &&
+                    row["invalid"] != "true" &&
+                    !SmartEngineerLogic.isWanOrUplinkInterface(iface, topology.excludedWanInterfaces) &&
+                    (topology.allowedLanInterfaces.isEmpty() || topology.allowedLanInterfaces.any { it.equals(iface, ignoreCase = true) })
+            }
             .mapNotNull { it["address"]?.takeIf { cidr -> SmartEngineerLogic.parseIpv4Cidr(cidr) != null } }
             .distinct()
 
-        val foreignFindings = mutableListOf<RogueIpFinding>()
-        val seenKeys = mutableSetOf<String>()
+        val arpRows = runCatching {
+            client.runApiCommand(input, output, listOf("/ip/arp/print", "=.proplist=address,mac-address,interface,invalid"))
+        }.getOrDefault(emptyList())
 
-        if (localCidrs.isNotEmpty()) {
-            val arpRows = runCatching {
-                client.runApiCommand(input, output, listOf("/ip/arp/print", "=.proplist=address,mac-address,interface,invalid"))
-            }.getOrDefault(emptyList())
-            for (row in arpRows) {
-                if (row["invalid"] == "true") continue
-                val ip = row["address"].orEmpty().trim()
-                if (ip.isEmpty() || SmartEngineerLogic.isIgnorableSystemIpv4(ip)) continue
-                if (!SmartEngineerLogic.isIpInAnySubnet(ip, localCidrs)) {
-                    val mac = row["mac-address"].orEmpty()
-                    val key = "$ip|$mac"
-                    if (seenKeys.add(key)) {
-                        foreignFindings.add(
-                            RogueIpFinding(
-                                ipAddress = ip,
-                                macAddress = mac.ifBlank { "غير متوفر" },
-                                interfaceName = row["interface"].orEmpty().ifBlank { "ARP" },
-                                source = "ARP Table",
-                                reason = "عنوان IP خارج نطاقات الشبكة المعرّفة في الراوتر"
-                            )
-                        )
-                    }
-                }
-            }
+        val foreignArpFindings = SmartEngineerLogic.filterLanArpForeignIps(
+            arpRows = arpRows,
+            excludedWanInterfaces = topology.excludedWanInterfaces,
+            allowedLanInterfaces = topology.allowedLanInterfaces,
+            localLanCidrs = localLanCidrs
+        )
 
-            val hostRows = runCatching {
-                client.runApiCommand(input, output, listOf("/ip/hotspot/host/print", "=.proplist=address,mac-address,server"))
-            }.getOrDefault(emptyList())
-            for (row in hostRows) {
-                val ip = row["address"].orEmpty().trim()
-                if (ip.isEmpty() || SmartEngineerLogic.isIgnorableSystemIpv4(ip)) continue
-                if (!SmartEngineerLogic.isIpInAnySubnet(ip, localCidrs)) {
-                    val mac = row["mac-address"].orEmpty()
-                    val key = "$ip|$mac"
-                    if (seenKeys.add(key)) {
-                        foreignFindings.add(
-                            RogueIpFinding(
-                                ipAddress = ip,
-                                macAddress = mac.ifBlank { "غير متوفر" },
-                                interfaceName = row["server"].orEmpty().ifBlank { "Hotspot" },
-                                source = "Hotspot Host",
-                                reason = "جهاز متصل في الهوتسبوت بآيبي غريب خارج السابنت"
-                            )
-                        )
-                    }
-                }
-            }
-        }
-        return Triple(rogueDhcpFindings, foreignFindings, localCidrs)
+        return Triple(rogueDhcpFindings, foreignArpFindings, localLanCidrs)
     }
 
     private fun runAntiBufferbloatInternal(
@@ -325,6 +399,7 @@ class MikrotikSmartEngineerService(
         toolTitle: String,
         logs: MutableList<SmartEngineerExecutionLogEntry>
     ) {
+        val topology = discoverNetworkTopology(input, output)
         val queueTypeName = if (majorVersion == RouterOsMajorVersion.V6) "SamSmartEng-sfq" else "SamSmartEng-fq-codel"
         val existingQueueTypes = runCatching {
             client.runApiCommand(input, output, listOf("/queue/type/print", "=.proplist=.id,name,kind"))
@@ -350,7 +425,6 @@ class MikrotikSmartEngineerService(
                 }
             }
             if (!added && majorVersion != RouterOsMajorVersion.V6) {
-                // Safe fallback if router firmware lacks fq-codel module
                 val sfqCmd = SmartEngineerLogic.buildAntiBufferbloatQueueTypeCommand(RouterOsMajorVersion.V6)
                 executeTracked(input, output, toolTitle, sfqCmd, logs) {
                     "تم تطبيق طابور SFQ كبديل آمن بعد تعذر FQ_CODEL على هذه النسخة."
@@ -364,27 +438,47 @@ class MikrotikSmartEngineerService(
                 ?.get("name")
         }.getOrNull() ?: queueTypeName
 
-        // Detect LAN subnets to bind an anti-bufferbloat simple queue without capping speed
+        val existingSimpleQueues = runCatching {
+            client.runApiCommand(input, output, listOf("/queue/simple/print", "=.proplist=.id,name,target,queue,comment,disabled"))
+        }.getOrDefault(emptyList())
+
+        // Conflict guard: avoid placing a blanket LAN Simple Queue above Hotspot dynamic queues or existing Queues
+        val nonSamActiveQueues = existingSimpleQueues.filter {
+            it["disabled"] != "true" && it["comment"] != SmartEngineerLogic.UNIFIED_COMMENT
+        }
+        if (topology.activeHotspotServers.isNotEmpty() || nonSamActiveQueues.isNotEmpty()) {
+            logs.add(
+                logEntry(
+                    toolTitle = toolTitle,
+                    command = "/queue/simple (conflict-check skipped)",
+                    success = true,
+                    messageAr = "تم إنشاء نوع الطابور ($effectiveQueueType) بنجاح؛ وتم تخطي إضافة Simple Queue شامل لأن الراوتر يحتوي على خادم Hotspot أو طوابير سرعة قائمة لتجنب التعارض."
+                )
+            )
+            return
+        }
+
         val ipRows = runCatching {
             client.runApiCommand(input, output, listOf("/ip/address/print", "=.proplist=address,interface,disabled"))
         }.getOrDefault(emptyList())
-        val existingSimpleQueues = runCatching {
-            client.runApiCommand(input, output, listOf("/queue/simple/print", "=.proplist=.id,name,target,queue"))
-        }.getOrDefault(emptyList())
-
         val targetLan = ipRows.firstOrNull { row ->
-            val iface = row["interface"].orEmpty().lowercase()
-            row["disabled"] != "true" && !iface.contains("wan") && SmartEngineerLogic.parseIpv4Cidr(row["address"].orEmpty()) != null
+            val iface = row["interface"].orEmpty()
+            row["disabled"] != "true" &&
+                !SmartEngineerLogic.isWanOrUplinkInterface(iface, topology.excludedWanInterfaces) &&
+                SmartEngineerLogic.parseIpv4Cidr(row["address"].orEmpty()) != null
         }?.get("address")
 
         val smartQueueName = "SamSmartEng-AntiBufferbloat"
-        val existingSmartQueue = existingSimpleQueues.firstOrNull { it["name"] == smartQueueName }
+        val existingSmartQueue = existingSimpleQueues.firstOrNull {
+            it["name"] == smartQueueName || it["comment"] == SmartEngineerLogic.UNIFIED_COMMENT
+        }
         if (existingSmartQueue != null) {
             val id = existingSmartQueue[".id"].orEmpty()
             val setCmd = listOf(
                 "/queue/simple/set",
                 "=.id=$id",
-                "=queue=$effectiveQueueType/$effectiveQueueType"
+                "=queue=$effectiveQueueType/$effectiveQueueType",
+                "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
             )
             executeTracked(input, output, toolTitle, setCmd, logs) {
                 "تم تحديث طابور مكافحة البنق ($smartQueueName) بنوع $effectiveQueueType."
@@ -396,20 +490,11 @@ class MikrotikSmartEngineerService(
                 "=target=$targetLan",
                 "=max-limit=0/0",
                 "=queue=$effectiveQueueType/$effectiveQueueType",
-                "=comment=SamSmartEng-AntiBufferbloat"
+                "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
             )
             executeTracked(input, output, toolTitle, addQueueCmd, logs) {
-                "تم تفعيل طابور تحسين البنق على الشبكة المحلية ($targetLan) بنوع $effectiveQueueType."
+                "تم تفعيل طابور تحسين البنق على الشبكة المحلية ($targetLan) بنوع $effectiveQueueType بوسم ${SmartEngineerLogic.UNIFIED_COMMENT}."
             }
-        } else {
-            logs.add(
-                logEntry(
-                    toolTitle = toolTitle,
-                    command = "/queue/simple/add",
-                    success = true,
-                    messageAr = "تم تجهيز نوع الطابور ($effectiveQueueType) ويمكن ربطه ببروفايلات السرعة."
-                )
-            )
         }
     }
 
@@ -451,7 +536,7 @@ class MikrotikSmartEngineerService(
                 messageAr = if (exhaustedUsers.isEmpty()) {
                     "لا توجد كروت منتهية عالقة في قاعدة بيانات الهوتسبوت."
                 } else {
-                    "تم حذف $removedUsers من أصل ${exhaustedUsers.size} كرت منتهي مع حماية ${activeUsernames.size} متصل نشط."
+                    "تم حذف $removedUsers من أصل ${exhaustedUsers.size} كرت منتهي فقط مع حماية ${activeUsernames.size} متصل نشط."
                 }
             )
         )
@@ -514,70 +599,70 @@ class MikrotikSmartEngineerService(
         toolTitle: String,
         logs: MutableList<SmartEngineerExecutionLogEntry>
     ) {
-        val ifaces = runCatching {
-            client.runApiCommand(input, output, listOf("/interface/print", "=.proplist=name,type,mac-address,disabled"))
-        }.getOrDefault(emptyList())
+        val topology = discoverNetworkTopology(input, output)
         val existingAlerts = runCatching {
-            client.runApiCommand(input, output, listOf("/ip/dhcp-server/alert/print", "=.proplist=.id,interface,disabled"))
+            client.runApiCommand(input, output, listOf("/ip/dhcp-server/alert/print", "=.proplist=.id,interface,disabled,valid-server,unknown-server"))
         }.getOrDefault(emptyList())
-
         val monitoredIfaces = existingAlerts.mapNotNull { it["interface"] }.toSet()
-        val lanCandidates = ifaces.filter { row ->
-            val name = row["name"].orEmpty()
-            val type = row["type"].orEmpty().lowercase()
-            val disabled = row["disabled"] == "true"
-            !disabled && name.isNotBlank() &&
-                !name.contains("wan", ignoreCase = true) &&
-                (type == "bridge" || name.contains("lan", ignoreCase = true) || name.contains("hotspot", ignoreCase = true))
-        }.ifEmpty {
-            ifaces.filter {
-                val name = it["name"].orEmpty()
-                it["disabled"] != "true" && name.isNotBlank() &&
-                    !name.contains("wan", ignoreCase = true) && name != "ether1"
-            }.take(2)
-        }
 
-        for (iface in lanCandidates) {
-            val ifaceName = iface["name"].orEmpty()
-            val safeIface = SmartEngineerLogic.sanitizeAsciiIdentifier(ifaceName)
-            val mac = iface["mac-address"].orEmpty()
-            if (ifaceName in monitoredIfaces) {
-                val existingId = existingAlerts.firstOrNull { it["interface"] == ifaceName }?.get(".id").orEmpty()
-                if (existingId.isNotBlank()) {
-                    executeTracked(
-                        input,
-                        output,
-                        toolTitle,
-                        listOf("/ip/dhcp-server/alert/set", "=.id=$existingId", "=disabled=no"),
-                        logs
-                    ) {
-                        "رادار DHCP Alert مفعّل مسبقاً على المنفذ ($safeIface)."
-                    }
-                }
-            } else {
-                val cmd = mutableListOf(
-                    "/ip/dhcp-server/alert/add",
-                    "=interface=$safeIface",
-                    "=alert-timeout=5m",
-                    "=disabled=no",
-                    "=comment=SamSmartEng-RogueDHCP"
+        // Activate /ip/dhcp-server/alert ONLY on interfaces defined in /ip/dhcp-server/print
+        if (topology.dhcpServerInterfaces.isEmpty()) {
+            logs.add(
+                logEntry(
+                    toolTitle = toolTitle,
+                    command = "/ip/dhcp-server/print",
+                    success = true,
+                    messageAr = "لا توجد خوادم DHCP فعالة على الشبكة المحلية لتفعيل تنبيه Rogue DHCP عليها (تم استبعاد منافذ WAN/Starlink بالكامل)."
                 )
-                if (mac.isNotBlank()) {
-                    cmd.add("=valid-server=$mac")
-                }
-                executeTracked(input, output, toolTitle, cmd, logs) {
-                    "تم تفعيل تنبيه Rogue DHCP Alert على المنفذ ($safeIface)."
+            )
+        } else {
+            val ifaceMacByName = topology.interfaces.associate { it.name to it.macAddress }
+            for (ifaceName in topology.dhcpServerInterfaces) {
+                val safeIface = SmartEngineerLogic.sanitizeAsciiIdentifier(ifaceName)
+                val mac = ifaceMacByName[ifaceName].orEmpty()
+                if (ifaceName in monitoredIfaces) {
+                    val existingId = existingAlerts.firstOrNull { it["interface"] == ifaceName }?.get(".id").orEmpty()
+                    if (existingId.isNotBlank()) {
+                        executeTracked(
+                            input,
+                            output,
+                            toolTitle,
+                            listOf("/ip/dhcp-server/alert/set", "=.id=$existingId", "=disabled=no"),
+                            logs
+                        ) {
+                            "رادار DHCP Alert مفعّل مسبقاً على واجهة خادم DHCP ($safeIface)."
+                        }
+                    }
+                } else {
+                    val cmd = mutableListOf(
+                        "/ip/dhcp-server/alert/add",
+                        "=interface=$safeIface",
+                        "=alert-timeout=5m",
+                        "=disabled=no",
+                        "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
+                    )
+                    if (mac.isNotBlank()) {
+                        cmd.add("=valid-server=$mac")
+                    }
+                    executeTracked(input, output, toolTitle, cmd, logs) {
+                        "تم تفعيل تنبيه Rogue DHCP Alert على واجهة خادم DHCP ($safeIface) بوسم ${SmartEngineerLogic.UNIFIED_COMMENT}."
+                    }
                 }
             }
         }
 
-        val (rogueDhcp, foreignIps, localCidrs) = scanRogueDhcpAndForeignIps(input, output)
+        val (rogueDhcp, foreignLanIps, localCidrs) = scanRogueDhcpAndForeignIps(input, output, topology)
+        val rogueDetails = if (rogueDhcp.isNotEmpty()) {
+            " • خوادم DHCP غريبة: " + rogueDhcp.joinToString(" | ") { "${it.macAddress} (${it.interfaceName})" }
+        } else {
+            ""
+        }
         logs.add(
             logEntry(
                 toolTitle = toolTitle,
-                command = "/ip/dhcp-server/alert/print & /ip/arp/print",
+                command = "/ip/dhcp-server/alert/print & LAN /ip/arp/print (WAN excluded: ${topology.excludedWanInterfaces.joinToString(", ").ifBlank { "none" }})",
                 success = true,
-                messageAr = "نتائج الفحص: ${rogueDhcp.size} خادم DHCP غريب، ${foreignIps.size} عنوان IP خارج النطاق (${localCidrs.joinToString(", ").ifBlank { "لا توجد نطاقات" }})."
+                messageAr = "نتيجة الرادار الداخلي (${localCidrs.joinToString(", ").ifBlank { "LAN" }}): ${rogueDhcp.size} خادم Rogue DHCP و ${foreignLanIps.size} عنوان IP غريب داخلي$rogueDetails."
             )
         )
     }
@@ -590,6 +675,7 @@ class MikrotikSmartEngineerService(
         toolTitle: String,
         logs: MutableList<SmartEngineerExecutionLogEntry>
     ) {
+        val topology = discoverNetworkTopology(input, output)
         val cacheKib = SmartEngineerLogic.selectRecommendedDnsCacheKib(totalMemoryBytes)
         val dnsSetCmd = listOf(
             "/ip/dns/set",
@@ -612,17 +698,48 @@ class MikrotikSmartEngineerService(
         }
 
         val existingFilter = runCatching {
-            client.runApiCommand(input, output, listOf("/ip/firewall/filter/print", "=.proplist=.id,comment,action"))
+            client.runApiCommand(input, output, listOf("/ip/firewall/filter/print", "=.proplist=.id,chain,action,protocol,dst-port,in-interface,src-address-list,comment,disabled"))
         }.getOrDefault(emptyList())
-        val existingComments = existingFilter.mapNotNull { it["comment"] }.toSet()
 
-        if ("SamSmartEng-FastTrack" !in existingComments) {
+        val simpleQueues = runCatching {
+            client.runApiCommand(input, output, listOf("/queue/simple/print", "=.proplist=.id,disabled,comment"))
+        }.getOrDefault(emptyList())
+        val queueTrees = runCatching {
+            client.runApiCommand(input, output, listOf("/queue/tree/print", "=.proplist=.id,disabled"))
+        }.getOrDefault(emptyList())
+
+        val hasActiveQueues = simpleQueues.any { it["disabled"] != "true" && it["comment"] != SmartEngineerLogic.UNIFIED_COMMENT } ||
+            queueTrees.any { it["disabled"] != "true" }
+        val hasActiveFastTrackAlready = existingFilter.any {
+            it["disabled"] != "true" && it["action"] == "fasttrack-connection"
+        }
+
+        // Critical MikroTik Hotspot / Queue Safety Check: FastTrack bypasses Hotspot & Queues!
+        if (topology.activeHotspotServers.isNotEmpty() || hasActiveQueues) {
+            logs.add(
+                logEntry(
+                    toolTitle = toolTitle,
+                    command = "/ip/firewall/filter fasttrack-connection (conflict-check skipped)",
+                    success = true,
+                    messageAr = "تم تخطي قاعدة FastTrack لتفادي تعارضها مع خادم Hotspot أو طوابير السرعة (Queues) الحالية — تم الاكتفاء بتسريع وحماية DNS."
+                )
+            )
+        } else if (hasActiveFastTrackAlready) {
+            logs.add(
+                logEntry(
+                    toolTitle = toolTitle,
+                    command = "/ip/firewall/filter/add (fasttrack-connection)",
+                    success = true,
+                    messageAr = "قاعدة FastTrack مفعلة مسبقاً في الفايروول."
+                )
+            )
+        } else {
             val fastTrackCmd = mutableListOf(
                 "/ip/firewall/filter/add",
                 "=chain=forward",
                 "=action=fasttrack-connection",
                 "=connection-state=established,related",
-                "=comment=SamSmartEng-FastTrack"
+                "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
             )
             if (majorVersion != RouterOsMajorVersion.V6) {
                 fastTrackCmd.add("=hw-offload=yes")
@@ -631,7 +748,7 @@ class MikrotikSmartEngineerService(
                 fastTrackCmd.add("=place-before=0")
             }
             val ftAdded = executeTracked(input, output, toolTitle, fastTrackCmd, logs) {
-                "تم تفعيل قاعدة FastTrack في الفايروول لتخفيف الحمل عن المعالج."
+                "تم تفعيل قاعدة FastTrack في الفايروول بوسم ${SmartEngineerLogic.UNIFIED_COMMENT}."
             }
             if (!ftAdded && fastTrackCmd.any { it.startsWith("=hw-offload") || it.startsWith("=place-before") }) {
                 val safeFt = listOf(
@@ -639,47 +756,44 @@ class MikrotikSmartEngineerService(
                     "=chain=forward",
                     "=action=fasttrack-connection",
                     "=connection-state=established,related",
-                    "=comment=SamSmartEng-FastTrack"
+                    "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
                 )
                 executeTracked(input, output, toolTitle, safeFt, logs) {
                     "تم تفعيل FastTrack بالصيغة المتوافقة مع إصدار الراوتر."
                 }
             }
-        } else {
-            logs.add(
-                logEntry(
-                    toolTitle = toolTitle,
-                    command = "/ip/firewall/filter/add (SamSmartEng-FastTrack)",
-                    success = true,
-                    messageAr = "قاعدة FastTrack مفعلة مسبقاً في الفايروول."
-                )
-            )
-        }
 
-        if ("SamSmartEng-FastTrack-Accept" !in existingComments) {
-            executeTracked(
-                input,
-                output,
-                toolTitle,
-                listOf(
-                    "/ip/firewall/filter/add",
-                    "=chain=forward",
-                    "=action=accept",
-                    "=connection-state=established,related",
-                    "=comment=SamSmartEng-FastTrack-Accept"
-                ),
-                logs
-            ) {
-                "تمت إضافة قاعدة تمرير الاتصالات القائمة (Established/Related) المكملة لـ FastTrack."
+            val hasForwardAccept = existingFilter.any {
+                it["chain"] == "forward" && it["action"] == "accept" && it["comment"] == SmartEngineerLogic.UNIFIED_COMMENT
+            }
+            if (!hasForwardAccept) {
+                executeTracked(
+                    input,
+                    output,
+                    toolTitle,
+                    listOf(
+                        "/ip/firewall/filter/add",
+                        "=chain=forward",
+                        "=action=accept",
+                        "=connection-state=established,related",
+                        "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
+                    ),
+                    logs
+                ) {
+                    "تمت إضافة قاعدة تمرير الاتصالات القائمة (Established/Related) المكملة لـ FastTrack."
+                }
             }
         }
 
-        // Protect WAN from external DNS Amplification attacks
-        val wanIfaces = detectWanInterfaces(input, output)
+        // Protect ONLY WAN interfaces from external DNS Amplification (never touch LAN/Hotspot)
+        val wanIfaces = topology.excludedWanInterfaces.ifEmpty { detectFallbackWanInterfaces(input, output) }
         for (wan in wanIfaces) {
             val safeWan = SmartEngineerLogic.sanitizeAsciiIdentifier(wan)
-            val udpComment = "SamSmartEng-DropWanDnsUdp-$safeWan"
-            if (udpComment !in existingComments) {
+            val udpExists = existingFilter.any {
+                it["chain"] == "input" && it["protocol"] == "udp" && it["dst-port"] == "53" &&
+                    it["in-interface"] == safeWan && it["action"] == "drop"
+            }
+            if (!udpExists) {
                 executeTracked(
                     input,
                     output,
@@ -691,15 +805,18 @@ class MikrotikSmartEngineerService(
                         "=dst-port=53",
                         "=in-interface=$safeWan",
                         "=action=drop",
-                        "=comment=$udpComment"
+                        "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
                     ),
                     logs
                 ) {
-                    "تم حظر استعلامات DNS الخارجية (UDP/53) على المنفذ ($safeWan)."
+                    "تم حظر استعلامات DNS الخارجية (UDP/53) على منفذ WAN ($safeWan) بوسم ${SmartEngineerLogic.UNIFIED_COMMENT}."
                 }
             }
-            val tcpComment = "SamSmartEng-DropWanDnsTcp-$safeWan"
-            if (tcpComment !in existingComments) {
+            val tcpExists = existingFilter.any {
+                it["chain"] == "input" && it["protocol"] == "tcp" && it["dst-port"] == "53" &&
+                    it["in-interface"] == safeWan && it["action"] == "drop"
+            }
+            if (!tcpExists) {
                 executeTracked(
                     input,
                     output,
@@ -711,11 +828,11 @@ class MikrotikSmartEngineerService(
                         "=dst-port=53",
                         "=in-interface=$safeWan",
                         "=action=drop",
-                        "=comment=$tcpComment"
+                        "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
                     ),
                     logs
                 ) {
-                    "تم حظر استعلامات DNS الخارجية (TCP/53) على المنفذ ($safeWan)."
+                    "تم حظر استعلامات DNS الخارجية (TCP/53) على منفذ WAN ($safeWan) بوسم ${SmartEngineerLogic.UNIFIED_COMMENT}."
                 }
             }
         }
@@ -730,11 +847,13 @@ class MikrotikSmartEngineerService(
         disableInsecureServicesInternal(input, output, toolTitle, logs)
 
         val existingFilter = runCatching {
-            client.runApiCommand(input, output, listOf("/ip/firewall/filter/print", "=.proplist=.id,comment"))
+            client.runApiCommand(input, output, listOf("/ip/firewall/filter/print", "=.proplist=.id,chain,action,address-list,src-address-list,comment"))
         }.getOrDefault(emptyList())
-        val existingComments = existingFilter.mapNotNull { it["comment"] }.toSet()
 
-        if ("SamSmartEng-PSD" !in existingComments) {
+        val hasPsdRule = existingFilter.any {
+            it["chain"] == "input" && it["action"] == "add-src-to-address-list" && it["address-list"] == "SamPortScanners"
+        }
+        if (!hasPsdRule) {
             executeTracked(
                 input,
                 output,
@@ -747,24 +866,27 @@ class MikrotikSmartEngineerService(
                     "=action=add-src-to-address-list",
                     "=address-list=SamPortScanners",
                     "=address-list-timeout=1d",
-                    "=comment=SamSmartEng-PSD"
+                    "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
                 ),
                 logs
             ) {
-                "تم تفعيل مصيدة كشف فحص المنافذ (Port Scan Detection)."
+                "تم تفعيل مصيدة كشف فحص المنافذ (PSD) بوسم ${SmartEngineerLogic.UNIFIED_COMMENT}."
             }
         } else {
             logs.add(
                 logEntry(
                     toolTitle = toolTitle,
-                    command = "/ip/firewall/filter/add (SamSmartEng-PSD)",
+                    command = "/ip/firewall/filter/add (PSD)",
                     success = true,
                     messageAr = "مصيدة كشف فحص المنافذ مفعلة مسبقاً."
                 )
             )
         }
 
-        if ("SamSmartEng-DropAttackers" !in existingComments) {
+        val hasDropAttackersRule = existingFilter.any {
+            it["chain"] == "input" && it["action"] == "drop" && it["src-address-list"] == "SamPortScanners"
+        }
+        if (!hasDropAttackersRule) {
             executeTracked(
                 input,
                 output,
@@ -774,17 +896,17 @@ class MikrotikSmartEngineerService(
                     "=chain=input",
                     "=src-address-list=SamPortScanners",
                     "=action=drop",
-                    "=comment=SamSmartEng-DropAttackers"
+                    "=comment=${SmartEngineerLogic.UNIFIED_COMMENT}"
                 ),
                 logs
             ) {
-                "تم تفعيل قاعدة الحظر التلقائي للمهاجمين (SamPortScanners)."
+                "تم تفعيل قاعدة الحظر التلقائي للمهاجمين (SamPortScanners) بوسم ${SmartEngineerLogic.UNIFIED_COMMENT}."
             }
         } else {
             logs.add(
                 logEntry(
                     toolTitle = toolTitle,
-                    command = "/ip/firewall/filter/add (SamSmartEng-DropAttackers)",
+                    command = "/ip/firewall/filter/add (DropAttackers)",
                     success = true,
                     messageAr = "قاعدة حظر المهاجمين مفعلة مسبقاً."
                 )
@@ -804,6 +926,7 @@ class MikrotikSmartEngineerService(
             val name = svc["name"].orEmpty().lowercase()
             val id = svc[".id"].orEmpty()
             val alreadyDisabled = svc["disabled"] == "true"
+            // Strictly disable ONLY telnet and ftp — never touch www, api, or winbox
             if (name in insecureServices && id.isNotBlank() && !alreadyDisabled) {
                 disabledAny = true
                 executeTracked(
@@ -813,7 +936,7 @@ class MikrotikSmartEngineerService(
                     listOf("/ip/service/set", "=.id=$id", "=disabled=yes"),
                     logs
                 ) {
-                    "تم تعطيل منفذ الخدمة غير الآمن ($name) بنجاح."
+                    "تم تعطيل المنفذ غير المشفر ($name) فقط مع الإبقاء على api و www و winbox."
                 }
             }
         }
@@ -821,9 +944,9 @@ class MikrotikSmartEngineerService(
             logs.add(
                 logEntry(
                     toolTitle = toolTitle,
-                    command = "/ip/service/set (telnet,ftp,www disabled=yes)",
+                    command = "/ip/service/set (numbers=telnet,ftp disabled=yes)",
                     success = true,
-                    messageAr = "منافذ Telnet و FTP و WWW معطلة مسبقاً."
+                    messageAr = "منافذ telnet و ftp معطلة مسبقاً (الخدمات الأساسية api و www و winbox محمية)."
                 )
             )
         }
@@ -889,19 +1012,13 @@ class MikrotikSmartEngineerService(
             }.getOrDefault(emptySet())
         } else emptySet()
 
-        val existingMangleComments = runCatching {
-            client.runApiCommand(input, output, listOf("/ip/firewall/mangle/print", "=.proplist=comment"))
-                .mapNotNull { it["comment"] }
-                .toSet()
-        }.getOrDefault(emptySet())
+        val existingMangle = runCatching {
+            client.runApiCommand(input, output, listOf("/ip/firewall/mangle/print", "=.proplist=chain,action,in-interface,per-connection-classifier,connection-mark,new-connection-mark,new-routing-mark,comment"))
+        }.getOrDefault(emptyList())
 
-        val existingNatComments = runCatching {
-            client.runApiCommand(input, output, listOf("/ip/firewall/nat/print", "=.proplist=comment"))
-                .mapNotNull { it["comment"] }
-                .toSet()
-        }.getOrDefault(emptySet())
-
-        val existingRouteComments = routes.mapNotNull { it["comment"] }.toSet()
+        val existingNat = runCatching {
+            client.runApiCommand(input, output, listOf("/ip/firewall/nat/print", "=.proplist=chain,action,out-interface,comment"))
+        }.getOrDefault(emptyList())
 
         val commands = SmartEngineerLogic.buildMultiWanCommands(
             majorVersion = majorVersion,
@@ -913,14 +1030,12 @@ class MikrotikSmartEngineerService(
 
         for (cmd in commands) {
             val path = cmd.firstOrNull().orEmpty()
-            val commentVal = cmd.firstOrNull { it.startsWith("=comment=") }?.removePrefix("=comment=")
             val nameVal = cmd.firstOrNull { it.startsWith("=name=") }?.removePrefix("=name=")
-
             val alreadyPresent = when {
                 path.startsWith("/routing/table/add") && nameVal != null -> nameVal in existingTables
-                path.startsWith("/ip/firewall/mangle/add") && commentVal != null -> commentVal in existingMangleComments
-                path.startsWith("/ip/firewall/nat/add") && commentVal != null -> commentVal in existingNatComments
-                path.startsWith("/ip/route/add") && commentVal != null -> commentVal in existingRouteComments
+                path.startsWith("/ip/firewall/mangle/add") -> matchesExistingMangleRule(cmd, existingMangle)
+                path.startsWith("/ip/firewall/nat/add") -> matchesExistingNatRule(cmd, existingNat)
+                path.startsWith("/ip/route/add") -> matchesExistingRouteRule(cmd, routes)
                 else -> false
             }
 
@@ -930,14 +1045,51 @@ class MikrotikSmartEngineerService(
                         toolTitle = toolTitle,
                         command = cmd.joinToString(" "),
                         success = true,
-                        messageAr = "تم تخطي القاعدة (${commentVal ?: nameVal}) لأنها مضافة مسبقاً."
+                        messageAr = "تم تخطي القاعدة ($path) لأنها مضافة مسبقاً."
                     )
                 )
             } else {
                 executeTracked(input, output, toolTitle, cmd, logs) {
-                    "تم تطبيق قاعدة الموازنة (${commentVal ?: nameVal ?: path}) بنجاح (GW1=$gw1, GW2=$gw2)."
+                    "تم تطبيق قاعدة الموازنة ($path) بنجاح بوسم ${SmartEngineerLogic.UNIFIED_COMMENT} (GW1=$gw1, GW2=$gw2)."
                 }
             }
+        }
+    }
+
+    private fun matchesExistingMangleRule(cmd: List<String>, existing: List<Map<String, String>>): Boolean {
+        val params = cmd.drop(1).mapNotNull { w ->
+            val clean = w.removePrefix("=")
+            val eq = clean.indexOf('=')
+            if (eq > 0) clean.substring(0, eq) to clean.substring(eq + 1) else null
+        }.toMap()
+        return existing.any { row ->
+            row["chain"] == params["chain"] &&
+                row["action"] == params["action"] &&
+                (params["in-interface"] == null || row["in-interface"] == params["in-interface"]) &&
+                (params["per-connection-classifier"] == null || row["per-connection-classifier"] == params["per-connection-classifier"]) &&
+                (params["connection-mark"] == null || row["connection-mark"] == params["connection-mark"]) &&
+                (params["new-connection-mark"] == null || row["new-connection-mark"] == params["new-connection-mark"]) &&
+                (params["new-routing-mark"] == null || row["new-routing-mark"] == params["new-routing-mark"])
+        }
+    }
+
+    private fun matchesExistingNatRule(cmd: List<String>, existing: List<Map<String, String>>): Boolean {
+        val outIface = cmd.firstOrNull { it.startsWith("=out-interface=") }?.removePrefix("=out-interface=")
+        return existing.any { row ->
+            row["chain"] == "srcnat" && row["action"] == "masquerade" && row["out-interface"] == outIface
+        }
+    }
+
+    private fun matchesExistingRouteRule(cmd: List<String>, existing: List<Map<String, String>>): Boolean {
+        val gw = cmd.firstOrNull { it.startsWith("=gateway=") }?.removePrefix("=gateway=")
+        val dist = cmd.firstOrNull { it.startsWith("=distance=") }?.removePrefix("=distance=")
+        val table = cmd.firstOrNull { it.startsWith("=routing-table=") || it.startsWith("=routing-mark=") }
+            ?.substringAfter('=')
+        return existing.any { row ->
+            row["comment"] == SmartEngineerLogic.UNIFIED_COMMENT &&
+                row["gateway"] == gw &&
+                row["distance"] == dist &&
+                (table == null || row["routing-table"] == table || row["routing-mark"] == table)
         }
     }
 
@@ -959,28 +1111,24 @@ class MikrotikSmartEngineerService(
         }?.get("gateway")
         if (!routeGw.isNullOrBlank()) return routeGw
 
-        // Works directly on PPPoE / point-to-point WAN interfaces, or user can refine gateway in Winbox if static Ethernet
         return SmartEngineerLogic.sanitizeAsciiIdentifier(ifaceName)
     }
 
-    private fun detectWanInterfaces(
+    private fun detectFallbackWanInterfaces(
         input: InputStream,
         output: OutputStream
     ): List<String> {
         val ifaces = runCatching {
-            client.runApiCommand(input, output, listOf("/interface/print", "=.proplist=name,type,disabled"))
+            client.runApiCommand(input, output, listOf("/interface/print", "=.proplist=name,type,disabled,comment"))
         }.getOrDefault(emptyList())
-        val wanNamed = ifaces.filter { row ->
-            val name = row["name"].orEmpty()
-            val type = row["type"].orEmpty().lowercase()
-            row["disabled"] != "true" && name.isNotBlank() &&
-                (name.contains("wan", ignoreCase = true) || type.contains("pppoe"))
-        }.mapNotNull { it["name"] }
-
-        if (wanNamed.isNotEmpty()) return wanNamed.distinct()
-
-        val ether1 = ifaces.firstOrNull { it["name"] == "ether1" && it["disabled"] != "true" }?.get("name")
-        return listOfNotNull(ether1)
+        return ifaces.filter { row ->
+            row["disabled"] != "true" &&
+                SmartEngineerLogic.isWanOrUplinkInterface(
+                    interfaceName = row["name"].orEmpty(),
+                    interfaceComment = row["comment"].orEmpty(),
+                    interfaceType = row["type"].orEmpty()
+                )
+        }.mapNotNull { it["name"] }.distinct()
     }
 
     private fun detectPreferredTimezone(): String {

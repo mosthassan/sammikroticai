@@ -3964,12 +3964,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun autoFixSmartEngineerAuditIssues() {
+    fun executeSelectedSmartEngineerFixes(
+        selectedActions: Set<com.example.data.network.SafeFixActionType>
+    ) {
         val currentReport = _smartEngineerState.value.auditReport ?: return
+        if (selectedActions.isEmpty()) return
         val service = buildSmartEngineerService()
         if (service == null) {
             _smartEngineerState.value = _smartEngineerState.value.copy(
-                errorMessage = "لا يوجد راوتر نشط متصل لتنفيذ الإصلاح التلقائي."
+                errorMessage = "لا يوجد راوتر نشط متصل لتنفيذ الإجراءات المحددة."
             )
             return
         }
@@ -3977,17 +3980,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _smartEngineerState.value = _smartEngineerState.value.copy(
             isAutoFixing = true,
             errorMessage = null,
-            statusMessage = "جاري إصلاح المشاكل المكتشفة تلقائياً على الراوتر..."
+            statusMessage = "جاري تنفيذ الإجراءات الآمنة المحددة على الراوتر..."
         )
         viewModelScope.launch {
-            val result = service.autoFixAuditIssues(currentReport)
+            val result = service.executeSelectedFixes(currentReport, selectedActions)
             result.fold(
                 onSuccess = { (updatedAudit, newLogs) ->
                     val allSucceeded = newLogs.all { it.success }
                     val msg = if (allSucceeded) {
-                        "تم إصلاح المشاكل المكتشفة وتحديث تقرير الراوتر بنجاح"
+                        "تم تنفيذ الإجراءات المحددة وتحديث تقرير الراوتر بنجاح"
                     } else {
-                        "تم تنفيذ الإصلاح مع وجود ملاحظات؛ راجع سجل التنفيذ"
+                        "تم تنفيذ الإجراءات مع وجود ملاحظات؛ راجع سجل التنفيذ"
                     }
                     _smartEngineerState.value = _smartEngineerState.value.copy(
                         isAutoFixing = false,
@@ -3999,12 +4002,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _userMessage.emit(msg)
                 },
                 onFailure = { err ->
-                    val errMsg = err.message ?: "فشل الإصلاح التلقائي على الراوتر"
+                    val errMsg = err.message ?: "فشل تنفيذ الإجراءات المحددة على الراوتر"
                     val failLog = com.example.data.network.SmartEngineerExecutionLogEntry(
                         id = java.util.UUID.randomUUID().toString(),
                         timestampMillis = System.currentTimeMillis(),
-                        toolTitle = "الإصلاح التلقائي لمشاكل الفحص",
-                        commandText = "auto-fix",
+                        toolTitle = "تنفيذ الإجراءات الآمنة المحددة",
+                        commandText = selectedActions.joinToString(",") { it.name },
                         success = false,
                         messageAr = errMsg
                     )

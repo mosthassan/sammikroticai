@@ -33,6 +33,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,6 +54,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -68,6 +72,8 @@ import com.example.data.network.AuditSeverity
 import com.example.data.network.RogueIpFinding
 import com.example.data.network.RouterHealthAuditReport
 import com.example.data.network.RouterInterfaceOption
+import com.example.data.network.SafeFixActionType
+import com.example.data.network.SafeFixProposalItem
 import com.example.data.network.SmartEngineerExecutionLogEntry
 import com.example.data.network.SmartEngineerToolType
 import com.example.ui.theme.AiGeminiBlue
@@ -215,6 +221,14 @@ internal fun SmartEngineerAuditHeroCard(
                     }
                 }
 
+                if (report.excludedWanInterfaces.isNotEmpty()) {
+                    Text(
+                        text = "نطاقات WAN المستبعدة بأمان من فحص الرادار: ${report.excludedWanInterfaces.joinToString(", ")}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMutedDark
+                    )
+                }
+
                 if (report.rogueDhcpServers.isNotEmpty() || report.foreignSubnetIps.isNotEmpty()) {
                     RogueFindingsPanel(
                         rogueDhcp = report.rogueDhcpServers,
@@ -235,7 +249,7 @@ internal fun SmartEngineerAuditHeroCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .minimumInteractiveComponentSize()
-                            .testTag("btn_auto_fix_audit_issues")
+                            .testTag("btn_preview_safe_fixes")
                     ) {
                         if (isAutoFixing) {
                             CircularProgressIndicator(
@@ -244,11 +258,11 @@ internal fun SmartEngineerAuditHeroCard(
                                 color = Color(0xFF031B12)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("جاري إصلاح المشاكل المكتشفة...", fontWeight = FontWeight.Bold)
+                            Text("جاري تنفيذ الإجراءات المحددة...", fontWeight = FontWeight.Bold)
                         } else {
                             Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("إصلاح المشاكل المكتشفة تلقائياً", fontWeight = FontWeight.ExtraBold)
+                            Text("معاينة وتأكيد الإجراءات الآمنة", fontWeight = FontWeight.ExtraBold)
                         }
                     }
                 }
@@ -359,23 +373,48 @@ private fun RogueFindingsPanel(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Radar,
-                    contentDescription = "رادار الأجهزة الغريبة",
+                    contentDescription = "رادار الشبكة الداخلية",
                     tint = SemanticExpenseRed,
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = "تنبيه رادار الشبكة (${rogueDhcp.size + foreignIps.size} رصد)",
+                    text = "رصد رادار الشبكة الداخلية (${rogueDhcp.size} Rogue DHCP • ${foreignIps.size} LAN غريب)",
                     color = SemanticExpenseRed,
                     fontWeight = FontWeight.Bold,
                     style = MaterialTheme.typography.labelLarge
                 )
             }
-            (rogueDhcp + foreignIps).take(10).forEach { finding ->
+            if (rogueDhcp.isNotEmpty()) {
                 Text(
-                    text = "• ${finding.ipAddress} (${finding.macAddress}) — ${finding.interfaceName}: ${finding.reason}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextPrimaryDark
+                    text = "خوادم Rogue DHCP المرصودة (unknown-server):",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = SemanticWarningAmber
                 )
+                rogueDhcp.forEach { finding ->
+                    Text(
+                        text = "• MAC: ${finding.macAddress} | IP: ${finding.ipAddress} | الواجهة: ${finding.interfaceName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextPrimaryDark
+                    )
+                }
+            }
+            if (foreignIps.isNotEmpty()) {
+                Text(
+                    text = "أجهزة داخلية خارج نطاق LAN المحلي:",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = TextSecondaryDark
+                )
+                foreignIps.take(8).forEach { finding ->
+                    Text(
+                        text = "• IP: ${finding.ipAddress} | MAC: ${finding.macAddress} | الواجهة: ${finding.interfaceName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextPrimaryDark
+                    )
+                }
             }
         }
     }
@@ -615,7 +654,7 @@ internal fun ConfirmSmartEngineerToolDialog(
                     color = TextSecondaryDark
                 )
                 Text(
-                    text = "سيتم الاتصال بالراوتر مباشرة وتنفيذ الأوامر المتوافقة مع إصدار RouterOS v6 / v7 وتسجيل كل خطوة في سجل التنفيذ.",
+                    text = "تأكد من أخذ نسخة احتياطية للراوتر قبل التطبيق. ستتم إضافة أي قواعد بوسم (comment=\"SamSmartEngineer\") لسهولة المراجعة والتراجع.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MikroTikCyan
                 )
@@ -638,6 +677,146 @@ internal fun ConfirmSmartEngineerToolDialog(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("btn_cancel_smart_tool_dialog")
+            ) {
+                Text("إلغاء", color = TextSecondaryDark)
+            }
+        }
+    )
+}
+
+@Composable
+internal fun SafeFixPreviewDialog(
+    proposals: List<SafeFixProposalItem>,
+    onConfirmSelected: (Set<SafeFixActionType>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedActions by remember(proposals) {
+        mutableStateOf(
+            proposals.filter { it.isSelectedByDefault }.map { it.actionType }.toSet()
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CyberDarkSurface,
+        title = {
+            Text(
+                text = "معاينة وتأكيد الإجراءات الآمنة",
+                fontWeight = FontWeight.ExtraBold,
+                color = TextPrimaryDark
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "حدد البنود التي ترغب في تنفيذها فقط. لن يتم تنفيذ أي أمر قبل تأكيدك:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondaryDark
+                )
+                proposals.forEach { proposal ->
+                    val checked = proposal.actionType in selectedActions
+                    Surface(
+                        onClick = {
+                            selectedActions = if (checked) {
+                                selectedActions - proposal.actionType
+                            } else {
+                                selectedActions + proposal.actionType
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = CyberDarkCardElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (checked) SemanticIncomeGreen.copy(alpha = 0.6f) else CyberBorder
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("safe_fix_item_${proposal.actionType.name}")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        selectedActions = if (isChecked) {
+                                            selectedActions + proposal.actionType
+                                        } else {
+                                            selectedActions - proposal.actionType
+                                        }
+                                    },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = SemanticIncomeGreen,
+                                        checkmarkColor = Color(0xFF031B12)
+                                    )
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = proposal.titleAr,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextPrimaryDark
+                                    )
+                                    Text(
+                                        text = proposal.detailAr,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextSecondaryDark
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFF0A111D),
+                                border = BorderStroke(1.dp, CyberBorder.copy(alpha = 0.7f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    proposal.routerCommandsPreview.forEach { cmd ->
+                                        Text(
+                                            text = cmd,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MikroTikCyan
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmSelected(selectedActions) },
+                enabled = selectedActions.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SemanticIncomeGreen,
+                    contentColor = Color(0xFF031B12)
+                ),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("btn_confirm_selected_safe_fixes")
+            ) {
+                Text("تأكيد وتنفيذ المحدد (${selectedActions.size})", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("btn_cancel_safe_fixes_preview")
             ) {
                 Text("إلغاء", color = TextSecondaryDark)
             }
