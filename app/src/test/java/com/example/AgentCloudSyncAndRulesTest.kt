@@ -1400,6 +1400,120 @@ class AgentCloudSyncAndRulesTest {
         val deniedRes = syncManager.syncAccessCodeToCloud("OWNER_MAIN", unauthorizedEntry)
         assertTrue("Agent without canGeneratePosCodes must be rejected by rules", deniedRes.isFailure)
     }
+
+    // -------------------------------------------------------------------------
+    // 18. Agent -> POS Transfer via Financial partyId & Specific Card Atomic Sale
+    // -------------------------------------------------------------------------
+    @Test
+    fun `18 agent to pos voucher transfer enforces financial partyId and sells specific selected voucher atomically`() = runBlocking {
+        val fakeFirestore = RulesSimulatingFirestoreAdapter(
+            authUid = "OWNER_MAIN",
+            authEmail = "owner@main.com"
+        )
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = fakeFirestore
+        )
+        val netId = "OWNER_MAIN"
+
+        // Owner seeds 3 vouchers directly into Agent's wallet (AGENT_55)
+        val candidates = listOf(
+            com.example.data.wallet.ParsedVoucherCandidate("901001", "p1", 1),
+            com.example.data.wallet.ParsedVoucherCandidate("901002", "p2", 2),
+            com.example.data.wallet.ParsedVoucherCandidate("901003", "p3", 3)
+        )
+        val seedRes = syncManager.saveWalletVouchersBatchToCloud(
+            networkId = netId,
+            candidates = candidates,
+            profileName = "فئة 500",
+            packageId = "PKG_500",
+            unitPrice = 500L,
+            holderId = "AGENT_55",
+            holderName = "وكيل الشمال",
+            holderRole = com.example.data.wallet.WalletHolderRole.AGENT
+        )
+        assertTrue(seedRes.isSuccess)
+
+        // Agent tries transferring to a raw POS-XXXXXX without partyId -> rejected to prevent orphaned wallet
+        fakeFirestore.authUid = "AGENT_55_UID"
+        val orphanTransfer = syncManager.distributeWalletVouchersInCloud(
+            networkId = netId,
+            fromHolderId = "AGENT_55",
+            fromHolderName = "وكيل الشمال",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            toHolderId = "POS-998877",
+            toHolderName = "بقالة بدون ربط",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            partyId = null,
+            packageId = "PKG_500",
+            profileName = "فئة 500",
+            unitPrice = 500L,
+            quantity = 2,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CREDIT
+        )
+        assertTrue("Transfer to POS without financial partyId must be rejected", orphanTransfer.isFailure)
+
+        // Agent transfers 2 vouchers to POS using canonical financial partyId = PARTY_GROCERY_77
+        val validTransfer = syncManager.distributeWalletVouchersInCloud(
+            networkId = netId,
+            fromHolderId = "AGENT_55",
+            fromHolderName = "وكيل الشمال",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            toHolderId = "PARTY_GROCERY_77",
+            toHolderName = "بقالة السعادة",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            partyId = "PARTY_GROCERY_77",
+            packageId = "PKG_500",
+            profileName = "فئة 500",
+            unitPrice = 500L,
+            quantity = 2,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CREDIT
+        )
+        assertTrue("Transfer with financial partyId must succeed: ${validTransfer.exceptionOrNull()?.message}", validTransfer.isSuccess)
+
+        // Verify POS wallet receives exact 2 vouchers tagged with both holderId & partyId = PARTY_GROCERY_77
+        val posAvailable = syncManager.walletVouchersFlow.value.filter {
+            it.holderId == "PARTY_GROCERY_77" &&
+                it.partyId == "PARTY_GROCERY_77" &&
+                it.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE
+        }
+        assertEquals(2, posAvailable.size)
+        val chosenVoucher = posAvailable.first { it.code == "901002" }
+
+        // POS sells the specific selected card ("901002") from the collapsible list atomically
+        fakeFirestore.authUid = "POS_UID_77"
+        val specificSale = syncManager.popAndSellSpecificVoucherAtomically(
+            networkId = netId,
+            voucherId = chosenVoucher.id,
+            sellerHolderId = "PARTY_GROCERY_77",
+            sellerName = "بقالة السعادة",
+            customerPhone = "771122334"
+        )
+        assertTrue("Specific card sale must succeed: ${specificSale.exceptionOrNull()?.message}", specificSale.isSuccess)
+        val soldSpecific = specificSale.getOrThrow()
+        assertEquals("901002", soldSpecific.code)
+        assertEquals(com.example.data.wallet.WalletVoucherStatus.SOLD, soldSpecific.status)
+        assertEquals("PARTY_GROCERY_77", soldSpecific.soldBy)
+
+        // Selling the exact same card again must fail
+        val duplicateAttempt = syncManager.popAndSellSpecificVoucherAtomically(
+            networkId = netId,
+            voucherId = chosenVoucher.id,
+            sellerHolderId = "PARTY_GROCERY_77",
+            sellerName = "بقالة السعادة"
+        )
+        assertTrue("Re-selling the same specific voucher must fail", duplicateAttempt.isFailure)
+
+        // Remaining available voucher in POS wallet should be 1 ("901001")
+        val remainingPos = syncManager.walletVouchersFlow.value.filter {
+            it.holderId == "PARTY_GROCERY_77" && it.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE
+        }
+        assertEquals(1, remainingPos.size)
+        assertEquals("901001", remainingPos.first().code)
+    }
 }
+
 
 

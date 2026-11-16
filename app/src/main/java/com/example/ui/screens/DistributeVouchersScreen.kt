@@ -121,14 +121,15 @@ fun DistributeVouchersScreen(
     val accessCodes by viewModel.accessCodes.collectAsState()
     val allParties by viewModel.allParties.collectAsState()
 
-    val senderHolderId = remember(activeRole, viewModel.currentUser.collectAsState().value) {
+    val currentUser by viewModel.currentUser.collectAsState()
+    val senderHolderId = remember(activeRole, currentUser) {
         viewModel.resolveCurrentWalletHolderId()
     }
-    val senderHolderName = remember(activeRole, viewModel.currentUser.collectAsState().value) {
+    val senderHolderName = remember(activeRole, currentUser) {
         viewModel.resolveCurrentWalletHolderName()
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(currentUser?.networkId, senderHolderId) {
         viewModel.startSmartWalletRealtimeSync()
     }
 
@@ -155,7 +156,7 @@ fun DistributeVouchersScreen(
             .sortedBy { it.price }
     }
 
-    // Recipient options (Agents & POS)
+    // Recipient options (Agents & POS — strictly keyed by financial partyId for POS)
     val recipientOptions: List<RecipientOption> = remember(activeRole, accessCodes, allParties) {
         buildList {
             if (activeRole == AppUserRole.NETWORK_OWNER) {
@@ -175,33 +176,43 @@ fun DistributeVouchersScreen(
                         )
                     }
             }
-            // POS from accessCodes
+
+            val seenPosPartyIds = mutableSetOf<String>()
+
+            // POS from accessCodes: always resolve to canonical financial partyId (never fallback to POS-XXXXXX)
             accessCodes
                 .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive }
                 .forEach { posCode ->
-                    val hId = posCode.partyId?.takeIf { it.isNotBlank() } ?: posCode.code
-                    add(
-                        RecipientOption(
-                            holderId = hId,
-                            holderName = posCode.partyName.ifBlank { "نقطة بيع ${posCode.code}" },
-                            holderRole = WalletHolderRole.POS,
-                            partyId = posCode.partyId,
-                            badge = "نقطة بيع (${posCode.code})"
+                    val matchedParty = allParties.firstOrNull { p ->
+                        (!posCode.partyId.isNullOrBlank() && p.id == posCode.partyId) ||
+                            (posCode.partyName.isNotBlank() && p.name.trim().equals(posCode.partyName.trim(), ignoreCase = true))
+                    }
+                    val resolvedPartyId = posCode.partyId?.takeIf { it.isNotBlank() } ?: matchedParty?.id
+                    if (!resolvedPartyId.isNullOrBlank() && seenPosPartyIds.add(resolvedPartyId)) {
+                        add(
+                            RecipientOption(
+                                holderId = resolvedPartyId,
+                                holderName = posCode.partyName.ifBlank { matchedParty?.name.orEmpty().ifBlank { "نقطة بيع ${posCode.code}" } },
+                                holderRole = WalletHolderRole.POS,
+                                partyId = resolvedPartyId,
+                                badge = "نقطة بيع (${posCode.code})"
+                            )
                         )
-                    )
+                    }
                 }
-            // Customer parties not already in list
-            val existingPartyIds = mapNotNull { it.partyId }.toSet() + map { it.holderId }.toSet()
+
+            // Customer parties not already added via accessCodes
             allParties
-                .filter { it.isCustomer && it.id !in existingPartyIds }
+                .filter { it.isCustomer && it.isActive && it.id !in seenPosPartyIds }
                 .forEach { party ->
+                    seenPosPartyIds.add(party.id)
                     add(
                         RecipientOption(
                             holderId = party.id,
                             holderName = party.name,
                             holderRole = WalletHolderRole.POS,
                             partyId = party.id,
-                            badge = "نقطة بيع / عميل"
+                            badge = "طرف مالي / نقطة بيع"
                         )
                     )
                 }

@@ -3246,6 +3246,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val walletVouchers: StateFlow<List<com.example.data.wallet.WalletVoucher>> = syncManager.walletVouchersFlow
     val voucherTransfers: StateFlow<List<com.example.data.wallet.VoucherTransferRecord>> = syncManager.voucherTransfersFlow
 
+    private val _isWalletSyncing = MutableStateFlow(false)
+    val isWalletSyncing: StateFlow<Boolean> = _isWalletSyncing.asStateFlow()
+
+    private val _walletSyncError = MutableStateFlow<String?>(null)
+    val walletSyncError: StateFlow<String?> = _walletSyncError.asStateFlow()
+
     fun resolveCurrentWalletHolderId(): String {
         val session = currentUser.value
         return when (activeRole.value) {
@@ -3256,9 +3262,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     ?: "AGENT"
             }
             AppUserRole.POS_MERCHANT -> {
-                session?.boundPartyId?.takeIf { it.isNotBlank() }
-                    ?: session?.accessCode?.takeIf { it.isNotBlank() }
-                    ?: "POS"
+                session?.boundPartyId?.takeIf { it.isNotBlank() }.orEmpty()
             }
         }
     }
@@ -3285,10 +3289,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startSmartWalletRealtimeSync() {
+        val session = currentUser.value
+        if (activeRole.value == AppUserRole.POS_MERCHANT && session?.boundPartyId.isNullOrBlank()) {
+            _walletSyncError.value = null
+            return
+        }
         val netId = resolveCurrentNetworkId()
+        if (netId.isBlank() || (activeRole.value == AppUserRole.POS_MERCHANT && netId == "DEFAULT_ORG")) {
+            return
+        }
         syncManager.attachWalletRealtimeListeners(netId)
         viewModelScope.launch {
-            syncManager.refreshWalletVouchersFromCloud(netId)
+            _isWalletSyncing.value = true
+            _walletSyncError.value = null
+            val res = syncManager.refreshWalletVouchersFromCloud(netId)
+            _isWalletSyncing.value = false
+            if (res.isFailure) {
+                _walletSyncError.value = res.exceptionOrNull()?.message ?: "تعذر تحديث المحفظة السحابية"
+            }
         }
     }
 
@@ -3560,10 +3578,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val isOwnerVault = recipientHolderRole == com.example.data.wallet.WalletHolderRole.ADMIN
-                val cleanRecipientId = if (isOwnerVault) {
-                    "ADMIN"
-                } else {
-                    recipientHolderId.trim().ifBlank { recipientPartyId?.trim().orEmpty() }.ifBlank { "AGENT" }
+                val isPosRecipient = recipientHolderRole == com.example.data.wallet.WalletHolderRole.POS
+                val resolvedPosPartyId = recipientPartyId?.trim()?.takeIf { it.isNotBlank() }
+                    ?: recipientHolderId.trim().takeIf { it.isNotBlank() && !it.startsWith("POS-", ignoreCase = true) && !it.equals("POS", ignoreCase = true) }
+                val cleanRecipientId = when {
+                    isOwnerVault -> "ADMIN"
+                    isPosRecipient -> resolvedPosPartyId.orEmpty()
+                    else -> recipientHolderId.trim().ifBlank { resolvedPosPartyId.orEmpty() }.ifBlank { "AGENT" }
+                }
+                if (isPosRecipient && cleanRecipientId.isBlank()) {
+                    val err = "يرجى اختيار نقطة بيع مرتبطة بطرف مالي صالح قبل التوليد للمحفظة"
+                    _userMessage.emit(err)
+                    onError(err)
+                    return@launch
                 }
                 val cleanRecipientName = if (isOwnerVault) {
                     "خزينة المالك الرئيسية"
@@ -3583,7 +3610,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         toHolderId = cleanRecipientId,
                         toHolderName = cleanRecipientName,
                         toHolderRole = recipientHolderRole,
-                        partyId = recipientPartyId,
+                        partyId = if (isPosRecipient) cleanRecipientId else recipientPartyId,
                         packageId = resolvedPackageId,
                         profileName = batch.profileName,
                         unitPrice = wholesaleUnitPriceMajor,
@@ -3604,6 +3631,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     holderId = cleanRecipientId,
                     holderName = cleanRecipientName,
                     holderRole = recipientHolderRole,
+                    partyId = if (isPosRecipient) cleanRecipientId else recipientPartyId,
                     transferRecord = transferRecord,
                     enqueueOnOfflineFailure = true
                 )
@@ -3748,8 +3776,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val netId = resolveCurrentNetworkId()
         val sellerId = resolveCurrentWalletHolderId()
         val sellerName = resolveCurrentWalletHolderName()
-        val netConfig = networkRepository.config.value
-        val netName = resolveCurrentNetworkName()
+        if (sellerId.isBlank()) {
+            val err = "يرجى ربط حساب نقطة البيع بالشبكة عبر كود الشفافية أولاً لتفعيل المحفظة"
+            viewModelScope.launch { _userMessage.emit(err) }
+            onError(err)
+            return
+        }
 
         viewModelScope.launch {
             val res = syncManager.popAndSellVoucherAtomically(
@@ -3760,39 +3792,89 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 packageId = packageId,
                 customerPhone = customerPhone
             )
-            if (res.isSuccess) {
-                val soldVoucher = res.getOrThrow()
-                // 1. Copy voucher code automatically to system Clipboard
-                runCatching {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                    val clip = android.content.ClipData.newPlainText("Voucher Code", soldVoucher.code)
-                    clipboard?.setPrimaryClip(clip)
-                }
+            handleVoucherSaleResult(
+                context = context,
+                res = res,
+                customerPhone = customerPhone,
+                onSold = onSold,
+                onError = onError
+            )
+        }
+    }
 
-                // 2. Build formatted WhatsApp message with Network Name, Package, Code & Hotspot Login URL
-                val message = com.example.data.wallet.SmartVoucherParser.buildWhatsAppVoucherMessage(
-                    voucher = soldVoucher,
-                    networkName = netName,
-                    hotspotDomain = netConfig.hotspotDomain,
-                    supportPhone = netConfig.supportPhone
-                )
+    fun sellSpecificVoucherViaWhatsApp(
+        context: Context,
+        voucherId: String,
+        customerPhone: String = "",
+        onSold: (com.example.data.wallet.WalletVoucher, String) -> Unit = { _, _ -> },
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val sellerId = resolveCurrentWalletHolderId()
+        val sellerName = resolveCurrentWalletHolderName()
+        if (sellerId.isBlank()) {
+            val err = "يرجى ربط حساب نقطة البيع بالشبكة عبر كود الشفافية أولاً لتفعيل المحفظة"
+            viewModelScope.launch { _userMessage.emit(err) }
+            onError(err)
+            return
+        }
 
-                // 3. Dispatch directly to WhatsApp
-                runCatching {
-                    com.example.util.WhatsAppDispatcher.sendTextMessage(
-                        context = context,
-                        phoneNumber = customerPhone,
-                        message = message
-                    )
-                }
+        viewModelScope.launch {
+            val res = syncManager.popAndSellSpecificVoucherAtomically(
+                networkId = netId,
+                voucherId = voucherId,
+                sellerHolderId = sellerId,
+                sellerName = sellerName,
+                customerPhone = customerPhone
+            )
+            handleVoucherSaleResult(
+                context = context,
+                res = res,
+                customerPhone = customerPhone,
+                onSold = onSold,
+                onError = onError
+            )
+        }
+    }
 
-                _userMessage.emit("✅ تم بيع الكرت (${soldVoucher.code}) ونسخه للحافظة وفتح واتساب")
-                onSold(soldVoucher, message)
-            } else {
-                val err = res.exceptionOrNull()?.message ?: "فشل سحب الكرت من المحفظة السحابية"
-                _userMessage.emit(err)
-                onError(err)
+    private suspend fun handleVoucherSaleResult(
+        context: Context,
+        res: Result<com.example.data.wallet.WalletVoucher>,
+        customerPhone: String,
+        onSold: (com.example.data.wallet.WalletVoucher, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netConfig = networkRepository.config.value
+        val netName = resolveCurrentNetworkName()
+        if (res.isSuccess) {
+            val soldVoucher = res.getOrThrow()
+            runCatching {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                val clip = android.content.ClipData.newPlainText("Voucher Code", soldVoucher.code)
+                clipboard?.setPrimaryClip(clip)
             }
+
+            val message = com.example.data.wallet.SmartVoucherParser.buildWhatsAppVoucherMessage(
+                voucher = soldVoucher,
+                networkName = netName,
+                hotspotDomain = netConfig.hotspotDomain,
+                supportPhone = netConfig.supportPhone
+            )
+
+            runCatching {
+                com.example.util.WhatsAppDispatcher.sendTextMessage(
+                    context = context,
+                    phoneNumber = customerPhone,
+                    message = message
+                )
+            }
+
+            _userMessage.emit("✅ تم بيع الكرت (${soldVoucher.code}) ونسخه للحافظة وفتح واتساب")
+            onSold(soldVoucher, message)
+        } else {
+            val err = res.exceptionOrNull()?.message ?: "فشل سحب الكرت من المحفظة السحابية"
+            _userMessage.emit(err)
+            onError(err)
         }
     }
 }

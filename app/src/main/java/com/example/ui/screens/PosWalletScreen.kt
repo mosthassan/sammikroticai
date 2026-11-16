@@ -5,8 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,7 +37,11 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.PhoneIphone
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Wifi
@@ -46,6 +54,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,18 +62,22 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -73,8 +86,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.auth.AppUserRole
 import com.example.data.wallet.SmartVoucherParser
 import com.example.data.wallet.WalletCategorySummary
 import com.example.data.wallet.WalletVoucher
@@ -124,6 +139,8 @@ fun PosWalletScreen(
     val currentUser by viewModel.currentUser.collectAsState()
     val activeRole by viewModel.activeRole.collectAsState()
     val networkConfig by viewModel.networkRepository.config.collectAsState()
+    val isWalletSyncing by viewModel.isWalletSyncing.collectAsState()
+    val walletSyncError by viewModel.walletSyncError.collectAsState()
 
     val holderId = remember(activeRole, currentUser) {
         viewModel.resolveCurrentWalletHolderId()
@@ -145,16 +162,39 @@ fun PosWalletScreen(
 
     var customerPhoneInput by rememberSaveable { mutableStateOf("") }
     var sellingProfileName by remember { mutableStateOf<String?>(null) }
+    var sellingVoucherId by remember { mutableStateOf<String?>(null) }
+    var expandedProfiles by remember { mutableStateOf(setOf<String>()) }
     var lastSoldVoucher by remember { mutableStateOf<WalletVoucher?>(null) }
     var lastWhatsAppMessage by remember { mutableStateOf("") }
     var walletError by remember { mutableStateOf<String?>(null) }
 
-    // Vouchers owned by this seller (or sold by this seller)
-    val myVouchers = remember(walletVouchers, holderId) {
-        walletVouchers.filter { it.holderId == holderId || it.soldBy == holderId }
+    val isPosUnlinked = activeRole == AppUserRole.POS_MERCHANT && holderId.isBlank()
+
+    // Vouchers strictly owned by this seller's holderId (financial partyId for POS, agentId for Agent)
+    val myVouchers = remember(walletVouchers, holderId, activeRole) {
+        if (holderId.isBlank()) {
+            emptyList()
+        } else {
+            walletVouchers.filter { v ->
+                v.holderId == holderId ||
+                    (activeRole == AppUserRole.POS_MERCHANT && !v.partyId.isNullOrBlank() && v.partyId == holderId) ||
+                    v.soldBy == holderId
+            }
+        }
     }
 
-    val walletCategories: List<WalletCategorySummary> = remember(myVouchers, holderId) {
+    val availableVouchersByProfile: Map<String, List<WalletVoucher>> = remember(myVouchers, holderId, activeRole) {
+        myVouchers
+            .filter { v ->
+                v.status == WalletVoucherStatus.AVAILABLE &&
+                    (v.holderId == holderId ||
+                        (activeRole == AppUserRole.POS_MERCHANT && !v.partyId.isNullOrBlank() && v.partyId == holderId))
+            }
+            .sortedWith(compareBy<WalletVoucher> { it.createdAt }.thenBy { it.code })
+            .groupBy { it.profileName }
+    }
+
+    val walletCategories: List<WalletCategorySummary> = remember(myVouchers, holderId, activeRole) {
         myVouchers
             .groupBy { it.profileName }
             .map { (profileName, list) ->
@@ -164,8 +204,10 @@ fun PosWalletScreen(
                     packageId = sample.packageId,
                     price = sample.price,
                     priceMinor = sample.priceMinor,
-                    availableCount = list.count {
-                        it.holderId == holderId && it.status == WalletVoucherStatus.AVAILABLE
+                    availableCount = list.count { v ->
+                        v.status == WalletVoucherStatus.AVAILABLE &&
+                            (v.holderId == holderId ||
+                                (activeRole == AppUserRole.POS_MERCHANT && !v.partyId.isNullOrBlank() && v.partyId == holderId))
                     },
                     soldCount = list.count {
                         it.status == WalletVoucherStatus.SOLD
@@ -286,19 +328,42 @@ fun PosWalletScreen(
                                 }
                             }
 
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = SemanticIncomeGreen.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.5f))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(
-                                    text = "إجمالي المتاح: $totalAvailableCount",
-                                    color = SemanticIncomeGreen,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 11.5.sp,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = SemanticIncomeGreen.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.5f))
+                                ) {
+                                    Text(
+                                        text = "إجمالي المتاح: $totalAvailableCount",
+                                        color = SemanticIncomeGreen,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.5.sp,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { viewModel.startSmartWalletRealtimeSync() },
+                                    modifier = Modifier.testTag("pos_wallet_inline_refresh_btn")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Sync,
+                                        contentDescription = "تحديث أرقام المحفظة من السحابة",
+                                        tint = BrandCyanPrimary
+                                    )
+                                }
                             }
+                        }
+
+                        if (isWalletSyncing) {
+                            LinearProgressIndicator(
+                                color = BrandCyanPrimary,
+                                trackColor = CyberBorder,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
 
                         OutlinedTextField(
@@ -328,8 +393,9 @@ fun PosWalletScreen(
                 }
             }
 
-            // Error Banner if any
-            if (!walletError.isNullOrBlank()) {
+            // Sync Error or Sale Error Banner if any
+            val combinedError = walletError?.takeIf { it.isNotBlank() } ?: walletSyncError?.takeIf { it.isNotBlank() }
+            if (!combinedError.isNullOrBlank()) {
                 item {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -340,17 +406,30 @@ fun PosWalletScreen(
                             .testTag("pos_wallet_error_banner")
                     ) {
                         Row(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = SemanticExpenseRed)
-                            Text(
-                                text = walletError.orEmpty(),
-                                color = SemanticExpenseRed,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = SemanticExpenseRed)
+                                Text(
+                                    text = combinedError,
+                                    color = SemanticExpenseRed,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            if (!walletSyncError.isNullOrBlank()) {
+                                TextButton(onClick = { viewModel.startSmartWalletRealtimeSync() }) {
+                                    Text("إعادة المحاولة", color = BrandCyanPrimary, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                 }
@@ -475,8 +554,47 @@ fun PosWalletScreen(
                 }
             }
 
-            // 2. Colorful Category Cards for 1-Tap Sale & WhatsApp Dispatch
-            if (walletCategories.isEmpty()) {
+            // 2. Colorful Category Cards with Expandable Available Voucher Codes List
+            if (isPosUnlinked) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                        border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pos_wallet_unlinked_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.LinkOff,
+                                contentDescription = null,
+                                tint = SemanticWarningAmber,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Text(
+                                text = "حساب نقطة البيع غير مربوط بطرف مالي بعد",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = TextPrimaryDark,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "قم بربط شبكة بكود الشفافية (POS-XXXXXX) أولاً ليتم مطابقة المحفظة الرقمية برقم طرفك المالي وعرض أرقام الكروت.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondaryDark,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            } else if (walletCategories.isEmpty()) {
                 item {
                     Card(
                         shape = RoundedCornerShape(16.dp),
@@ -504,7 +622,7 @@ fun PosWalletScreen(
                                 color = TextPrimaryDark
                             )
                             Text(
-                                text = "اطلب من مالك الشبكة أو الوكيل تغذية محفظتك بالكروت لتتمكن من البيع والإرسال الفوري عبر واتساب.",
+                                text = "اطلب من مالك الشبكة أو الوكيل تغذية محفظتك بالكروت لتظهر أرقام الكروت وتتمكن من البيع والإرسال الفوري عبر واتساب.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondaryDark,
                                 textAlign = TextAlign.Center
@@ -519,11 +637,46 @@ fun PosWalletScreen(
                 ) { index, category ->
                     val palette = WALLET_CARD_PALETTES[index % WALLET_CARD_PALETTES.size]
                     val isBusy = sellingProfileName == category.profileName
+                    val availableForCategory = availableVouchersByProfile[category.profileName].orEmpty()
+                    val isExpanded = category.profileName in expandedProfiles
                     WalletCategorySaleCard(
                         category = category,
+                        availableVouchers = availableForCategory,
                         primaryColor = palette.first,
                         secondaryColor = palette.second,
                         isSelling = isBusy,
+                        sellingVoucherId = sellingVoucherId,
+                        isExpanded = isExpanded,
+                        onToggleExpand = {
+                            expandedProfiles = if (isExpanded) {
+                                expandedProfiles - category.profileName
+                            } else {
+                                expandedProfiles + category.profileName
+                            }
+                        },
+                        onCopyVoucherCode = { voucher ->
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("Voucher Code", voucher.code))
+                            Toast.makeText(context, "تم نسخ الكرت: ${voucher.code}", Toast.LENGTH_SHORT).show()
+                        },
+                        onSellSpecificVoucher = { voucher ->
+                            walletError = null
+                            sellingVoucherId = voucher.id
+                            viewModel.sellSpecificVoucherViaWhatsApp(
+                                context = context,
+                                voucherId = voucher.id,
+                                customerPhone = customerPhoneInput,
+                                onSold = { soldVoucher, msg ->
+                                    sellingVoucherId = null
+                                    lastSoldVoucher = soldVoucher
+                                    lastWhatsAppMessage = msg
+                                },
+                                onError = { err ->
+                                    sellingVoucherId = null
+                                    walletError = err
+                                }
+                            )
+                        },
                         onSellAndDispatchWhatsApp = {
                             if (category.availableCount <= 0) {
                                 walletError = "نفد رصيد الكروت المتاحة للفئة (${category.profileName}) في محفظتك"
@@ -603,12 +756,30 @@ fun PosWalletScreen(
 @Composable
 private fun WalletCategorySaleCard(
     category: WalletCategorySummary,
+    availableVouchers: List<WalletVoucher>,
     primaryColor: Color,
     secondaryColor: Color,
     isSelling: Boolean,
+    sellingVoucherId: String?,
+    isExpanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onCopyVoucherCode: (WalletVoucher) -> Unit,
+    onSellSpecificVoucher: (WalletVoucher) -> Unit,
     onSellAndDispatchWhatsApp: () -> Unit
 ) {
     val isAvailable = category.availableCount > 0
+    var codeSearchQuery by remember(category.profileName) { mutableStateOf("") }
+    var visibleLimit by remember(category.profileName) { mutableIntStateOf(60) }
+
+    val filteredAvailable = remember(availableVouchers, codeSearchQuery) {
+        val q = codeSearchQuery.trim()
+        if (q.isBlank()) availableVouchers
+        else availableVouchers.filter {
+            it.code.contains(q, ignoreCase = true) ||
+                it.password.contains(q, ignoreCase = true)
+        }
+    }
+
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = Color.Transparent),
@@ -631,7 +802,7 @@ private fun WalletCategorySaleCard(
                 )
                 .padding(16.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -692,7 +863,7 @@ private fun WalletCategorySaleCard(
                 // Prominent 1-Tap Sell & WhatsApp Button
                 Button(
                     onClick = onSellAndDispatchWhatsApp,
-                    enabled = isAvailable && !isSelling,
+                    enabled = isAvailable && !isSelling && sellingVoucherId == null,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isAvailable) SemanticIncomeGreen else CyberBorder,
                         contentColor = Color(0xFF03252E)
@@ -700,7 +871,7 @@ private fun WalletCategorySaleCard(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .height(52.dp)
                         .testTag("pos_wallet_sell_whatsapp_btn_${category.profileName}")
                 ) {
                     if (isSelling) {
@@ -726,6 +897,244 @@ private fun WalletCategorySaleCard(
                             text = "بيع وإرسال واتساب ⚡",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 15.5.sp
+                        )
+                    }
+                }
+
+                // Collapsible Toggle for Available Card Numbers List
+                if (availableVouchers.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = CyberDarkSurface.copy(alpha = 0.85f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isExpanded) primaryColor.copy(alpha = 0.65f) else CyberBorder
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onToggleExpand)
+                            .testTag("pos_wallet_toggle_codes_${category.profileName}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isExpanded) {
+                                    "إخفاء أرقام الكروت المتاحة (${availableVouchers.size})"
+                                } else {
+                                    "عرض أرقام الكروت المتاحة (${availableVouchers.size})"
+                                },
+                                color = if (isExpanded) primaryColor else TextPrimaryDark,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.sp
+                            )
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (isExpanded) "إخفاء القائمة" else "فتح القائمة",
+                                tint = if (isExpanded) primaryColor else TextSecondaryDark
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = isExpanded,
+                        enter = expandVertically(),
+                        exit = shrinkVertically()
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pos_wallet_codes_panel_${category.profileName}")
+                        ) {
+                            if (availableVouchers.size > 12) {
+                                OutlinedTextField(
+                                    value = codeSearchQuery,
+                                    onValueChange = { codeSearchQuery = it },
+                                    placeholder = { Text("ابحث برقم الكرت...") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Search,
+                                            contentDescription = null,
+                                            tint = primaryColor,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = primaryColor,
+                                        unfocusedBorderColor = CyberBorder,
+                                        focusedTextColor = TextPrimaryDark,
+                                        unfocusedTextColor = TextPrimaryDark
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("pos_wallet_search_codes_${category.profileName}")
+                                )
+                            }
+
+                            if (filteredAvailable.isEmpty()) {
+                                Text(
+                                    text = "لا يوجد كرت مطابق لبحثك",
+                                    color = TextSecondaryDark,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            } else {
+                                val displayed = filteredAvailable.take(visibleLimit)
+                                displayed.forEachIndexed { idx, voucher ->
+                                    AvailableVoucherCodeRow(
+                                        index = idx + 1,
+                                        voucher = voucher,
+                                        accentColor = primaryColor,
+                                        isBusy = sellingVoucherId == voucher.id,
+                                        anySellingInProgress = isSelling || sellingVoucherId != null,
+                                        onCopy = { onCopyVoucherCode(voucher) },
+                                        onSellWhatsApp = { onSellSpecificVoucher(voucher) }
+                                    )
+                                }
+
+                                if (filteredAvailable.size > visibleLimit) {
+                                    OutlinedButton(
+                                        onClick = { visibleLimit += 60 },
+                                        border = BorderStroke(1.dp, primaryColor.copy(alpha = 0.6f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "عرض المزيد (${filteredAvailable.size - visibleLimit} متبقي)",
+                                            color = primaryColor,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AvailableVoucherCodeRow(
+    index: Int,
+    voucher: WalletVoucher,
+    accentColor: Color,
+    isBusy: Boolean,
+    anySellingInProgress: Boolean,
+    onCopy: () -> Unit,
+    onSellWhatsApp: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CyberDarkSurface,
+        border = BorderStroke(1.dp, CyberBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("pos_wallet_available_code_${voucher.code}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = accentColor.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = "#$index",
+                        color = accentColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = voucher.code,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.5.sp,
+                        letterSpacing = 1.sp,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (voucher.password.isNotBlank() && voucher.password != voucher.code) {
+                        Text(
+                            text = "كلمة المرور: ${voucher.password}",
+                            color = TextSecondaryDark,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(
+                    onClick = onCopy,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("pos_wallet_copy_btn_${voucher.code}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = "نسخ رقم الكرت ${voucher.code}",
+                        tint = BrandCyanPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Button(
+                    onClick = onSellWhatsApp,
+                    enabled = !anySellingInProgress,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SemanticIncomeGreen,
+                        contentColor = Color(0xFF03252E)
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("pos_wallet_sell_specific_btn_${voucher.code}")
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            color = Color(0xFF03252E),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "بيع وإرسال الكرت ${voucher.code}",
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "واتساب",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold
                         )
                     }
                 }

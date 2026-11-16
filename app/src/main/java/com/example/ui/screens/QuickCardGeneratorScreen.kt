@@ -169,32 +169,36 @@ fun QuickCardGeneratorScreen(
                     )
                 }
 
-            // POS from accessCodes
+            val seenPosPartyIds = mutableSetOf<String>()
+
+            // POS from accessCodes (strictly bound by financial partyId)
             accessCodes
                 .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive }
                 .forEach { posCode ->
-                    val hId = posCode.partyId?.takeIf { it.isNotBlank() } ?: posCode.code
-                    val matchedPartyPhone = allParties.firstOrNull {
+                    val matchedParty = allParties.firstOrNull {
                         (!posCode.partyId.isNullOrBlank() && it.id == posCode.partyId) ||
-                            it.name.equals(posCode.partyName, ignoreCase = true)
-                    }?.phone.orEmpty()
-                    add(
-                        WalletRecipientChoice(
-                            holderId = hId,
-                            holderName = posCode.partyName.ifBlank { "نقطة بيع ${posCode.code}" },
-                            holderRole = WalletHolderRole.POS,
-                            partyId = posCode.partyId,
-                            phone = matchedPartyPhone,
-                            badge = "نقطة بيع (${posCode.code})"
+                            (posCode.partyName.isNotBlank() && it.name.trim().equals(posCode.partyName.trim(), ignoreCase = true))
+                    }
+                    val resolvedPartyId = posCode.partyId?.takeIf { it.isNotBlank() } ?: matchedParty?.id
+                    if (!resolvedPartyId.isNullOrBlank() && seenPosPartyIds.add(resolvedPartyId)) {
+                        add(
+                            WalletRecipientChoice(
+                                holderId = resolvedPartyId,
+                                holderName = posCode.partyName.ifBlank { matchedParty?.name.orEmpty().ifBlank { "نقطة بيع ${posCode.code}" } },
+                                holderRole = WalletHolderRole.POS,
+                                partyId = resolvedPartyId,
+                                phone = matchedParty?.phone.orEmpty(),
+                                badge = "نقطة بيع (${posCode.code})"
+                            )
                         )
-                    )
+                    }
                 }
 
             // Customer parties not already in list
-            val existingIds = mapNotNull { it.partyId }.toSet() + map { it.holderId }.toSet()
             allParties
-                .filter { it.isCustomer && it.id !in existingIds }
+                .filter { it.isCustomer && it.isActive && it.id !in seenPosPartyIds }
                 .forEach { party ->
+                    seenPosPartyIds.add(party.id)
                     add(
                         WalletRecipientChoice(
                             holderId = party.id,
@@ -202,7 +206,7 @@ fun QuickCardGeneratorScreen(
                             holderRole = WalletHolderRole.POS,
                             partyId = party.id,
                             phone = party.phone,
-                            badge = "نقطة بيع / عميل"
+                            badge = "طرف مالي / نقطة بيع"
                         )
                     )
                 }

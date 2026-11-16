@@ -2402,6 +2402,7 @@ class FirestoreSyncManager(
         holderId: String = "ADMIN",
         holderName: String = "خزينة المالك",
         holderRole: com.example.data.wallet.WalletHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+        partyId: String? = null,
         transferRecord: com.example.data.wallet.VoucherTransferRecord? = null,
         enqueueOnOfflineFailure: Boolean = false
     ): Result<Int> = withContext(Dispatchers.IO) {
@@ -2410,7 +2411,12 @@ class FirestoreSyncManager(
             return@withContext Result.failure(IllegalArgumentException("لا توجد كروت جاهزة للحفظ"))
         }
         val safeNetId = sanitizeNetworkId(networkId)
-        val cleanHolderId = holderId.trim().ifBlank { "ADMIN" }
+        val cleanPartyId = partyId?.trim()?.takeIf { it.isNotBlank() }
+        val cleanHolderId = if (holderRole == com.example.data.wallet.WalletHolderRole.POS && cleanPartyId != null) {
+            cleanPartyId
+        } else {
+            holderId.trim().ifBlank { cleanPartyId ?: "ADMIN" }
+        }
         val cleanHolderName = holderName.trim().ifBlank { "خزينة المالك" }
         val now = System.currentTimeMillis()
         val vouchersToSave = candidates.map { item ->
@@ -2427,6 +2433,7 @@ class FirestoreSyncManager(
                 holderId = cleanHolderId,
                 holderName = cleanHolderName,
                 holderRole = holderRole,
+                partyId = cleanPartyId ?: transferRecord?.partyId?.trim()?.takeIf { it.isNotBlank() },
                 status = com.example.data.wallet.WalletVoucherStatus.AVAILABLE,
                 createdAt = now
             )
@@ -2528,10 +2535,20 @@ class FirestoreSyncManager(
         }
         val safeNetId = sanitizeNetworkId(networkId)
         val cleanSenderId = fromHolderId.trim().ifBlank { "ADMIN" }
-        val cleanReceiverId = toHolderId.trim()
+        val cleanPartyId = partyId?.trim()?.takeIf { it.isNotBlank() }
+        val cleanReceiverId = toHolderId.trim().ifBlank { cleanPartyId.orEmpty() }
         if (cleanReceiverId.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("يرجى اختيار المستلم (الوكيل أو نقطة البيع)"))
         }
+        if (toHolderRole == com.example.data.wallet.WalletHolderRole.POS &&
+            cleanPartyId == null &&
+            (cleanReceiverId.equals("POS", ignoreCase = true) || cleanReceiverId.startsWith("POS-", ignoreCase = true))
+        ) {
+            return@withContext Result.failure(
+                IllegalStateException("يرجى ربط نقطة البيع بطرف مالي (عميل) قبل تحويل الكروت لضمان مطابقة المحفظة")
+            )
+        }
+        val effectivePartyId = cleanPartyId ?: if (toHolderRole == com.example.data.wallet.WalletHolderRole.POS) cleanReceiverId else null
 
         try {
             // Ensure fresh state from cloud before selecting available vouchers
@@ -2559,7 +2576,7 @@ class FirestoreSyncManager(
                 toHolderId = cleanReceiverId,
                 toHolderName = toHolderName,
                 toHolderRole = toHolderRole,
-                partyId = partyId,
+                partyId = effectivePartyId,
                 packageId = packageId,
                 profileName = profileName,
                 unitPrice = unitPrice,
@@ -2575,7 +2592,8 @@ class FirestoreSyncManager(
                     val updated = v.copy(
                         holderId = cleanReceiverId,
                         holderName = toHolderName,
-                        holderRole = toHolderRole
+                        holderRole = toHolderRole,
+                        partyId = effectivePartyId
                     )
                     firestoreAdapter.set("wallet_vouchers/${v.id}", updated.toMap(), true)
                 }
@@ -2592,14 +2610,15 @@ class FirestoreSyncManager(
                 val batch = fs.batch()
                 chunk.forEach { v ->
                     val docRef = fs.collection("wallet_vouchers").document(v.id)
-                    batch.update(
-                        docRef,
-                        mapOf(
-                            "holderId" to cleanReceiverId,
-                            "holderName" to toHolderName,
-                            "holderRole" to toHolderRole.code
-                        )
+                    val updateFields = mutableMapOf<String, Any?>(
+                        "holderId" to cleanReceiverId,
+                        "holderName" to toHolderName,
+                        "holderRole" to toHolderRole.code
                     )
+                    if (effectivePartyId != null) {
+                        updateFields["partyId"] = effectivePartyId
+                    }
+                    batch.update(docRef, updateFields)
                 }
                 if (idx == 0) {
                     val transferRef = fs.collection("voucher_transfers").document(transferRecord.transferId)
@@ -2615,7 +2634,8 @@ class FirestoreSyncManager(
                     v.copy(
                         holderId = cleanReceiverId,
                         holderName = toHolderName,
-                        holderRole = toHolderRole
+                        holderRole = toHolderRole,
+                        partyId = effectivePartyId ?: v.partyId
                     )
                 } else v
             }
@@ -2649,7 +2669,7 @@ class FirestoreSyncManager(
                 refreshWalletVouchersFromCloud(safeNetId)
                 val candidate = _walletVouchersFlow.value.firstOrNull { v ->
                     v.networkId == safeNetId &&
-                        v.holderId == cleanSellerId &&
+                        (v.holderId == cleanSellerId || v.partyId == cleanSellerId) &&
                         v.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE &&
                         (v.profileName.equals(profileName.trim(), ignoreCase = true) ||
                             (packageId.isNotBlank() && v.packageId == packageId))
@@ -2674,14 +2694,26 @@ class FirestoreSyncManager(
             )
 
             // Fetch candidate available documents directly from SERVER to avoid stale cache
-            val querySnap = fs.collection("wallet_vouchers")
+            val byHolderSnap = fs.collection("wallet_vouchers")
                 .whereEqualTo("networkId", safeNetId)
                 .whereEqualTo("holderId", cleanSellerId)
                 .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
                 .get(com.google.firebase.firestore.Source.SERVER)
                 .await()
 
-            val matchingDocs = querySnap.documents.mapNotNull { doc ->
+            val combinedDocs = if (byHolderSnap.isEmpty && cleanSellerId != "ADMIN") {
+                val byPartySnap = fs.collection("wallet_vouchers")
+                    .whereEqualTo("networkId", safeNetId)
+                    .whereEqualTo("partyId", cleanSellerId)
+                    .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
+                    .get(com.google.firebase.firestore.Source.SERVER)
+                    .await()
+                byPartySnap.documents
+            } else {
+                byHolderSnap.documents
+            }
+
+            val matchingDocs = combinedDocs.mapNotNull { doc ->
                 com.example.data.wallet.WalletVoucher.fromMap(doc.data)
             }.filter { v ->
                 v.profileName.equals(profileName.trim(), ignoreCase = true) ||
@@ -2706,9 +2738,10 @@ class FirestoreSyncManager(
                         }
                         val currentStatus = freshSnap.getString("status").orEmpty()
                         val currentHolder = freshSnap.getString("holderId").orEmpty()
-                        if (currentStatus != com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code ||
-                            currentHolder != cleanSellerId
-                        ) {
+                        val currentParty = freshSnap.getString("partyId").orEmpty()
+                        val matchesOwner = currentHolder == cleanSellerId ||
+                            (currentParty.isNotBlank() && currentParty == cleanSellerId)
+                        if (currentStatus != com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code || !matchesOwner) {
                             throw IllegalStateException("VOUCHER_ALREADY_CLAIMED")
                         }
                         val soldMap = mutableMapOf<String, Any?>(
@@ -2754,6 +2787,96 @@ class FirestoreSyncManager(
             Result.success(finalSold)
         } catch (e: Exception) {
             Log.e("FirestoreSyncManager", "popAndSellVoucherAtomically error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomic Pop & Burn for a specific chosen voucher ([voucherId]) displayed in the expandable wallet list.
+     * Verifies inside a Firestore Transaction that the voucher is still `AVAILABLE` and owned by [sellerHolderId]
+     * (matching either `holderId` or financial `partyId`), marks it `SOLD`, and prevents duplicate sale.
+     */
+    suspend fun popAndSellSpecificVoucherAtomically(
+        networkId: String,
+        voucherId: String,
+        sellerHolderId: String,
+        sellerName: String,
+        customerPhone: String = ""
+    ): Result<com.example.data.wallet.WalletVoucher> = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        val cleanVoucherId = voucherId.trim()
+        val cleanSellerId = sellerHolderId.trim()
+        if (cleanVoucherId.isBlank() || cleanSellerId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("بيانات الكرت أو المحفظة غير مكتملة"))
+        }
+        val now = System.currentTimeMillis()
+
+        try {
+            if (firestoreAdapter != null) {
+                refreshWalletVouchersFromCloud(safeNetId)
+                val candidate = _walletVouchersFlow.value.firstOrNull { v ->
+                    v.id == cleanVoucherId &&
+                        v.networkId == safeNetId &&
+                        (v.holderId == cleanSellerId || v.partyId == cleanSellerId) &&
+                        v.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE
+                } ?: return@withContext Result.failure(
+                    IllegalStateException("هذا الكرت لم يعد متاحاً للبيع في محفظتك (قد يكون بيع مسبقاً)")
+                )
+
+                val soldVoucher = candidate.copy(
+                    status = com.example.data.wallet.WalletVoucherStatus.SOLD,
+                    soldAt = now,
+                    soldBy = cleanSellerId,
+                    soldByName = sellerName,
+                    customerPhone = customerPhone.trim().takeIf { it.isNotBlank() }
+                )
+                firestoreAdapter.set("wallet_vouchers/${soldVoucher.id}", soldVoucher.toMap(), true)
+                refreshWalletVouchersFromCloud(safeNetId)
+                return@withContext Result.success(soldVoucher)
+            }
+
+            val fs = firestore ?: return@withContext Result.failure(
+                IllegalStateException("يتطلب البيع الفوري اتصالاً مباشراً بالسحابة (Online-First). تحقق من الإنترنت.")
+            )
+
+            val docRef = fs.collection("wallet_vouchers").document(cleanVoucherId)
+            val txVoucher = fs.runTransaction { transaction ->
+                val freshSnap = transaction.get(docRef)
+                if (!freshSnap.exists()) {
+                    throw IllegalStateException("الكرت غير موجود في السحابة")
+                }
+                val parsed = com.example.data.wallet.WalletVoucher.fromMap(freshSnap.data)
+                    ?: throw IllegalStateException("بيانات الكرت غير صالحة")
+                val matchesOwner = parsed.holderId == cleanSellerId ||
+                    (!parsed.partyId.isNullOrBlank() && parsed.partyId == cleanSellerId)
+                if (parsed.status != com.example.data.wallet.WalletVoucherStatus.AVAILABLE || !matchesOwner) {
+                    throw IllegalStateException("هذا الكرت لم يعد متاحاً للبيع (تم بيعه أو نقله مسبقاً)")
+                }
+                val soldMap = mutableMapOf<String, Any?>(
+                    "status" to com.example.data.wallet.WalletVoucherStatus.SOLD.code,
+                    "soldAt" to now,
+                    "soldBy" to cleanSellerId,
+                    "soldByName" to sellerName
+                )
+                if (customerPhone.isNotBlank()) {
+                    soldMap["customerPhone"] = customerPhone.trim()
+                }
+                transaction.update(docRef, soldMap)
+                parsed.copy(
+                    status = com.example.data.wallet.WalletVoucherStatus.SOLD,
+                    soldAt = now,
+                    soldBy = cleanSellerId,
+                    soldByName = sellerName,
+                    customerPhone = customerPhone.trim().takeIf { it.isNotBlank() }
+                )
+            }.await()
+
+            _walletVouchersFlow.value = _walletVouchersFlow.value.map { v ->
+                if (v.id == txVoucher.id) txVoucher else v
+            }
+            Result.success(txVoucher)
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "popAndSellSpecificVoucherAtomically error: ${e.message}", e)
             Result.failure(e)
         }
     }
