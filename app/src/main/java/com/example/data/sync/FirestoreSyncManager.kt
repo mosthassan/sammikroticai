@@ -30,7 +30,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-const val CLOUD_AUTH_BUILD_VERSION = "v2.5-server-direct"
+const val CLOUD_AUTH_BUILD_VERSION = "v2.6-multi-pos"
 
 sealed class CloudResult<out T> {
     data class Found<T>(val value: T) : CloudResult<T>()
@@ -154,7 +154,15 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
         val fs = firestoreProvider() ?: return emptyList()
         return try {
             val colRef = getCollectionRef(fs, collectionPath)
-            val snapshot = colRef.get().await()
+            val snapshot = try {
+                colRef.get(com.google.firebase.firestore.Source.SERVER).await()
+            } catch (serverEx: FirebaseFirestoreException) {
+                if (serverEx.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
+                    colRef.get(com.google.firebase.firestore.Source.DEFAULT).await()
+                } else {
+                    throw serverEx
+                }
+            }
             snapshot.documents.map { doc -> doc.id to (doc.data ?: emptyMap()) }
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "Firestore listCollection error at $collectionPath: ${e.message}")
@@ -1430,7 +1438,8 @@ class FirestoreSyncManager(
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) return@withContext CloudResult.Offline
         val safeNetId = sanitizeNetworkId(networkId)
-        val cleanCode = sanitizeAccessCode(code)
+        val normalizedPos = com.example.data.auth.AccessCodeEntry.normalizePosCodeInput(code)
+        val cleanCode = sanitizeAccessCode(normalizedPos.ifBlank { code })
         if (cleanCode.isBlank()) return@withContext CloudResult.NotFound
 
         // 1. Direct get on access_codes_index/{CODE}
@@ -2748,7 +2757,151 @@ class FirestoreSyncManager(
             Result.failure(e)
         }
     }
+
+    // =========================================================================
+    // Multi-Network POS Portal Linking & Read-Only Snapshot Sync
+    // =========================================================================
+
+    /**
+     * Verifies a `POS-XXXXXX` transparency code directly from Firestore server (`access_codes_index/{CODE}`)
+     * and binds the corresponding network into `users/{uid}/linked_pos_networks/{networkId}`.
+     */
+    suspend fun linkPosNetworkByCode(
+        uid: String,
+        codeInput: String
+    ): CloudResult<com.example.data.auth.LinkedPosNetwork> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext CloudResult.Offline
+
+        val cleanUid = sanitizePathSegment(uid, "")
+        if (cleanUid.isBlank()) {
+            return@withContext CloudResult.Failure("يرجى تسجيل الدخول بحساب Google أولاً لربط الشبكة")
+        }
+
+        val normalizedCode = com.example.data.auth.AccessCodeEntry.normalizePosCodeInput(codeInput)
+        if (normalizedCode.isBlank()) {
+            return@withContext CloudResult.Failure("يرجى إدخال كود الشفافية الرقمية (مثال: POS-XXXXXX)")
+        }
+
+        when (val lookup = fetchAccessCodeResultFromCloud("DEFAULT_ORG", normalizedCode)) {
+            is CloudResult.Found -> {
+                val entry = lookup.value
+                if (entry.role != com.example.data.auth.AppUserRole.POS_MERCHANT) {
+                    return@withContext CloudResult.Failure("هذا الكود لا يعود لنقطة بيع (POS).")
+                }
+                if (!entry.isActive) {
+                    return@withContext CloudResult.Failure("كود نقطة البيع ($normalizedCode) غير نشط حالياً. راجع إدارة الشبكة.")
+                }
+                val partyId = entry.partyId?.trim().orEmpty()
+                if (partyId.isBlank()) {
+                    return@withContext CloudResult.Failure("هذا الكود غير مرتبط بحساب نقطة بيع محدد.")
+                }
+
+                val safeNetId = sanitizeNetworkId(entry.networkId)
+                val link = com.example.data.auth.LinkedPosNetwork(
+                    networkId = safeNetId,
+                    networkName = entry.networkName.ifBlank { "شبكة $safeNetId" },
+                    partyId = partyId,
+                    partyName = entry.partyName.ifBlank { "نقطة بيع" },
+                    accessCode = normalizedCode,
+                    boundAtEpochMs = System.currentTimeMillis(),
+                    isActive = true,
+                    ownerUid = entry.ownerUid
+                )
+                return@withContext try {
+                    adapter.set("users/$cleanUid/linked_pos_networks/$safeNetId", link.toMap(), true)
+                    CloudResult.Found(link)
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        CloudResult.PermissionDenied
+                    } else if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
+                        CloudResult.Offline
+                    } else {
+                        CloudResult.Failure(e.message ?: "تعذر حفظ ربط الشبكة سحابياً")
+                    }
+                } catch (e: Exception) {
+                    CloudResult.Failure(e.message ?: "تعذر حفظ ربط الشبكة سحابياً")
+                }
+            }
+            is CloudResult.NotFound -> CloudResult.NotFound
+            is CloudResult.PermissionDenied -> CloudResult.PermissionDenied
+            is CloudResult.Offline -> CloudResult.Offline
+            is CloudResult.Failure -> CloudResult.Failure(lookup.message)
+        }
+    }
+
+    /**
+     * Fetches all POS networks linked to the authenticated merchant account (`users/{uid}/linked_pos_networks`).
+     */
+    suspend fun fetchLinkedPosNetworks(
+        uid: String
+    ): List<com.example.data.auth.LinkedPosNetwork> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext emptyList()
+        val cleanUid = sanitizePathSegment(uid, "")
+        if (cleanUid.isBlank()) return@withContext emptyList()
+        try {
+            adapter.listCollection("users/$cleanUid/linked_pos_networks")
+                .mapNotNull { (_, map) -> com.example.data.auth.LinkedPosNetwork.fromMap(map) }
+                .sortedByDescending { it.boundAtEpochMs }
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "fetchLinkedPosNetworks error: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * Publishes a read-only [com.example.data.auth.PosPortalSnapshot] for a POS party so standalone
+     * POS devices can view accurate balance, statement lines, invoices, and packages in real time.
+     */
+    suspend fun publishPartyPortalSnapshot(
+        networkId: String,
+        snapshot: com.example.data.auth.PosPortalSnapshot
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("السحابة غير متاحة"))
+        }
+        val safeNetId = sanitizeNetworkId(networkId.ifBlank { snapshot.networkId })
+        val safePartyId = sanitizePathSegment(snapshot.partyId, "")
+        if (safePartyId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("معرف نقطة البيع غير صالح"))
+        }
+        val ownerUid = resolveOwnerAuthUid(adapter, snapshot.ownerUid, safeNetId)
+        val payload = snapshot.copy(
+            networkId = safeNetId,
+            partyId = safePartyId,
+            ownerUid = ownerUid,
+            updatedAtEpochMs = System.currentTimeMillis()
+        ).toMap()
+        return@withContext try {
+            adapter.set("networks/$safeNetId/parties/$safePartyId/portal_snapshot/latest", payload, true)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "publishPartyPortalSnapshot error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches the read-only [com.example.data.auth.PosPortalSnapshot] for a linked POS party.
+     */
+    suspend fun fetchPartyPortalSnapshot(
+        networkId: String,
+        partyId: String
+    ): com.example.data.auth.PosPortalSnapshot? = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext null
+        val safeNetId = sanitizeNetworkId(networkId)
+        val safePartyId = sanitizePathSegment(partyId, "")
+        if (safePartyId.isBlank()) return@withContext null
+        when (val res = adapter.getResult("networks/$safeNetId/parties/$safePartyId/portal_snapshot/latest")) {
+            is CloudResult.Found -> com.example.data.auth.PosPortalSnapshot.fromMap(res.value)
+            else -> null
+        }
+    }
 }
+
 
 
 

@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -30,8 +31,10 @@ import com.example.core.ledger.AccountConstants
 import com.example.core.model.CurrencyCode
 import com.example.core.model.Money
 import com.example.core.time.AppClock
+import com.example.data.auth.AccessCodeEntry
 import com.example.data.auth.DocumentVerificationRecord
 import com.example.data.auth.DocumentVerificationStatus
+import com.example.data.auth.LinkedPosNetwork
 import com.example.data.auth.PosRestockOrder
 import com.example.data.auth.PosRestockOrderItem
 import com.example.data.auth.PosSupportTicket
@@ -39,6 +42,7 @@ import com.example.data.auth.RestockOrderStatus
 import com.example.data.auth.TicketCategory
 import com.example.data.auth.TicketStatus
 import com.example.data.local.entity.CardPackageEntity
+import com.example.data.local.entity.DocumentEntity
 import com.example.data.local.entity.PartyEntity
 import com.example.domain.usecase.StatementItem
 import com.example.domain.usecase.StatementOfAccountReport
@@ -86,12 +90,18 @@ fun PosMerchantPortalScreen(
     val verificationsMap by viewModel.documentVerifications.collectAsStateWithLifecycle()
     val allRestockOrders by viewModel.posRestockOrders.collectAsStateWithLifecycle()
     val allSupportTickets by viewModel.posSupportTickets.collectAsStateWithLifecycle()
+    val linkedPosNetworks by viewModel.linkedPosNetworks.collectAsStateWithLifecycle()
+    val cloudPortalSnapshot by viewModel.cloudPortalSnapshot.collectAsStateWithLifecycle()
+    val isLinkingPosNetwork by viewModel.isLinkingPosNetwork.collectAsStateWithLifecycle()
     val networkConfig by viewModel.networkRepository.config.collectAsStateWithLifecycle()
 
+    val currentNetworkId = session?.networkId?.takeIf { it.isNotBlank() } ?: "DEFAULT_ORG"
     val boundPartyId = session?.boundPartyId.orEmpty()
     val boundPartyName = session?.boundPartyName ?: session?.displayName ?: "نقطة بيع"
-    val networkName = remember(session, networkConfig) {
-        session?.networkName?.takeIf { it.isNotBlank() } ?: viewModel.resolveCurrentNetworkName()
+    val networkName = remember(session, networkConfig, cloudPortalSnapshot) {
+        session?.networkName?.takeIf { it.isNotBlank() }
+            ?: cloudPortalSnapshot?.networkName?.takeIf { it.isNotBlank() }
+            ?: viewModel.resolveCurrentNetworkName()
     }
 
     val partyEntity = remember(allParties, boundPartyId, boundPartyName) {
@@ -103,17 +113,21 @@ fun PosMerchantPortalScreen(
         )
     }
 
-    val myOrders = remember(allRestockOrders, boundPartyId) {
-        if (boundPartyId.isBlank()) allRestockOrders
-        else allRestockOrders.filter { it.partyId == boundPartyId }
+    val myOrders = remember(allRestockOrders, boundPartyId, currentNetworkId) {
+        allRestockOrders.filter { order ->
+            (boundPartyId.isBlank() || order.partyId == boundPartyId) &&
+                (currentNetworkId == "DEFAULT_ORG" || order.networkId == currentNetworkId)
+        }
     }
 
-    val myTickets = remember(allSupportTickets, boundPartyId) {
-        if (boundPartyId.isBlank()) allSupportTickets
-        else allSupportTickets.filter { it.partyId == boundPartyId }
+    val myTickets = remember(allSupportTickets, boundPartyId, currentNetworkId) {
+        allSupportTickets.filter { ticket ->
+            (boundPartyId.isBlank() || ticket.partyId == boundPartyId) &&
+                (currentNetworkId == "DEFAULT_ORG" || ticket.networkId == currentNetworkId)
+        }
     }
 
-    LaunchedEffect(boundPartyId) {
+    LaunchedEffect(currentNetworkId, boundPartyId) {
         if (boundPartyId.isNotBlank()) {
             viewModel.loadStatementOfAccount(
                 partyId = boundPartyId,
@@ -123,13 +137,63 @@ fun PosMerchantPortalScreen(
             )
             viewModel.syncPartyVerificationsWithCloud(boundPartyId)
             viewModel.syncPosOrdersAndTicketsWithCloud(boundPartyId)
+            viewModel.startSmartWalletRealtimeSync()
         }
     }
 
-    val partyDocuments = remember(allDocuments, boundPartyId) {
-        if (boundPartyId.isBlank()) emptyList()
-        else allDocuments.filter { it.partyId == boundPartyId && it.status == "POSTED" }
-            .sortedByDescending { it.dateEpochDay }
+    val partyDocuments = remember(allDocuments, boundPartyId, cloudPortalSnapshot, currentNetworkId) {
+        val localDocs = if (boundPartyId.isBlank()) {
+            emptyList()
+        } else {
+            allDocuments.filter { it.partyId == boundPartyId && it.status == "POSTED" }
+        }
+        if (localDocs.isNotEmpty()) {
+            localDocs.sortedByDescending { it.dateEpochDay }
+        } else {
+            cloudPortalSnapshot
+                ?.takeIf { it.partyId == boundPartyId && (currentNetworkId == "DEFAULT_ORG" || it.networkId == currentNetworkId) }
+                ?.documents
+                ?.map { dto ->
+                    DocumentEntity(
+                        id = dto.docId,
+                        type = dto.docType,
+                        fiscalYear = 2025,
+                        docNumber = dto.docNumber,
+                        partyId = boundPartyId,
+                        dateEpochDay = dto.docDateEpochDay,
+                        currency = dto.currency,
+                        exchangeRateMicros = 1_000_000L,
+                        totalMinor = dto.totalOrigMinor,
+                        totalBaseMinor = dto.totalBaseMinor,
+                        status = dto.status,
+                        notes = dto.memo
+                    )
+                }
+                ?.sortedByDescending { it.dateEpochDay }
+                ?: emptyList()
+        }
+    }
+
+    val portalPackages = remember(allPackages, cloudPortalSnapshot, currentNetworkId) {
+        val localActive = allPackages.filter { it.isActive }
+        if (localActive.isNotEmpty()) {
+            localActive
+        } else {
+            cloudPortalSnapshot
+                ?.takeIf { currentNetworkId == "DEFAULT_ORG" || it.networkId == currentNetworkId }
+                ?.packages
+                ?.map { dto ->
+                    CardPackageEntity(
+                        id = dto.id,
+                        name = dto.name,
+                        durationOrQuota = "",
+                        wholesalePriceMinor = dto.priceMinor,
+                        retailPriceMinor = dto.priceMinor,
+                        isActive = true
+                    )
+                }
+                ?: emptyList()
+        }
     }
 
     val totalInvoicesMinor = remember(report, partyDocuments) {
@@ -147,6 +211,11 @@ fun PosMerchantPortalScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var activeFilter by remember { mutableStateOf(PosStatementQuickFilter.ALL) }
     var previewPdfFile by remember { mutableStateOf<File?>(null) }
+
+    // Multi-Network Link Dialog State
+    var showLinkNetworkDialog by remember { mutableStateOf(false) }
+    var linkCodeInput by remember { mutableStateOf("") }
+    var linkDialogError by remember { mutableStateOf<String?>(null) }
 
     // Dispute Dialog State
     var disputingDocId by remember { mutableStateOf<String?>(null) }
@@ -304,6 +373,135 @@ fun PosMerchantPortalScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            // =========================================================================
+            // 0. MULTI-NETWORK POS SWITCHER & QUICK LINK BAR
+            // =========================================================================
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .testTag("pos_network_switcher_bar"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                linkedPosNetworks.forEach { link ->
+                    val isSelected = link.networkId == currentNetworkId && boundPartyId == link.partyId
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { viewModel.switchPosNetwork(link) },
+                        label = {
+                            Text(
+                                text = link.networkName.ifBlank { link.partyName },
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 12.sp
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.Wifi,
+                                contentDescription = null,
+                                tint = if (isSelected) SemanticIncomeGreen else MikroTikCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("pos_network_chip_${link.networkId}")
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = {
+                        linkCodeInput = ""
+                        linkDialogError = null
+                        showLinkNetworkDialog = true
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("pos_add_network_chip")
+                ) {
+                    Icon(
+                        Icons.Default.AddLink,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("ربط شبكة جديدة", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (linkedPosNetworks.isEmpty() || boundPartyId.isBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(20.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.2.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 520.dp)
+                            .testTag("pos_empty_networks_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MikroTikCyan.copy(alpha = 0.14f),
+                                modifier = Modifier.size(60.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Default.QrCodeScanner,
+                                        contentDescription = null,
+                                        tint = MikroTikCyan,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "مرحباً بك في بوابة الشفافية الرقمية لنقطة البيع",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "أنت مسجّل الدخول بنجاح بحساب Google (${session?.email.orEmpty()}). لم تقم بربط أي شبكة توزيع بعد. اطلب كود الشفافية (POS-XXXXXX) من مالك الشبكة أو الوكيل ثم اضغط الزر أدناه لربط الشبكة ومتابعة كشف حسابك وفواتيرك فوراً.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = {
+                                    linkCodeInput = ""
+                                    linkDialogError = null
+                                    showLinkNetworkDialog = true
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                                    .testTag("pos_link_network_btn")
+                            ) {
+                                Icon(Icons.Default.AddLink, contentDescription = null, tint = Color(0xFF03252E))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "+ تفعيل / ربط شبكة جديدة بكود الشفافية (POS-XXXXXX)",
+                                    color = Color(0xFF03252E),
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
             // =========================================================================
             // 1. TOP 3 EXECUTIVE SUMMARY CARDS + ONE-CLICK OFFICIAL PDF STATEMENT EXPORT
             // =========================================================================
@@ -850,13 +1048,132 @@ fun PosMerchantPortalScreen(
                     PosWalletScreen(viewModel = viewModel)
                 }
             }
+            }
         }
+    }
+
+    // Multi-Network Link Modal Dialog
+    if (showLinkNetworkDialog) {
+        val clipboardManager = LocalClipboardManager.current
+        AlertDialog(
+            onDismissRequest = {
+                if (!isLinkingPosNetwork) showLinkNetworkDialog = false
+            },
+            title = {
+                Text(
+                    text = "ربط شبكة جديدة بكود الشفافية",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_link_network_dialog"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "أدخل أو الصق كود الشفافية الرقمية الصادر من مالك الشبكة أو الوكيل المعتمد (مثال: POS-XXXXXX) للتحقق منه سحابياً وربطه بحسابك.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = linkCodeInput,
+                        onValueChange = {
+                            linkCodeInput = it
+                            linkDialogError = null
+                        },
+                        label = { Text("كود الشفافية الرقمية") },
+                        placeholder = { Text("POS-XXXXXX") },
+                        singleLine = true,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = {
+                                    val pasted = clipboardManager.getText()?.text.orEmpty()
+                                    if (pasted.isNotBlank()) {
+                                        linkCodeInput = AccessCodeEntry.normalizePosCodeInput(pasted)
+                                        linkDialogError = null
+                                    }
+                                },
+                                modifier = Modifier.testTag("pos_paste_code_btn")
+                            ) {
+                                Icon(Icons.Default.ContentPaste, contentDescription = "لصق الكود")
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pos_code_link_input")
+                    )
+                    if (isLinkingPosNetwork) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = "جاري التحقق من الكود على الخادم السحابي...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MikroTikCyan
+                            )
+                        }
+                    }
+                    if (!linkDialogError.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = SemanticExpenseRed.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pos_link_network_error")
+                        ) {
+                            Text(
+                                text = linkDialogError.orEmpty(),
+                                color = SemanticExpenseRed,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isLinkingPosNetwork && linkCodeInput.isNotBlank(),
+                    onClick = {
+                        viewModel.linkNewPosNetworkByCode(
+                            codeInput = linkCodeInput,
+                            onSuccess = {
+                                showLinkNetworkDialog = false
+                                linkCodeInput = ""
+                                linkDialogError = null
+                            },
+                            onError = { err ->
+                                linkDialogError = err
+                            }
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan),
+                    modifier = Modifier.testTag("pos_confirm_link_btn")
+                ) {
+                    Text("تحقق وربط الشبكة", color = Color(0xFF03252E), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isLinkingPosNetwork,
+                    onClick = { showLinkNetworkDialog = false }
+                ) {
+                    Text("إلغاء")
+                }
+            }
+        )
     }
 
     // Phase 3: New POS Restock Order Dialog ("📦 طلب دفعة كروت جديدة")
     if (showNewRestockOrderDialog) {
         PosNewRestockOrderDialog(
-            packages = allPackages.filter { it.isActive },
+            packages = portalPackages,
             partyName = partyEntity.name,
             onDismiss = { showNewRestockOrderDialog = false },
             onSubmitInApp = { items, note ->

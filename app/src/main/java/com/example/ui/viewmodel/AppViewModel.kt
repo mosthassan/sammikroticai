@@ -18,6 +18,11 @@ import com.example.data.auth.AuthManager
 import com.example.data.auth.DocumentVerificationRecord
 import com.example.data.auth.DocumentVerificationStatus
 import com.example.data.auth.GoogleAuthManager
+import com.example.data.auth.LinkedPosNetwork
+import com.example.data.auth.PosPortalDocumentDto
+import com.example.data.auth.PosPortalPackageDto
+import com.example.data.auth.PosPortalSnapshot
+import com.example.data.auth.PosPortalStatementLineDto
 import com.example.data.auth.PosRestockOrder
 import com.example.data.auth.PosRestockOrderItem
 import com.example.data.auth.PosSupportTicket
@@ -328,6 +333,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val activeAgentPermissions: StateFlow<AgentPermissions> = authManager.activeAgentPermissions
     val isOnboardingComplete: StateFlow<Boolean> = authManager.isOnboardingComplete
     val accessCodes: StateFlow<List<AccessCodeEntry>> = authManager.accessCodes
+    val linkedPosNetworks: StateFlow<List<LinkedPosNetwork>> = authManager.linkedPosNetworks
     val documentVerifications: StateFlow<Map<String, DocumentVerificationRecord>> = authManager.documentVerifications
     val posRestockOrders: StateFlow<List<PosRestockOrder>> = authManager.posRestockOrders
     val posSupportTickets: StateFlow<List<PosSupportTicket>> = authManager.posSupportTickets
@@ -342,6 +348,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val authError: StateFlow<String?> = authManager.authError
     val isAuthLoading: StateFlow<Boolean> = authManager.isLoading
+
+    private val _cloudPortalSnapshot = MutableStateFlow<PosPortalSnapshot?>(null)
+    val cloudPortalSnapshot: StateFlow<PosPortalSnapshot?> = _cloudPortalSnapshot.asStateFlow()
+
+    private val _isLinkingPosNetwork = MutableStateFlow(false)
+    val isLinkingPosNetwork: StateFlow<Boolean> = _isLinkingPosNetwork.asStateFlow()
+
+    private val _posCloudSyncStatusByCode = MutableStateFlow<Map<String, String>>(emptyMap())
+    val posCloudSyncStatusByCode: StateFlow<Map<String, String>> = _posCloudSyncStatusByCode.asStateFlow()
 
     val currentUserProfile: StateFlow<UserProfile?> = googleAuthManager.userProfile
     val syncStatus: StateFlow<SyncStatus> = firebaseSyncManager.syncStatus
@@ -476,7 +491,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         val user = currentUser.value
         if (user != null && user.isSignedIn) {
-            triggerInitialCloudSyncOnLogin(user)
+            when (user.role) {
+                AppUserRole.NETWORK_OWNER -> triggerInitialCloudSyncOnLogin(user)
+                AppUserRole.POS_MERCHANT -> refreshActivePosNetworkData()
+                AppUserRole.DISTRIBUTOR_AGENT -> syncPosOrdersAndTicketsWithCloud()
+            }
         } else {
             checkForRemoteBackupIfEmpty()
         }
@@ -654,6 +673,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _userMessage.emit("تم تسجيل البيع السريع وترحيله بنجاح")
                 refreshDashboard()
+                publishPosPortalSnapshotForParty(partyId)
                 onSuccess()
             } catch (e: Exception) {
                 _userMessage.emit("خطأ في البيع السريع: ${e.message}")
@@ -693,6 +713,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _userMessage.emit("تم ترحيل فاتورة المبيعات بنجاح")
                 refreshDashboard()
+                publishPosPortalSnapshotForParty(partyId)
                 onSuccess()
             } catch (e: Exception) {
                 _userMessage.emit("فشل إصدار الفاتورة: ${e.message}")
@@ -748,6 +769,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _userMessage.emit("تم إصدار الفاتورة وخصم المخزن بنجاح")
                 refreshDashboard()
+                publishPosPortalSnapshotForParty(partyId)
                 onSuccess()
             } catch (e: Exception) {
                 _userMessage.emit("فشل إصدار الفاتورة: ${e.message}")
@@ -800,6 +822,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _userMessage.emit("تم ترحيل سند القبض وتخصيصه بنجاح")
                 refreshDashboard()
+                publishPosPortalSnapshotForParty(partyId)
                 onSuccess()
             } catch (e: Exception) {
                 val msg = e.message ?: "فشل تسجيل سند القبض"
@@ -1483,12 +1506,51 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadStatementOfAccount(partyId: String, controlAccountCode: String, startEpoch: Long?, endEpoch: Long?) {
+        if (partyId.isBlank()) {
+            _currentPartyStatement.value = null
+            _cloudPortalSnapshot.value = null
+            return
+        }
         viewModelScope.launch {
             try {
-                val report = statementOfAccountUseCase.generateStatement(partyId, controlAccountCode, startEpoch, endEpoch)
-                _currentPartyStatement.value = report
+                val localParty = db.partyDao().getPartyById(partyId)
+                val localReport = if (localParty != null) {
+                    statementOfAccountUseCase.generateStatement(partyId, controlAccountCode, startEpoch, endEpoch)
+                } else {
+                    null
+                }
+                if (localReport != null) {
+                    _currentPartyStatement.value = localReport
+                }
+                if (activeRole.value == AppUserRole.POS_MERCHANT || localReport == null) {
+                    val netId = resolveCurrentNetworkId()
+                    val remoteSnapshot = syncManager.fetchPartyPortalSnapshot(netId, partyId)
+                    if (remoteSnapshot != null) {
+                        _cloudPortalSnapshot.value = remoteSnapshot
+                        if (localReport == null || (localReport.items.isEmpty() && remoteSnapshot.statementLines.isNotEmpty())) {
+                            _currentPartyStatement.value = remoteSnapshot.toStatementOfAccountReport()
+                        }
+                    } else if (localReport == null) {
+                        _cloudPortalSnapshot.value = null
+                        val fallbackName = currentUser.value?.boundPartyName ?: "نقطة بيع"
+                        _currentPartyStatement.value = StatementOfAccountReport(
+                            partyId = partyId,
+                            partyName = fallbackName,
+                            controlAccountCode = controlAccountCode,
+                            startDateEpochDay = startEpoch,
+                            endDateEpochDay = endEpoch,
+                            openingBalanceMinor = 0L,
+                            totalDebitMinor = 0L,
+                            totalCreditMinor = 0L,
+                            closingBalanceMinor = 0L,
+                            items = emptyList()
+                        )
+                    }
+                }
             } catch (e: Exception) {
-                _userMessage.emit("فشل توليد كشف الحساب: ${e.message}")
+                if (activeRole.value != AppUserRole.POS_MERCHANT) {
+                    _userMessage.emit("فشل توليد كشف الحساب: ${e.message}")
+                }
             }
         }
     }
@@ -2499,7 +2561,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         partyPhone: String = "",
         partyEmail: String = "",
         forceNew: Boolean = false,
-        onGenerated: (AccessCodeEntry) -> Unit = {}
+        onGenerated: (AccessCodeEntry) -> Unit = {},
+        onCloudSyncResult: ((Result<Unit>) -> Unit)? = null
     ): AccessCodeEntry? {
         if (!RoleAccessPolicy.canGeneratePosCodes(activeRole.value, activeAgentPermissions.value)) {
             viewModelScope.launch {
@@ -2518,19 +2581,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             networkName = netName,
             forceNew = forceNew
         )
+        _posCloudSyncStatusByCode.value = _posCloudSyncStatusByCode.value + (entry.code to "SYNCING")
         onGenerated(entry)
         viewModelScope.launch {
             val res = syncManager.syncAccessCodeToCloud(netId, entry)
             if (res.isSuccess) {
+                _posCloudSyncStatusByCode.value = _posCloudSyncStatusByCode.value + (entry.code to "SYNCED")
+                publishPosPortalSnapshotForParty(partyId)
                 if (partyEmail.isNotBlank()) {
                     _userMessage.emit("☁️ تم تفعيل صلاحيات البريد ($partyEmail) سحابياً بنجاح")
                 } else {
-                    _userMessage.emit("كود الشفافية الرقمية لنقطة البيع (${entry.partyName}): ${entry.code}")
+                    _userMessage.emit("☁️ تم تفعيل كود الشفافية (${entry.code}) سحابياً لنقطة البيع (${entry.partyName})")
                 }
             } else {
                 val reason = res.exceptionOrNull()?.message ?: "تعذر حفظ كود نقطة البيع سحابياً"
+                _posCloudSyncStatusByCode.value = _posCloudSyncStatusByCode.value + (entry.code to "FAILED:$reason")
                 _userMessage.emit("❌ خطأ في تفعيل السحابة: $reason")
             }
+            onCloudSyncResult?.invoke(res)
         }
         return entry
     }
@@ -2649,6 +2717,152 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun linkNewPosNetworkByCode(
+        codeInput: String,
+        onSuccess: (LinkedPosNetwork) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _isLinkingPosNetwork.value = true
+            try {
+                val firebaseUid = runCatching {
+                    if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                        com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+                    } else null
+                }.getOrNull()?.trim().orEmpty()
+                val effectiveUid = firebaseUid.ifBlank { currentUser.value?.uid.orEmpty() }
+
+                when (val res = syncManager.linkPosNetworkByCode(effectiveUid, codeInput)) {
+                    is com.example.data.sync.CloudResult.Found -> {
+                        val link = res.value
+                        authManager.upsertLinkedPosNetworkAndSwitch(link)
+                        refreshActivePosNetworkData()
+                        _userMessage.emit("✅ تم ربط شبكة (${link.networkName}) بنجاح")
+                        onSuccess(link)
+                    }
+                    is com.example.data.sync.CloudResult.NotFound -> {
+                        val err = "كود الشفافية غير موجود على الخادم. تأكد من كتابته أو اطلب من المالك/الوكيل إعادة المزامنة."
+                        onError(err)
+                    }
+                    is com.example.data.sync.CloudResult.PermissionDenied -> {
+                        val err = "تعذر التحقق من الكود بسبب صلاحيات السحابة. تأكد من اتصالك وأبلغ مالك الشبكة."
+                        onError(err)
+                    }
+                    is com.example.data.sync.CloudResult.Offline -> {
+                        val err = "لا يوجد اتصال بالإنترنت حالياً للتحقق من الكود على الخادم."
+                        onError(err)
+                    }
+                    is com.example.data.sync.CloudResult.Failure -> {
+                        onError(res.message)
+                    }
+                }
+            } finally {
+                _isLinkingPosNetwork.value = false
+            }
+        }
+    }
+
+    fun switchPosNetwork(link: LinkedPosNetwork) {
+        authManager.switchActivePosNetwork(link)
+        _cloudPortalSnapshot.value = null
+        _currentPartyStatement.value = null
+        refreshActivePosNetworkData()
+    }
+
+    fun refreshActivePosNetworkData() {
+        viewModelScope.launch {
+            val session = currentUser.value ?: return@launch
+            if (session.role != AppUserRole.POS_MERCHANT) return@launch
+            val firebaseUid = runCatching {
+                if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                    com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+                } else null
+            }.getOrNull()?.trim().orEmpty().ifBlank { session.uid }
+            if (firebaseUid.isNotBlank()) {
+                val remoteLinks = syncManager.fetchLinkedPosNetworks(firebaseUid)
+                if (remoteLinks.isNotEmpty()) {
+                    authManager.setLinkedPosNetworks(remoteLinks, preferredNetworkId = session.networkId)
+                }
+            }
+            val updated = currentUser.value ?: return@launch
+            val pid = updated.boundPartyId.orEmpty()
+            if (pid.isNotBlank()) {
+                loadStatementOfAccount(pid, AccountConstants.ACCOUNTS_RECEIVABLE, null, null)
+                syncPartyVerificationsWithCloud(pid)
+                syncPosOrdersAndTicketsWithCloud(pid)
+                startSmartWalletRealtimeSync()
+            }
+        }
+    }
+
+    fun publishPosPortalSnapshotForParty(partyId: String) {
+        if (partyId.isBlank()) return
+        val role = activeRole.value
+        if (role != AppUserRole.NETWORK_OWNER && role != AppUserRole.DISTRIBUTOR_AGENT) return
+        val netId = resolveCurrentNetworkId()
+        val netName = resolveCurrentNetworkName()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val party = db.partyDao().getPartyById(partyId) ?: return@runCatching
+                val statement = statementOfAccountUseCase.generateStatement(
+                    partyId = partyId,
+                    controlAccountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
+                    startDateEpochDay = null,
+                    endDateEpochDay = null
+                )
+                val docs = db.documentDao().getDocumentsByPartySync(partyId)
+                val pkgs = db.cardPackageDao().getAllPackagesSync().filter { it.isActive }
+                val snapshot = PosPortalSnapshot(
+                    networkId = netId,
+                    networkName = netName,
+                    partyId = party.id,
+                    partyName = party.name,
+                    closingBalanceMinor = statement.closingBalanceMinor,
+                    totalDebitMinor = statement.totalDebitMinor,
+                    totalCreditMinor = statement.totalCreditMinor,
+                    statementLines = statement.items.takeLast(80).map { item ->
+                        PosPortalStatementLineDto(
+                            entryId = item.entryId,
+                            docId = item.docId,
+                            entryDateEpochDay = item.entryDateEpochDay,
+                            docType = item.docType,
+                            docNumber = item.docNumber,
+                            memo = item.memo,
+                            baseDebitMinor = item.baseDebitMinor,
+                            baseCreditMinor = item.baseCreditMinor,
+                            origMinor = item.origMinor,
+                            currency = item.currency,
+                            runningBalanceMinor = item.runningBalanceMinor
+                        )
+                    },
+                    documents = docs.sortedByDescending { it.createdAt }.take(60).map { doc ->
+                        PosPortalDocumentDto(
+                            docId = doc.id,
+                            docType = doc.type,
+                            docNumber = doc.docNumber,
+                            docDateEpochDay = doc.dateEpochDay,
+                            currency = doc.currency,
+                            totalOrigMinor = doc.totalMinor,
+                            totalBaseMinor = doc.totalBaseMinor,
+                            status = doc.status,
+                            memo = doc.notes
+                        )
+                    },
+                    packages = pkgs.map { pkg ->
+                        PosPortalPackageDto(
+                            id = pkg.id,
+                            name = pkg.name,
+                            priceMinor = pkg.wholesalePriceMinor.takeIf { it > 0L } ?: pkg.retailPriceMinor,
+                            currencyCode = CurrencyCode.FUNCTIONAL.name
+                        )
+                    },
+                    updatedAtEpochMs = System.currentTimeMillis()
+                )
+                syncManager.publishPartyPortalSnapshot(netId, snapshot)
+            }
+        }
+    }
+
     /**
      * Checks `users_by_email/{sanitizedEmail}` in Firestore for a returning user or binds a new session:
      * - If a bound profile is found in Firestore, automatically restores their role, networkId, and code!
@@ -2663,6 +2877,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val netIdHint = resolveCurrentNetworkId()
         val netNameHint = resolveCurrentNetworkName()
+        val firebaseUidHint = runCatching {
+            if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            } else ""
+        }.getOrDefault("")
         viewModelScope.launch {
             val res = authManager.recoverOrBindSessionByEmail(
                 email = email,
@@ -2681,7 +2900,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 },
                 cloudAccessCodeResultLookup = { netId, code ->
                     syncManager.fetchAccessCodeResultFromCloud(netId, code)
-                }
+                },
+                authUidHint = firebaseUidHint
             )
             if (res.isSuccess) {
                 val resolution = res.getOrThrow()
@@ -2689,10 +2909,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     is com.example.data.auth.EmailIdentityResolution.RestoredFromCloud -> {
                         syncManager.bindUserEmailIdentityToCloud(resolution.binding)
                         val s = resolution.session
-                        if (s.role == AppUserRole.POS_MERCHANT && !s.boundPartyId.isNullOrBlank()) {
-                            loadStatementOfAccount(s.boundPartyId, AccountConstants.ACCOUNTS_RECEIVABLE, null, null)
-                            syncPartyVerificationsWithCloud(s.boundPartyId)
-                            syncPosOrdersAndTicketsWithCloud(s.boundPartyId)
+                        if (s.role == AppUserRole.POS_MERCHANT) {
+                            refreshActivePosNetworkData()
                         } else if (s.role == AppUserRole.NETWORK_OWNER) {
                             triggerInitialCloudSyncOnLogin(s)
                             syncPosOrdersAndTicketsWithCloud()
@@ -2706,8 +2924,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         triggerInitialCloudSyncOnLogin(resolution.session)
                         _userMessage.emit("👑 تم ربط البريد الإلكتروني (${resolution.session.email}) بحساب مالك الشبكة")
                     }
+                    is com.example.data.auth.EmailIdentityResolution.NewPosSessionCreated -> {
+                        refreshActivePosNetworkData()
+                        _userMessage.emit("🏪 تم تسجيل الدخول بنجاح لبوابة نقطة البيع (${resolution.session.email})")
+                    }
                     is com.example.data.auth.EmailIdentityResolution.RequiresRoleCode -> {
-                        // User needs to enter their AGT-XXXX or POS-XXXXXX code once to bind it to their email
+                        // User needs to enter their AGT-XXXX code once to bind it to their email
                     }
                 }
                 onResult(resolution)
@@ -3248,6 +3470,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                         refreshDashboard()
+                        publishPosPortalSnapshotForParty(targetParty.id)
                     }.onFailure { ledgerErr ->
                         android.util.Log.w("AppViewModel", "Ledger link on voucher transfer warning: ${ledgerErr.message}")
                     }
@@ -3476,6 +3699,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 refreshDashboard()
+                if (!isOwnerVault) {
+                    publishPosPortalSnapshotForParty(recipientPartyId?.takeIf { it.isNotBlank() } ?: cleanRecipientId)
+                }
 
                 val summary = com.example.data.wallet.DigitalWalletGenerationSummary(
                     batchId = batch.id,

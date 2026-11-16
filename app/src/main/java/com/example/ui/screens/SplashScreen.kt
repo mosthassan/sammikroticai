@@ -411,6 +411,9 @@ fun SplashScreen(
                                             is EmailIdentityResolution.NewOwnerSessionCreated -> {
                                                 onRoleCompleted(AppUserRole.NETWORK_OWNER)
                                             }
+                                            is EmailIdentityResolution.NewPosSessionCreated -> {
+                                                onRoleCompleted(AppUserRole.POS_MERCHANT)
+                                            }
                                             is EmailIdentityResolution.RequiresRoleCode -> {
                                                 selectedGatewayRole = resolution.role
                                                 emailInput = resolution.email
@@ -481,6 +484,9 @@ fun SplashScreen(
                                         is EmailIdentityResolution.NewOwnerSessionCreated -> {
                                             onRoleCompleted(AppUserRole.NETWORK_OWNER)
                                         }
+                                        is EmailIdentityResolution.NewPosSessionCreated -> {
+                                            onRoleCompleted(AppUserRole.POS_MERCHANT)
+                                        }
                                         is EmailIdentityResolution.RequiresRoleCode -> {
                                             emailInput = resolution.email
                                             val currentFbUid = runCatching {
@@ -519,6 +525,9 @@ fun SplashScreen(
                                         }
                                         is EmailIdentityResolution.NewOwnerSessionCreated -> {
                                             onRoleCompleted(AppUserRole.NETWORK_OWNER)
+                                        }
+                                        is EmailIdentityResolution.NewPosSessionCreated -> {
+                                            onRoleCompleted(AppUserRole.POS_MERCHANT)
                                         }
                                         is EmailIdentityResolution.RequiresRoleCode -> {
                                             gatewayNotice = "لا يوجد كود مرتبط سابقاً بهذا البريد. أدخل كود الدور أدناه لربطه لأول مرة."
@@ -612,9 +621,12 @@ fun SplashScreen(
                                                     is EmailIdentityResolution.RestoredFromCloud -> {
                                                         onRoleCompleted(resolution.session.role)
                                                     }
+                                                    is EmailIdentityResolution.NewPosSessionCreated -> {
+                                                        onRoleCompleted(AppUserRole.POS_MERCHANT)
+                                                    }
                                                     else -> {
                                                         gatewayNotice = null
-                                                        gatewayError = "هذا البريد غير مفوّض بعد. اطلب من مالك الشبكة إضافة بريدك في شاشة إدارة الوكلاء"
+                                                        gatewayError = "تعذر فتح بوابة نقطة البيع لهذا البريد."
                                                     }
                                                 }
                                             },
@@ -906,14 +918,18 @@ private fun SplashRoleEmailOnboardingCard(
                             text = if (role == AppUserRole.DISTRIBUTOR_AGENT) {
                                 "☁️ الدخول الموحّد للوكيل الميداني عبر حساب Google"
                             } else {
-                                "☁️ الدخول الموحّد لنقطة البيع عبر حساب Google"
+                                "🏪 دخول مباشر لبوابة الشفافية الرقمية (نقطة البيع)"
                             },
                             color = accentColor,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 13.sp
                         )
                         Text(
-                            text = "اختر حساب Google الذي أضافه مالك الشبكة لك. سيقوم النظام بمصادقة Firebase وقراءة صلاحياتك مباشرة من الخادم السحابي دون الحاجة لإدخال أي كود يدوي.",
+                            text = if (role == AppUserRole.DISTRIBUTOR_AGENT) {
+                                "اختر حساب Google الذي أضافه مالك الشبكة لك. سيقوم النظام بمصادقة Firebase وقراءة صلاحياتك مباشرة من الخادم السحابي دون الحاجة لإدخال أي كود يدوي."
+                            } else {
+                                "سجّل دخولك مباشرة بأي حساب Google دون اشتراط تسجيل مسبق. بعد الدخول يمكنك ربط شبكة أو عدة شبكات بسهولة عبر أكواد الشفافية (POS-XXXXXX)."
+                            },
                             color = TextSecondaryDark,
                             fontSize = 11.5.sp,
                             lineHeight = 17.sp

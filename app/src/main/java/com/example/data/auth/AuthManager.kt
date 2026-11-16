@@ -68,6 +68,9 @@ class AuthManager(private val context: Context) {
     private val _emailIdentityBindings = MutableStateFlow<Map<String, CloudUserIdentityBinding>>(emptyMap())
     val emailIdentityBindings: StateFlow<Map<String, CloudUserIdentityBinding>> = _emailIdentityBindings.asStateFlow()
 
+    private val _linkedPosNetworks = MutableStateFlow<List<LinkedPosNetwork>>(emptyList())
+    val linkedPosNetworks: StateFlow<List<LinkedPosNetwork>> = _linkedPosNetworks.asStateFlow()
+
     private val _isOnboardingComplete = MutableStateFlow(false)
     val isOnboardingComplete: StateFlow<Boolean> = _isOnboardingComplete.asStateFlow()
 
@@ -92,6 +95,7 @@ class AuthManager(private val context: Context) {
         loadPersistedPosRestockOrders()
         loadPersistedPosSupportTickets()
         loadPersistedEmailBindings()
+        loadPersistedLinkedPosNetworks()
         loadPersistedSession()
     }
 
@@ -233,6 +237,123 @@ class AuthManager(private val context: Context) {
         updated.values.forEach { arr.put(it.toJson()) }
         prefs.edit().putString(KEY_EMAIL_BINDINGS_JSON, arr.toString()).apply()
         _emailIdentityBindings.value = updated.toMap()
+    }
+
+    private fun loadPersistedLinkedPosNetworks() {
+        val raw = prefs.getString(KEY_LINKED_POS_NETWORKS_JSON, null)
+        if (raw.isNullOrBlank()) {
+            _linkedPosNetworks.value = emptyList()
+            return
+        }
+        try {
+            val arr = JSONArray(raw)
+            val parsed = mutableListOf<LinkedPosNetwork>()
+            for (i in 0 until arr.length()) {
+                LinkedPosNetwork.fromJson(arr.optJSONObject(i))?.let { parsed.add(it) }
+            }
+            _linkedPosNetworks.value = parsed.sortedByDescending { it.boundAtEpochMs }
+        } catch (e: Exception) {
+            Log.w("AuthManager", "Failed to parse linked POS networks: ${e.message}")
+            _linkedPosNetworks.value = emptyList()
+        }
+    }
+
+    private fun saveLinkedPosNetworksToPrefs(list: List<LinkedPosNetwork>) {
+        val sorted = list.distinctBy { it.networkId }.sortedByDescending { it.boundAtEpochMs }
+        val arr = JSONArray()
+        sorted.forEach { arr.put(it.toJson()) }
+        prefs.edit().putString(KEY_LINKED_POS_NETWORKS_JSON, arr.toString()).apply()
+        _linkedPosNetworks.value = sorted
+    }
+
+    fun setLinkedPosNetworks(
+        list: List<LinkedPosNetwork>,
+        preferredNetworkId: String? = null
+    ) {
+        val merged = (_linkedPosNetworks.value + list)
+            .associateBy { it.networkId }
+            .values
+            .toList()
+        saveLinkedPosNetworksToPrefs(merged)
+        val cur = _currentUser.value
+        if (cur != null && cur.role == AppUserRole.POS_MERCHANT && merged.isNotEmpty()) {
+            val targetLink = merged.firstOrNull { it.networkId == preferredNetworkId && it.isActive }
+                ?: merged.firstOrNull { it.networkId == cur.networkId && it.isActive }
+                ?: merged.firstOrNull { it.isActive }
+                ?: merged.first()
+            if (cur.boundPartyId.isNullOrBlank() || cur.networkId == "DEFAULT_ORG" || cur.networkId == targetLink.networkId) {
+                switchActivePosNetwork(targetLink)
+            }
+        }
+    }
+
+    fun upsertLinkedPosNetworkAndSwitch(link: LinkedPosNetwork): UserSession {
+        val updated = (_linkedPosNetworks.value.filterNot { it.networkId == link.networkId }) + link
+        saveLinkedPosNetworksToPrefs(updated)
+        return switchActivePosNetwork(link)
+    }
+
+    fun switchActivePosNetwork(link: LinkedPosNetwork): UserSession {
+        val cur = _currentUser.value
+        val email = cur?.email?.takeIf { it.isNotBlank() } ?: "${link.accessCode.lowercase()}@sammikrotik.local"
+        val uid = cur?.uid?.takeIf { it.isNotBlank() } ?: CloudUserIdentityBinding.sanitizeEmailKey(email)
+        val displayName = cur?.displayName?.takeIf { it.isNotBlank() && it != "نقطة بيع" }
+            ?: link.partyName.ifBlank { "نقطة بيع" }
+        val updated = UserSession(
+            email = email,
+            displayName = displayName,
+            photoUrl = cur?.photoUrl,
+            uid = uid,
+            isSignedIn = true,
+            role = AppUserRole.POS_MERCHANT,
+            boundPartyId = link.partyId,
+            boundPartyName = link.partyName.ifBlank { displayName },
+            networkId = link.networkId,
+            networkName = link.networkName,
+            accessCode = link.accessCode,
+            agentPermissions = AgentPermissions.READ_ONLY_NONE
+        )
+        saveSession(updated)
+        _currentUser.value = updated
+        _activeRole.value = AppUserRole.POS_MERCHANT
+        _activeAgentPermissions.value = AgentPermissions.READ_ONLY_NONE
+        _authError.value = null
+        return updated
+    }
+
+    fun activateDirectPosGoogleSession(
+        email: String,
+        displayName: String,
+        uid: String,
+        photoUrl: String? = null,
+        linkedNetworks: List<LinkedPosNetwork> = _linkedPosNetworks.value
+    ): UserSession {
+        val cleanEmail = email.trim().lowercase()
+        val resolvedUid = uid.trim().ifBlank { CloudUserIdentityBinding.sanitizeEmailKey(cleanEmail) }
+        val activeLink = linkedNetworks.firstOrNull { it.isActive } ?: linkedNetworks.firstOrNull()
+        val resolvedName = displayName.trim().ifBlank {
+            activeLink?.partyName?.takeIf { it.isNotBlank() } ?: cleanEmail.substringBefore("@").ifBlank { "نقطة بيع" }
+        }
+        val session = UserSession(
+            email = cleanEmail,
+            displayName = resolvedName,
+            photoUrl = photoUrl,
+            uid = resolvedUid,
+            isSignedIn = true,
+            role = AppUserRole.POS_MERCHANT,
+            boundPartyId = activeLink?.partyId,
+            boundPartyName = activeLink?.partyName ?: resolvedName,
+            networkId = activeLink?.networkId ?: "DEFAULT_ORG",
+            networkName = activeLink?.networkName.orEmpty(),
+            accessCode = activeLink?.accessCode,
+            agentPermissions = AgentPermissions.READ_ONLY_NONE
+        )
+        saveSession(session)
+        _currentUser.value = session
+        _activeRole.value = AppUserRole.POS_MERCHANT
+        _activeAgentPermissions.value = AgentPermissions.READ_ONLY_NONE
+        _authError.value = null
+        return session
     }
 
     fun buildCloudBindingForSession(session: UserSession? = _currentUser.value): CloudUserIdentityBinding? {
@@ -876,7 +997,7 @@ class AuthManager(private val context: Context) {
         cloudLookup: (suspend (String) -> AccessCodeEntry?)? = null,
         cloudResultLookup: (suspend (String) -> com.example.data.sync.CloudResult<AccessCodeEntry>)? = null
     ): Result<UserSession> = withContext(Dispatchers.IO) {
-        val cleanCode = codeInput.trim().uppercase()
+        val cleanCode = AccessCodeEntry.normalizePosCodeInput(codeInput)
         if (cleanCode.isBlank()) {
             val err = "يرجى إدخال كود الشفافية الرقمية لنقطة البيع (مثال: POS-XXXXXX)"
             _authError.value = err
@@ -1033,7 +1154,8 @@ class AuthManager(private val context: Context) {
         cloudIdentityLookup: (suspend (String) -> CloudUserIdentityBinding?)? = null,
         cloudAccessCodeLookup: (suspend (String, String) -> AccessCodeEntry?)? = null,
         cloudIdentityResultLookup: (suspend (String) -> com.example.data.sync.CloudResult<CloudUserIdentityBinding>)? = null,
-        cloudAccessCodeResultLookup: (suspend (String, String) -> com.example.data.sync.CloudResult<AccessCodeEntry>)? = null
+        cloudAccessCodeResultLookup: (suspend (String, String) -> com.example.data.sync.CloudResult<AccessCodeEntry>)? = null,
+        authUidHint: String = ""
     ): Result<EmailIdentityResolution> = withContext(Dispatchers.IO) {
         val cleanEmail = email.trim().lowercase()
         if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
@@ -1068,6 +1190,15 @@ class AuthManager(private val context: Context) {
         val localBinding = _emailIdentityBindings.value[sanitizedKey]
 
         if (remoteBinding == null && localBinding == null && identityOutcome != null && identityOutcome !is com.example.data.sync.CloudResult.NotFound) {
+            // For POS merchants, allow direct Google portal entry even if cloud directory check was denied/unavailable
+            if (selectedRole == AppUserRole.POS_MERCHANT && identityOutcome is com.example.data.sync.CloudResult.PermissionDenied) {
+                val session = activateDirectPosGoogleSession(
+                    email = cleanEmail,
+                    displayName = displayName,
+                    uid = authUidHint.ifBlank { sanitizedKey }
+                )
+                return@withContext Result.success(EmailIdentityResolution.NewPosSessionCreated(session))
+            }
             val err = when (val outcome = identityOutcome) {
                 is com.example.data.sync.CloudResult.PermissionDenied ->
                     "تعذر التحقق من الكود بسبب صلاحيات السحابة، أبلغ مالك الشبكة"
@@ -1133,23 +1264,50 @@ class AuthManager(private val context: Context) {
                 AppUserRole.POS_MERCHANT -> AgentPermissions.READ_ONLY_NONE
             }
 
+            val restoredPartyId = remoteCodeEntry?.partyId ?: existingBinding.partyId
+            val restoredPartyName = remoteCodeEntry?.partyName?.takeIf { it.isNotBlank() } ?: existingBinding.partyName
+            val restoredNetworkId = existingBinding.networkId.ifBlank { networkIdHint.ifBlank { "DEFAULT_ORG" } }
+            val restoredNetworkName = existingBinding.networkName.ifBlank { networkNameHint }
+            val restoredUid = if (existingBinding.role == AppUserRole.POS_MERCHANT && authUidHint.isNotBlank()) {
+                authUidHint
+            } else {
+                existingBinding.uid.ifBlank { authUidHint.ifBlank { sanitizedKey } }
+            }
+
             val restoredSession = UserSession(
                 email = cleanEmail,
                 displayName = existingBinding.displayName.ifBlank { displayName.ifBlank { cleanEmail.substringBefore("@") } },
-                uid = existingBinding.uid.ifBlank { sanitizedKey },
+                uid = restoredUid,
                 isSignedIn = true,
                 role = existingBinding.role,
                 agentId = remoteCodeEntry?.agentId ?: existingBinding.agentId,
                 agentName = remoteCodeEntry?.agentName?.takeIf { it.isNotBlank() } ?: existingBinding.agentName,
-                boundPartyId = remoteCodeEntry?.partyId ?: existingBinding.partyId,
-                boundPartyName = remoteCodeEntry?.partyName?.takeIf { it.isNotBlank() } ?: existingBinding.partyName,
-                networkId = existingBinding.networkId.ifBlank { networkIdHint.ifBlank { "DEFAULT_ORG" } },
-                networkName = existingBinding.networkName.ifBlank { networkNameHint },
+                boundPartyId = restoredPartyId,
+                boundPartyName = restoredPartyName,
+                networkId = restoredNetworkId,
+                networkName = restoredNetworkName,
                 accessCode = boundCode,
                 agentPermissions = effectivePerms
             )
             if (restoredSession.role == AppUserRole.NETWORK_OWNER) {
                 saveOwnerBackupIdentity(restoredSession)
+            }
+            if (restoredSession.role == AppUserRole.POS_MERCHANT &&
+                !restoredPartyId.isNullOrBlank() &&
+                !boundCode.isNullOrBlank()
+            ) {
+                val autoLink = LinkedPosNetwork(
+                    networkId = restoredNetworkId,
+                    networkName = restoredNetworkName.ifBlank { "شبكة $restoredNetworkId" },
+                    partyId = restoredPartyId,
+                    partyName = restoredPartyName ?: restoredSession.displayName,
+                    accessCode = AccessCodeEntry.normalizePosCodeInput(boundCode),
+                    isActive = true,
+                    ownerUid = remoteCodeEntry?.ownerUid.orEmpty()
+                )
+                saveLinkedPosNetworksToPrefs(
+                    (_linkedPosNetworks.value.filterNot { it.networkId == autoLink.networkId }) + autoLink
+                )
             }
             saveSession(restoredSession)
             _currentUser.value = restoredSession
@@ -1178,6 +1336,17 @@ class AuthManager(private val context: Context) {
             saveEmailBindingToPrefs(binding)
             return@withContext Result.success(
                 EmailIdentityResolution.NewOwnerSessionCreated(session, binding)
+            )
+        } else if (targetRole == AppUserRole.POS_MERCHANT) {
+            pendingOnboardingEmail = null
+            pendingOnboardingName = null
+            val session = activateDirectPosGoogleSession(
+                email = cleanEmail,
+                displayName = displayName,
+                uid = authUidHint.ifBlank { sanitizedKey }
+            )
+            return@withContext Result.success(
+                EmailIdentityResolution.NewPosSessionCreated(session)
             )
         } else {
             pendingOnboardingEmail = cleanEmail
@@ -1616,6 +1785,7 @@ class AuthManager(private val context: Context) {
         editor.apply()
         pendingOnboardingEmail = null
         pendingOnboardingName = null
+        _linkedPosNetworks.value = emptyList()
         _currentUser.value = null
         _isOnboardingComplete.value = false
         _activeRole.value = AppUserRole.NETWORK_OWNER
@@ -1654,5 +1824,6 @@ class AuthManager(private val context: Context) {
         private const val KEY_POS_RESTOCK_ORDERS_JSON = "pos_restock_orders_json"
         private const val KEY_POS_SUPPORT_TICKETS_JSON = "pos_support_tickets_json"
         private const val KEY_EMAIL_BINDINGS_JSON = "email_identity_bindings_json"
+        private const val KEY_LINKED_POS_NETWORKS_JSON = "linked_pos_networks_json"
     }
 }

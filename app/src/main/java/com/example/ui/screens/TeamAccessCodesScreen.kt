@@ -55,6 +55,7 @@ fun TeamAccessCodesScreen(
     val context = LocalContext.current
     val activeRole by viewModel.activeRole.collectAsStateWithLifecycle()
     val accessCodes by viewModel.accessCodes.collectAsStateWithLifecycle()
+    val posCloudSyncStatus by viewModel.posCloudSyncStatusByCode.collectAsStateWithLifecycle()
     val allParties by viewModel.allParties.collectAsStateWithLifecycle()
     val networkName = remember(viewModel.organization.collectAsStateWithLifecycle().value) {
         viewModel.resolveCurrentNetworkName()
@@ -128,8 +129,12 @@ fun TeamAccessCodesScreen(
 
     val posCodesByPartyId = remember(accessCodes) {
         accessCodes
-            .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive && !it.partyId.isNullOrBlank() }
-            .associateBy { it.partyId!! }
+            .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive }
+            .mapNotNull { entry ->
+                val pid = entry.partyId?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                pid to entry
+            }
+            .toMap()
     }
 
     val customerParties = remember(allParties, posSearchQuery) {
@@ -577,6 +582,7 @@ fun TeamAccessCodesScreen(
                                 party = party,
                                 codeEntry = existingCodeEntry,
                                 networkName = networkName,
+                                cloudSyncStatus = existingCodeEntry?.let { posCloudSyncStatus[it.code] },
                                 onGenerateOrRefreshCode = { email, forceNew ->
                                     viewModel.generateOrGetPosTransparencyCode(
                                         partyId = party.id,
@@ -584,6 +590,26 @@ fun TeamAccessCodesScreen(
                                         partyPhone = party.phone,
                                         partyEmail = email,
                                         forceNew = forceNew
+                                    )
+                                },
+                                onVerifyCloudAndShare = { email, msg ->
+                                    viewModel.generateOrGetPosTransparencyCode(
+                                        partyId = party.id,
+                                        partyName = party.name,
+                                        partyPhone = party.phone,
+                                        partyEmail = email,
+                                        forceNew = false,
+                                        onCloudSyncResult = { syncRes ->
+                                            if (syncRes.isSuccess) {
+                                                shareViaWhatsApp(context, party.phone, msg)
+                                            } else {
+                                                Toast.makeText(
+                                                    context,
+                                                    "تعذر تفعيل الكود سحابياً. تحقق من الإنترنت وأعد المحاولة.",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                        }
                                     )
                                 },
                                 onDeletePosCode = { entry ->
@@ -920,7 +946,9 @@ private fun PosPartyTransparencyCodeCard(
     party: PartyEntity,
     codeEntry: AccessCodeEntry?,
     networkName: String,
+    cloudSyncStatus: String?,
     onGenerateOrRefreshCode: (String, Boolean) -> Unit,
+    onVerifyCloudAndShare: (String, String) -> Unit,
     onDeletePosCode: (AccessCodeEntry) -> Unit
 ) {
     val context = LocalContext.current
@@ -1025,6 +1053,33 @@ private fun PosPartyTransparencyCodeCard(
                     AccessCodeEntry.buildPosWhatsAppMessage(networkName, codeEntry.code)
                 }
 
+                // Cloud Sync Status Indicator Pill
+                val isSyncing = cloudSyncStatus == "SYNCING"
+                val isFailed = cloudSyncStatus?.startsWith("FAILED:") == true
+                val statusLabel = when {
+                    isSyncing -> "⏳ جاري التفعيل على الخادم السحابي..."
+                    isFailed -> "⚠️ تعذر التفعيل السحابي — اضغط حفظ للمزامنة"
+                    else -> "☁️ مُفعّل سحابياً وجاهز للربط"
+                }
+                val statusTint = when {
+                    isSyncing -> MaterialTheme.colorScheme.primary
+                    isFailed -> SemanticExpenseRed
+                    else -> SemanticIncomeGreen
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = statusTint.copy(alpha = 0.12f),
+                    modifier = Modifier.testTag("pos_cloud_status_${party.id}")
+                ) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusTint,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
@@ -1055,8 +1110,9 @@ private fun PosPartyTransparencyCodeCard(
                     }
 
                     Button(
+                        enabled = !isSyncing,
                         onClick = {
-                            shareViaWhatsApp(context, party.phone, whatsappMessage)
+                            onVerifyCloudAndShare(posEmail, whatsappMessage)
                         },
                         modifier = Modifier
                             .weight(1.2f)

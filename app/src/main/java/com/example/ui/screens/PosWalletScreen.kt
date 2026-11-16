@@ -135,7 +135,7 @@ fun PosWalletScreen(
         viewModel.resolveCurrentNetworkName()
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(currentUser?.networkId, holderId) {
         viewModel.startSmartWalletRealtimeSync()
     }
 
@@ -357,8 +357,8 @@ fun PosWalletScreen(
             }
 
             // Last Sold Voucher Instant Card (Copy + Resend WhatsApp)
-            if (lastSoldVoucher != null) {
-                val sold = lastSoldVoucher!!
+            val sold = lastSoldVoucher
+            if (sold != null) {
                 item {
                     Card(
                         shape = RoundedCornerShape(16.dp),

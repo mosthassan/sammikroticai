@@ -63,6 +63,41 @@ class RulesSimulatingFirestoreAdapter(
         }
     }
 
+    private fun authEmailLower(): String? = authEmail?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+
+    private fun isAuthorizedAgentOfNetwork(netId: String): Boolean {
+        val email = authEmailLower() ?: return false
+        val dirDoc = docs["global_role_directory/$email"] ?: return false
+        val role = dirDoc["role"]?.toString().orEmpty()
+        val active = (dirDoc["isActive"] as? Boolean) ?: false
+        val docNet = dirDoc["networkId"]?.toString().orEmpty()
+        return role == "DISTRIBUTOR_AGENT" && active && docNet == netId
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun isAuthorizedAgentForPosCodes(netId: String): Boolean {
+        if (!isAuthorizedAgentOfNetwork(netId)) return false
+        val email = authEmailLower() ?: return false
+        val dirDoc = docs["global_role_directory/$email"] ?: return false
+        val perms = dirDoc["permissions"] as? Map<String, Any?> ?: return false
+        return (perms["canGeneratePosCodes"] as? Boolean) == true
+    }
+
+    private fun isLinkedPosForParty(netId: String, partyId: String): Boolean {
+        val uid = authUid?.takeIf { it.isNotBlank() } ?: return false
+        val link = docs["users/$uid/linked_pos_networks/$netId"] ?: return false
+        val active = (link["isActive"] as? Boolean) ?: false
+        val linkPartyId = link["partyId"]?.toString().orEmpty()
+        return active && linkPartyId == partyId
+    }
+
+    private fun isCallerSubordinateRole(): Boolean {
+        val email = authEmailLower() ?: return false
+        val dirDoc = docs["global_role_directory/$email"] ?: return false
+        val role = dirDoc["role"]?.toString().orEmpty()
+        return role == "DISTRIBUTOR_AGENT" || role == "POS_MERCHANT"
+    }
+
     override suspend fun getResult(path: String): CloudResult<Map<String, Any?>> {
         val cleanPath = path.trim('/')
         getResultCalls.add(cleanPath)
@@ -83,6 +118,21 @@ class RulesSimulatingFirestoreAdapter(
             }
             segments.size == 4 && segments[0] == "networks" && segments[2] == "access_codes" -> {
                 // allow get: if true
+            }
+            segments.size == 4 && segments[0] == "users" && segments[2] == "linked_pos_networks" -> {
+                if (authUid != segments[1]) return CloudResult.PermissionDenied
+            }
+            segments.size == 4 && segments[0] == "networks" && segments[2] == "parties" -> {
+                val netId = segments[1]
+                val partyId = segments[3]
+                val allowed = (authUid == netId) || isAuthorizedAgentOfNetwork(netId) || isLinkedPosForParty(netId, partyId)
+                if (!allowed) return CloudResult.PermissionDenied
+            }
+            segments.size == 6 && segments[0] == "networks" && segments[2] == "parties" && segments[4] == "portal_snapshot" -> {
+                val netId = segments[1]
+                val partyId = segments[3]
+                val allowed = (authUid == netId) || isAuthorizedAgentOfNetwork(netId) || isLinkedPosForParty(netId, partyId)
+                if (!allowed) return CloudResult.PermissionDenied
             }
             else -> return CloudResult.PermissionDenied
         }
@@ -116,14 +166,22 @@ class RulesSimulatingFirestoreAdapter(
                 if (existing == null) {
                     val reqCode = merged["code"] as? String ?: ""
                     val reqOwner = merged["ownerUid"] as? String ?: ""
-                    if (reqCode != code || reqOwner != uid) {
+                    val reqRole = merged["role"] as? String ?: ""
+                    val reqNet = merged["networkId"] as? String ?: ""
+                    val isOwner = !isCallerSubordinateRole() && reqCode == code && reqOwner == uid
+                    val isAgentPos = reqCode == code && reqRole == "POS_MERCHANT" && isAuthorizedAgentForPosCodes(reqNet)
+                    if (!isOwner && !isAgentPos) {
                         throw SecurityException("PERMISSION_DENIED: access_codes_index create rule failed (code=$reqCode, ownerUid=$reqOwner, authUid=$uid)")
                     }
                 } else {
                     val existingOwner = existing["ownerUid"] as? String ?: ""
                     val reqOwner = merged["ownerUid"] as? String ?: ""
                     val reqCode = merged["code"] as? String ?: ""
-                    if (existingOwner != uid || reqOwner != existingOwner || reqCode != code) {
+                    val reqRole = merged["role"] as? String ?: ""
+                    val existingNet = existing["networkId"] as? String ?: ""
+                    val isOwner = !isCallerSubordinateRole() && (existingOwner == uid || existingNet == uid) && reqOwner == existingOwner && reqCode == code
+                    val isAgentPos = reqCode == code && reqRole == "POS_MERCHANT" && isAuthorizedAgentForPosCodes(existingNet)
+                    if (!isOwner && !isAgentPos) {
                         throw SecurityException("PERMISSION_DENIED: access_codes_index update rule failed (existingOwner=$existingOwner, reqOwner=$reqOwner, authUid=$uid)")
                     }
                 }
@@ -135,12 +193,18 @@ class RulesSimulatingFirestoreAdapter(
                 val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
                 if (existing == null) {
                     val reqOwner = merged["ownerUid"] as? String ?: ""
-                    if (reqOwner != uid && uid != netId) {
+                    val reqRole = merged["role"] as? String ?: ""
+                    val isOwner = !isCallerSubordinateRole() && (reqOwner == uid || uid == netId)
+                    val isAgentPos = reqRole == "POS_MERCHANT" && isAuthorizedAgentForPosCodes(netId)
+                    if (!isOwner && !isAgentPos) {
                         throw SecurityException("PERMISSION_DENIED: networks/$netId/access_codes create rule failed (ownerUid=$reqOwner, authUid=$uid)")
                     }
                 } else {
                     val existingOwner = existing["ownerUid"] as? String ?: ""
-                    if (existingOwner != uid && uid != netId) {
+                    val reqRole = merged["role"] as? String ?: ""
+                    val isOwner = !isCallerSubordinateRole() && (existingOwner == uid || uid == netId)
+                    val isAgentPos = reqRole == "POS_MERCHANT" && isAuthorizedAgentForPosCodes(netId)
+                    if (!isOwner && !isAgentPos) {
                         throw SecurityException("PERMISSION_DENIED: networks/$netId/access_codes update rule failed (existingOwner=$existingOwner, authUid=$uid)")
                     }
                 }
@@ -154,7 +218,13 @@ class RulesSimulatingFirestoreAdapter(
                 if (existing == null) {
                     val docEmail = (merged["email"] as? String)?.trim()?.lowercase().orEmpty()
                     val reqOwner = merged["ownerUid"] as? String ?: ""
-                    val allowed = docEmail == emailKey && (reqOwner == uid || (tokenEmail != null && tokenEmail == docEmail))
+                    val reqRole = merged["role"] as? String ?: ""
+                    val reqNet = merged["networkId"] as? String ?: ""
+                    val allowed = docEmail == emailKey && (
+                        (!isCallerSubordinateRole() && reqOwner == uid) ||
+                            (tokenEmail != null && tokenEmail == docEmail) ||
+                            (reqRole == "POS_MERCHANT" && isAuthorizedAgentForPosCodes(reqNet))
+                        )
                     if (!allowed) {
                         throw SecurityException("PERMISSION_DENIED: global_role_directory create rule failed for $emailKey")
                     }
@@ -163,13 +233,17 @@ class RulesSimulatingFirestoreAdapter(
                     val reqOwner = merged["ownerUid"] as? String ?: ""
                     val existingEmail = (existing["email"] as? String)?.trim()?.lowercase().orEmpty()
                     val existingRole = existing["role"] as? String ?: ""
+                    val existingNet = existing["networkId"] as? String ?: ""
                     val affectedKeys = merged.keys.filter { merged[it] != existing[it] }.toSet()
-                    val isOwnerAllowed = existingOwner.isNotBlank() && existingOwner == uid && reqOwner == existingOwner
+                    val isOwnerAllowed = !isCallerSubordinateRole() && existingOwner.isNotBlank() && (existingOwner == uid || existingNet == uid) && reqOwner == existingOwner
                     val isSelfAllowed = tokenEmail != null && tokenEmail == existingEmail && (
                         existingRole == "NETWORK_OWNER" ||
                             affectedKeys.all { it in setOf("uid", "displayName", "updatedAtEpochMs", "updatedAt") }
                         )
-                    if (!isOwnerAllowed && !isSelfAllowed) {
+                    val isAgentPosAllowed = existingRole == "POS_MERCHANT" &&
+                        (merged["role"] as? String) == "POS_MERCHANT" &&
+                        isAuthorizedAgentForPosCodes(existingNet)
+                    if (!isOwnerAllowed && !isSelfAllowed && !isAgentPosAllowed) {
                         throw SecurityException("PERMISSION_DENIED: global_role_directory update rule failed for $emailKey (affectedKeys=$affectedKeys)")
                     }
                 }
@@ -200,7 +274,26 @@ class RulesSimulatingFirestoreAdapter(
                 }
             }
 
-            // 5. wallet_vouchers/{voucherId} and voucher_transfers/{transferId}
+            // 5. users/{uid}/linked_pos_networks/{netId}
+            segments.size == 4 && segments[0] == "users" && segments[2] == "linked_pos_networks" -> {
+                val targetUid = segments[1]
+                val netId = segments[3]
+                val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                if (uid != targetUid || merged["networkId"] != netId) {
+                    throw SecurityException("PERMISSION_DENIED: linked_pos_networks write rule failed for $cleanPath")
+                }
+            }
+
+            // 6. networks/{netId}/parties/{partyId}/portal_snapshot/{docId}
+            segments.size == 6 && segments[0] == "networks" && segments[2] == "parties" && segments[4] == "portal_snapshot" -> {
+                val netId = segments[1]
+                val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                if (uid != netId && !isAuthorizedAgentOfNetwork(netId)) {
+                    throw SecurityException("PERMISSION_DENIED: portal_snapshot write rule failed for $cleanPath")
+                }
+            }
+
+            // 7. wallet_vouchers/{voucherId} and voucher_transfers/{transferId}
             segments.size == 2 && segments[0] in setOf("wallet_vouchers", "voucher_transfers") -> {
                 if (authUid.isNullOrBlank()) {
                     throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
@@ -218,6 +311,16 @@ class RulesSimulatingFirestoreAdapter(
         val segments = cleanCol.split("/").filter { it.isNotBlank() }
         if (segments.size == 1 && segments[0] in setOf("global_role_directory", "access_codes_index", "users_by_email")) {
             throw SecurityException("PERMISSION_DENIED: list is forbidden on $cleanCol")
+        }
+        if (segments.size == 3 && segments[0] == "users" && segments[2] == "linked_pos_networks") {
+            val targetUid = segments[1]
+            if (authUid != targetUid) {
+                throw SecurityException("PERMISSION_DENIED: unauthorized list on $cleanCol")
+            }
+            val prefix = "$cleanCol/"
+            return docs.entries
+                .filter { (k, _) -> k.startsWith(prefix) && !k.removePrefix(prefix).contains("/") }
+                .map { (k, v) -> k.removePrefix(prefix) to v }
         }
         if (segments.size == 1 && segments[0] in setOf("wallet_vouchers", "voucher_transfers")) {
             if (authUid.isNullOrBlank()) {
@@ -1056,5 +1159,247 @@ class AgentCloudSyncAndRulesTest {
         assertTrue(waNotification.contains("420 ريال"))
         assertTrue(waNotification.contains("21000 ريال"))
     }
+
+    // -------------------------------------------------------------------------
+    // 15. AccessCodeEntry Email JSON Round-Trip & POS Code Input Normalization
+    // -------------------------------------------------------------------------
+    @Test
+    fun `15 access code entry preserves email in json and normalizes pos code inputs`() {
+        val original = AccessCodeEntry(
+            code = "POS-9A7B2C",
+            role = AppUserRole.POS_MERCHANT,
+            networkId = "NET_MAIN",
+            networkName = "شبكة المجد",
+            email = "grocery@example.com",
+            partyId = "PARTY_100",
+            partyName = "بقالة السعادة",
+            partyPhone = "777111222"
+        )
+        val roundTripped = AccessCodeEntry.fromJson(original.toJson())
+        assertNotNull(roundTripped)
+        assertEquals("grocery@example.com", roundTripped!!.email)
+        assertEquals("POS-9A7B2C", roundTripped.code)
+
+        assertEquals("POS-123456", AccessCodeEntry.normalizePosCodeInput("  pos ١٢٣٤٥٦ "))
+        assertEquals("POS-778899", AccessCodeEntry.normalizePosCodeInput("۷۷۸۸۹۹"))
+        assertEquals("POS-9A7B2C", AccessCodeEntry.normalizePosCodeInput("pos—9a7b2c"))
+        assertEquals("POS-AB12CD", AccessCodeEntry.normalizePosCodeInput("ab12cd"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Multi-Network POS Portal: Direct Google Login + Multi-Network Linking + Isolated Snapshots
+    // -------------------------------------------------------------------------
+    @Test
+    fun `16 pos merchant logs in directly with google without pre-registration links multiple networks and reads isolated portal snapshots`() = runBlocking {
+        val fakeFirestore = RulesSimulatingFirestoreAdapter()
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = fakeFirestore
+        )
+
+        // Network Owner A creates POS code & publishes portal snapshot for Party A
+        fakeFirestore.authUid = "OWNER_A"
+        fakeFirestore.authEmail = "ownerA@isp.com"
+        val posEntryA = AccessCodeEntry(
+            code = "POS-123456",
+            role = AppUserRole.POS_MERCHANT,
+            networkId = "OWNER_A",
+            networkName = "شبكة المجد",
+            partyId = "PARTY_A",
+            partyName = "بقالة الخير - شبكة المجد",
+            permissions = AgentPermissions.READ_ONLY_NONE,
+            ownerUid = "OWNER_A"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("OWNER_A", posEntryA).isSuccess)
+        val snapA = com.example.data.auth.PosPortalSnapshot(
+            networkId = "OWNER_A",
+            networkName = "شبكة المجد",
+            partyId = "PARTY_A",
+            partyName = "بقالة الخير - شبكة المجد",
+            closingBalanceMinor = 45_000_00L,
+            totalDebitMinor = 60_000_00L,
+            totalCreditMinor = 15_000_00L,
+            statementLines = listOf(
+                com.example.data.auth.PosPortalStatementLineDto(
+                    entryId = "E_A1",
+                    docId = "DOC_A1",
+                    entryDateEpochDay = 20100L,
+                    docType = "SALES_INVOICE",
+                    docNumber = 101L,
+                    memo = "دفعة كروت شبكة المجد",
+                    baseDebitMinor = 60_000_00L,
+                    baseCreditMinor = 0L,
+                    origMinor = 60_000_00L,
+                    currency = "YER",
+                    runningBalanceMinor = 60_000_00L
+                )
+            ),
+            documents = listOf(
+                com.example.data.auth.PosPortalDocumentDto(
+                    docId = "DOC_A1",
+                    docType = "SALES_INVOICE",
+                    docNumber = 101L,
+                    docDateEpochDay = 20100L,
+                    currency = "YER",
+                    totalOrigMinor = 60_000_00L,
+                    totalBaseMinor = 60_000_00L,
+                    status = "POSTED"
+                )
+            ),
+            packages = listOf(
+                com.example.data.auth.PosPortalPackageDto(id = "PKG_A1", name = "فئة 200", priceMinor = 200_00L)
+            )
+        )
+        assertTrue(syncManager.publishPartyPortalSnapshot("OWNER_A", snapA).isSuccess)
+
+        // Network Owner B creates POS code & publishes portal snapshot for Party B
+        fakeFirestore.authUid = "OWNER_B"
+        fakeFirestore.authEmail = "ownerB@isp.com"
+        val posEntryB = AccessCodeEntry(
+            code = "POS-789XYZ",
+            role = AppUserRole.POS_MERCHANT,
+            networkId = "OWNER_B",
+            networkName = "شبكة النور",
+            partyId = "PARTY_B",
+            partyName = "بقالة الخير - شبكة النور",
+            permissions = AgentPermissions.READ_ONLY_NONE,
+            ownerUid = "OWNER_B"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("OWNER_B", posEntryB).isSuccess)
+        val snapB = com.example.data.auth.PosPortalSnapshot(
+            networkId = "OWNER_B",
+            networkName = "شبكة النور",
+            partyId = "PARTY_B",
+            partyName = "بقالة الخير - شبكة النور",
+            closingBalanceMinor = 12_000_00L,
+            totalDebitMinor = 12_000_00L,
+            totalCreditMinor = 0L
+        )
+        assertTrue(syncManager.publishPartyPortalSnapshot("OWNER_B", snapB).isSuccess)
+
+        // POS merchant signs in directly with Google WITHOUT any entry in global_role_directory
+        val authManager = AuthManager(context)
+        fakeFirestore.authUid = "POS_GOOGLE_UID_99"
+        fakeFirestore.authEmail = "merchant.new@gmail.com"
+        val authRes = authManager.recoverOrBindSessionByEmail(
+            email = "merchant.new@gmail.com",
+            displayName = "صاحب بقالة الخير",
+            selectedRole = AppUserRole.POS_MERCHANT,
+            cloudIdentityResultLookup = { email -> syncManager.fetchUserEmailIdentityResultFromCloud(email) },
+            authUidHint = "POS_GOOGLE_UID_99"
+        )
+        assertTrue("Direct POS Google sign-in must succeed without global_role_directory entry", authRes.isSuccess)
+        val resolution = authRes.getOrThrow()
+        assertTrue("Must return NewPosSessionCreated instead of RequiresRoleCode", resolution is EmailIdentityResolution.NewPosSessionCreated)
+        val posSession = (resolution as EmailIdentityResolution.NewPosSessionCreated).session
+        assertEquals(AppUserRole.POS_MERCHANT, posSession.role)
+        assertEquals("POS_GOOGLE_UID_99", posSession.uid)
+
+        // Link Network A using Arabic digits and spaces ("pos ١٢٣٤٥٦")
+        val linkARes = syncManager.linkPosNetworkByCode("POS_GOOGLE_UID_99", "  pos ١٢٣٤٥٦ ")
+        assertTrue("Linking Network A must succeed: $linkARes", linkARes is CloudResult.Found)
+        val linkA = (linkARes as CloudResult.Found).value
+        authManager.upsertLinkedPosNetworkAndSwitch(linkA)
+
+        // Link Network B without POS- prefix ("789xyz")
+        val linkBRes = syncManager.linkPosNetworkByCode("POS_GOOGLE_UID_99", "789xyz")
+        assertTrue("Linking Network B must succeed: $linkBRes", linkBRes is CloudResult.Found)
+        val linkB = (linkBRes as CloudResult.Found).value
+        authManager.upsertLinkedPosNetworkAndSwitch(linkB)
+
+        val remoteLinks = syncManager.fetchLinkedPosNetworks("POS_GOOGLE_UID_99")
+        assertEquals(2, remoteLinks.size)
+        assertTrue(remoteLinks.any { it.networkId == "OWNER_A" && it.partyId == "PARTY_A" })
+        assertTrue(remoteLinks.any { it.networkId == "OWNER_B" && it.partyId == "PARTY_B" })
+
+        // Verify isolated snapshots for Network A and Network B
+        val fetchedA = syncManager.fetchPartyPortalSnapshot("OWNER_A", "PARTY_A")
+        assertNotNull("Linked POS merchant must be able to read Network A portal snapshot", fetchedA)
+        assertEquals(45_000_00L, fetchedA!!.closingBalanceMinor)
+        assertEquals(1, fetchedA.statementLines.size)
+        assertEquals(1, fetchedA.documents.size)
+
+        val fetchedB = syncManager.fetchPartyPortalSnapshot("OWNER_B", "PARTY_B")
+        assertNotNull("Linked POS merchant must be able to read Network B portal snapshot", fetchedB)
+        assertEquals(12_000_00L, fetchedB!!.closingBalanceMinor)
+
+        // Security verification: Unlinked user cannot read Network A's portal snapshot
+        fakeFirestore.authUid = "UNLINKED_STRANGER"
+        fakeFirestore.authEmail = "stranger@gmail.com"
+        assertNull("Unlinked user must be denied portal snapshot access", syncManager.fetchPartyPortalSnapshot("OWNER_A", "PARTY_A"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 17. Authorized Agent POS Code Sync vs Unauthorized Agent Rejection
+    // -------------------------------------------------------------------------
+    @Test
+    fun `17 authorized agent with canGeneratePosCodes syncs pos code while unauthorized agent is denied`() = runBlocking {
+        val fakeFirestore = RulesSimulatingFirestoreAdapter(
+            authUid = "OWNER_MAIN",
+            authEmail = "owner@main.com"
+        )
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = fakeFirestore
+        )
+
+        // Owner sets up Agent 1 (canGeneratePosCodes = true) & Agent 2 (canGeneratePosCodes = false)
+        val agent1Code = AccessCodeEntry(
+            code = "AGT-AUTH1",
+            role = AppUserRole.DISTRIBUTOR_AGENT,
+            networkId = "OWNER_MAIN",
+            networkName = "الشبكة الرئيسية",
+            email = "agent1@main.com",
+            agentId = "AGT_1",
+            agentName = "وكيل مفوّض",
+            permissions = AgentPermissions(canGeneratePosCodes = true),
+            ownerUid = "OWNER_MAIN"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("OWNER_MAIN", agent1Code).isSuccess)
+
+        val agent2Code = AccessCodeEntry(
+            code = "AGT-DENY2",
+            role = AppUserRole.DISTRIBUTOR_AGENT,
+            networkId = "OWNER_MAIN",
+            networkName = "الشبكة الرئيسية",
+            email = "agent2@main.com",
+            agentId = "AGT_2",
+            agentName = "وكيل بدون صلاحية",
+            permissions = AgentPermissions(canGeneratePosCodes = false),
+            ownerUid = "OWNER_MAIN"
+        )
+        assertTrue(syncManager.syncAccessCodeToCloud("OWNER_MAIN", agent2Code).isSuccess)
+
+        // Agent 1 logs in and issues a POS transparency code for a grocery
+        fakeFirestore.authUid = "AGENT_1_UID"
+        fakeFirestore.authEmail = "agent1@main.com"
+        val agentPosEntry = AccessCodeEntry(
+            code = "POS-AG5566",
+            role = AppUserRole.POS_MERCHANT,
+            networkId = "OWNER_MAIN",
+            networkName = "الشبكة الرئيسية",
+            partyId = "PARTY_BY_AGENT",
+            partyName = "بقالة الميدان",
+            permissions = AgentPermissions.READ_ONLY_NONE,
+            ownerUid = "AGENT_1_UID"
+        )
+        val agentSyncRes = syncManager.syncAccessCodeToCloud("OWNER_MAIN", agentPosEntry)
+        assertTrue("Authorized Agent must sync POS code cleanly: ${agentSyncRes.exceptionOrNull()?.message}", agentSyncRes.isSuccess)
+
+        val fetchedByServer = syncManager.fetchAccessCodeResultFromCloud("OWNER_MAIN", "POS-AG5566")
+        assertTrue(fetchedByServer is CloudResult.Found)
+
+        // Agent 2 (without canGeneratePosCodes) tries to sync a POS code -> must fail PERMISSION_DENIED
+        fakeFirestore.authUid = "AGENT_2_UID"
+        fakeFirestore.authEmail = "agent2@main.com"
+        val unauthorizedEntry = agentPosEntry.copy(code = "POS-NO9999", ownerUid = "AGENT_2_UID")
+        val deniedRes = syncManager.syncAccessCodeToCloud("OWNER_MAIN", unauthorizedEntry)
+        assertTrue("Agent without canGeneratePosCodes must be rejected by rules", deniedRes.isFailure)
+    }
 }
+
 

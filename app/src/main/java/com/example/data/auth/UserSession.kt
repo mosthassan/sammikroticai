@@ -259,6 +259,7 @@ data class AccessCodeEntry(
         put("role", role.name)
         put("networkId", networkId)
         put("networkName", networkName)
+        put("email", email)
         put("agentId", agentId ?: "")
         put("agentName", agentName)
         put("agentPin", agentPin)
@@ -306,6 +307,35 @@ data class AccessCodeEntry(
                 if (candidate !in cleanExisting) return candidate
             }
             return "AGT-${System.nanoTime().toString(36).uppercase().takeLast(4).padStart(4, 'X')}"
+        }
+
+        /**
+         * Normalizes any pasted or manually typed POS Digital Transparency Code:
+         * - Converts Arabic-Indic (`٠-٩`) and Persian (`۰-۹`) digits to ASCII digits
+         * - Normalizes Unicode dashes and strips spaces/bidi marks
+         * - Uppercases and inserts `POS-` if omitted on a 6-char body or `POSXXXXXX`
+         */
+        fun normalizePosCodeInput(raw: String): String {
+            if (raw.isBlank()) return ""
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                when (ch) {
+                    in '\u0660'..'\u0669' -> sb.append(('0'.code + (ch.code - '\u0660'.code)).toChar())
+                    in '\u06F0'..'\u06F9' -> sb.append(('0'.code + (ch.code - '\u06F0'.code)).toChar())
+                    '\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2212', '\uFE58', '\uFE63', '\uFF0D' -> sb.append('-')
+                    '\u200E', '\u200F', '\u202A', '\u202B', '\u202C', '\u202D', '\u202E', '\u061C' -> Unit
+                    else -> if (!ch.isWhitespace()) sb.append(ch)
+                }
+            }
+            val cleaned = sb.toString().trim().uppercase()
+            if (cleaned.isBlank()) return ""
+            return when {
+                cleaned.startsWith("POS-") -> cleaned
+                cleaned.startsWith("POS") && cleaned.length > 3 -> "POS-${cleaned.substring(3).trimStart('-')}"
+                !cleaned.contains('-') && !cleaned.startsWith("AGT") && cleaned.length == 6 && cleaned.all { it.isLetterOrDigit() } ->
+                    "POS-$cleaned"
+                else -> cleaned
+            }
         }
 
         /**
@@ -396,6 +426,7 @@ data class AccessCodeEntry(
                 role = role,
                 networkId = json.optString("networkId", "DEFAULT_ORG").ifBlank { "DEFAULT_ORG" },
                 networkName = json.optString("networkName", ""),
+                email = json.optString("email", "").trim().lowercase(),
                 agentId = json.optString("agentId", "").takeIf { it.isNotBlank() },
                 agentName = json.optString("agentName", ""),
                 agentPin = plainPin,
@@ -990,11 +1021,308 @@ sealed class EmailIdentityResolution {
         val binding: CloudUserIdentityBinding
     ) : EmailIdentityResolution()
 
+    data class NewPosSessionCreated(
+        val session: UserSession
+    ) : EmailIdentityResolution()
+
     data class RequiresRoleCode(
         val email: String,
         val role: AppUserRole
     ) : EmailIdentityResolution()
 }
+
+/**
+ * Multi-Network POS Portal Link (`users/{uid}/linked_pos_networks/{networkId}`).
+ * Enables a POS merchant / grocery owner to sign in once with Google and link one or more
+ * ISP/distributor networks via their `POS-XXXXXX` transparency codes.
+ */
+data class LinkedPosNetwork(
+    val networkId: String,
+    val networkName: String,
+    val partyId: String,
+    val partyName: String,
+    val accessCode: String,
+    val boundAtEpochMs: Long = System.currentTimeMillis(),
+    val isActive: Boolean = true,
+    val ownerUid: String = ""
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "networkId" to networkId,
+        "networkName" to networkName,
+        "partyId" to partyId,
+        "partyName" to partyName,
+        "accessCode" to accessCode,
+        "boundAtEpochMs" to boundAtEpochMs,
+        "isActive" to isActive,
+        "ownerUid" to ownerUid
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("networkId", networkId)
+        put("networkName", networkName)
+        put("partyId", partyId)
+        put("partyName", partyName)
+        put("accessCode", accessCode)
+        put("boundAtEpochMs", boundAtEpochMs)
+        put("isActive", isActive)
+        put("ownerUid", ownerUid)
+    }
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>?): LinkedPosNetwork? {
+            if (map == null) return null
+            val networkId = map["networkId"]?.toString()?.trim().orEmpty()
+            val partyId = map["partyId"]?.toString()?.trim().orEmpty()
+            val accessCode = AccessCodeEntry.normalizePosCodeInput(map["accessCode"]?.toString().orEmpty())
+            if (networkId.isBlank() || partyId.isBlank() || accessCode.isBlank()) return null
+            return LinkedPosNetwork(
+                networkId = networkId,
+                networkName = map["networkName"]?.toString()?.trim().orEmpty().ifBlank { "شبكة $networkId" },
+                partyId = partyId,
+                partyName = map["partyName"]?.toString()?.trim().orEmpty().ifBlank { "نقطة بيع" },
+                accessCode = accessCode,
+                boundAtEpochMs = (map["boundAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis(),
+                isActive = (map["isActive"] as? Boolean) ?: true,
+                ownerUid = map["ownerUid"]?.toString()?.trim().orEmpty()
+            )
+        }
+
+        fun fromJson(json: JSONObject?): LinkedPosNetwork? {
+            if (json == null) return null
+            val networkId = json.optString("networkId", "").trim()
+            val partyId = json.optString("partyId", "").trim()
+            val accessCode = AccessCodeEntry.normalizePosCodeInput(json.optString("accessCode", ""))
+            if (networkId.isBlank() || partyId.isBlank() || accessCode.isBlank()) return null
+            return LinkedPosNetwork(
+                networkId = networkId,
+                networkName = json.optString("networkName", "").trim().ifBlank { "شبكة $networkId" },
+                partyId = partyId,
+                partyName = json.optString("partyName", "").trim().ifBlank { "نقطة بيع" },
+                accessCode = accessCode,
+                boundAtEpochMs = json.optLong("boundAtEpochMs", System.currentTimeMillis()),
+                isActive = json.optBoolean("isActive", true),
+                ownerUid = json.optString("ownerUid", "").trim()
+            )
+        }
+    }
+}
+
+data class PosPortalDocumentDto(
+    val docId: String,
+    val docType: String,
+    val docNumber: Long,
+    val docDateEpochDay: Long,
+    val currency: String,
+    val totalOrigMinor: Long,
+    val totalBaseMinor: Long,
+    val status: String,
+    val memo: String = ""
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "docId" to docId,
+        "docType" to docType,
+        "docNumber" to docNumber,
+        "docDateEpochDay" to docDateEpochDay,
+        "currency" to currency,
+        "totalOrigMinor" to totalOrigMinor,
+        "totalBaseMinor" to totalBaseMinor,
+        "status" to status,
+        "memo" to memo
+    )
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>?): PosPortalDocumentDto? {
+            if (map == null) return null
+            val docId = map["docId"]?.toString()?.trim().orEmpty()
+            if (docId.isBlank()) return null
+            return PosPortalDocumentDto(
+                docId = docId,
+                docType = map["docType"]?.toString()?.trim().orEmpty(),
+                docNumber = (map["docNumber"] as? Number)?.toLong() ?: 0L,
+                docDateEpochDay = (map["docDateEpochDay"] as? Number)?.toLong() ?: 0L,
+                currency = map["currency"]?.toString()?.trim().orEmpty().ifBlank { "YER" },
+                totalOrigMinor = (map["totalOrigMinor"] as? Number)?.toLong() ?: 0L,
+                totalBaseMinor = (map["totalBaseMinor"] as? Number)?.toLong() ?: 0L,
+                status = map["status"]?.toString()?.trim().orEmpty().ifBlank { "POSTED" },
+                memo = map["memo"]?.toString()?.trim().orEmpty()
+            )
+        }
+    }
+}
+
+data class PosPortalPackageDto(
+    val id: String,
+    val name: String,
+    val priceMinor: Long,
+    val currencyCode: String = "YER",
+    val validityHours: Int = 0
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "id" to id,
+        "name" to name,
+        "priceMinor" to priceMinor,
+        "currencyCode" to currencyCode,
+        "validityHours" to validityHours
+    )
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>?): PosPortalPackageDto? {
+            if (map == null) return null
+            val id = map["id"]?.toString()?.trim().orEmpty()
+            val name = map["name"]?.toString()?.trim().orEmpty()
+            if (id.isBlank() || name.isBlank()) return null
+            return PosPortalPackageDto(
+                id = id,
+                name = name,
+                priceMinor = (map["priceMinor"] as? Number)?.toLong() ?: 0L,
+                currencyCode = map["currencyCode"]?.toString()?.trim().orEmpty().ifBlank { "YER" },
+                validityHours = (map["validityHours"] as? Number)?.toInt() ?: 0
+            )
+        }
+    }
+}
+
+data class PosPortalStatementLineDto(
+    val entryId: String,
+    val docId: String,
+    val entryDateEpochDay: Long,
+    val docType: String,
+    val docNumber: Long,
+    val memo: String,
+    val baseDebitMinor: Long,
+    val baseCreditMinor: Long,
+    val origMinor: Long,
+    val currency: String,
+    val runningBalanceMinor: Long
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "entryId" to entryId,
+        "docId" to docId,
+        "entryDateEpochDay" to entryDateEpochDay,
+        "docType" to docType,
+        "docNumber" to docNumber,
+        "memo" to memo,
+        "baseDebitMinor" to baseDebitMinor,
+        "baseCreditMinor" to baseCreditMinor,
+        "origMinor" to origMinor,
+        "currency" to currency,
+        "runningBalanceMinor" to runningBalanceMinor
+    )
+
+    fun toStatementItem(): com.example.domain.usecase.StatementItem =
+        com.example.domain.usecase.StatementItem(
+            entryId = entryId,
+            docId = docId,
+            entryDateEpochDay = entryDateEpochDay,
+            docType = docType,
+            docNumber = docNumber,
+            memo = memo,
+            baseDebitMinor = baseDebitMinor,
+            baseCreditMinor = baseCreditMinor,
+            origMinor = origMinor,
+            currency = currency,
+            runningBalanceMinor = runningBalanceMinor
+        )
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>?): PosPortalStatementLineDto? {
+            if (map == null) return null
+            val entryId = map["entryId"]?.toString()?.trim().orEmpty()
+            val docId = map["docId"]?.toString()?.trim().orEmpty()
+            if (entryId.isBlank() && docId.isBlank()) return null
+            return PosPortalStatementLineDto(
+                entryId = entryId.ifBlank { docId },
+                docId = docId,
+                entryDateEpochDay = (map["entryDateEpochDay"] as? Number)?.toLong() ?: 0L,
+                docType = map["docType"]?.toString()?.trim().orEmpty(),
+                docNumber = (map["docNumber"] as? Number)?.toLong() ?: 0L,
+                memo = map["memo"]?.toString()?.trim().orEmpty(),
+                baseDebitMinor = (map["baseDebitMinor"] as? Number)?.toLong() ?: 0L,
+                baseCreditMinor = (map["baseCreditMinor"] as? Number)?.toLong() ?: 0L,
+                origMinor = (map["origMinor"] as? Number)?.toLong() ?: 0L,
+                currency = map["currency"]?.toString()?.trim().orEmpty().ifBlank { "YER" },
+                runningBalanceMinor = (map["runningBalanceMinor"] as? Number)?.toLong() ?: 0L
+            )
+        }
+    }
+}
+
+/**
+ * Read-only financial transparency snapshot published by Network Owner / authorized Agent
+ * at `networks/{networkId}/parties/{partyId}/portal_snapshot/latest` so standalone POS phones
+ * can display real balances, statement lines, documents, and packages without requiring a full backup restore.
+ */
+data class PosPortalSnapshot(
+    val networkId: String,
+    val networkName: String,
+    val partyId: String,
+    val partyName: String,
+    val ownerUid: String = "",
+    val closingBalanceMinor: Long = 0L,
+    val totalDebitMinor: Long = 0L,
+    val totalCreditMinor: Long = 0L,
+    val statementLines: List<PosPortalStatementLineDto> = emptyList(),
+    val documents: List<PosPortalDocumentDto> = emptyList(),
+    val packages: List<PosPortalPackageDto> = emptyList(),
+    val updatedAtEpochMs: Long = System.currentTimeMillis()
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "networkId" to networkId,
+        "networkName" to networkName,
+        "partyId" to partyId,
+        "partyName" to partyName,
+        "ownerUid" to ownerUid,
+        "closingBalanceMinor" to closingBalanceMinor,
+        "totalDebitMinor" to totalDebitMinor,
+        "totalCreditMinor" to totalCreditMinor,
+        "statementLines" to statementLines.map { it.toMap() },
+        "documents" to documents.map { it.toMap() },
+        "packages" to packages.map { it.toMap() },
+        "updatedAtEpochMs" to updatedAtEpochMs
+    )
+
+    fun toStatementOfAccountReport(): com.example.domain.usecase.StatementOfAccountReport =
+        com.example.domain.usecase.StatementOfAccountReport(
+            partyId = partyId,
+            partyName = partyName,
+            controlAccountCode = "1131",
+            startDateEpochDay = null,
+            endDateEpochDay = null,
+            openingBalanceMinor = 0L,
+            totalDebitMinor = totalDebitMinor,
+            totalCreditMinor = totalCreditMinor,
+            closingBalanceMinor = closingBalanceMinor,
+            items = statementLines.map { it.toStatementItem() }
+        )
+
+    companion object {
+        @Suppress("UNCHECKED_CAST")
+        fun fromMap(map: Map<String, Any?>?): PosPortalSnapshot? {
+            if (map == null) return null
+            val networkId = map["networkId"]?.toString()?.trim().orEmpty()
+            val partyId = map["partyId"]?.toString()?.trim().orEmpty()
+            if (networkId.isBlank() || partyId.isBlank()) return null
+            val rawLines = map["statementLines"] as? List<Map<String, Any?>> ?: emptyList()
+            val rawDocs = map["documents"] as? List<Map<String, Any?>> ?: emptyList()
+            val rawPkgs = map["packages"] as? List<Map<String, Any?>> ?: emptyList()
+            return PosPortalSnapshot(
+                networkId = networkId,
+                networkName = map["networkName"]?.toString()?.trim().orEmpty(),
+                partyId = partyId,
+                partyName = map["partyName"]?.toString()?.trim().orEmpty().ifBlank { "نقطة بيع" },
+                ownerUid = map["ownerUid"]?.toString()?.trim().orEmpty(),
+                closingBalanceMinor = (map["closingBalanceMinor"] as? Number)?.toLong() ?: 0L,
+                totalDebitMinor = (map["totalDebitMinor"] as? Number)?.toLong() ?: 0L,
+                totalCreditMinor = (map["totalCreditMinor"] as? Number)?.toLong() ?: 0L,
+                statementLines = rawLines.mapNotNull { PosPortalStatementLineDto.fromMap(it) },
+                documents = rawDocs.mapNotNull { PosPortalDocumentDto.fromMap(it) },
+                packages = rawPkgs.mapNotNull { PosPortalPackageDto.fromMap(it) },
+                updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
+            )
+        }
+    }
+}
+
 
 
 

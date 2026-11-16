@@ -139,8 +139,12 @@ fun PartiesScreen(
 
     val posCodesByPartyId = remember(accessCodes) {
         accessCodes
-            .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive && !it.partyId.isNullOrBlank() }
-            .associateBy { it.partyId!! }
+            .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive }
+            .mapNotNull { entry ->
+                val pid = entry.partyId?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                pid to entry
+            }
+            .toMap()
     }
 
     var selectedTab by remember(activeRole) {
@@ -416,19 +420,26 @@ fun PartiesScreen(
                                         border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
                                         modifier = Modifier
                                             .clickable {
-                                                val generated = viewModel.generateOrGetPosTransparencyCode(
+                                                viewModel.generateOrGetPosTransparencyCode(
                                                     partyId = party.id,
                                                     partyName = party.name,
                                                     partyPhone = party.phone,
-                                                    forceNew = false
+                                                    forceNew = false,
+                                                    onCloudSyncResult = { syncRes ->
+                                                        if (syncRes.isSuccess) {
+                                                            val latestCode = viewModel.accessCodes.value.firstOrNull {
+                                                                it.partyId == party.id && it.role == AppUserRole.POS_MERCHANT && it.isActive
+                                                            }?.code ?: posEntry?.code
+                                                            if (!latestCode.isNullOrBlank()) {
+                                                                val msg = AccessCodeEntry.buildPosWhatsAppMessage(
+                                                                    networkName = viewModel.resolveCurrentNetworkName(),
+                                                                    code = latestCode
+                                                                )
+                                                                shareViaWhatsApp(context, party.phone, msg)
+                                                            }
+                                                        }
+                                                    }
                                                 )
-                                                if (generated != null) {
-                                                    val msg = AccessCodeEntry.buildPosWhatsAppMessage(
-                                                        networkName = viewModel.resolveCurrentNetworkName(),
-                                                        code = generated.code
-                                                    )
-                                                    shareViaWhatsApp(context, party.phone, msg)
-                                                }
                                             }
                                             .testTag("party_pos_code_chip_${party.id}")
                                     ) {
