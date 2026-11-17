@@ -145,7 +145,8 @@ class WifiScannerManager(private val context: Context) {
     }
 
     /**
-     * Listens to hardware WiFi scan updates via BroadcastReceiver emitting ScanState
+     * Listens to hardware WiFi scan updates via BroadcastReceiver emitting ScanState.
+     * Uses RECEIVER_NOT_EXPORTED for Android 14+ (API 34) security compliance.
      */
     fun observeScanState(): Flow<ScanState> = callbackFlow {
         val receiver = object : BroadcastReceiver() {
@@ -155,7 +156,13 @@ class WifiScannerManager(private val context: Context) {
         }
 
         val intentFilter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
-        context.registerReceiver(receiver, intentFilter)
+        // Android 14+ requires explicit exported flag; use NOT_EXPORTED as this is an internal scan receiver
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            intentFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         // Send initial state immediately
         trySend(scan())
@@ -168,7 +175,8 @@ class WifiScannerManager(private val context: Context) {
     }
 
     /**
-     * Listens to hardware WiFi scan updates via BroadcastReceiver
+     * Listens to hardware WiFi scan updates via BroadcastReceiver.
+     * Uses RECEIVER_NOT_EXPORTED for Android 14+ (API 34) security compliance.
      */
     fun observeScanResults(): Flow<List<WifiAccessPoint>> = callbackFlow {
         val receiver = object : BroadcastReceiver() {
@@ -179,7 +187,13 @@ class WifiScannerManager(private val context: Context) {
         }
 
         val intentFilter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
-        context.registerReceiver(receiver, intentFilter)
+        // Android 14+ requires explicit exported flag; use NOT_EXPORTED as this is an internal scan receiver
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            intentFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         // Send initial state immediately
         trySend(getScannedAccessPoints())

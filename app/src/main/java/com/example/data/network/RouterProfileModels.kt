@@ -269,7 +269,7 @@ class RouterProfilesRepository(private val context: Context) {
                         apiPort = obj.optInt("apiPort", 8728),
                         webPort = obj.optInt("webPort", 80),
                         username = obj.optString("username", "admin"),
-                        password = decryptPassword(obj.optString("password", "")),
+                        password = com.example.util.RouterCredentialsCryptoHelper.decrypt(obj.optString("password", "")),
                         isRememberPassword = obj.optBoolean("isRememberPassword", true),
                         syncDatabaseOnLogin = obj.optBoolean("syncDatabaseOnLogin", true),
                         ignoreSessionsOnSync = obj.optBoolean("ignoreSessionsOnSync", false),
