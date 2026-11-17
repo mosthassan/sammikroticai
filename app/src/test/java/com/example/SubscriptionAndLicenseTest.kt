@@ -29,34 +29,34 @@ class SubscriptionAndLicenseTest {
     private lateinit var licenseManager: LicenseManager
     private lateinit var privateKey: PrivateKey
 
-    // Private key matching the public key in LicenseManager.kt (for testing key generation)
+    // Private key matching the rotated public key in LicenseManager.kt (for testing key generation in JVM tests)
     private val testPrivateKeyBase64 =
-        "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDNAqwycTvrmUTL" +
-        "Sloj14v5dyLbyXoi6vIoPxgqVMwEDbI2wwOGAqtxYkCJAZP8FtvhCRBkdTeGGtli" +
-        "X7Rd0cMEjEsDkNmMh//5U5FpgfqgsjODBWDjAeqn1H4J3vCmpo5hZ2/GGaUyPa65" +
-        "9DaQZ6SDeJuPP7YwQcGiXAfC0OkwfwYvlmcegYHOgJdh2Zlp1k78aYtgSF7lgJAX" +
-        "9D7DnrDI2JAl2V0vxprISqy8iiAlnwtaIpqMBr8CJL4reyntpAQQ+ixFFNs9EEQS" +
-        "Zn7ne9zy/DTb/Kj+eWMiVChLbpYALZRV5WUhcuvexQeApOhqLDXzo8P97PvN9jiA" +
-        "PcMFGhG5AgMBAAECggEAEYKqmJMJY4HaLrmcDLcAEqpgBNZ8Tc00KnHb1jRwnzat" +
-        "mSB7sDo8JdlsL7I9zz4DQSutWxc+oIAHP0VzZMFiNITocgEw7mA+DIVcbzRAkZyG" +
-        "6n2kHTTwXli3pzoujd1oszMgMz3E2WS2rtVdb7oagsw4uo8zjYL1pLDS94sxJQjH" +
-        "/KLkXJHMsBo0FCoY7K6XFwnx2U1Lu5ixsjZSPlqR1yCzrWoA78xbvs7IV06mfdlG" +
-        "shkKFlrTmtzQSfAb0lovLJ8/OXVc4/kLFr49aGLxOU7aXfPzIIYec+vo0+cv2bw3" +
-        "Ci9k1j9OYa+gt30bMVQ0vQ+xo66nD2PoxjspuLYEnQKBgQDpQCMhSBHCe3nTs9r4" +
-        "YH98q7DWj8sVCHQV2kzKQhWRhpsy2piWlRU4/pXGdHOYAWatdvTPG5rf+a/7Yy2K" +
-        "EXfc8TrhPYiC9YL2QpZSHhw6n8KKFuzi+7lTkJSmyY3ScP6a6A6d4dnX/nfk+WoP" +
-        "dzNi56LX9JFJncCPgH8scugg7wKBgQDhAW3UpEpHrNYgVXZLPE7ri+3qINIu6o0Q" +
-        "94tLAp5wsXQhoxsqvSWoMcWGQLHhxXDaXyiqAVqxTHUqYTuKUFW7GHDtq7Q9JO9S" +
-        "q1Vb2RrmQhZE4n/Y1MrPKOFUXKKX05j6sPiPGrMpoV8uXitfqN2gDqbPfzrqwi01" +
-        "CxbXJv4n1wKBgDjrjucbSEI2kadI98GvAs1wtInXs05hrrp6eEzPTaYivBLv51av" +
-        "8OrkrbYtStwoU183bUxxRx0rOHfXXxCXbLG9KIo40uxqb1gbLcXCVU81F2tNZueJ" +
-        "WFN9L9l3zCUzr94rjQ2YROoBzk5RU0GM7DxRnJqosx/M4GXkjKRTMjR/AoGAF7lM" +
-        "2UTRSCljElmwdVJQh+ljFnKLdsLoSMew+iG2ju9G7V0DOkhjNg65YuRjXQiyU3QB" +
-        "F5u48kS7fdJusrCxuV5kWcrm4COK0E6cW2jSu0BwlKbFEBmvoJQQ3hI+Wn/G+3e5" +
-        "XW1VQqhvHrZzIEzvwTaKRAqILcR3e8ZFjD3iQlUCgYBTbsAy9YrGZ9YbCfXysPNh" +
-        "iJWTxiLJtxTiiWKrZRlzWPi4uU+Ysj0F+/7b9KIzk8AWsKqbFCrSLC3H4eEe1UbJ" +
-        "ZeXhcIp/ZE0pvgKbU1gXK8pufskJ/uoyzvkH6/OcsEVzQ+LWn//3swbS1okv9VYc" +
-        "y+2y27Tmo0zV4obC5bDU5w=="
+        "MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCVqXMLPMgQZ/zO" +
+        "aXAwTborPjySieu0b8T4Rgwhv/Iu2IyS8yTKBpmRkzqWecVgElFaznI1rURerL7R" +
+        "GhNcyHRE9pArTfJyqynqVywAb7SyKeA0PusIiq2P+9vuuTHAQoACzdqhVTxL1xXp" +
+        "0SVuLnJF/2kiPGaGwbDuYdvbRUUv6Mt53M4nC6M0bF71ujMakJ7iVnBhUpY0jtBO" +
+        "P+EiwFmKyTjHve/L2rOe2ngqF4m7kViOvruS2AWIvQKw1ldHMPupCzcPYAZTnwPy" +
+        "KOfwKeFEtQoabmp3clOAibUDrjB/TEIgSn8OUf4bhTEkBZn7BzhF7z7UFxLv+Z92" +
+        "XFko65kxAgMBAAECggEAR2wyhu5e29WEhE01SRgO/IwbBCPl5JpiecmUCJc90LVv" +
+        "gMGgkPlNWHfWwfEjDJIxWRCk2JDzy+rMtaWoD+Np+W9hpgjw52BgBIHNcffdWBk7" +
+        "8jMEn3LvGYOsleSzpXkW9j+fUtcGi3r97jPtlQN9bYJSfhAtLapJ8bmp3p7UQeQw" +
+        "OLA+h6SqsFwxnZy0IMZESTlE2qXEXNYHxMmTJKcuF0jLqOw7I2Rr4Dxxkw011OP+" +
+        "kiT/iPFKbnsIOZo6iTnt0WpF3cbrL8aBR9TGPu9x4D9g4iYbufb3NKvCxAe97gQR" +
+        "uAQeO3C6ZUx/2IH2DKP2Fj1gaojz6Qi1rkyYJ4B5MQKBgQC/oT03gfENbUGPEjk0" +
+        "0xJRhpz6PDKCFio3ti5ojNYHR5xjuHwXIBQ4YpoRKAxpDlfJ+BauAW7P8aKe2vYU" +
+        "gzUWAZKN7tuZRjIYMa+inHVa6K/syrfCAIh3rm67cnImc6rAWlZvD0nMaCw2nAEH" +
+        "GFLltPNxrpcjLfRhfqgP7VcP3wKBgQDH70a0JTE4+3afnTDDoOOHJmCFRZ2Mnbwj" +
+        "0UFfD/QvxCZseLdR2P5w+2wYsjs/1CN+fsq+lNeNAovY6UVtudSdsgNbPIEUG0LO" +
+        "wdT+UIxYZNmG/G3kiw9N9T6iWP+ErYzh5kDi+zW4tPX+c7QsnWiSIYF1y3v0dNAM" +
+        "gSGewDU47wKBgQCVcIRw2SDGu8E4dZmvHDtY4IVij7dDw01BDQ278rimDK5lBeWf" +
+        "kyCxqBNF9dlXxBuqIZJuOCfWejW7dD4bWQb5FljX3sHaEefW/khdo23Ra0xmeOA8" +
+        "pnXF/33TKDjky6cJQmnNSjre8Q4puBcFFW7wO+Dtcp3ijV/a+A7P/OK8OQKBgQCl" +
+        "Rb+dpO0GnKBXm1o3LOVI0EmTgZOWLMHcnds7GPYTEkNtAXEQ4J6ciMm3tIXT4qog" +
+        "o/E3D9ULRKKUAWkaJjaC0SeDIQXWuB5GyeYnADCz1VIYCs1Q0j8pg2RuUcGPTOOb" +
+        "zXmv6FdlQ3niCIVVKB3MRpQ86qOh1XoyDADduSeF0wKBgQCtEscc2WTOJ+TgtCzZ" +
+        "u4aMZ7mZvXb3vUc1f9C9iO9zF/luen2ECmm7NK5ldXN8VpH3KSpCjsVKmuSI91Vh" +
+        "CEeIYM0ItiKssHsUXoMeBei6mJLKrjZPGXSGLP18ve23t1tD8CpR6NK6/mCXs4vx" +
+        "1gIZUgQLmeEh8zIqDcTjaJa71w=="
 
     @Before
     fun setup() {

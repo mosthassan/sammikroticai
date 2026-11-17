@@ -65,8 +65,14 @@ class RouterProfilesRepository(private val context: Context) {
             if (profilesFile.exists()) {
                 val array = JSONArray(profilesFile.readText())
                 val list = mutableListOf<RouterConnectionProfile>()
+                var needsMigration = false
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
+                    val rawPassword = obj.optString("password", "")
+                    if (rawPassword.isNotEmpty() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawPassword)) {
+                        needsMigration = true
+                    }
+                    val decrypted = com.example.util.RouterCredentialsCryptoHelper.decrypt(rawPassword)
                     list.add(
                         RouterConnectionProfile(
                             id = obj.optString("id", UUID.randomUUID().toString()),
@@ -79,7 +85,7 @@ class RouterProfilesRepository(private val context: Context) {
                             apiPort = obj.optInt("apiPort", 8728),
                             webPort = obj.optInt("webPort", 80),
                             username = obj.optString("username", "admin"),
-                            password = decryptPassword(obj.optString("password", "")),
+                            password = decrypted,
                             isRememberPassword = obj.optBoolean("isRememberPassword", true),
                             syncDatabaseOnLogin = obj.optBoolean("syncDatabaseOnLogin", true),
                             ignoreSessionsOnSync = obj.optBoolean("ignoreSessionsOnSync", false),
@@ -94,7 +100,12 @@ class RouterProfilesRepository(private val context: Context) {
                         )
                     )
                 }
-                if (list.isNotEmpty()) list else createDefaultProfiles()
+                if (list.isNotEmpty()) {
+                    if (needsMigration) {
+                        runCatching { saveProfilesInternal(list) }
+                    }
+                    list
+                } else createDefaultProfiles()
             } else {
                 createDefaultProfiles()
             }
@@ -218,7 +229,7 @@ class RouterProfilesRepository(private val context: Context) {
                 put("apiPort", p.apiPort)
                 put("webPort", p.webPort)
                 put("username", p.username)
-                put("password", encryptPassword(p.password))
+                put("password", com.example.util.RouterCredentialsCryptoHelper.encrypt(p.password))
                 put("isRememberPassword", p.isRememberPassword)
                 put("syncDatabaseOnLogin", p.syncDatabaseOnLogin)
                 put("ignoreSessionsOnSync", p.ignoreSessionsOnSync)
@@ -293,7 +304,7 @@ class RouterProfilesRepository(private val context: Context) {
                 put("apiPort", p.apiPort)
                 put("webPort", p.webPort)
                 put("username", p.username)
-                put("password", encryptPassword(p.password))
+                put("password", com.example.util.RouterCredentialsCryptoHelper.encrypt(p.password))
                 put("isRememberPassword", p.isRememberPassword)
                 put("syncDatabaseOnLogin", p.syncDatabaseOnLogin)
                 put("ignoreSessionsOnSync", p.ignoreSessionsOnSync)
@@ -308,20 +319,4 @@ class RouterProfilesRepository(private val context: Context) {
         }
         profilesFile.writeText(array.toString(2))
     }
-
-    private fun encryptPassword(plain: String): String {
-        if (plain.isEmpty()) return ""
-        return Base64.encodeToString(plain.toByteArray(), Base64.NO_WRAP)
-    }
-
-    private fun decryptPassword(cipher: String): String {
-        if (cipher.isEmpty()) return ""
-        return try {
-            String(Base64.decode(cipher, Base64.DEFAULT))
-        } catch (_: Exception) {
-            plainFallback(cipher)
-        }
-    }
-
-    private fun plainFallback(str: String): String = str
 }

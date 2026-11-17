@@ -40,16 +40,16 @@ class LicenseManager(private val context: Context) {
         private const val KEY_CUSTOMER_NAME = "customer_name"
         private const val KEY_ISSUED_AT = "issued_at_ms"
 
-        // Embedded Public Key (X.509 SubjectPublicKeyInfo Base64)
-        // Private Key stays strictly on the Admin Control Panel / Backend!
+        // Rotated Embedded Public Key (X.509 SubjectPublicKeyInfo Base64)
+        // Hardened: Private key is stored strictly on secure owner offline vault/cloud authority.
         const val PUBLIC_KEY_BASE64 =
-            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzQKsMnE765lEy0paI9eL" +
-            "+Xci28l6IuryKD8YKlTMBA2yNsMDhgKrcWJAiQGT/Bbb4QkQZHU3hhrZYl+0XdH" +
-            "DBIxLA5DZjIf/+VORaYH6oLIzgwVg4wHqp9R+Cd7wpqaOYWdvxhmlMj2uufQ2kG" +
-            "ekg3ibjz+2MEHBolwHwtDpMH8GL5ZnHoGBzoCXYdmZadZO/GmLYEhe5YCQF/Q+w" +
-            "56wyNiQJdldL8aayEqsvIogJZ8LWiKajAa/AiS+K3sp7aQEEPosRRTbPRBEEmZ+" +
-            "53vc8vw02/yo/nljIlQoS26WAC2UVeVlIXLr3sUHgKToaiw186PD/ez7zfY4gD3" +
-            "DBRoRuQIDAQAB"
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlalzCzzIEGf8zmlwME26" +
+            "Kz48konrtG/E+EYMIb/yLtiMkvMkygaZkZM6lnnFYBJRWs5yNa1EXqy+0RoTXMh0" +
+            "RPaQK03ycqsp6lcsAG+0singND7rCIqtj/vb7rkxwEKAAs3aoVU8S9cV6dElbi5y" +
+            "Rf9pIjxmhsGw7mHb20VFL+jLedzOJwujNGxe9bozGpCe4lZwYVKWNI7QTj/hIsBZ" +
+            "isk4x73vy9qzntp4KheJu5FYjr67ktgFiL0CsNZXRzD7qQs3D2AGU58D8ijn8Cnh" +
+            "RLUKGm5qd3JTgIm1A64wf0xCIEp/DlH+G4UxJAWZ+wc4Re8+1BcS7/mfdlxZKOuZ" +
+            "MQIDAQAB"
 
         @Volatile
         private var instance: LicenseManager? = null

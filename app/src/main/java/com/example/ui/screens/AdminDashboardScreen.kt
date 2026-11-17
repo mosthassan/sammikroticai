@@ -98,7 +98,7 @@ fun AdminDashboardScreen(
     val currentUser by viewModel.currentUser.collectAsState()
     val adminSigner = viewModel.adminLicenseSigner
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: Generator, 1: Cloud Sync, 2: History, 3: Inspector
+    var selectedTab by remember { mutableIntStateOf(1) } // 0: Generator, 1: Cloud Sync (Default), 2: History, 3: Inspector
 
     // Generator inputs
     var deviceIdInput by remember { mutableStateOf("") }
@@ -248,28 +248,40 @@ fun AdminDashboardScreen(
             ) {
                 when (selectedTab) {
                     0 -> {
-                        // TAB 0: OFFLINE KEY GENERATOR
+                        // TAB 0: OFFLINE KEY GENERATOR (HARDENED)
                         item {
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(14.dp),
-                                colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1A14)),
                                 border = BorderStroke(1.dp, Color(0xFFFFD700).copy(alpha = 0.5f))
                             ) {
                                 Column(modifier = Modifier.padding(16.dp)) {
                                     Text(
-                                        text = "توليد وتوقيع ترخيص رقمي (RSA-2048)",
+                                        text = "توليد التراخيص وإدارتها (تحصين أمني)",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = Color(0xFFFFD700)
                                     )
+                                    Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "يتم توقيع الترخيص بالمفتاح الخاص المعتمد ليعمل بدون إنترنت على جهاز العميل:",
+                                        text = "لحماية نظام التراخيص ومنع تسريب المفاتيح، تم تفويض التفعيل حصرياً عبر تبويب 'التفعيل السحابي المباشر'. في حال توفر مفتاح مولد عبر خادم الإدارة الخارجي يمكنك فحصه في تبويب 'فحص مفتاح'.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.LightGray
                                     )
 
-                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Spacer(modifier = Modifier.height(12.dp))
+
+                                    Button(
+                                        onClick = { selectedTab = 1 },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary)
+                                    ) {
+                                        Text("الانتقال إلى التفعيل السحابي (Cloud Subscription)", color = Color.Black, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
 
                                     OutlinedTextField(
                                         value = deviceIdInput,

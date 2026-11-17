@@ -288,8 +288,14 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             if (devicesFile.exists()) {
                 val array = JSONArray(devicesFile.readText())
                 val list = mutableListOf<NetworkDevice>()
+                var needsMigration = false
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
+                    val rawCreds = obj.optString("credentials", "admin")
+                    if (rawCreds.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawCreds)) {
+                        needsMigration = true
+                    }
+                    val decryptedCreds = com.example.util.RouterCredentialsCryptoHelper.decrypt(rawCreds)
                     list.add(
                         NetworkDevice(
                             id = obj.optString("id", UUID.randomUUID().toString()),
@@ -305,7 +311,7 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                             model = obj.optString("model", "MikroTik RouterBOARD"),
                             managementPort = obj.optInt("managementPort", 8728),
                             subnet = obj.optString("subnet", "10.10.1.0/24"),
-                            credentials = obj.optString("credentials", "admin"),
+                            credentials = decryptedCreds,
                             pingLatencyMs = if (obj.has("pingLatencyMs")) obj.getDouble("pingLatencyMs") else 0.8,
                             lastCheckedTime = obj.optString("lastCheckedTime", "الأحد · 4:19:22 ص"),
                             webManagementPort = obj.optInt("webManagementPort", 80),
@@ -315,7 +321,12 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                         )
                     )
                 }
-                list
+                if (list.isNotEmpty()) {
+                    if (needsMigration) {
+                        runCatching { saveDevicesInternal(list) }
+                    }
+                    list
+                } else seedInitialDevices()
             } else {
                 seedInitialDevices()
             }
@@ -507,7 +518,7 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 put("model", d.model)
                 put("managementPort", d.managementPort)
                 put("subnet", d.subnet)
-                put("credentials", d.credentials)
+                put("credentials", com.example.util.RouterCredentialsCryptoHelper.encrypt(d.credentials))
                 if (d.pingLatencyMs != null) put("pingLatencyMs", d.pingLatencyMs)
                 put("lastCheckedTime", d.lastCheckedTime)
                 put("webManagementPort", d.webManagementPort)

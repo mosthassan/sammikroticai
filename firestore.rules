@@ -52,10 +52,30 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/global_role_directory/$(email))
         && get(/databases/$(database)/documents/global_role_directory/$(email)).data.get('role', '') in ['DISTRIBUTOR_AGENT', 'POS_MERCHANT'];
     }
+    // Is the signed-in user an authorized system administrator?
+    function isSystemAdmin() {
+      return signedIn() && tokenEmailLower() in ['mosthassan.ye@gmail.com', 'mosthassan.ye4@gmail.com'];
+    }
+    // Is the signed-in user an active linked POS merchant in the given network?
+    function isLinkedPosOfNetwork(netId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId)).data.get('isActive', false) == true;
+    }
 
-    // 1. Private User Backups, Subscriptions, Network Profiles & Linked POS Networks (Owner Only)
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+    // 1. Private User Subscriptions (Read by Owner or Admin, Written by Admin only)
+    match /users/{userId}/subscription/{docId} {
+      allow read: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
+      allow write: if isSystemAdmin();
+    }
+
+    // Private User Backups, Network Profiles, Config & Linked POS Networks (Owner Only)
+    match /users/{userId}/{subcollection}/{docId} {
+      allow read, write: if signedIn() && request.auth.uid == userId && subcollection != 'subscription';
+    }
+
+    match /users/{userId}/backups/{backupId}/chunks/{chunkId} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
     }
 
     // 2. Primary Cloud Email-Indexed Role Directory (doc id = lowercase email)
@@ -203,24 +223,83 @@ service cloud.firestore {
     }
 
     match /networks/{networkId}/parties/{partyId}/verifications/{documentId} {
-      allow read, write: if request.auth != null;
+      allow read: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosForParty(networkId, partyId));
+      allow write: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosForParty(networkId, partyId));
     }
 
     match /networks/{networkId}/pos_orders/{orderId} {
-      allow read, write: if request.auth != null;
+      allow read: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosOfNetwork(networkId));
+      allow write: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosOfNetwork(networkId));
     }
 
     match /networks/{networkId}/pos_tickets/{ticketId} {
-      allow read, write: if request.auth != null;
+      allow read: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosOfNetwork(networkId));
+      allow write: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosOfNetwork(networkId));
     }
 
-    // 7. Smart Hierarchical Voucher Wallet & Transfers (Online-First Vault, Distribution & Atomic Pop-and-Burn)
+    // 7. Smart Hierarchical Voucher Wallet & Transfers (Strict Network & Role Scoped)
     match /wallet_vouchers/{voucherId} {
-      allow read, write: if signedIn();
+      allow get: if signedIn() && (
+        request.auth.uid == resource.data.get('networkId', '')
+        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
+      );
+      allow list: if signedIn() && (
+        request.auth.uid == resource.data.get('networkId', '')
+        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
+      );
+      allow create: if signedIn() && (
+        (!isCallerSubordinateRole() && (request.resource.data.get('networkId', '') == request.auth.uid || request.resource.data.get('holderId', '') == 'ADMIN'))
+        || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
+      );
+      allow update: if signedIn() && (
+        request.auth.uid == resource.data.get('networkId', '')
+        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || (isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
+            && request.resource.data.get('networkId', '') == resource.data.get('networkId', ''))
+      );
+      allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == resource.data.get('networkId', '');
     }
 
     match /voucher_transfers/{transferId} {
-      allow read, write: if signedIn();
+      allow get: if signedIn() && (
+        request.auth.uid == resource.data.get('networkId', '')
+        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
+      );
+      allow list: if signedIn() && (
+        request.auth.uid == resource.data.get('networkId', '')
+        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
+      );
+      allow create: if signedIn() && (
+        (!isCallerSubordinateRole() && (request.resource.data.get('networkId', '') == request.auth.uid || request.resource.data.get('fromHolderId', '') == 'ADMIN'))
+        || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
+      );
+      allow update: if signedIn() && (
+        request.auth.uid == resource.data.get('networkId', '')
+        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+      );
+      allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == resource.data.get('networkId', '');
     }
 
     // Default deny for everything else

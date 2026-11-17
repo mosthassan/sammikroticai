@@ -67,15 +67,30 @@ class BackupPassphraseStorage(private val context: Context) {
                 prefs.edit()
                     .putString("iv_$safeKey", Base64.encodeToString(iv, Base64.NO_WRAP))
                     .putString("enc_$safeKey", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                    .remove("plain_$safeKey")
                     .apply()
-            } else {
-                // Fallback for environments where AndroidKeyStore is not functional (e.g. some JVM/Robolectric tests)
+            } else if (isTestEnvironment()) {
+                // Safe fallback exclusively for JVM/Robolectric test runners
                 val encoded = Base64.encodeToString(passphrase.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
                 prefs.edit().putString("plain_$safeKey", encoded).apply()
+            } else {
+                throw IllegalStateException("AndroidKeyStore is unavailable on this device to securely protect the passphrase.")
             }
         } catch (e: Exception) {
-            val encoded = Base64.encodeToString(passphrase.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
-            prefs.edit().putString("plain_$safeKey", encoded).apply()
+            if (isTestEnvironment()) {
+                val encoded = Base64.encodeToString(passphrase.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+                prefs.edit().putString("plain_$safeKey", encoded).apply()
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun isTestEnvironment(): Boolean {
+        return try {
+            Class.forName("org.robolectric.Robolectric") != null
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -100,11 +115,21 @@ class BackupPassphraseStorage(private val context: Context) {
 
         val plainEnc = prefs.getString("plain_$safeKey", null)
         if (plainEnc != null) {
-            return try {
+            val decryptedPlain = try {
                 String(Base64.decode(plainEnc, Base64.NO_WRAP), StandardCharsets.UTF_8)
             } catch (e: Exception) {
                 null
             }
+            // Transparent migration: if KeyStore is now functional, upgrade to AES-GCM
+            if (decryptedPlain != null) {
+                runCatching {
+                    val mk = getOrCreateMasterKey()
+                    if (mk != null) {
+                        savePassphrase(userKey, decryptedPlain)
+                    }
+                }
+            }
+            return decryptedPlain
         }
         return null
     }

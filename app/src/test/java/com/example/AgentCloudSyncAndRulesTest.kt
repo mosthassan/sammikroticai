@@ -1513,6 +1513,23 @@ class AgentCloudSyncAndRulesTest {
         assertEquals(1, remainingPos.size)
         assertEquals("901001", remainingPos.first().code)
     }
+
+    // -------------------------------------------------------------------------
+    // 19. Hardened AdminAuthPolicy strictly requires exact match
+    // -------------------------------------------------------------------------
+    @Test
+    fun `19 AdminAuthPolicy rejects prefix spoofing and strictly accepts only authorized emails`() {
+        assertFalse(com.example.domain.subscription.AdminAuthPolicy.isAdmin("mosthassan.ye.attacker@gmail.com"))
+        assertFalse(com.example.domain.subscription.AdminAuthPolicy.isAdmin("mosthassan.ye123@gmail.com"))
+        assertFalse(com.example.domain.subscription.AdminAuthPolicy.isAdmin("mosthassan.ye3@gmail.com"))
+        assertFalse(com.example.domain.subscription.AdminAuthPolicy.isAdmin("hacker@gmail.com"))
+        assertFalse(com.example.domain.subscription.AdminAuthPolicy.isAdmin(""))
+        assertFalse(com.example.domain.subscription.AdminAuthPolicy.isAdmin(null))
+
+        assertTrue(com.example.domain.subscription.AdminAuthPolicy.isAdmin("mosthassan.ye@gmail.com"))
+        assertTrue(com.example.domain.subscription.AdminAuthPolicy.isAdmin("mosthassan.ye4@gmail.com"))
+        assertTrue(com.example.domain.subscription.AdminAuthPolicy.isAdmin(" MOSTHASSAN.YE@GMAIL.COM "))
+    }
 }
 
 

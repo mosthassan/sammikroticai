@@ -14,11 +14,11 @@ object AdminAuthPolicy {
 
     /**
      * Checks if the given email has administrative privileges.
-     * Supports exact match and normalized prefix matching.
+     * Strictly requires an exact match with authorized administrator emails.
      */
     fun isAdmin(email: String?): Boolean {
         if (email.isNullOrBlank()) return false
         val clean = email.trim().lowercase()
-        return ADMIN_EMAILS.contains(clean) || clean.startsWith("mosthassan.ye")
+        return ADMIN_EMAILS.contains(clean)
     }
 }
