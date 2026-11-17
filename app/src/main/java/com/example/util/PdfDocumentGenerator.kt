@@ -121,6 +121,7 @@ object PdfDocumentGenerator {
         // 3. Accounting Movement Table Headers
         currentY = drawStatementTableHeaders(canvas, currentY)
 
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val items = report.items
         val rowHeight = 26f
         val maxYBeforeFooter = 680f // leave room for summary card & sign-off
@@ -151,7 +152,7 @@ object PdfDocumentGenerator {
             items.forEachIndexed { index, item ->
                 if (currentY + rowHeight > maxYBeforeFooter) {
                     // Draw page footer and open new page
-                    drawPageFooter(canvas, pageNumber)
+                    drawPageFooter(canvas, pageNumber, showWatermark)
                     document.finishPage(page)
 
                     pageNumber++
@@ -202,7 +203,7 @@ object PdfDocumentGenerator {
         )
 
         // Draw Page Footer
-        drawPageFooter(canvas, pageNumber)
+        drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
 
         FileOutputStream(outputFile).use { out ->
@@ -229,6 +230,7 @@ object PdfDocumentGenerator {
         val formattedDocNum = "INV_${invoice.fiscalYear}_${invoice.docNumber}"
         val outputFile = File(docsDir, "${formattedDocNum}_${System.currentTimeMillis()}.pdf")
 
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -318,7 +320,7 @@ object PdfDocumentGenerator {
             secondPartyLabel = "استلمت الكروت كاملة / توقيع المستلم"
         )
 
-        drawPageFooter(canvas, pageNumber)
+        drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
 
         FileOutputStream(outputFile).use { out ->
@@ -1094,7 +1096,20 @@ object PdfDocumentGenerator {
         paint.pathEffect = null
     }
 
-    private fun drawPageFooter(canvas: Canvas, pageNumber: Int) {
+    private fun drawPageFooter(canvas: Canvas, pageNumber: Int, showWatermark: Boolean = false) {
+        if (showWatermark) {
+            drawText(
+                canvas = canvas,
+                text = com.example.domain.subscription.SubscriptionLimits.WATERMARK_TEXT_AR,
+                x = MARGIN_LEFT.toFloat(),
+                y = PAGE_HEIGHT - 42f,
+                width = CONTENT_WIDTH,
+                textSize = 8.5f,
+                textColor = 0x9994A3B8.toInt(),
+                align = Layout.Alignment.ALIGN_CENTER,
+                isBold = false
+            )
+        }
         val y = PAGE_HEIGHT - 26f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         paint.color = COLOR_BORDER

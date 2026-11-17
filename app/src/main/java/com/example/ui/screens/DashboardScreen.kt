@@ -117,6 +117,7 @@ fun DashboardScreen(
     onNavigateToAiAssistant: () -> Unit = {},
     onNavigateToCardStudio: () -> Unit = {},
     onOpenPosInbox: (Int) -> Unit = {},
+    onNavigateToSubscription: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val summary by viewModel.dashboardSummary.collectAsState()
@@ -125,6 +126,9 @@ fun DashboardScreen(
     val currentUser by viewModel.currentUser.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
     val pendingPosInboxCount by viewModel.pendingPosInboxCount.collectAsState()
+    val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
+    val monthlyInvoicesCount by viewModel.monthlyActiveInvoicesCount.collectAsState()
+    val networkDevices by viewModel.networkRepository.devices.collectAsState()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
 
@@ -134,6 +138,14 @@ fun DashboardScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        item {
+            com.example.ui.components.SubscriptionCapacityBanner(
+                subscriptionStatus = subscriptionStatus,
+                monthlyInvoicesCount = monthlyInvoicesCount,
+                devicesCount = networkDevices.size,
+                onUpgradeClick = onNavigateToSubscription
+            )
+        }
         // Executive Station & Financial Overview Card
         item {
             Card(

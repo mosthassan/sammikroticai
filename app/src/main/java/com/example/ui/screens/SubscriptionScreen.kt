@@ -3,10 +3,17 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,57 +22,74 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountBalance
+import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Verified
-import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.filled.WorkspacePremium
-import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -73,16 +97,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.auth.AppUserRole
+import com.example.domain.subscription.BillingCycle
+import com.example.domain.subscription.PaymentMethodConfig
+import com.example.domain.subscription.PricingCurrency
 import com.example.domain.subscription.SubscriptionLimits
+import com.example.domain.subscription.SubscriptionRequest
 import com.example.domain.subscription.SubscriptionTier
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
+import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.viewmodel.AppViewModel
+import com.example.util.ReceiptImageCodec
 import com.example.util.TransactionDateUtils
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,21 +123,62 @@ fun SubscriptionScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
-    val totalInvoices by viewModel.totalActiveInvoicesCount.collectAsState()
+    val monthlyInvoices by viewModel.monthlyActiveInvoicesCount.collectAsState()
     val networkDevices by viewModel.networkRepository.devices.collectAsState()
+    val accessCodes by viewModel.accessCodes.collectAsState()
+    val subscriptionConfig by viewModel.subscriptionSettings.collectAsState()
+    val userRequests by viewModel.userSubscriptionRequests.collectAsState()
     val isAdmin by viewModel.isAdmin.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
-    val totalDevices = networkDevices.size
 
-    val isPro = subscriptionStatus.isPro && !subscriptionStatus.isExpired
+    val totalDevices = networkDevices.size
+    val activeAgentsCount = remember(accessCodes) {
+        accessCodes.count { it.role == AppUserRole.DISTRIBUTOR_AGENT && it.isActive }
+    }
+
+    val isPaidActive = subscriptionStatus.isPro && !subscriptionStatus.isExpired
     val hardwareId = viewModel.licenseManager.hardwareDeviceId
+    val entitlements = subscriptionStatus.entitlements
+
+    var selectedCurrency by remember { mutableStateOf(PricingCurrency.SAR) }
+    var selectedCycle by remember { mutableStateOf(BillingCycle.ANNUAL_12M) }
+
+    // Paywall Payment BottomSheet state
+    var showPaymentSheet by remember { mutableStateOf(false) }
+    var sheetTargetTier by remember { mutableStateOf(SubscriptionTier.PRO) }
+    var sheetPaymentTab by remember { mutableIntStateOf(1) } // 0: Electronic Instant, 1: Manual Transfer (Most Popular)
+    val activePaymentMethods = remember(subscriptionConfig) {
+        subscriptionConfig.paymentMethods.filter { it.isActive }
+            .ifEmpty { subscriptionConfig.paymentMethods }
+    }
+    var selectedMethodId by remember(activePaymentMethods) {
+        mutableStateOf(activePaymentMethods.firstOrNull()?.id.orEmpty())
+    }
+    var senderReferenceInput by remember { mutableStateOf("") }
+    var pickedReceiptUri by remember { mutableStateOf<Uri?>(null) }
+    var isSubmittingRequest by remember { mutableStateOf(false) }
+    var sheetFeedback by remember { mutableStateOf<String?>(null) }
+    var isSheetError by remember { mutableStateOf(false) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            pickedReceiptUri = uri
+            sheetFeedback = null
+        }
+    }
 
     var activationKeyInput by remember { mutableStateOf("") }
     var isCheckingCloud by remember { mutableStateOf(false) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshDynamicSubscriptionSettings()
+        viewModel.refreshUserSubscriptionRequests()
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -117,15 +188,15 @@ fun SubscriptionScreen(
                 title = {
                     Column {
                         Text(
-                            text = "إدارة الاشتراك والتفعيل",
+                            text = "الاشتراك والباقات",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Text(
-                            text = if (isPro) "الخطة الاحترافية (PRO) نشطة" else "الخطة المجانية (Free)",
+                            text = "${subscriptionStatus.tier.titleAr} • ${subscriptionStatus.badgeLabelAr}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isPro) Color(0xFFFFD700) else BrandCyanPrimary
+                            color = if (isPaidActive) Color(0xFFFFD700) else BrandCyanPrimary
                         )
                     }
                 },
@@ -141,9 +212,7 @@ fun SubscriptionScreen(
                         )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = CyberDarkSurface
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = CyberDarkSurface)
             )
         }
     ) { innerPadding ->
@@ -154,7 +223,7 @@ fun SubscriptionScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 0. Super Admin Control Card (If Admin is logged in)
+            // 0. Super Admin Control Card
             if (isAdmin) {
                 item {
                     Card(
@@ -162,14 +231,10 @@ fun SubscriptionScreen(
                             .fillMaxWidth()
                             .testTag("super_admin_card"),
                         shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = Color(0xFF1E2113)
-                        ),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E2113)),
                         border = BorderStroke(1.5.dp, Color(0xFFFFD700))
                     ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp)
-                        ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Surface(
                                     shape = CircleShape,
@@ -194,19 +259,17 @@ fun SubscriptionScreen(
                                         color = Color(0xFFFFD700)
                                     )
                                     Text(
-                                        text = currentUser?.email ?: "mosthassan.ye@gmail.com",
+                                        text = currentUser?.email ?: "المسؤول الأعلى",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.White.copy(alpha = 0.8f)
                                     )
                                 }
                             }
-
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = "أنت مسجل الدخول بحساب المسؤول المعتمد. لديك وصول كامل وغير محدود لجميع الميزات، ويمكنك إدارة تراخيص المشتركين وإصدار مفاتيح التفعيل مباشرة من هاتفك.",
+                                text = "إدارة طرق الدفع والحوالات، تعديل أسعار الباقات، ومراجعة طلبات التفعيل الواردة.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Color.LightGray,
-                                lineHeight = 18.sp
+                                color = Color.LightGray
                             )
                             Spacer(modifier = Modifier.height(12.dp))
                             Button(
@@ -220,79 +283,76 @@ fun SubscriptionScreen(
                                 ),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.AdminPanelSettings,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "فتح لوحة تحكم المسؤول (إصدار وتفعيل التراخيص)",
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Text("فتح لوحة تحكم المسؤول والمدفوعات", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
             }
 
-            // 1. Hero Status Card
+            // 1. Hero Status Card + 7-Day Free Pro Trial CTA
             item {
+                val heroAccent = when {
+                    subscriptionStatus.isGracePeriod -> SemanticWarningAmber
+                    isPaidActive -> Color(0xFFFFD700)
+                    else -> BrandCyanPrimary
+                }
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("subscription_hero_card"),
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(
-                        containerColor = if (isPro) Color(0xFF16251E) else Color(0xFF131B24)
+                        containerColor = if (isPaidActive) Color(0xFF16251E) else Color(0xFF131B24)
                     ),
-                    border = BorderStroke(
-                        1.5.dp,
-                        if (isPro) Color(0xFFFFD700) else BrandCyanPrimary.copy(alpha = 0.6f)
-                    )
+                    border = BorderStroke(1.5.dp, heroAccent.copy(alpha = 0.75f))
                 ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Surface(
                                 shape = CircleShape,
-                                color = if (isPro) Color(0xFFFFD700).copy(alpha = 0.2f) else BrandCyanPrimary.copy(alpha = 0.2f),
+                                color = heroAccent.copy(alpha = 0.2f),
                                 modifier = Modifier.size(52.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = if (isPro) Icons.Default.WorkspacePremium else Icons.Default.Router,
+                                        imageVector = if (isPaidActive) Icons.Default.WorkspacePremium else Icons.Default.Router,
                                         contentDescription = null,
-                                        tint = if (isPro) Color(0xFFFFD700) else BrandCyanPrimary,
-                                        modifier = Modifier.size(32.dp)
+                                        tint = heroAccent,
+                                        modifier = Modifier.size(30.dp)
                                     )
                                 }
                             }
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isPro) "SamMikrotik PRO" else "SamMikrotik Free",
-                                    style = MaterialTheme.typography.titleLarge,
+                                    text = subscriptionStatus.tier.titleAr,
+                                    style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isPro) Color(0xFFFFD700) else Color.White
+                                    color = if (isPaidActive) Color(0xFFFFD700) else Color.White
                                 )
                                 Text(
-                                    text = if (isPro) "ترخيص تجاري كامل الميزات" else "نسخة تجريبية مجانية ومحدودة",
+                                    text = when {
+                                        subscriptionStatus.isGracePeriod -> "فترة سماح مجانية بعد الانتهاء — جدد الآن دون انقطاع"
+                                        subscriptionStatus.isTempReceiptActive -> "تفعيل مؤقت 24 ساعة قيد المراجعة الإدارية"
+                                        subscriptionStatus.isTrial -> "تجربة Pro المجانية نشطة لمدة 7 أيام"
+                                        isPaidActive -> "اشتراك مفعّل بالكامل بدون علامة مائية"
+                                        else -> "150 فاتورة شهرياً • 3 أجهزة • وكيل واحد • 3 فحوصات Wi-Fi"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color.LightGray
                                 )
                             }
-
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (isPro) Color(0xFFFFD700) else Color.Gray.copy(alpha = 0.3f)
+                                color = heroAccent.copy(alpha = 0.2f),
+                                border = BorderStroke(1.dp, heroAccent.copy(alpha = 0.7f))
                             ) {
                                 Text(
-                                    text = if (isPro) "PRO ACTIVE" else "FREE TIER",
-                                    color = if (isPro) Color.Black else Color.White,
+                                    text = subscriptionStatus.badgeLabelAr,
+                                    color = heroAccent,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -302,7 +362,7 @@ fun SubscriptionScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        if (isPro) {
+                        if (isPaidActive) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -312,8 +372,13 @@ fun SubscriptionScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (subscriptionStatus.isLifetime) "الصلاحية: دائم مدى الحياة (Lifetime)"
-                                    else "ينتهي في: ${subscriptionStatus.expirationEpochMs?.let { TransactionDateUtils.formatDateTime(it) } ?: "غير محدد"}",
+                                    text = if (subscriptionStatus.isLifetime) {
+                                        "الصلاحية: دائم مدى الحياة"
+                                    } else {
+                                        val targetMs = if (subscriptionStatus.isGracePeriod) subscriptionStatus.gracePeriodEndsAtMs else subscriptionStatus.expirationEpochMs
+                                        val prefix = if (subscriptionStatus.isGracePeriod) "تنتهي المهلة:" else "ينتهي في:"
+                                        "$prefix ${targetMs?.let { TransactionDateUtils.formatDateTime(it) } ?: "غير محدد"}"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFFE0E0E0)
                                 )
@@ -322,22 +387,258 @@ fun SubscriptionScreen(
                                         text = "$days يوم متبقي",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (days < 10) SemanticExpenseRed else SemanticIncomeGreen
+                                        color = if (days < 7) SemanticWarningAmber else SemanticIncomeGreen
                                     )
                                 }
                             }
-                        } else {
+                        } else if (!subscriptionStatus.hasUsedTrial) {
+                            Button(
+                                onClick = {
+                                    viewModel.startProTrial { success, msg ->
+                                        isError = !success
+                                        actionMessage = msg
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("btn_start_pro_trial")
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "جرّب باقة Pro مجاناً لمدة 7 أيام",
+                                    color = Color.Black,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Resource Consumption Tracker
+            item {
+                Text(
+                    text = "مؤشرات استهلاك الباقة الحالية",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = BrandCyanPrimary
+                )
+            }
+
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = CyberDarkSurface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        QuotaProgressRow(
+                            icon = Icons.Default.ReceiptLong,
+                            label = "فواتير هذا الشهر (تتجدد شهرياً)",
+                            used = monthlyInvoices,
+                            limit = if (entitlements.isUnlimitedInvoices) null else entitlements.maxMonthlyInvoices
+                        )
+                        QuotaProgressRow(
+                            icon = Icons.Default.Devices,
+                            label = "أجهزة الشبكة والمايكروتك",
+                            used = totalDevices,
+                            limit = if (entitlements.isUnlimitedDevices) null else entitlements.maxDevices
+                        )
+                        QuotaProgressRow(
+                            icon = Icons.Default.People,
+                            label = "الوكلاء والموزعون النشطون",
+                            used = activeAgentsCount,
+                            limit = if (entitlements.isUnlimitedAgents) null else entitlements.maxAgents
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = "محدودية الخطة المجانية: 100 فاتورة فقط، 50 جهازاً، ومحلل الواي فاي مقفل.",
+                                text = "محلل طيف الواي فاي الميداني",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFFFCC80)
+                                color = Color.LightGray
+                            )
+                            Text(
+                                text = if (isPaidActive) "مفتوح بلا حدود" else "متبقي ${subscriptionStatus.freeSpectrumScansRemaining} من 3 فحوصات",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = if (isPaidActive) SemanticIncomeGreen else BrandCyanPrimary
                             )
                         }
                     }
                 }
             }
 
-            // WhatsApp Activation Request Card
+            // 3. Multi-Currency & Billing Cycle Paywall Controls
+            item {
+                Text(
+                    text = "خطط الترقية والأسعار",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFFFD700)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                // Currency Switcher
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PricingCurrency.entries.forEach { cur ->
+                        FilterChip(
+                            selected = selectedCurrency == cur,
+                            onClick = { selectedCurrency = cur },
+                            label = {
+                                Text(
+                                    text = "${cur.nameAr} (${cur.symbolAr})",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = BrandCyanPrimary,
+                                selectedLabelColor = Color.Black
+                            ),
+                            modifier = Modifier.testTag("currency_chip_${cur.code}")
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                // Billing Cycle Switcher
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    BillingCycle.entries.forEach { cycle ->
+                        val savings = subscriptionConfig.savingsPercent(SubscriptionTier.PRO, cycle)
+                        val labelText = if (savings > 0) {
+                            "${cycle.titleAr} (وفّر $savings%)"
+                        } else {
+                            cycle.titleAr
+                        }
+                        FilterChip(
+                            selected = selectedCycle == cycle,
+                            onClick = { selectedCycle = cycle },
+                            label = {
+                                Text(labelText, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFFFFD700),
+                                selectedLabelColor = Color.Black
+                            ),
+                            modifier = Modifier.testTag("cycle_chip_${cycle.months}m")
+                        )
+                    }
+                }
+            }
+
+            // 4. Plan Cards: Pro ISP ("الأكثر طلباً") & Enterprise & Starter
+            item {
+                val proPriceText = subscriptionConfig.formatPrice(SubscriptionTier.PRO, selectedCycle, selectedCurrency)
+                val proSavings = subscriptionConfig.savingsPercent(SubscriptionTier.PRO, selectedCycle)
+                PlanOfferCard(
+                    title = "الباقة الاحترافية (Pro ISP)",
+                    badgeText = "الأكثر طلباً",
+                    badgeColor = Color(0xFFFFD700),
+                    priceText = "$proPriceText / ${selectedCycle.titleAr}",
+                    savingsText = if (proSavings > 0) "توفير $proSavings% مقارنة بالاشتراك ربع السنوي" else "مناسب لأصحاب الشبكات المتنامية",
+                    features = listOf(
+                        "فواتير وأجهزة راوتر غير محدودة",
+                        "حتى 10 وكلاء وموزعين ميدانيين",
+                        "محلل طيف وقنوات الواي فاي بالكامل بدون قيود",
+                        "نسخ احتياطي سحابي مشفر تلقائي (AES-256)",
+                        "إزالة العلامة المائية من جميع الفواتير والتقارير"
+                    ),
+                    isCurrentPlan = isPaidActive && subscriptionStatus.tier == SubscriptionTier.PRO,
+                    ctaLabel = "ترقية إلى Pro الآن",
+                    ctaColor = Color(0xFFFFD700),
+                    testTag = "plan_card_pro",
+                    onSelectPlan = {
+                        sheetTargetTier = SubscriptionTier.PRO
+                        sheetFeedback = null
+                        showPaymentSheet = true
+                    }
+                )
+            }
+
+            item {
+                val entPriceText = subscriptionConfig.formatPrice(SubscriptionTier.ENTERPRISE, selectedCycle, selectedCurrency)
+                val entSavings = subscriptionConfig.savingsPercent(SubscriptionTier.ENTERPRISE, selectedCycle)
+                PlanOfferCard(
+                    title = "باقة الشركات والموزعين (Enterprise)",
+                    badgeText = "شامل ومتكامل",
+                    badgeColor = BrandCyanPrimary,
+                    priceText = "$entPriceText / ${selectedCycle.titleAr}",
+                    savingsText = if (entSavings > 0) "توفير $entSavings% للشبكات متعددة الفروع" else "أقصى قدرة تشغيلية ومالية",
+                    features = listOf(
+                        "جميع ميزات باقة Pro ISP",
+                        "عدد وكلاء وموزعين وفروع غير محدود",
+                        "تقارير مالية ومحاسبية متقدمة كاملة (IFRS)",
+                        "دعم فني ومراجعة تفعيل بأولوية قصوى"
+                    ),
+                    isCurrentPlan = isPaidActive && subscriptionStatus.tier == SubscriptionTier.ENTERPRISE,
+                    ctaLabel = "ترقية إلى Enterprise",
+                    ctaColor = BrandCyanPrimary,
+                    testTag = "plan_card_enterprise",
+                    onSelectPlan = {
+                        sheetTargetTier = SubscriptionTier.ENTERPRISE
+                        sheetFeedback = null
+                        showPaymentSheet = true
+                    }
+                )
+            }
+
+            item {
+                PlanOfferCard(
+                    title = "الباقة المجانية (Starter)",
+                    badgeText = "مجاني",
+                    badgeColor = Color.Gray,
+                    priceText = "0 ${selectedCurrency.symbolAr}",
+                    savingsText = "تجديد تلقائي لعداد الفواتير بداية كل شهر ميلادي",
+                    features = listOf(
+                        "150 فاتورة شهرياً + تمديد طوارئ 48 ساعة عند الحاجة",
+                        "حتى 3 راوترات/أجهزة شبكة",
+                        "وكيل ميداني واحد",
+                        "3 فحوصات مجانية لمحلل طيف الواي فاي",
+                        "علامة مائية خفيفة في أسفل ملفات PDF"
+                    ),
+                    isCurrentPlan = !isPaidActive,
+                    ctaLabel = "مفعّلة حالياً",
+                    ctaColor = Color.Gray,
+                    testTag = "plan_card_free",
+                    onSelectPlan = {}
+                )
+            }
+
+            // 5. User's Manual Transfer Requests History (if any)
+            if (userRequests.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "طلبات التفعيل المرسلة",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = BrandCyanPrimary
+                    )
+                }
+                items(userRequests.size) { idx ->
+                    val req = userRequests[idx]
+                    UserSubscriptionRequestCard(req)
+                }
+            }
+
+            // 6. WhatsApp Direct Activation Card
             item {
                 Card(
                     modifier = Modifier
@@ -348,207 +649,69 @@ fun SubscriptionScreen(
                     border = BorderStroke(1.5.dp, Color(0xFF25D366))
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Surface(
                                 shape = CircleShape,
                                 color = Color(0xFF25D366).copy(alpha = 0.2f),
-                                modifier = Modifier.size(46.dp)
+                                modifier = Modifier.size(44.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         painter = painterResource(id = com.example.R.drawable.ic_whatsapp),
                                         contentDescription = "WhatsApp",
                                         tint = Color(0xFF25D366),
-                                        modifier = Modifier.size(26.dp)
+                                        modifier = Modifier.size(24.dp)
                                     )
                                 }
                             }
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "طلب تفعيل ترخيص SamMikrotik PRO",
-                                    style = MaterialTheme.typography.titleMedium,
+                                    text = "دعم وتفعيل سريع عبر واتساب",
+                                    style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White
                                 )
                                 Text(
-                                    text = "للتفعيل راسلنا وتساب على الرقم 770446040",
+                                    text = "للتفعيل المباشر راسلنا وتساب: 770446040",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFF25D366)
                                 )
                             }
                         }
-
                         Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "لترقية حسابك وإصدار مفتاح التفعيل الرسمي، راسلنا عبر واتساب مباشرة وسنقوم بتفعيل حسابك فوراً:",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.LightGray,
-                            lineHeight = 18.sp
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-
                         Button(
                             onClick = {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clip = ClipData.newPlainText("Hardware ID", hardwareId)
-                                clipboard.setPrimaryClip(clip)
-
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Hardware ID", hardwareId))
                                 com.example.util.WhatsAppDispatcher.sendTextMessage(
                                     context = context,
                                     phoneNumber = SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
                                     message = SubscriptionLimits.buildActivationWhatsAppMessage(hardwareId)
                                 )
-                                Toast.makeText(context, "تم نسخ معرف جهازك وجاري فتح واتساب للتفعيل...", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(46.dp)
+                                .height(48.dp)
                                 .testTag("btn_request_activation_whatsapp"),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF25D366),
-                                contentColor = Color.White
-                            ),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF25D366), contentColor = Color.White),
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Icon(
                                 painter = painterResource(id = com.example.R.drawable.ic_whatsapp),
                                 contentDescription = null,
                                 tint = Color.White,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "راسلنا وتساب على الرقم 770446040",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
+                            Text("راسلنا وتساب على الرقم 770446040", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
 
-            // 2. Resource Consumption Tracker
-            item {
-                Text(
-                    text = "مؤشرات استهلاك الموارد الحالية",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = BrandCyanPrimary
-                )
-            }
-
-            item {
-                val invoiceLimit = SubscriptionLimits.FREE_MAX_INVOICES
-                val invoiceProgress = if (isPro) 0.3f else (totalInvoices.toFloat() / invoiceLimit).coerceIn(0f, 1f)
-                val isInvoiceNearLimit = !isPro && totalInvoices >= 80
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = CyberDarkSurface)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.ReceiptLong,
-                                    contentDescription = null,
-                                    tint = BrandCyanPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "إجمالي الفواتير (مبيعات + مشتريات)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = Color.White
-                                )
-                            }
-                            Text(
-                                text = if (isPro) "$totalInvoices / غير محدود" else "$totalInvoices / $invoiceLimit",
-                                fontWeight = FontWeight.Bold,
-                                color = if (isInvoiceNearLimit) SemanticExpenseRed else Color.White
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { if (isPro) 0.15f else invoiceProgress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = if (isPro) Color(0xFFFFD700) else if (isInvoiceNearLimit) SemanticExpenseRed else BrandCyanPrimary,
-                            trackColor = Color.DarkGray.copy(alpha = 0.5f)
-                        )
-                    }
-                }
-            }
-
-            item {
-                val deviceLimit = SubscriptionLimits.FREE_MAX_DEVICES
-                val deviceProgress = if (isPro) 0.2f else (totalDevices.toFloat() / deviceLimit).coerceIn(0f, 1f)
-                val isDeviceNearLimit = !isPro && totalDevices >= 40
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = CyberDarkSurface)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.Devices,
-                                    contentDescription = null,
-                                    tint = BrandCyanPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "أجهزة الشبكة والمايكروتك",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = Color.White
-                                )
-                            }
-                            Text(
-                                text = if (isPro) "$totalDevices / غير محدود" else "$totalDevices / $deviceLimit",
-                                fontWeight = FontWeight.Bold,
-                                color = if (isDeviceNearLimit) SemanticExpenseRed else Color.White
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { if (isPro) 0.15f else deviceProgress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = if (isPro) Color(0xFFFFD700) else if (isDeviceNearLimit) SemanticExpenseRed else BrandCyanPrimary,
-                            trackColor = Color.DarkGray.copy(alpha = 0.5f)
-                        )
-                    }
-                }
-            }
-
-            // 3. Hardware Fingerprint (Device ID) Card
-            item {
-                Text(
-                    text = "بصمة الجهاز للتفعيل (Hardware ID)",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = BrandCyanPrimary
-                )
-            }
-
+            // 7. Hardware ID Card
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -558,11 +721,12 @@ fun SubscriptionScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(
-                            text = "هذا المعرف مخصص لجهازك فقط، ويُستخدم في لوحة الإدارة لإصدار مفتاح تفعيل رقمي مشفر غير متصل:",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.LightGray
+                            text = "بصمة الجهاز للتفعيل (Hardware ID)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = BrandCyanPrimary
                         )
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -574,74 +738,31 @@ fun SubscriptionScreen(
                         ) {
                             Text(
                                 text = hardwareId,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFFFFE082),
                                 modifier = Modifier.testTag("hardware_id_text")
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Button(
-                                    onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        val clip = ClipData.newPlainText("Hardware ID", hardwareId)
-                                        clipboard.setPrimaryClip(clip)
-                                        Toast.makeText(context, "تم نسخ معرف الجهاز بنجاح", Toast.LENGTH_SHORT).show()
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.testTag("copy_hardware_id_btn")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ContentCopy,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = Color.Black
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("نسخ", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-
-                                Button(
-                                    onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        val clip = ClipData.newPlainText("Hardware ID", hardwareId)
-                                        clipboard.setPrimaryClip(clip)
-
-                                        com.example.util.WhatsAppDispatcher.sendTextMessage(
-                                            context = context,
-                                            phoneNumber = SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
-                                            message = SubscriptionLimits.buildActivationWhatsAppMessage(hardwareId)
-                                        )
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF25D366)),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.testTag("whatsapp_hardware_id_btn")
-                                ) {
-                                    Icon(
-                                        painter = painterResource(id = com.example.R.drawable.ic_whatsapp),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = Color.White
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("واتساب", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
+                            Button(
+                                onClick = {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("Hardware ID", hardwareId))
+                                    Toast.makeText(context, "تم نسخ معرف الجهاز بنجاح", Toast.LENGTH_SHORT).show()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.testTag("copy_hardware_id_btn")
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.Black)
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("نسخ", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
             }
 
-            // 4. Offline Activation Key Input
-            item {
-                Text(
-                    text = "تفعيل المفتاح الرقمي (Offline License)",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = BrandCyanPrimary
-                )
-            }
-
+            // 8. Offline RSA-2048 License Key Activation
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -651,12 +772,12 @@ fun SubscriptionScreen(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(
-                            text = "أدخل رمز التفعيل المشفر (الذي حصلت عليه من لوحة الإدارة):",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.LightGray
+                            text = "تفعيل المفتاح الرقمي (Offline License RSA-2048)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = BrandCyanPrimary
                         )
-                        Spacer(modifier = Modifier.height(10.dp))
-
+                        Spacer(modifier = Modifier.height(8.dp))
                         OutlinedTextField(
                             value = activationKeyInput,
                             onValueChange = { activationKeyInput = it },
@@ -664,7 +785,6 @@ fun SubscriptionScreen(
                                 .fillMaxWidth()
                                 .testTag("activation_key_input"),
                             label = { Text("رمز التفعيل (License Key)") },
-                            placeholder = { Text("Base64.Payload.Signature...") },
                             maxLines = 3,
                             trailingIcon = {
                                 IconButton(
@@ -676,11 +796,7 @@ fun SubscriptionScreen(
                                         }
                                     }
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ContentPaste,
-                                        contentDescription = "لصق من الحافظة",
-                                        tint = BrandCyanPrimary
-                                    )
+                                    Icon(Icons.Default.ContentPaste, contentDescription = "لصق من الحافظة", tint = BrandCyanPrimary)
                                 }
                             },
                             colors = OutlinedTextFieldDefaults.colors(
@@ -690,16 +806,14 @@ fun SubscriptionScreen(
                                 unfocusedTextColor = Color.White
                             )
                         )
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
+                        Spacer(modifier = Modifier.height(10.dp))
                         Button(
                             onClick = {
                                 actionMessage = null
                                 viewModel.activateLicenseKey(activationKeyInput) { result ->
                                     if (result.isSuccess) {
                                         isError = false
-                                        actionMessage = "تم تفعيل الترخيص الاحترافي (PRO) بنجاح!"
+                                        actionMessage = "تم تفعيل الترخيص بنجاح!"
                                         activationKeyInput = ""
                                     } else {
                                         isError = true
@@ -711,23 +825,12 @@ fun SubscriptionScreen(
                                 .fillMaxWidth()
                                 .height(48.dp)
                                 .testTag("activate_license_btn"),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isPro) Color(0xFF2E7D32) else BrandCyanPrimary
-                            ),
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
                             shape = RoundedCornerShape(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Key,
-                                contentDescription = null,
-                                tint = Color.Black,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Default.Key, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "تفعيل الاشتراك الرقمي الآن",
-                                color = Color.Black,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Text("تفعيل المفتاح الرقمي الآن", color = Color.Black, fontWeight = FontWeight.Bold)
                         }
 
                         actionMessage?.let { msg ->
@@ -749,7 +852,7 @@ fun SubscriptionScreen(
                 }
             }
 
-            // 5. Cloud Auto-Renewal Check
+            // 9. Cloud Auto-Renewal Check
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -757,31 +860,15 @@ fun SubscriptionScreen(
                     colors = CardDefaults.cardColors(containerColor = CyberDarkSurface)
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CloudSync,
-                                contentDescription = null,
-                                tint = BrandCyanPrimary,
-                                modifier = Modifier.size(24.dp)
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.CloudSync, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(22.dp))
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
-                                Text(
-                                    text = "التحقق من التفعيل السحابي (Firebase)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "مزامنة التجديدات الصادرة من لوحة الإدارة السحابية تلقائياً",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.Gray
-                                )
+                                Text("التحقق من التفعيل السحابي (Firebase)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = Color.White)
+                                Text("مزامنة الاشتراك المعتمد لحسابك تلقائياً", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                             }
                         }
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
                         OutlinedButton(
                             onClick = {
                                 isCheckingCloud = true
@@ -790,22 +877,18 @@ fun SubscriptionScreen(
                                     isError = !success
                                     actionMessage = msg
                                 }
+                                viewModel.refreshUserSubscriptionRequests()
                             },
                             enabled = !isCheckingCloud,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .height(48.dp)
                                 .testTag("check_cloud_subscription_btn"),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = BrandCyanPrimary
-                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = BrandCyanPrimary),
                             border = BorderStroke(1.dp, BrandCyanPrimary)
                         ) {
                             if (isCheckingCloud) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = BrandCyanPrimary,
-                                    strokeWidth = 2.dp
-                                )
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), color = BrandCyanPrimary, strokeWidth = 2.dp)
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
                             Text("مزامنة والتحقق من الاشتراك عبر السحاب")
@@ -814,19 +897,16 @@ fun SubscriptionScreen(
                 }
             }
 
-            // 6. Deactivate option if currently Pro
-            if (isPro) {
+            // 10. Deactivate Option if active paid/trial
+            if (isPaidActive) {
                 item {
                     OutlinedButton(
-                        onClick = {
-                            viewModel.deactivateLicense()
-                        },
+                        onClick = { viewModel.deactivateLicense() },
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(48.dp)
                             .testTag("deactivate_license_btn"),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = SemanticExpenseRed
-                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = SemanticExpenseRed),
                         border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.5f))
                     ) {
                         Text("إلغاء التفعيل والرجوع للخطة المجانية (Reset License)")
@@ -834,91 +914,472 @@ fun SubscriptionScreen(
                 }
             }
 
-            // 7. Comparison Table Card
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = CyberDarkSurface)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text(
-                            text = "مقارنة ميزات الخطط",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
+            item { Spacer(modifier = Modifier.height(24.dp)) }
+        }
+    }
 
-                        FeatureComparisonRow(
-                            feature = "عدد الفواتير (مبيعات + مشتريات)",
-                            freeVal = "100 كحد أقصى",
-                            proVal = "غير محدود"
+    // =========================================================================
+    // PAYMENT & MANUAL TRANSFER BOTTOM SHEET
+    // =========================================================================
+    if (showPaymentSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val expectedAmount = subscriptionConfig.priceInCurrency(sheetTargetTier, selectedCycle, selectedCurrency)
+        val formattedExpected = subscriptionConfig.formatPrice(sheetTargetTier, selectedCycle, selectedCurrency)
+        val selectedMethod = activePaymentMethods.firstOrNull { it.id == selectedMethodId }
+            ?: activePaymentMethods.firstOrNull()
+
+        ModalBottomSheet(
+            onDismissRequest = { if (!isSubmittingRequest) showPaymentSheet = false },
+            sheetState = sheetState,
+            containerColor = CyberDarkSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "إتمام ترقية ${sheetTargetTier.titleAr}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFFFD700)
+                )
+                Text(
+                    text = "المدة: ${selectedCycle.titleAr} • المبلغ المطلوب: $formattedExpected",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = BrandCyanPrimary
+                )
+
+                // Payment Channel Tabs: Electronic vs Manual Transfer
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = sheetPaymentTab == 1,
+                        onClick = { sheetPaymentTab = 1 },
+                        label = { Text("التحويل اليدوي / المحافظ (الأكثر استخداماً)", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = Color(0xFFFFD700),
+                            selectedLabelColor = Color.Black
+                        ),
+                        modifier = Modifier.weight(1.3f).testTag("tab_manual_transfer")
+                    )
+                    FilterChip(
+                        selected = sheetPaymentTab == 0,
+                        onClick = { sheetPaymentTab = 0 },
+                        label = { Text("دفع إلكتروني فوري", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = BrandCyanPrimary,
+                            selectedLabelColor = Color.Black
+                        ),
+                        modifier = Modifier.weight(1f).testTag("tab_electronic_payment")
+                    )
+                }
+
+                if (sheetPaymentTab == 0) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CyberDarkCanvas),
+                        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.4f)),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.CreditCard, contentDescription = null, tint = BrandCyanPrimary)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("الدفع الإلكتروني الفوري والبطاقات", fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                            Text(
+                                text = "لطلب رابط الدفع الإلكتروني الفوري (بطاقات فيزا / مدى / Apple Pay) واستلام مفتاح التفعيل التلقائي، تواصل عبر قناة التفعيل الفوري أو استخدم التحويل اليدوي المحلي لتفعيل فوري مؤقت 24 ساعة من داخل التطبيق.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.LightGray
+                            )
+                            Button(
+                                onClick = {
+                                    com.example.util.WhatsAppDispatcher.sendTextMessage(
+                                        context = context,
+                                        phoneNumber = SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
+                                        message = "مرحباً، أرغب بالدفع الإلكتروني الفوري لباقة ${sheetTargetTier.shortBadgeAr} لمدة ${selectedCycle.titleAr} ($formattedExpected).\nمعرف جهازي: $hardwareId"
+                                    )
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Text("طلب رابط دفع إلكتروني فوري", color = Color.Black, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "1. اختر حساب التحويل أو المحفظة المحلية:",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+
+                    activePaymentMethods.forEach { method ->
+                        val isSelected = selectedMethod?.id == method.id
+                        PaymentMethodSelectableCard(
+                            method = method,
+                            isSelected = isSelected,
+                            onSelect = { selectedMethodId = method.id },
+                            onCopyAccount = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Account Number", method.accountNumber))
+                                Toast.makeText(context, "تم نسخ رقم الحساب: ${method.accountNumber}", Toast.LENGTH_SHORT).show()
+                            }
                         )
-                        FeatureComparisonRow(
-                            feature = "أجهزة الشبكة والمايكروتك",
-                            freeVal = "50 جهازاً",
-                            proVal = "غير محدود"
+                    }
+
+                    OutlinedTextField(
+                        value = senderReferenceInput,
+                        onValueChange = { senderReferenceInput = it },
+                        label = { Text("اسم المحوّل أو رقم الحوالة المرجعي (اختياري)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("input_sender_reference"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color(0xFFFFD700),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
                         )
-                        FeatureComparisonRow(
-                            feature = "محلل طيف الواي فاي وفحص القنوات",
-                            freeVal = "مقفل 🔒",
-                            proVal = "متاح بالكامل ✅"
+                    )
+
+                    Text(
+                        text = "2. أرفق صورة إيصال التحويل:",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("btn_pick_receipt_photo"),
+                        border = BorderStroke(1.dp, BrandCyanPrimary),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = BrandCyanPrimary),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (pickedReceiptUri != null) "تغيير صورة سند التحويل ✓" else "اختيار صورة سند التحويل من المعرض",
+                            fontWeight = FontWeight.Bold
                         )
-                        FeatureComparisonRow(
-                            feature = "مساعد سام الذكي لأوامر الميكروتك",
-                            freeVal = "أساسي",
-                            proVal = "متقدم وغير محدود ✅"
-                        )
-                        FeatureComparisonRow(
-                            feature = "النسخ الاحتياطي السحابي المشفر",
-                            freeVal = "متاح",
-                            proVal = "متاح مع التزامن الفوري"
+                    }
+
+                    pickedReceiptUri?.let { uri ->
+                        val previewBitmap = remember(uri) {
+                            runCatching {
+                                context.contentResolver.openInputStream(uri)?.use { stream ->
+                                    android.graphics.BitmapFactory.decodeStream(stream)
+                                }
+                            }.getOrNull()
+                        }
+                        previewBitmap?.let { bmp ->
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "معاينة إيصال التحويل",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(140.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(1.dp, SemanticIncomeGreen, RoundedCornerShape(10.dp))
+                            )
+                        }
+                    }
+
+                    sheetFeedback?.let { fb ->
+                        Surface(
+                            color = if (isSheetError) SemanticExpenseRed.copy(alpha = 0.2f) else SemanticIncomeGreen.copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (isSheetError) SemanticExpenseRed else SemanticIncomeGreen)
+                        ) {
+                            Text(
+                                text = fb,
+                                color = if (isSheetError) SemanticExpenseRed else SemanticIncomeGreen,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val method = selectedMethod ?: return@Button
+                            isSubmittingRequest = true
+                            sheetFeedback = null
+                            viewModel.submitManualTransferRequest(
+                                tier = sheetTargetTier,
+                                durationMonths = selectedCycle.months,
+                                currency = selectedCurrency,
+                                expectedAmount = expectedAmount,
+                                paymentMethod = method,
+                                senderReference = senderReferenceInput,
+                                receiptUri = pickedReceiptUri
+                            ) { success, msg ->
+                                isSubmittingRequest = false
+                                isSheetError = !success
+                                sheetFeedback = msg
+                                if (success) {
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    pickedReceiptUri = null
+                                    senderReferenceInput = ""
+                                    showPaymentSheet = false
+                                }
+                            }
+                        },
+                        enabled = !isSubmittingRequest && selectedMethod != null,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD700)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("btn_submit_manual_transfer")
+                    ) {
+                        if (isSubmittingRequest) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.Black, strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = "إرسال طلب التفعيل (تفعيل فوري 24 ساعة)",
+                            color = Color.Black,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
-            }
-
-            item {
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
 }
 
 @Composable
-private fun FeatureComparisonRow(
-    feature: String,
-    freeVal: String,
-    proVal: String
+private fun QuotaProgressRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    used: Int,
+    limit: Int?
 ) {
-    Row(
+    val isUnlimited = limit == null
+    val ratio = if (limit == null) 0.15f else (used.toFloat() / limit.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val isNear = !isUnlimited && ratio >= 0.8f
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(label, style = MaterialTheme.typography.bodySmall, color = Color.White)
+            }
+            Text(
+                text = if (isUnlimited) "$used / غير محدود" else "$used / $limit",
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                color = if (isNear) SemanticWarningAmber else Color.White
+            )
+        }
+        Spacer(modifier = Modifier.height(5.dp))
+        LinearProgressIndicator(
+            progress = { ratio },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp)),
+            color = if (isUnlimited) Color(0xFFFFD700) else if (isNear) SemanticWarningAmber else BrandCyanPrimary,
+            trackColor = Color.DarkGray.copy(alpha = 0.5f)
+        )
+    }
+}
+
+@Composable
+private fun PlanOfferCard(
+    title: String,
+    badgeText: String,
+    badgeColor: Color,
+    priceText: String,
+    savingsText: String,
+    features: List<String>,
+    isCurrentPlan: Boolean,
+    ctaLabel: String,
+    ctaColor: Color,
+    testTag: String,
+    onSelectPlan: () -> Unit
+) {
+    Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+            .testTag(testTag),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+        border = BorderStroke(if (isCurrentPlan) 1.5.dp else 1.dp, badgeColor.copy(alpha = 0.7f))
     ) {
-        Text(
-            text = feature,
-            style = MaterialTheme.typography.bodySmall,
-            color = Color.LightGray,
-            modifier = Modifier.weight(1.4f)
-        )
-        Text(
-            text = freeVal,
-            style = MaterialTheme.typography.bodySmall,
-            color = Color.Gray,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = proVal,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Bold,
-            color = Color(0xFFFFD700),
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f)
-        )
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = Color.White)
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = badgeColor.copy(alpha = 0.2f),
+                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.7f))
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(priceText, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Black, color = badgeColor)
+            Text(savingsText, style = MaterialTheme.typography.labelSmall, color = Color.LightGray)
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            features.forEach { feat ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 2.dp)
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = badgeColor, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(feat, style = MaterialTheme.typography.bodySmall, color = Color(0xFFE2E8F0))
+                }
+            }
+
+            if (ctaColor != Color.Gray) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = onSelectPlan,
+                    colors = ButtonDefaults.buttonColors(containerColor = ctaColor),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Icon(Icons.Default.Star, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(ctaLabel, color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PaymentMethodSelectableCard(
+    method: PaymentMethodConfig,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    onCopyAccount: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onSelect() }
+            .testTag("payment_method_${method.id}"),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = if (isSelected) Color(0xFF1A2639) else CyberDarkCanvas),
+        border = BorderStroke(1.2.dp, if (isSelected) Color(0xFFFFD700) else Color.White.copy(alpha = 0.14f))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    RadioButton(
+                        selected = isSelected,
+                        onClick = onSelect,
+                        colors = RadioButtonDefaults.colors(selectedColor = Color(0xFFFFD700))
+                    )
+                    Column {
+                        Text(method.providerName, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
+                        if (method.recipientName.isNotBlank()) {
+                            Text("المستلم: ${method.recipientName} (${method.currency})", color = Color.LightGray, fontSize = 11.sp)
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = onCopyAccount,
+                    border = BorderStroke(1.dp, BrandCyanPrimary),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.testTag("copy_account_${method.id}")
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "نسخ", tint = BrandCyanPrimary, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("نسخ الرقم", fontSize = 11.sp, color = BrandCyanPrimary)
+                }
+            }
+            Text(
+                text = "رقم الحساب / المحفظة: ${method.accountNumber}",
+                color = Color(0xFFFFE082),
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(start = 12.dp, top = 4.dp)
+            )
+            if (method.notes.isNotBlank()) {
+                Text(
+                    text = method.notes,
+                    color = Color.Gray,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(start = 12.dp, top = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserSubscriptionRequestCard(req: SubscriptionRequest) {
+    val (statusLabel, statusColor) = when (req.status) {
+        SubscriptionRequest.STATUS_APPROVED -> "تم الاعتماد والتفعيل ✅" to SemanticIncomeGreen
+        SubscriptionRequest.STATUS_REJECTED -> "مرفوض ❌" to SemanticExpenseRed
+        else -> "قيد المراجعة (مفعّل مؤقتاً 24س) ⏳" to SemanticWarningAmber
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    text = "${req.requestedTier.shortBadgeAr} (${req.durationMonths} شهور) • ${req.expectedAmount} ${req.currencyCode}",
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    fontSize = 12.sp
+                )
+                Text(statusLabel, color = statusColor, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+            }
+            Text("الوسيلة: ${req.paymentMethodName}", color = Color.LightGray, fontSize = 11.sp)
+            if (req.status == SubscriptionRequest.STATUS_REJECTED && req.rejectionReason.isNotBlank()) {
+                Text("سبب الرفض: ${req.rejectionReason}", color = SemanticExpenseRed, fontSize = 11.sp)
+            }
+        }
     }
 }

@@ -428,7 +428,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val subscriptionStatus = licenseManager.subscriptionStatus
     val totalActiveInvoicesCount: StateFlow<Int> = db.documentDao().countActiveInvoicesFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val monthlyActiveInvoicesCount: StateFlow<Int> = db.documentDao()
+        .countActiveInvoicesSinceFlow(currentMonthStartEpochDay())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
     val showSubscriptionLimitDialog = MutableStateFlow(false)
+    val subscriptionLimitReason = MutableStateFlow("INVOICE") // "INVOICE", "DEVICE", "AGENT"
+
+    private val _subscriptionSettings = MutableStateFlow(licenseManager.loadCachedSubscriptionSettings())
+    val subscriptionSettings: StateFlow<com.example.domain.subscription.DynamicSubscriptionConfig> =
+        _subscriptionSettings.asStateFlow()
+
+    private val _userSubscriptionRequests = MutableStateFlow<List<com.example.domain.subscription.SubscriptionRequest>>(emptyList())
+    val userSubscriptionRequests: StateFlow<List<com.example.domain.subscription.SubscriptionRequest>> =
+        _userSubscriptionRequests.asStateFlow()
+
+    private val _adminSubscriptionRequests = MutableStateFlow<List<com.example.domain.subscription.SubscriptionRequest>>(emptyList())
+    val adminSubscriptionRequests: StateFlow<List<com.example.domain.subscription.SubscriptionRequest>> =
+        _adminSubscriptionRequests.asStateFlow()
+
+    private val _isLoadingSubscriptionRequests = MutableStateFlow(false)
+    val isLoadingSubscriptionRequests: StateFlow<Boolean> = _isLoadingSubscriptionRequests.asStateFlow()
 
     // Admin Authority & Signer
     val adminLicenseSigner = com.example.util.AdminLicenseSigner(application)
@@ -438,6 +457,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissSubscriptionLimitDialog() {
         showSubscriptionLimitDialog.value = false
+    }
+
+    private fun currentMonthStartEpochDay(): Long {
+        return java.time.LocalDate.now().withDayOfMonth(1).toEpochDay()
     }
 
     // Base Flows
@@ -698,8 +721,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             try {
-                val currentInvoices = db.documentDao().countActiveInvoices()
-                if (!licenseManager.canCreateInvoice(currentInvoices)) {
+                val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
+                if (!licenseManager.canCreateInvoice(monthlyInvoices)) {
+                    subscriptionLimitReason.value = "INVOICE"
                     _userMessage.emit(com.example.domain.subscription.SubscriptionLimits.LIMIT_EXCEEDED_MESSAGE_AR)
                     showSubscriptionLimitDialog.value = true
                     return@launch
@@ -739,8 +763,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             try {
-                val currentInvoices = db.documentDao().countActiveInvoices()
-                if (!licenseManager.canCreateInvoice(currentInvoices)) {
+                val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
+                if (!licenseManager.canCreateInvoice(monthlyInvoices)) {
+                    subscriptionLimitReason.value = "INVOICE"
                     _userMessage.emit(com.example.domain.subscription.SubscriptionLimits.LIMIT_EXCEEDED_MESSAGE_AR)
                     showSubscriptionLimitDialog.value = true
                     return@launch
@@ -781,8 +806,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             try {
-                val currentInvoices = db.documentDao().countActiveInvoices()
-                if (!licenseManager.canCreateInvoice(currentInvoices)) {
+                val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
+                if (!licenseManager.canCreateInvoice(monthlyInvoices)) {
+                    subscriptionLimitReason.value = "INVOICE"
                     _userMessage.emit(com.example.domain.subscription.SubscriptionLimits.LIMIT_EXCEEDED_MESSAGE_AR)
                     showSubscriptionLimitDialog.value = true
                     return@launch
@@ -1166,8 +1192,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             try {
-                val currentInvoices = db.documentDao().countActiveInvoices()
-                if (!licenseManager.canCreateInvoice(currentInvoices)) {
+                val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
+                if (!licenseManager.canCreateInvoice(monthlyInvoices)) {
+                    subscriptionLimitReason.value = "INVOICE"
                     _userMessage.emit(com.example.domain.subscription.SubscriptionLimits.LIMIT_EXCEEDED_MESSAGE_AR)
                     showSubscriptionLimitDialog.value = true
                     return@launch
@@ -1239,8 +1266,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             try {
-                val currentInvoices = db.documentDao().countActiveInvoices()
-                if (!licenseManager.canCreateInvoice(currentInvoices)) {
+                val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
+                if (!licenseManager.canCreateInvoice(monthlyInvoices)) {
+                    subscriptionLimitReason.value = "INVOICE"
                     _userMessage.emit(com.example.domain.subscription.SubscriptionLimits.LIMIT_EXCEEDED_MESSAGE_AR)
                     showSubscriptionLimitDialog.value = true
                     return@launch
@@ -2639,6 +2667,196 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startProTrial(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        val res = licenseManager.startProTrial()
+        viewModelScope.launch {
+            if (res.isSuccess) {
+                val msg = "تم تفعيل تجربة Pro المجانية لمدة 7 أيام بنجاح!"
+                _userMessage.emit(msg)
+                onComplete(true, msg)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تفعيل التجربة المجانية"
+                _userMessage.emit(err)
+                onComplete(false, err)
+            }
+        }
+    }
+
+    fun activateEmergencyInvoiceExtension(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+        val res = licenseManager.activateEmergencyExtension()
+        viewModelScope.launch {
+            if (res.isSuccess) {
+                showSubscriptionLimitDialog.value = false
+                val msg = "تم تفعيل تمديد الطوارئ لمدة 48 ساعة لإتمام فواتيرك فوراً."
+                _userMessage.emit(msg)
+                onComplete(true, msg)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تفعيل تمديد الطوارئ"
+                _userMessage.emit(err)
+                onComplete(false, err)
+            }
+        }
+    }
+
+    fun refreshDynamicSubscriptionSettings() {
+        viewModelScope.launch {
+            val loaded = syncManager.fetchSubscriptionSettings()
+            _subscriptionSettings.value = loaded
+        }
+    }
+
+    fun refreshUserSubscriptionRequests() {
+        val uid = currentUser.value?.uid ?: return
+        viewModelScope.launch {
+            _userSubscriptionRequests.value = syncManager.fetchUserSubscriptionRequests(uid)
+        }
+    }
+
+    fun submitManualTransferRequest(
+        tier: com.example.domain.subscription.SubscriptionTier,
+        durationMonths: Int,
+        currency: com.example.domain.subscription.PricingCurrency,
+        expectedAmount: Long,
+        paymentMethod: com.example.domain.subscription.PaymentMethodConfig,
+        senderReference: String,
+        receiptUri: Uri?,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        val user = currentUser.value
+        if (user == null || user.uid.isBlank()) {
+            onComplete(false, "يرجى تسجيل الدخول بحساب Google أولاً لإرسال طلب التفعيل.")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val base64 = if (receiptUri != null) {
+                    val encRes = com.example.util.ReceiptImageCodec.encodeUriToBase64(getApplication(), receiptUri)
+                    if (encRes.isFailure) {
+                        val err = encRes.exceptionOrNull()?.message ?: "فشل تجهيز صورة الإيصال"
+                        onComplete(false, err)
+                        return@launch
+                    }
+                    encRes.getOrThrow()
+                } else {
+                    ""
+                }
+
+                if (base64.isBlank()) {
+                    onComplete(false, "يرجى إرفاق صورة إيصال التحويل قبل الإرسال.")
+                    return@launch
+                }
+
+                val req = com.example.domain.subscription.SubscriptionRequest(
+                    id = UuidUtils.newTimeOrderedId(),
+                    userId = user.uid,
+                    userEmail = user.email,
+                    hardwareDeviceId = licenseManager.hardwareDeviceId,
+                    customerName = resolveCurrentNetworkName().ifBlank { user.displayName },
+                    requestedTier = tier,
+                    durationMonths = durationMonths,
+                    currencyCode = currency.code,
+                    expectedAmount = expectedAmount,
+                    paymentMethodId = paymentMethod.id,
+                    paymentMethodName = paymentMethod.providerName,
+                    senderReference = senderReference.trim(),
+                    receiptImageBase64 = base64
+                )
+
+                val res = syncManager.submitSubscriptionRequest(req)
+                if (res.isSuccess) {
+                    licenseManager.activateTemporaryReceiptAccess(tier)
+                    refreshUserSubscriptionRequests()
+                    val msg = "تم إرسال طلبك بنجاح وتفعيل الباقة مؤقتاً لمدة 24 ساعة لحين مراجعة الإدارة."
+                    _userMessage.emit(msg)
+                    onComplete(true, msg)
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "تعذر رفع طلب التفعيل إلى السحابة"
+                    _userMessage.emit(err)
+                    onComplete(false, err)
+                }
+            } catch (e: Exception) {
+                val err = "فشل إرسال الطلب: ${e.message}"
+                _userMessage.emit(err)
+                onComplete(false, err)
+            }
+        }
+    }
+
+    fun saveAdminSubscriptionSettings(
+        config: com.example.domain.subscription.DynamicSubscriptionConfig,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = syncManager.saveSubscriptionSettings(config)
+            if (res.isSuccess) {
+                _subscriptionSettings.value = config
+                val msg = "تم حفظ إعدادات الدفع والأسعار في السحابة بنجاح."
+                _userMessage.emit(msg)
+                onComplete(true, msg)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل حفظ إعدادات الاشتراك"
+                _userMessage.emit(err)
+                onComplete(false, err)
+            }
+        }
+    }
+
+    fun loadAdminSubscriptionRequests() {
+        viewModelScope.launch {
+            _isLoadingSubscriptionRequests.value = true
+            val res = syncManager.fetchAllSubscriptionRequests()
+            if (res.isSuccess) {
+                _adminSubscriptionRequests.value = res.getOrDefault(emptyList())
+            } else {
+                _userMessage.emit(res.exceptionOrNull()?.message ?: "تعذر جلب طلبات التفعيل")
+            }
+            _isLoadingSubscriptionRequests.value = false
+        }
+    }
+
+    fun approveAdminSubscriptionRequest(
+        request: com.example.domain.subscription.SubscriptionRequest,
+        approvedTier: com.example.domain.subscription.SubscriptionTier,
+        durationMonths: Int,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        val adminEmail = currentUser.value?.email ?: "admin"
+        viewModelScope.launch {
+            val res = syncManager.approveSubscriptionRequest(request, approvedTier, durationMonths, adminEmail)
+            if (res.isSuccess) {
+                loadAdminSubscriptionRequests()
+                val msg = "تم اعتماد الطلب وتفعيل باقة ${approvedTier.shortBadgeAr} للعميل بنجاح."
+                _userMessage.emit(msg)
+                onComplete(true, msg)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل اعتماد الطلب"
+                _userMessage.emit(err)
+                onComplete(false, err)
+            }
+        }
+    }
+
+    fun rejectAdminSubscriptionRequest(
+        requestId: String,
+        reason: String,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        val adminEmail = currentUser.value?.email ?: "admin"
+        viewModelScope.launch {
+            val res = syncManager.rejectSubscriptionRequest(requestId, reason, adminEmail)
+            if (res.isSuccess) {
+                loadAdminSubscriptionRequests()
+                val msg = "تم رفض الطلب وإشعار العميل."
+                _userMessage.emit(msg)
+                onComplete(true, msg)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل رفض الطلب"
+                _userMessage.emit(err)
+                onComplete(false, err)
+            }
+        }
+    }
+
     // =========================================================================
     // SaaS Multi-Role Access Control (RBAC) & Invite/Transparency Codes
     // =========================================================================
@@ -2670,6 +2888,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _userMessage.emit("عذراً، إدارة الوكلاء متاحة لمالك الشبكة فقط.")
             }
             return
+        }
+        if (existingCode == null) {
+            val currentAgents = authManager.accessCodes.value.count {
+                it.role == AppUserRole.DISTRIBUTOR_AGENT && it.isActive
+            }
+            if (!licenseManager.canCreateAgent(currentAgents)) {
+                subscriptionLimitReason.value = "AGENT"
+                showSubscriptionLimitDialog.value = true
+                viewModelScope.launch {
+                    _userMessage.emit(com.example.domain.subscription.SubscriptionLimits.AGENT_LIMIT_EXCEEDED_MESSAGE_AR)
+                }
+                return
+            }
         }
         val netId = resolveCurrentNetworkId()
         val netName = resolveCurrentNetworkName()

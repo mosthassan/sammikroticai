@@ -68,6 +68,7 @@ object ReportsPdfGenerator {
         organizationName: String = "شبكة طلقة نت - SamMikrotik",
         organizationContact: String = "هاتف: 777000000 - 733000000"
     ): File {
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "monthly_profit_${report.fiscalYear}_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
@@ -118,7 +119,7 @@ object ReportsPdfGenerator {
 
         report.months.forEachIndexed { idx, m ->
             if (currentY + rowH > maxY) {
-                drawPageFooter(canvas, pageNumber)
+                drawPageFooter(canvas, pageNumber, showWatermark)
                 document.finishPage(page)
                 pageNumber++
                 pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
@@ -194,7 +195,7 @@ object ReportsPdfGenerator {
         val msg = "${report.reconciliation.passedCount}/${report.reconciliation.checks.size} فحوصات معتمدة"
         drawReconciliationBadge(canvas, currentY, isRec, msg)
 
-        drawPageFooter(canvas, pageNumber)
+        drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
@@ -211,6 +212,7 @@ object ReportsPdfGenerator {
         organizationName: String = "شبكة طلقة نت - SamMikrotik",
         organizationContact: String = "هاتف: 777000000 - 733000000"
     ): File {
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "changes_in_equity_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
@@ -307,7 +309,7 @@ object ReportsPdfGenerator {
         val msg = "${report.reconciliation.passedCount}/${report.reconciliation.checks.size} فحوصات معتمدة"
         drawReconciliationBadge(canvas, currentY, isRec, msg)
 
-        drawPageFooter(canvas, pageNumber)
+        drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
@@ -324,6 +326,7 @@ object ReportsPdfGenerator {
         organizationName: String = "شبكة طلقة نت - SamMikrotik",
         organizationContact: String = "هاتف: 777000000 - 733000000"
     ): File {
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "cash_flow_statement_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
@@ -430,7 +433,7 @@ object ReportsPdfGenerator {
         val msg = "${report.reconciliation.passedCount}/${report.reconciliation.checks.size} فحوصات معتمدة"
         drawReconciliationBadge(canvas, currentY, isRec, msg)
 
-        drawPageFooter(canvas, pageNumber)
+        drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
@@ -447,6 +450,7 @@ object ReportsPdfGenerator {
         organizationName: String = "شبكة طلقة نت - SamMikrotik",
         organizationContact: String = "هاتف: 777000000 - 733000000"
     ): File {
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "daily_cash_register_${report.treasuryId}_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
@@ -501,7 +505,7 @@ object ReportsPdfGenerator {
 
         report.lines.forEachIndexed { idx, line ->
             if (currentY + rowH > maxY) {
-                drawPageFooter(canvas, pageNumber)
+                drawPageFooter(canvas, pageNumber, showWatermark)
                 document.finishPage(page)
                 pageNumber++
                 pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
@@ -570,7 +574,7 @@ object ReportsPdfGenerator {
         val isFull = report.reconciliation.isFullyReconciled
         drawReconciliationBadge(canvas, currentY, isFull, report.reconciliation.statusMessageAr)
 
-        drawPageFooter(canvas, pageNumber)
+        drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
@@ -687,7 +691,20 @@ object ReportsPdfGenerator {
         drawText(canvas, "$statusText: $message", MARGIN_LEFT + 8f, startY + 7f, CONTENT_WIDTH - 16, 9f, borderColor, Layout.Alignment.ALIGN_CENTER, true)
     }
 
-    private fun drawPageFooter(canvas: Canvas, pageNumber: Int) {
+    private fun drawPageFooter(canvas: Canvas, pageNumber: Int, showWatermark: Boolean = false) {
+        if (showWatermark) {
+            drawText(
+                canvas = canvas,
+                text = com.example.domain.subscription.SubscriptionLimits.WATERMARK_TEXT_AR,
+                x = MARGIN_LEFT.toFloat(),
+                y = PAGE_HEIGHT - 42f,
+                width = CONTENT_WIDTH,
+                textSize = 8.5f,
+                textColor = 0x9994A3B8.toInt(),
+                align = Layout.Alignment.ALIGN_CENTER,
+                isBold = false
+            )
+        }
         val y = PAGE_HEIGHT - 26f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         paint.color = COLOR_BORDER

@@ -279,6 +279,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Keep dynamic subscription pricing & transfer methods fresh
+                LaunchedEffect(currentUser?.uid) {
+                    appViewModel.refreshDynamicSubscriptionSettings()
+                }
+
                 // Handle system back navigation (navigate back to first visible tab if on sub-screens)
                 val homeTabIndex = if (activeRole == AppUserRole.DISTRIBUTOR_AGENT) {
                     visibleTabs.firstOrNull()?.first ?: 2
@@ -755,6 +760,7 @@ class MainActivity : ComponentActivity() {
                             onNavigateToRouterLogin = { showRouterLoginScreen = true },
                             onNavigateToHotspotUsers = { showHotspotUsersScreen = true },
                             onNavigateToSmartEngineer = { showSmartEngineerScreen = true },
+                            onNavigateToSubscription = { showSubscriptionScreen = true },
                             modifier = modifier
                         )
                         1 -> DashboardScreen(
@@ -780,6 +786,7 @@ class MainActivity : ComponentActivity() {
                                 posInboxInitialTab = tab
                                 showPosInboxScreen = true
                             },
+                            onNavigateToSubscription = { showSubscriptionScreen = true },
                             modifier = modifier
                         )
                         2 -> SalesScreen(
@@ -788,6 +795,7 @@ class MainActivity : ComponentActivity() {
                                 posInboxInitialTab = tab
                                 showPosInboxScreen = true
                             },
+                            onNavigateToSubscription = { showSubscriptionScreen = true },
                             modifier = modifier
                         )
                         3 -> VouchersScreen(viewModel = appViewModel, initialTab = vouchersInitialTab, modifier = modifier)
@@ -800,6 +808,7 @@ class MainActivity : ComponentActivity() {
                                     posInboxInitialTab = tab
                                     showPosInboxScreen = true
                                 },
+                                onNavigateToSubscription = { showSubscriptionScreen = true },
                                 modifier = modifier
                             )
                         }
@@ -822,17 +831,29 @@ class MainActivity : ComponentActivity() {
                                 modifier = modifier
                             )
                         } else {
-                            SalesScreen(viewModel = appViewModel, modifier = modifier)
+                            SalesScreen(
+                                viewModel = appViewModel,
+                                onNavigateToSubscription = { showSubscriptionScreen = true },
+                                modifier = modifier
+                            )
                         }
                         8 -> if (RoleAccessPolicy.canAccessNetProfitReports(activeRole)) {
                             ReportsScreen(viewModel = appViewModel, modifier = modifier)
                         } else {
-                            SalesScreen(viewModel = appViewModel, modifier = modifier)
+                            SalesScreen(
+                                viewModel = appViewModel,
+                                onNavigateToSubscription = { showSubscriptionScreen = true },
+                                modifier = modifier
+                            )
                         }
                         9 -> if (RoleAccessPolicy.canAccessAuditAndInspection(activeRole)) {
                             AuditScreen(inspectorViewModel = inspectorViewModel, modifier = modifier)
                         } else {
-                            SalesScreen(viewModel = appViewModel, modifier = modifier)
+                            SalesScreen(
+                                viewModel = appViewModel,
+                                onNavigateToSubscription = { showSubscriptionScreen = true },
+                                modifier = modifier
+                            )
                         }
                     }
                 }
@@ -846,9 +867,25 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // Freemium Limit Alert Dialog
+                // Freemium Limit Alert Dialog (with 48h emergency invoice extension & dynamic reason)
                 val showLimitDialog by appViewModel.showSubscriptionLimitDialog.collectAsState()
+                val limitReason by appViewModel.subscriptionLimitReason.collectAsState()
+                val dialogSubStatus by appViewModel.subscriptionStatus.collectAsState()
                 if (showLimitDialog) {
+                    val dialogTitle = when (limitReason) {
+                        "DEVICE" -> "بلغت حد الأجهزة في الباقة المجانية"
+                        "AGENT" -> "بلغت حد الوكلاء المسموح به"
+                        else -> "بلغت الحد الشهري للفواتير (150/شهر)"
+                    }
+                    val dialogBody = when (limitReason) {
+                        "DEVICE" -> com.example.domain.subscription.SubscriptionLimits.DEVICE_LIMIT_EXCEEDED_MESSAGE_AR
+                        "AGENT" -> com.example.domain.subscription.SubscriptionLimits.AGENT_LIMIT_EXCEEDED_MESSAGE_AR
+                        else -> com.example.domain.subscription.SubscriptionLimits.LIMIT_EXCEEDED_MESSAGE_AR
+                    }
+                    val canUseEmergency = limitReason == "INVOICE" &&
+                        !dialogSubStatus.hasUsedEmergencyExtensionThisMonth &&
+                        !dialogSubStatus.isPro
+
                     androidx.compose.material3.AlertDialog(
                         onDismissRequest = { appViewModel.dismissSubscriptionLimitDialog() },
                         title = {
@@ -859,15 +896,32 @@ class MainActivity : ComponentActivity() {
                                     tint = SemanticExpenseRed
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("تنبيه الحد الأقصى للخطة المجانية", fontWeight = FontWeight.Bold)
+                                Text(dialogTitle, fontWeight = FontWeight.Bold)
                             }
                         },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text(
-                                    text = "لقد وصلت للحد الأقصى المسموح به في الخطة المجانية (100 فاتورة / 50 جهازاً). يرجى ترقية اشتراكك للاستمرار.",
+                                    text = dialogBody,
                                     style = MaterialTheme.typography.bodyMedium
                                 )
+                                if (canUseEmergency) {
+                                    androidx.compose.material3.Button(
+                                        onClick = { appViewModel.activateEmergencyInvoiceExtension() },
+                                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("dialog_btn_emergency_extension")
+                                    ) {
+                                        Text(
+                                            text = "تفعيل تمديد طوارئ 48 ساعة مجاناً",
+                                            color = Color.Black,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = StatusOnlineBg,
@@ -916,35 +970,29 @@ class MainActivity : ComponentActivity() {
                         confirmButton = {
                             androidx.compose.material3.Button(
                                 onClick = {
-                                    val hwId = appViewModel.licenseManager.hardwareDeviceId
-                                    com.example.util.WhatsAppDispatcher.sendTextMessage(
-                                        context = this@MainActivity,
-                                        phoneNumber = com.example.domain.subscription.SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
-                                        message = com.example.domain.subscription.SubscriptionLimits.buildActivationWhatsAppMessage(hwId)
-                                    )
+                                    appViewModel.dismissSubscriptionLimitDialog()
+                                    showSubscriptionScreen = true
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF25D366)),
-                                modifier = Modifier.testTag("dialog_btn_whatsapp_direct")
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD700)),
+                                modifier = Modifier.testTag("dialog_btn_upgrade_now")
                             ) {
-                                Icon(
-                                    painter = painterResource(id = R.drawable.ic_whatsapp),
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("واتساب (770446040)", color = Color.White, fontWeight = FontWeight.Bold)
+                                Text("عرض باقات الترقية", color = Color.Black, fontWeight = FontWeight.Bold)
                             }
                         },
                         dismissButton = {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 androidx.compose.material3.TextButton(
                                     onClick = {
-                                        appViewModel.dismissSubscriptionLimitDialog()
-                                        showSubscriptionScreen = true
-                                    }
+                                        val hwId = appViewModel.licenseManager.hardwareDeviceId
+                                        com.example.util.WhatsAppDispatcher.sendTextMessage(
+                                            context = this@MainActivity,
+                                            phoneNumber = com.example.domain.subscription.SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
+                                            message = com.example.domain.subscription.SubscriptionLimits.buildActivationWhatsAppMessage(hwId)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("dialog_btn_whatsapp_direct")
                                 ) {
-                                    Text("شاشة الاشتراك")
+                                    Text("واتساب 770446040", color = Color(0xFF25D366), fontWeight = FontWeight.Bold)
                                 }
                                 androidx.compose.material3.TextButton(
                                     onClick = { appViewModel.dismissSubscriptionLimitDialog() }

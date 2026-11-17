@@ -66,6 +66,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -98,138 +99,11 @@ fun WifiSpectrumScreen(
     val subscriptionStatus by licenseManager.subscriptionStatus.collectAsState()
     val isPro = subscriptionStatus.isPro && !subscriptionStatus.isExpired
 
-    if (!isPro) {
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .background(CyberDarkCanvas)
-                .padding(24.dp)
-                .testTag("wifi_spectrum_locked_container"),
-            contentAlignment = Alignment.Center
-        ) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
-                border = androidx.compose.foundation.BorderStroke(1.5.dp, Color(0xFFFFD700))
-            ) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Surface(
-                        shape = androidx.compose.foundation.shape.CircleShape,
-                        color = Color(0xFFFFD700).copy(alpha = 0.15f),
-                        modifier = Modifier.size(72.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Lock,
-                                contentDescription = null,
-                                tint = Color(0xFFFFD700),
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text(
-                        text = "محلل طيف الواي فاي مقفل",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFFFFD700)
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Text(
-                        text = com.example.domain.subscription.SubscriptionLimits.WIFI_SPECTRUM_LOCKED_MESSAGE_AR,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.LightGray,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            text = "✨ ميزات النسخة الاحترافية (PRO):",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = BrandCyanPrimary
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text("• تحليل فوري لترددات 2.4GHz و 5GHz", style = MaterialTheme.typography.bodySmall, color = Color.White)
-                        Text("• فحص تداخل القنوات وحساب التشويش ونقاط التغطية", style = MaterialTheme.typography.bodySmall, color = Color.White)
-                        Text("• فواتير وأجهزة مايكروتك غير محدودة", style = MaterialTheme.typography.bodySmall, color = Color.White)
-                    }
-
-                    Spacer(modifier = Modifier.height(20.dp))
-
-                    Button(
-                        onClick = onNavigateToSubscription,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD700)),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("upgrade_pro_wifi_btn")
-                    ) {
-                        Text(
-                            text = "ترقية الاشتراك وتفعيل Pro الآن",
-                            color = Color.Black,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    val context = androidx.compose.ui.platform.LocalContext.current
-                    OutlinedButton(
-                        onClick = {
-                            val licMgr = com.example.util.LicenseManager.getInstance(context)
-                            val hwId = licMgr.hardwareDeviceId
-                            val msg = com.example.domain.subscription.SubscriptionLimits.buildActivationWhatsAppMessage(hwId)
-                            com.example.util.WhatsAppDispatcher.sendTextMessage(
-                                context = context,
-                                phoneNumber = com.example.domain.subscription.SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
-                                message = msg
-                            )
-                        },
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF25D366)),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF25D366)),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("whatsapp_activate_wifi_btn")
-                    ) {
-                        Icon(
-                            painter = androidx.compose.ui.res.painterResource(id = com.example.R.drawable.ic_whatsapp),
-                            contentDescription = "واتساب",
-                            tint = Color.Unspecified,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "للتفعيل راسلنا وتساب على الرقم 770446040",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
-        return
-    }
-
     val uiState by viewModel.uiState.collectAsState()
     var showIntervalMenu by remember { mutableStateOf(false) }
+
+    val remainingFreeScans = if (isPro) Int.MAX_VALUE else licenseManager.remainingFreeSpectrumScans()
+    val isBlurLocked = !isPro && remainingFreeScans <= 0 && !uiState.isScanning
 
     // Runtime Permission Launcher for FINE_LOCATION and NEARBY_WIFI_DEVICES
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -247,17 +121,62 @@ fun WifiSpectrumScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.checkPermissionsAndScan()
+    LaunchedEffect(isPro) {
+        viewModel.refreshSubscriptionQuotaState()
     }
 
+    Box(modifier = modifier.fillMaxSize().background(CyberDarkCanvas)) {
+        val contentModifier = if (isBlurLocked) {
+            Modifier.fillMaxSize().blur(12.dp)
+        } else {
+            Modifier.fillMaxSize()
+        }
     LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .background(CyberDarkCanvas)
+        modifier = contentModifier
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (!isPro) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("wifi_free_scans_banner"),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF172235)),
+                    shape = RoundedCornerShape(12.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD700).copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "فحوصات مجانية متبقية: $remainingFreeScans من 3",
+                                color = Color(0xFFFFD700),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                text = "اشترك في Pro لفتح المسح التلقائي المستمر بلا قيود",
+                                color = Color.LightGray,
+                                fontSize = 11.sp
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onNavigateToSubscription,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD700)),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("ترقية", color = Color(0xFFFFD700), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
         // 1. Permission Warning Banner if missing
         if (!uiState.hasPermissions || uiState.scanState is ScanState.NoPermission) {
             item {
@@ -863,6 +782,127 @@ fun WifiSpectrumScreen(
         item {
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+
+    if (isBlurLocked) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(24.dp)
+                .testTag("wifi_spectrum_locked_container"),
+            contentAlignment = Alignment.Center
+        ) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+                border = androidx.compose.foundation.BorderStroke(1.5.dp, Color(0xFFFFD700))
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(0xFFFFD700).copy(alpha = 0.16f),
+                        modifier = Modifier.size(64.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = Color(0xFFFFD700),
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "استهلكت الفحوصات المجانية (3/3)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFFFD700)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = com.example.domain.subscription.SubscriptionLimits.WIFI_SPECTRUM_LOCKED_MESSAGE_AR,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.LightGray,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    if (!subscriptionStatus.hasUsedTrial) {
+                        Button(
+                            onClick = {
+                                licenseManager.startProTrial()
+                                viewModel.refreshSubscriptionQuotaState()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("start_trial_wifi_btn")
+                        ) {
+                            Text(
+                                text = "تفعيل تجربة Pro المجانية (7 أيام)",
+                                color = Color.Black,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    Button(
+                        onClick = onNavigateToSubscription,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD700)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("upgrade_pro_wifi_btn")
+                    ) {
+                        Text(
+                            text = "ترقية الاشتراك وفتح المحلل الآن",
+                            color = Color.Black,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            val hwId = licenseManager.hardwareDeviceId
+                            val msg = com.example.domain.subscription.SubscriptionLimits.buildActivationWhatsAppMessage(hwId)
+                            com.example.util.WhatsAppDispatcher.sendTextMessage(
+                                context = context,
+                                phoneNumber = com.example.domain.subscription.SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
+                                message = msg
+                            )
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF25D366)),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF25D366)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .testTag("whatsapp_activate_wifi_btn")
+                    ) {
+                        Icon(
+                            painter = androidx.compose.ui.res.painterResource(id = com.example.R.drawable.ic_whatsapp),
+                            contentDescription = "واتساب",
+                            tint = Color.Unspecified,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "راسلنا وتساب على الرقم 770446040",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
     }
 }
 

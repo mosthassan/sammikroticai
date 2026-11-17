@@ -426,6 +426,190 @@ class FirestoreSyncManager(
     }
 
     /**
+     * Fetches dynamic payment methods, plan prices, and FX rates from app_config/subscription_settings.
+     * Falls back to cached settings if offline or unavailable.
+     */
+    suspend fun fetchSubscriptionSettings(): com.example.domain.subscription.DynamicSubscriptionConfig =
+        withContext(Dispatchers.IO) {
+            val licenseMgr = com.example.util.LicenseManager.getInstance(context)
+            val adapter = effectiveAdapter
+            if (!adapter.isAvailable()) {
+                return@withContext licenseMgr.loadCachedSubscriptionSettings()
+            }
+            return@withContext try {
+                val map = adapter.get("app_config/subscription_settings")
+                if (map != null) {
+                    val parsed = com.example.domain.subscription.DynamicSubscriptionConfig.fromMap(map)
+                    licenseMgr.saveCachedSubscriptionSettings(parsed)
+                    parsed
+                } else {
+                    licenseMgr.loadCachedSubscriptionSettings()
+                }
+            } catch (e: Exception) {
+                Log.w("FirestoreSyncManager", "fetchSubscriptionSettings fallback to cache: ${e.message}")
+                licenseMgr.loadCachedSubscriptionSettings()
+            }
+        }
+
+    /**
+     * Saves updated payment methods, prices, and FX rates to app_config/subscription_settings (Admin only).
+     */
+    suspend fun saveSubscriptionSettings(
+        config: com.example.domain.subscription.DynamicSubscriptionConfig
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة على هذا الجهاز"))
+        }
+        return@withContext try {
+            adapter.set("app_config/subscription_settings", config.toMap(), false)
+            com.example.util.LicenseManager.getInstance(context).saveCachedSubscriptionSettings(config)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "saveSubscriptionSettings error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Submits a manual transfer activation request (with compressed Base64 receipt image) to `subscription_requests`.
+     */
+    suspend fun submitSubscriptionRequest(
+        request: com.example.domain.subscription.SubscriptionRequest
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو لا يوجد اتصال بالإنترنت"))
+        }
+        val fbAuthUid = adapter.currentAuthUid()
+        if (fbAuthUid.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب Google أولاً قبل إرسال طلب التفعيل."))
+        }
+        return@withContext try {
+            val normalized = request.copy(
+                userId = fbAuthUid,
+                status = com.example.domain.subscription.SubscriptionRequest.STATUS_PENDING,
+                createdAtEpochMs = System.currentTimeMillis()
+            )
+            adapter.set("subscription_requests/${normalized.id}", normalized.toMap(), false)
+            Result.success(normalized.id)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "submitSubscriptionRequest error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches subscription activation requests submitted by the current authenticated user.
+     */
+    suspend fun fetchUserSubscriptionRequests(
+        uid: String
+    ): List<com.example.domain.subscription.SubscriptionRequest> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        val effectiveUid = adapter.currentAuthUid()?.takeIf { it.isNotBlank() } ?: uid.trim()
+        if (!adapter.isAvailable() || effectiveUid.isBlank()) return@withContext emptyList()
+        return@withContext try {
+            val rows = adapter.queryCollection("subscription_requests", "userId", effectiveUid)
+            rows.map { map ->
+                val id = map["id"]?.toString().orEmpty()
+                com.example.domain.subscription.SubscriptionRequest.fromMap(id, map)
+            }.sortedByDescending { it.createdAtEpochMs }
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "fetchUserSubscriptionRequests error: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /**
+     * Fetches all incoming subscription activation requests for Admin review.
+     */
+    suspend fun fetchAllSubscriptionRequests(): Result<List<com.example.domain.subscription.SubscriptionRequest>> =
+        withContext(Dispatchers.IO) {
+            val adapter = effectiveAdapter
+            if (!adapter.isAvailable()) {
+                return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
+            }
+            return@withContext try {
+                val docs = adapter.listCollection("subscription_requests")
+                val list = docs.map { (docId, map) ->
+                    com.example.domain.subscription.SubscriptionRequest.fromMap(docId, map)
+                }.sortedByDescending { it.createdAtEpochMs }
+                Result.success(list)
+            } catch (e: Exception) {
+                Log.w("FirestoreSyncManager", "fetchAllSubscriptionRequests error: ${e.message}")
+                Result.failure(e)
+            }
+        }
+
+    /**
+     * Approves a manual transfer request: activates user's cloud subscription and marks request APPROVED.
+     */
+    suspend fun approveSubscriptionRequest(
+        request: com.example.domain.subscription.SubscriptionRequest,
+        approvedTier: com.example.domain.subscription.SubscriptionTier,
+        durationMonths: Int,
+        adminEmail: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
+        }
+        return@withContext try {
+            val now = System.currentTimeMillis()
+            val expiryMs = if (durationMonths > 0) now + (durationMonths.toLong() * 30L * 24L * 60L * 60L * 1000L) else -1L
+            val subOk = setCloudSubscription(
+                targetUid = request.userId,
+                tier = approvedTier.name,
+                expirationEpochMs = if (expiryMs > 0L) expiryMs else null,
+                customerName = request.customerName.ifBlank { request.userEmail }
+            )
+            if (!subOk) {
+                return@withContext Result.failure(IllegalStateException("فشل تفعيل اشتراك المستخدم في Firestore"))
+            }
+            val updates = mapOf(
+                "status" to com.example.domain.subscription.SubscriptionRequest.STATUS_APPROVED,
+                "requestedTier" to approvedTier.name,
+                "durationMonths" to durationMonths,
+                "reviewedAtEpochMs" to now,
+                "reviewedBy" to adminEmail,
+                "rejectionReason" to ""
+            )
+            adapter.set("subscription_requests/${request.id}", updates, true)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "approveSubscriptionRequest error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Rejects a manual transfer request with an admin reason.
+     */
+    suspend fun rejectSubscriptionRequest(
+        requestId: String,
+        reason: String,
+        adminEmail: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
+        }
+        return@withContext try {
+            val updates = mapOf(
+                "status" to com.example.domain.subscription.SubscriptionRequest.STATUS_REJECTED,
+                "rejectionReason" to reason.trim(),
+                "reviewedAtEpochMs" to System.currentTimeMillis(),
+                "reviewedBy" to adminEmail
+            )
+            adapter.set("subscription_requests/$requestId", updates, true)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "rejectSubscriptionRequest error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Chunked, GZIP compressed, AES-256-GCM Encrypted Cloud Push.
      * Enforces concurrency lock, per-chunk uploads with retry, and atomic manifest commit.
      */
