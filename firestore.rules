@@ -83,27 +83,47 @@ service cloud.firestore {
       allow get: if true;
       allow list: if false;
 
-      // Created either by the network owner, authorized agent (for POS), or by the person themself.
-      // The document id must equal the email, so nobody can squat another email.
+      // Created either by the network owner (for subordinates), authorized agent (for POS),
+      // or by a new user registering strictly as their own NETWORK_OWNER.
+      // Self-creation or self-promotion to DISTRIBUTOR_AGENT is strictly forbidden.
       allow create: if signedIn()
         && request.resource.data.get('email', '').lower() == emailKey.lower()
-        && ((!isCallerSubordinateRole() && request.resource.data.get('ownerUid', '') == request.auth.uid)
-            || emailIs(request.resource.data.get('email', '').lower())
-            || (request.resource.data.get('role', '') == 'POS_MERCHANT'
-                && isAuthorizedAgentForPosCodes(request.resource.data.get('networkId', ''))));
+        && (
+          (emailIs(emailKey.lower())
+            && !isCallerSubordinateRole()
+            && request.resource.data.get('role', '') == 'NETWORK_OWNER'
+            && request.resource.data.get('ownerUid', '') == request.auth.uid
+            && (!exists(/databases/$(database)/documents/users/$(request.resource.data.get('networkId', '')))
+                || request.resource.data.get('networkId', '') == request.auth.uid))
+          || (!isCallerSubordinateRole()
+            && !emailIs(emailKey.lower())
+            && request.resource.data.get('ownerUid', '') == request.auth.uid
+            && request.resource.data.get('role', '') in ['DISTRIBUTOR_AGENT', 'POS_MERCHANT']
+            && (!exists(/databases/$(database)/documents/users/$(request.resource.data.get('networkId', '')))
+                || request.resource.data.get('networkId', '') == request.auth.uid))
+          || (!emailIs(emailKey.lower())
+            && request.resource.data.get('role', '') == 'POS_MERCHANT'
+            && isAuthorizedAgentForPosCodes(request.resource.data.get('networkId', '')))
+        );
 
       // Owner or authorized Agent (for POS in their network): control;
-      // The person themself: only harmless profile fields, unless they are a NETWORK_OWNER.
+      // The person themself: only harmless profile fields; NETWORK_OWNER cannot self-promote to another network/role.
       allow update: if signedIn() && (
         (!isCallerSubordinateRole()
           && (ownerOf(resource.data) || resource.data.get('networkId', '') == request.auth.uid)
-          && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', ''))
+          && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', '')
+          && request.resource.data.get('networkId', '') == resource.data.get('networkId', '')
+          && !(emailIs(emailKey.lower()) && request.resource.data.get('role', '') == 'DISTRIBUTOR_AGENT'))
         || (resource.data.get('role', '') == 'POS_MERCHANT'
           && request.resource.data.get('role', '') == 'POS_MERCHANT'
           && isAuthorizedAgentForPosCodes(resource.data.get('networkId', ''))
-          && request.resource.data.get('networkId', '') == resource.data.get('networkId', ''))
+          && request.resource.data.get('networkId', '') == resource.data.get('networkId', '')
+          && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', ''))
         || (emailIs(resource.data.get('email', '').lower())
-          && (resource.data.get('role', '') == 'NETWORK_OWNER'
+          && ((resource.data.get('role', '') == 'NETWORK_OWNER'
+                && request.resource.data.get('role', '') == 'NETWORK_OWNER'
+                && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', '')
+                && request.resource.data.get('networkId', '') == resource.data.get('networkId', ''))
               || request.resource.data.diff(resource.data).affectedKeys()
                    .hasOnly(['uid', 'displayName', 'updatedAtEpochMs', 'updatedAt'])))
       );
@@ -124,7 +144,9 @@ service cloud.firestore {
       allow create: if signedIn()
         && request.resource.data.get('code', '') == code
         && ((!isCallerSubordinateRole()
-              && request.resource.data.get('ownerUid', '') == request.auth.uid)
+              && request.resource.data.get('ownerUid', '') == request.auth.uid
+              && (!exists(/databases/$(database)/documents/users/$(request.resource.data.get('networkId', '')))
+                  || request.resource.data.get('networkId', '') == request.auth.uid))
             || (request.resource.data.get('role', '') == 'POS_MERCHANT'
                 && isAuthorizedAgentForPosCodes(request.resource.data.get('networkId', ''))));
       allow update: if signedIn()
@@ -132,7 +154,8 @@ service cloud.firestore {
         && ((!isCallerSubordinateRole()
               && (resource.data.get('ownerUid', '') == request.auth.uid
                   || resource.data.get('networkId', '') == request.auth.uid)
-              && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', ''))
+              && request.resource.data.get('ownerUid', '') == resource.data.get('ownerUid', '')
+              && request.resource.data.get('networkId', '') == resource.data.get('networkId', ''))
             || (resource.data.get('role', '') == 'POS_MERCHANT'
                 && request.resource.data.get('role', '') == 'POS_MERCHANT'
                 && isAuthorizedAgentForPosCodes(resource.data.get('networkId', ''))
@@ -157,12 +180,23 @@ service cloud.firestore {
 
       allow create: if signedIn()
         && request.resource.data.get('sanitizedEmail', '') == emailKey
-        && emailIs(request.resource.data.get('email', '').lower());
+        && emailIs(request.resource.data.get('email', '').lower())
+        && (
+          (request.resource.data.get('role', '') == 'NETWORK_OWNER'
+            && !isCallerSubordinateRole()
+            && (!exists(/databases/$(database)/documents/users/$(request.resource.data.get('networkId', '')))
+                || request.resource.data.get('networkId', '') == request.auth.uid))
+          || (request.resource.data.get('role', '') == 'DISTRIBUTOR_AGENT'
+            && isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', '')))
+          || request.resource.data.get('role', '') == 'POS_MERCHANT'
+        );
 
       allow update: if signedIn()
         && (resource.data.get('uid', '') == request.auth.uid
             || emailIs(resource.data.get('email', '').lower()))
-        && (resource.data.get('role', '') == 'NETWORK_OWNER'
+        && ((resource.data.get('role', '') == 'NETWORK_OWNER'
+              && request.resource.data.get('role', '') == 'NETWORK_OWNER'
+              && request.resource.data.get('networkId', '') == resource.data.get('networkId', ''))
             || request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['uid', 'displayName', 'updatedAt', 'sanitizedEmail']));
 
@@ -181,6 +215,8 @@ service cloud.firestore {
       allow create: if signedIn()
         && ((!isCallerSubordinateRole()
               && (request.resource.data.get('ownerUid', '') == request.auth.uid
+                  || request.auth.uid == networkId)
+              && (!exists(/databases/$(database)/documents/users/$(networkId))
                   || request.auth.uid == networkId))
             || (request.resource.data.get('role', '') == 'POS_MERCHANT'
                 && isAuthorizedAgentForPosCodes(networkId)));

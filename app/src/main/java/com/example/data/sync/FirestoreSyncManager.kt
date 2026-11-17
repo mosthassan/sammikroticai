@@ -217,6 +217,11 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
     }
 }
 
+class LocalDataOverwriteBlockedException(
+    message: String,
+    val report: com.example.domain.usecase.LocalChangesSinceSyncReport
+) : IllegalStateException(message)
+
 /**
  * Production-Grade Cloud Backup & Restore Architecture.
  * Scoped strictly under the authenticated user.
@@ -886,6 +891,11 @@ class FirestoreSyncManager(
         }
     }
 
+    suspend fun checkLocalChangesSinceLastSync(): com.example.domain.usecase.LocalChangesSinceSyncReport {
+        val lastSyncMs = prefs.getLong("last_sync_timestamp", 0L)
+        return backupRestoreUseCase.inspectLocalChangesSince(lastSyncMs)
+    }
+
     /**
      * Atomic & Fail-Safe Cloud Restore.
      * Supports both chunked AES-256-GCM encrypted backups and legacy backward compatibility.
@@ -894,7 +904,8 @@ class FirestoreSyncManager(
         uid: String,
         userEmail: String,
         passphrase: String = "",
-        onProgress: ((String, Float) -> Unit)? = null
+        onProgress: ((String, Float) -> Unit)? = null,
+        allowOverwriteWithNewerLocalData: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
         val currentRole = activeRoleProvider?.invoke()
         if (currentRole != null && currentRole != com.example.data.auth.AppUserRole.NETWORK_OWNER) {
@@ -932,6 +943,15 @@ class FirestoreSyncManager(
                 val err = "يرجى تسجيل الدخول بحساب Google أولاً عبر زر 'دخول Google بنقرة' لتوثيق صلاحيات السحابة في Firebase وتجنب رفض الصلاحيات (PERMISSION_DENIED)"
                 _syncState.value = SyncState.Error(err)
                 return@withContext Result.failure(IllegalStateException(err))
+            }
+
+            if (!allowOverwriteWithNewerLocalData) {
+                val localChanges = checkLocalChangesSinceLastSync()
+                if (localChanges.hasNewerLocalData) {
+                    val blockMsg = "تم إيقاف السحب السحابي التلقائي لحماية البيانات المحلية: توجد ${localChanges.newerDocumentsCount} فواتير/مستندات و ${localChanges.newerJournalEntriesCount} قيود يومية أُنشئت محلياً بعد آخر مزامنة."
+                    _syncState.value = SyncState.Error(blockMsg)
+                    return@withContext Result.failure(LocalDataOverwriteBlockedException(blockMsg, localChanges))
+                }
             }
 
             _syncState.value = SyncState.InProgress("فحص النسخ السحابية المتوفرة...", 0.1f)
@@ -2081,15 +2101,16 @@ class FirestoreSyncManager(
         }
         try {
             val existingGlobal = adapter.get("global_role_directory/$cleanEmail")
-            val globalPayload: Map<String, Any?> = if (existingGlobal != null && normalized.role != com.example.data.auth.AppUserRole.NETWORK_OWNER) {
-                mapOf(
+            if (existingGlobal != null && normalized.role != com.example.data.auth.AppUserRole.NETWORK_OWNER) {
+                val safeUpdate = mapOf(
                     "uid" to normalized.uid,
                     "displayName" to normalized.displayName,
                     "updatedAtEpochMs" to normalized.updatedAt
                 )
-            } else {
+                adapter.set("global_role_directory/$cleanEmail", safeUpdate, true)
+            } else if (normalized.role != com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT) {
                 val ownerUid = resolveOwnerAuthUid(adapter, normalized.uid, normalized.networkId)
-                mapOf(
+                val globalPayload = mapOf(
                     "email" to cleanEmail,
                     "role" to normalized.role.name,
                     "networkId" to normalized.networkId,
@@ -2104,8 +2125,8 @@ class FirestoreSyncManager(
                     "uid" to normalized.uid,
                     "ownerUid" to ownerUid
                 )
+                adapter.set("global_role_directory/$cleanEmail", globalPayload, true)
             }
-            adapter.set("global_role_directory/$cleanEmail", globalPayload, true)
 
             val path = "users_by_email/$safeKey"
             val existingUserByEmail = adapter.get(path)

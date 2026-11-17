@@ -22,4 +22,6 @@ keystore.properties
 app/google-services.json
 .aistudio/
 /.aistudio/
+priv.b64
+*.b64
 

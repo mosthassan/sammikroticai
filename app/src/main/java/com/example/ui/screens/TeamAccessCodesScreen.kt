@@ -74,6 +74,7 @@ fun TeamAccessCodesScreen(
     var newAgentPin by remember { mutableStateOf("") }
     var newAgentPhone by remember { mutableStateOf("") }
     var newAgentPerms by remember { mutableStateOf(AgentPermissions()) }
+    val sessionTypedPins = remember { mutableStateMapOf<String, String>() }
 
     // POS Search State
     var posSearchQuery by remember { mutableStateOf("") }
@@ -377,7 +378,12 @@ fun TeamAccessCodesScreen(
                                             OutlinedTextField(
                                                 value = newAgentPin,
                                                 onValueChange = { newAgentPin = it },
-                                                label = { Text("رمز PIN (اختياري)") },
+                                                label = {
+                                                    Text(
+                                                        if (editingAgentCode != null) "رمز PIN جديد (اتركه فارغاً للإبقاء)"
+                                                        else "رمز PIN (اختياري)"
+                                                    )
+                                                },
                                                 placeholder = { Text("1234") },
                                                 singleLine = true,
                                                 modifier = Modifier
@@ -425,6 +431,7 @@ fun TeamAccessCodesScreen(
                                                     ).show()
                                                     return@Button
                                                 }
+                                                val typedPinForShare = newAgentPin.trim()
                                                 viewModel.createOrUpdateAgentInviteCode(
                                                     agentName = newAgentName,
                                                     agentEmail = newAgentEmail,
@@ -432,7 +439,10 @@ fun TeamAccessCodesScreen(
                                                     agentPhone = newAgentPhone,
                                                     permissions = newAgentPerms,
                                                     existingCode = editingAgentCode
-                                                ) {
+                                                ) { createdEntry ->
+                                                    if (typedPinForShare.isNotBlank()) {
+                                                        sessionTypedPins[createdEntry.code] = typedPinForShare
+                                                    }
                                                     newAgentName = ""
                                                     newAgentEmail = ""
                                                     newAgentPin = ""
@@ -494,6 +504,7 @@ fun TeamAccessCodesScreen(
                             AgentAccessCodeCard(
                                 entry = entry,
                                 networkName = networkName,
+                                sessionTypedPin = sessionTypedPins[entry.code].orEmpty(),
                                 onPermissionsUpdated = { updatedPerms ->
                                     viewModel.updateAgentPermissions(entry.code, updatedPerms)
                                 },
@@ -504,7 +515,7 @@ fun TeamAccessCodesScreen(
                                     editingAgentCode = entry.code
                                     newAgentName = entry.agentName
                                     newAgentEmail = entry.email
-                                    newAgentPin = entry.agentPin
+                                    newAgentPin = ""
                                     newAgentPhone = entry.agentPhone
                                     newAgentPerms = entry.permissions
                                     showCreateAgentForm = true
@@ -776,6 +787,7 @@ private fun PermissionSwitchRow(
 private fun AgentAccessCodeCard(
     entry: AccessCodeEntry,
     networkName: String,
+    sessionTypedPin: String = "",
     onPermissionsUpdated: (AgentPermissions) -> Unit,
     onToggleActive: (Boolean) -> Unit,
     onEditClicked: () -> Unit,
@@ -825,11 +837,11 @@ private fun AgentAccessCodeCard(
                             )
                         }
                     }
-                    if (entry.agentPin.isNotBlank() || entry.agentPhone.isNotBlank()) {
+                    if (entry.requiresPinVerification() || entry.agentPhone.isNotBlank()) {
                         Text(
                             buildString {
-                                if (entry.agentPin.isNotBlank()) append("رمز PIN: ${entry.agentPin}")
-                                if (entry.agentPin.isNotBlank() && entry.agentPhone.isNotBlank()) append("  •  ")
+                                if (entry.requiresPinVerification()) append("رمز PIN: مفعّل (مشفر)")
+                                if (entry.requiresPinVerification() && entry.agentPhone.isNotBlank()) append("  •  ")
                                 if (entry.agentPhone.isNotBlank()) append("هاتف: ${entry.agentPhone}")
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -877,7 +889,7 @@ private fun AgentAccessCodeCard(
                             networkName = networkName,
                             agentName = entry.agentName,
                             code = entry.code,
-                            pin = entry.agentPin
+                            pin = sessionTypedPin
                         )
                         shareViaWhatsApp(context, entry.agentPhone, msg)
                     },

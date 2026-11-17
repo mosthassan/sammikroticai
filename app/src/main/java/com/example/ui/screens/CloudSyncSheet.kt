@@ -102,6 +102,7 @@ fun CloudSyncSheet(
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
+    val appLockManager = remember(context) { com.example.util.AppLockManager.getInstance(context) }
     val activity = remember(context) { context.findActivity() }
 
     val currentUser by viewModel.currentUser.collectAsState()
@@ -894,11 +895,22 @@ fun CloudSyncSheet(
                     // 1-Tap Share Compressed Full Backup Button
                     Button(
                         onClick = {
-                            localBackupIsError = false
-                            viewModel.exportAndShareLocalBackup(context) { success, msg ->
-                                localBackupIsError = !success
-                                localBackupMessage = msg
-                            }
+                            appLockManager.runWithSensitiveActionAuth(
+                                context = context,
+                                title = "تصدير النسخة الاحتياطية",
+                                subtitle = "تحقق بالبصمة أو رمز قفل الهاتف لتصدير ومشاركة النسخة الاحتياطية",
+                                onError = { err ->
+                                    localBackupIsError = true
+                                    localBackupMessage = err
+                                },
+                                onAuthorized = {
+                                    localBackupIsError = false
+                                    viewModel.exportAndShareLocalBackup(context) { success, msg ->
+                                        localBackupIsError = !success
+                                        localBackupMessage = msg
+                                    }
+                                }
+                            )
                         },
                         enabled = !isBackupExporting,
                         modifier = Modifier
@@ -957,15 +969,26 @@ fun CloudSyncSheet(
 
                         OutlinedButton(
                             onClick = {
-                                viewModel.exportBackupForClipboard(
-                                    onCopySafe = { json ->
-                                        clipboard.setText(AnnotatedString(json))
-                                        localBackupIsError = false
-                                        localBackupMessage = "تم نسخ كود النسخة الاحتياطية إلى الحافظة بنجاح (${json.length} حرف)"
-                                    },
-                                    onTooLarge = { warnMsg ->
+                                appLockManager.runWithSensitiveActionAuth(
+                                    context = context,
+                                    title = "تصدير النسخة الاحتياطية",
+                                    subtitle = "تحقق بالبصمة أو رمز قفل الهاتف لنسخ كود النسخة الاحتياطية",
+                                    onError = { err ->
                                         localBackupIsError = true
-                                        localBackupMessage = warnMsg
+                                        localBackupMessage = err
+                                    },
+                                    onAuthorized = {
+                                        viewModel.exportBackupForClipboard(
+                                            onCopySafe = { json ->
+                                                clipboard.setText(AnnotatedString(json))
+                                                localBackupIsError = false
+                                                localBackupMessage = "تم نسخ كود النسخة الاحتياطية إلى الحافظة بنجاح (${json.length} حرف)"
+                                            },
+                                            onTooLarge = { warnMsg ->
+                                                localBackupIsError = true
+                                                localBackupMessage = warnMsg
+                                            }
+                                        )
                                     }
                                 )
                             },

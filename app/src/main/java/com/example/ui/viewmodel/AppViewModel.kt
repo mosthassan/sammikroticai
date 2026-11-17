@@ -101,6 +101,11 @@ data class DashboardSummary(
     val isBalanced: Boolean = true
 )
 
+data class CloudSyncConflictPrompt(
+    val remoteMeta: com.example.data.sync.CloudBackupMeta,
+    val localReport: com.example.domain.usecase.LocalChangesSinceSyncReport
+)
+
 enum class PeriodFilter(val title: String) {
     TODAY("اليوم"),
     THIS_WEEK("هذا الأسبوع"),
@@ -541,6 +546,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // Prompt for restoring remote backup on empty/fresh app
     val pendingCloudRestorePrompt = MutableStateFlow<com.example.data.sync.CloudBackupMeta?>(null)
 
+    // Prompt when newer local documents/entries exist before automatic cloud overwrite
+    val pendingSyncOverwriteConflictPrompt = MutableStateFlow<CloudSyncConflictPrompt?>(null)
+
     init {
         viewModelScope.launch {
             networkRepository.config.collect { conf ->
@@ -602,11 +610,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         val lastLocalSync = syncManager.syncMetadata.value?.lastSyncedAt ?: 0L
                         if (remoteMeta.timestamp > lastLocalSync && autoSyncEnabled.value) {
-                            _userMessage.emit("جاري مزامنة السجلات السحابية المحدثة...")
-                            val pullRes = syncManager.syncPull(safeUid, user.email)
-                            if (pullRes.isSuccess) {
-                                refreshDashboard()
-                                runInvariantCheck()
+                            val localChanges = syncManager.checkLocalChangesSinceLastSync()
+                            if (localChanges.hasNewerLocalData) {
+                                pendingSyncOverwriteConflictPrompt.value = CloudSyncConflictPrompt(
+                                    remoteMeta = remoteMeta,
+                                    localReport = localChanges
+                                )
+                                _userMessage.emit("تنبيه حماية البيانات: توجد ${localChanges.newerDocumentsCount} فواتير/مستندات و ${localChanges.newerJournalEntriesCount} قيود محلية أحدث من آخر مزامنة. تم إيقاف الاستبدال التلقائي لحين تأكيدك.")
+                            } else {
+                                _userMessage.emit("جاري مزامنة السجلات السحابية المحدثة...")
+                                val pullRes = syncManager.syncPull(
+                                    uid = safeUid,
+                                    userEmail = user.email,
+                                    allowOverwriteWithNewerLocalData = false
+                                )
+                                if (pullRes.isSuccess) {
+                                    refreshDashboard()
+                                    runInvariantCheck()
+                                } else {
+                                    val ex = pullRes.exceptionOrNull()
+                                    if (ex is com.example.data.sync.LocalDataOverwriteBlockedException) {
+                                        pendingSyncOverwriteConflictPrompt.value = CloudSyncConflictPrompt(
+                                            remoteMeta = remoteMeta,
+                                            localReport = ex.report
+                                        )
+                                        _userMessage.emit(ex.message ?: "تم إيقاف السحب التلقائي لحماية البيانات المحلية")
+                                    }
+                                }
                             }
                         }
                     }
@@ -634,6 +664,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val prompt = pendingCloudRestorePrompt.value ?: return
         pendingCloudRestorePrompt.value = null
         restoreFromCloud(prompt.uid, prompt.userEmail)
+    }
+
+    fun dismissSyncConflictPrompt() {
+        pendingSyncOverwriteConflictPrompt.value = null
+    }
+
+    fun confirmOverwriteLocalWithCloudBackup() {
+        val prompt = pendingSyncOverwriteConflictPrompt.value ?: return
+        pendingSyncOverwriteConflictPrompt.value = null
+        viewModelScope.launch {
+            try {
+                val res = syncManager.syncPull(
+                    uid = prompt.remoteMeta.uid,
+                    userEmail = prompt.remoteMeta.userEmail,
+                    allowOverwriteWithNewerLocalData = true
+                )
+                if (res.isSuccess) {
+                    _userMessage.emit(res.getOrNull() ?: "تمت استعادة النسخة السحابية وتحديث البيانات المحلية بنجاح")
+                    refreshDashboard()
+                    runInvariantCheck()
+                } else {
+                    _userMessage.emit(res.exceptionOrNull()?.localizedMessage ?: "تعذر استعادة النسخة السحابية")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _userMessage.emit("خطأ أثناء الاستعادة من السحابة: ${t.localizedMessage ?: t.message}")
+            }
+        }
+    }
+
+    fun pushLocalChangesInsteadOfPull() {
+        pendingSyncOverwriteConflictPrompt.value = null
+        syncPushToFirebase()
     }
 
     fun refreshDashboard() {
@@ -717,8 +781,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         unitPriceMinor: Long,
         cashPaidMinor: Long,
         treasuryId: String,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_qsale_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
@@ -740,7 +806,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     cashPaidMinor = cashPaidMinor,
                     treasuryId = treasuryId,
                     fiscalYear = fiscalYear,
-                    dateEpochDay = today
+                    dateEpochDay = today,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم تسجيل البيع السريع وترحيله بنجاح")
                 refreshDashboard()
@@ -759,8 +826,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         currency: CurrencyCode,
         exchangeRate: ExchangeRate,
         notes: String,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_sinv_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
@@ -781,7 +850,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     exchangeRate = exchangeRate,
                     cardItems = cardItems,
                     serviceItems = serviceItems,
-                    notes = notes
+                    notes = notes,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم ترحيل فاتورة المبيعات بنجاح")
                 refreshDashboard()
@@ -802,8 +872,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         cashPaidMinor: Long = 0L,
         treasuryId: String = "TR_MAIN_YER",
         notes: String = "",
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_sinvs_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
@@ -824,7 +896,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     exchangeRate = exchangeRate,
                     cardItems = cardItems,
                     serviceItems = serviceItems,
-                    notes = notes
+                    notes = notes,
+                    idempotencyKey = "${opKey}_inv"
                 )
                 if (cashPaidMinor > 0L) {
                     val allocAmount = minOf(cashPaidMinor, doc.totalMinor)
@@ -837,7 +910,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         currency = currency,
                         exchangeRate = exchangeRate,
                         allocations = listOf(InvoiceAllocationSpec(doc.id, allocAmount)),
-                        notes = "سند قبض سداد/دفعة مقدمة لفاتورة مبيعات #${doc.docNumber}"
+                        notes = "سند قبض سداد/دفعة مقدمة لفاتورة مبيعات #${doc.docNumber}",
+                        idempotencyKey = "${opKey}_rcv"
                     )
                 }
                 _userMessage.emit("تم إصدار الفاتورة وخصم المخزن بنجاح")
@@ -872,9 +946,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         notes: String,
         rateZone: RateZone = RateZone.DEFAULT,
         rateSource: com.example.core.model.RateSource = com.example.core.model.RateSource.SYSTEM_DAILY,
+        idempotencyKey: String? = null,
         onError: (String) -> Unit = {},
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_rcpt_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = getLocalNow()
@@ -891,7 +967,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     allocations = allocations,
                     notes = notes,
                     rateZone = rateZone,
-                    rateSource = rateSource
+                    rateSource = rateSource,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم ترحيل سند القبض وتخصيصه بنجاح")
                 refreshDashboard()
@@ -917,9 +994,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         notes: String,
         rateZone: RateZone = RateZone.DEFAULT,
         rateSource: com.example.core.model.RateSource = com.example.core.model.RateSource.SYSTEM_DAILY,
+        idempotencyKey: String? = null,
         onError: (String) -> Unit = {},
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_pmt_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = getLocalNow()
@@ -938,7 +1017,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     invoiceAllocations = invoiceAllocations,
                     notes = notes,
                     rateZone = rateZone,
-                    rateSource = rateSource
+                    rateSource = rateSource,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم ترحيل سند الصرف بنجاح")
                 refreshDashboard()
@@ -959,9 +1039,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         notes: String,
         rateZone: RateZone = RateZone.DEFAULT,
         rateSource: com.example.core.model.RateSource = com.example.core.model.RateSource.SYSTEM_DAILY,
+        idempotencyKey: String? = null,
         onError: (String) -> Unit = {},
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_fx_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val sourceTreasury = db.treasuryDao().getTreasuryById(sourceTreasuryId) ?: error("Source not found")
@@ -982,7 +1064,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         dateEpochDay = com.example.core.time.AppClock.todayEpochDay(),
                         notes = notes,
                         rateZone = rateZone,
-                        rateSource = rateSource
+                        rateSource = rateSource,
+                        idempotencyKey = opKey
                     )
                 } else {
                     repository.ledgerWriter.postCurrencyExchange(
@@ -994,7 +1077,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         dateEpochDay = com.example.core.time.AppClock.todayEpochDay(),
                         notes = notes,
                         rateZone = rateZone,
-                        rateSource = rateSource
+                        rateSource = rateSource,
+                        idempotencyKey = opKey
                     )
                 }
                 _userMessage.emit("تم ترحيل العملية بنجاح")
@@ -1016,8 +1100,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         exchangeRate: ExchangeRate,
         notes: String,
         rateZone: RateZone = RateZone.DEFAULT,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_cap_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = com.example.core.time.AppClock.todayLocalDate()
@@ -1031,7 +1117,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     currency = currency,
                     exchangeRate = exchangeRate,
                     notes = notes,
-                    rateZone = rateZone
+                    rateZone = rateZone,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم تسجيل سند مساهمة رأس المال بنجاح")
                 refreshDashboard()
@@ -1051,8 +1138,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         usefulLifeMonths: Int,
         notes: String,
         rateZone: RateZone = RateZone.DEFAULT,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_ikcap_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = com.example.core.time.AppClock.todayLocalDate()
@@ -1066,7 +1155,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     exchangeRate = exchangeRate,
                     usefulLifeMonths = usefulLifeMonths,
                     notes = notes,
-                    rateZone = rateZone
+                    rateZone = rateZone,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم ترحيل المساهمة العينية وقيد الأصل الثابت بنجاح")
                 refreshDashboard()
@@ -1084,8 +1174,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         exchangeRate: ExchangeRate,
         notes: String,
         rateZone: RateZone = RateZone.DEFAULT,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_mikcap_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = com.example.core.time.AppClock.todayLocalDate()
@@ -1097,7 +1189,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     currency = currency,
                     exchangeRate = exchangeRate,
                     notes = notes,
-                    rateZone = rateZone
+                    rateZone = rateZone,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم ترحيل سند المساهمة العينية متعددة الأصول وقيد الأصول الثابتة بنجاح")
                 refreshDashboard()
@@ -1188,8 +1281,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         items: List<PurchaseItemSpec>,
         notes: String,
         rateZone: RateZone = RateZone.DEFAULT,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_pinv_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
@@ -1210,7 +1305,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     exchangeRate = exchangeRate,
                     items = items,
                     notes = notes,
-                    rateZone = rateZone
+                    rateZone = rateZone,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم ترحيل فاتورة المشتريات وتسجيل الأصول إن وُجدت")
                 refreshDashboard()
@@ -1262,8 +1358,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         exchangeRate: ExchangeRate,
         items: List<PurchaseItemSpec>,
         notes: String,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_pinvs_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val monthlyInvoices = db.documentDao().countActiveInvoicesSince(currentMonthStartEpochDay())
@@ -1297,11 +1395,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     currency = currency,
                     exchangeRate = exchangeRate,
                     items = items,
-                    notes = notes
+                    notes = notes,
+                    idempotencyKey = "${opKey}_inv"
                 )
 
                 if (isCash && !treasuryId.isNullOrBlank()) {
-                    val totalOrig = items.sumOf { it.totalMinor }
+                    val totalOrig = items.fold(0L) { acc, it -> Math.addExact(acc, it.totalMinor) }
                     writer.postPaymentVoucher(
                         recipientPartyId = vendor.id,
                         treasuryId = treasuryId,
@@ -1312,7 +1411,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         exchangeRate = exchangeRate,
                         paymentType = PaymentVoucherType.VENDOR_SETTLEMENT,
                         invoiceAllocations = listOf(InvoiceAllocationSpec(invoiceDocId = doc.id, allocatedOrigMinor = totalOrig)),
-                        notes = "سداد نقدي فوري لفاتورة المشتريات #${doc.docNumber}"
+                        notes = "سداد نقدي فوري لفاتورة المشتريات #${doc.docNumber}",
+                        idempotencyKey = "${opKey}_pmt"
                     )
                     _userMessage.emit("تم ترحيل فاتورة المشتريات #${doc.docNumber} وسدادها نقداً بنجاح")
                 } else {
@@ -1335,8 +1435,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         returnPackageId: String?,
         returnQty: Int,
         notes: String,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_cn_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = getLocalNow()
@@ -1351,7 +1453,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     amountOrigMinor = amountOrigMinor,
                     returnPackageId = returnPackageId,
                     returnQty = returnQty,
-                    notes = notes
+                    notes = notes,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم ترحيل الإشعار الدائن وإعادة الكميات إن وُجدت")
                 refreshDashboard()
@@ -1372,8 +1475,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         destCurrency: CurrencyCode,
         destRate: ExchangeRate,
         notes: String,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_tr_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = getLocalNow()
@@ -1390,7 +1495,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     destRate = destRate,
                     fiscalYear = fiscalYear,
                     dateEpochDay = today,
-                    notes = notes
+                    notes = notes,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم التحويل بين الخزائن وتسجيل فروق الصرف بنجاح")
                 refreshDashboard()
@@ -1407,8 +1513,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         destTreasuryId: String,
         destAmountOrigMinor: Long,
         notes: String,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_ex_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val now = getLocalNow()
@@ -1421,7 +1529,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     destAmountOrigMinor = destAmountOrigMinor,
                     fiscalYear = fiscalYear,
                     dateEpochDay = today,
-                    notes = notes
+                    notes = notes,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تمت مصارفة العملات بنجاح")
                 refreshDashboard()
@@ -1454,8 +1563,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         salvageProceedsMinor: Long,
         treasuryId: String?,
         notes: String,
+        idempotencyKey: String? = null,
         onSuccess: () -> Unit
     ) {
+        val opKey = idempotencyKey ?: "vm_disp_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val today = getLocalNow().toEpochDay()
@@ -1464,7 +1575,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     disposalDateEpochDay = today,
                     salvageProceedsMinor = salvageProceedsMinor,
                     treasuryId = treasuryId,
-                    notes = notes
+                    notes = notes,
+                    idempotencyKey = opKey
                 )
                 _userMessage.emit("تم استبعاد الأصل وترحيل قيود التخريد والأرباح/الخسائر الرأسمالية بنجاح")
                 refreshDashboard()
@@ -1534,12 +1646,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun reconcileTreasuryCash(treasuryId: String, actualCountMinor: Long, notes: String, onSuccess: () -> Unit) {
+    fun reconcileTreasuryCash(
+        treasuryId: String,
+        actualCountMinor: Long,
+        notes: String,
+        idempotencyKey: String? = null,
+        onSuccess: () -> Unit
+    ) {
+        val opKey = idempotencyKey ?: "vm_rec_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val today = com.example.core.time.AppClock.todayEpochDay()
                 val fy = com.example.core.time.FiscalCalendar.fiscalYearOf(today)
-                val doc = writer.reconcileTreasuryCash(treasuryId, actualCountMinor, fy, today, notes)
+                val doc = writer.reconcileTreasuryCash(treasuryId, actualCountMinor, fy, today, notes, idempotencyKey = opKey)
                 if (doc != null) {
                     _userMessage.emit("تم تسجيل قيد تسوية فارق جرد الصندوق بنجاح")
                 } else {
@@ -1553,13 +1672,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun executeYearEndClosing(fiscalYear: Int, memo: String, onSuccess: () -> Unit) {
+    fun executeYearEndClosing(
+        fiscalYear: Int,
+        memo: String,
+        idempotencyKey: String? = null,
+        onSuccess: () -> Unit
+    ) {
+        val opKey = idempotencyKey ?: "vm_close_${fiscalYear}_${UuidUtils.newTimeOrderedId()}"
         viewModelScope.launch {
             try {
                 val org = db.organizationDao().getOrganizationSync()
                 val calendar = com.example.core.time.FiscalCalendar(org?.fiscalYearStartMonth ?: 1)
                 val closingDate = calendar.yearEnd(fiscalYear)
-                writer.executeYearEndClosing(fiscalYear, closingDate, memo)
+                writer.executeYearEndClosing(fiscalYear, closingDate, memo, idempotencyKey = opKey)
                 _userMessage.emit("تم الإقفال السنوي وترحيل الأرباح والخسائر لحساب الأرباح المرحّلة 3301")
                 refreshDashboard()
                 onSuccess()
@@ -2078,7 +2203,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         currency = draft.currencyCode,
                         exchangeRate = rate,
                         items = draft.items,
-                        notes = draft.notes
+                        notes = draft.notes,
+                        idempotencyKey = "vm_batch_pur_${UuidUtils.newTimeOrderedId()}"
                     )
                     postedCount++
                 }
@@ -2212,6 +2338,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 authManager.signOut()
                 googleAuthManager.signOut()
                 pendingCloudRestorePrompt.value = null
+                pendingSyncOverwriteConflictPrompt.value = null
                 _userMessage.emit("تم تسجيل الخروج")
             } catch (e: Exception) {
                 _userMessage.emit("خطأ أثناء تسجيل الخروج: ${e.message}")
@@ -3856,7 +3983,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
                         val resolvedPkgId = matchedPkg?.id ?: packageId
                         val unitPriceMinor = effectiveAccountingUnitPriceMinor
-                        val totalMinor = unitPriceMinor * quantity
+                        val totalMinor = Math.multiplyExact(unitPriceMinor, quantity.toLong())
                         val hasLocalPackageStock = if (resolvedPkgId.isNotBlank()) {
                             db.cardPackageDao().getStockBalance(resolvedPkgId) >= quantity
                         } else false
@@ -3876,7 +4003,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
                             cardItems = if (hasLocalPackageStock) listOf(itemSpec) else emptyList(),
                             serviceItems = if (!hasLocalPackageStock) listOf(itemSpec) else emptyList(),
-                            notes = "تحويل محفظة كروت رقم #${record.transferId} (${paymentMode.labelAr})"
+                            notes = "تحويل محفظة كروت رقم #${record.transferId} (${paymentMode.labelAr})",
+                            idempotencyKey = "wallet_transfer_${record.transferId}_inv"
                         )
 
                         if (paymentMode == com.example.data.wallet.VoucherTransferPaymentMode.CASH) {
@@ -3889,7 +4017,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 currency = CurrencyCode.YER,
                                 exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
                                 allocations = listOf(InvoiceAllocationSpec(doc.id, totalMinor)),
-                                notes = "سداد نقدي لتغذية محفظة الكروت #${record.transferId}"
+                                notes = "سداد نقدي لتغذية محفظة الكروت #${record.transferId}",
+                                idempotencyKey = "wallet_transfer_${record.transferId}_rcv"
                             )
                         }
                         refreshDashboard()
@@ -4112,7 +4241,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
                         cardItems = if (hasLocalPackageStock) listOf(itemSpec) else emptyList(),
                         serviceItems = if (!hasLocalPackageStock) listOf(itemSpec) else emptyList(),
-                        notes = "توليد كروت رقمية للمحفظة دفعة #${batch.batchNumber} بسعر الجملة (${paymentMode.labelAr})"
+                        notes = "توليد كروت رقمية للمحفظة دفعة #${batch.batchNumber} بسعر الجملة (${paymentMode.labelAr})",
+                        idempotencyKey = "wallet_batch_${batch.id}_inv"
                     )
                     postedDocNumber = doc.docNumber
 
@@ -4126,7 +4256,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             currency = CurrencyCode.YER,
                             exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
                             allocations = listOf(InvoiceAllocationSpec(doc.id, totalWholesaleMinor)),
-                            notes = "تحصيل نقدي فوري لتغذية المحفظة الرقمية دفعة #${batch.batchNumber}"
+                            notes = "تحصيل نقدي فوري لتغذية المحفظة الرقمية دفعة #${batch.batchNumber}",
+                            idempotencyKey = "wallet_batch_${batch.id}_rcv"
                         )
                     }
                 }
