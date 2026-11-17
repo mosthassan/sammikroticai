@@ -283,10 +283,25 @@ fun TeamAccessCodesScreen(
                                             }
                                         }
                                         Column {
+                                            val licenseMgr = remember(context) { com.example.util.LicenseManager.getInstance(context) }
+                                            val subState by licenseMgr.subscriptionStatus.collectAsStateWithLifecycle()
+                                            val activeAgents = agentCodes.count { it.isActive }
+                                            val agentLimit = subState.entitlements.maxAgents
+                                            val quotaText = if (agentLimit == Int.MAX_VALUE) {
+                                                "الوكلاء النشطون: $activeAgents / غير محدود (Enterprise)"
+                                            } else {
+                                                "الوكلاء النشطون: $activeAgents / $agentLimit (${subState.tier.shortBadgeAr})"
+                                            }
                                             Text(
                                                 "تفويض الوكلاء والموزعين الميدانيين",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                quotaText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (activeAgents >= agentLimit) SemanticExpenseRed else MaterialTheme.colorScheme.primary
                                             )
                                             Text(
                                                 "لا يمكن للوكيل مطلقاً الوصول لإعدادات الميكروتك أو رأس المال أو التقارير الختامية.",

@@ -996,6 +996,12 @@ interface DocumentDao {
     @Query("SELECT COUNT(*) FROM documents WHERE type IN ('SALES_INVOICE', 'PURCHASE_INVOICE') AND status != 'VOIDED'")
     suspend fun countActiveInvoices(): Int
 
+    @Query("SELECT COUNT(*) FROM documents WHERE type IN ('SALES_INVOICE', 'PURCHASE_INVOICE') AND status != 'VOIDED' AND dateEpochDay >= :minEpochDay")
+    fun countActiveInvoicesSinceFlow(minEpochDay: Long): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM documents WHERE type IN ('SALES_INVOICE', 'PURCHASE_INVOICE') AND status != 'VOIDED' AND dateEpochDay >= :minEpochDay")
+    suspend fun countActiveInvoicesSince(minEpochDay: Long): Int
+
     @Query("""
         SELECT di.* FROM document_items di
         INNER JOIN documents d ON di.docId = d.id

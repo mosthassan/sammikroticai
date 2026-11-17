@@ -3,11 +3,12 @@ package com.example.util
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
-import android.os.Build
 import android.provider.Settings
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.example.domain.subscription.AdminAuthPolicy
+import com.example.domain.subscription.DynamicSubscriptionConfig
 import com.example.domain.subscription.LicenseTokenPayload
 import com.example.domain.subscription.SubscriptionLimits
 import com.example.domain.subscription.SubscriptionStatus
@@ -15,16 +16,23 @@ import com.example.domain.subscription.SubscriptionTier
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import java.security.KeyFactory
 import java.security.PublicKey
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
+import java.time.LocalDate
 import java.util.UUID
 
 /**
- * High-security License Manager supporting offline RSA-2048 cryptographically signed tokens
- * and EncryptedSharedPreferences persistence for SamMikrotik ISP Financial Management.
+ * High-security License Manager supporting:
+ * - Offline RSA-2048 cryptographically signed tokens
+ * - Cloud subscription sync with 7-day offline grace period (`EXPIRED_GRACE_PERIOD`)
+ * - 7-day one-time Pro Trial bound to hardwareDeviceId
+ * - 48-hour emergency invoice extension for field continuity
+ * - 24-hour temporary Pro unlock upon manual transfer receipt submission
+ * - Monotonic `lastVerifiedEpochMs` anti-clock-rollback guard
+ * - 3 free Wi-Fi Spectrum scans on Free tier
+ * - EncryptedSharedPreferences persistence
  */
 class LicenseManager(private val context: Context) {
 
@@ -39,6 +47,20 @@ class LicenseManager(private val context: Context) {
         private const val KEY_DEVICE_ID = "hardware_device_id"
         private const val KEY_CUSTOMER_NAME = "customer_name"
         private const val KEY_ISSUED_AT = "issued_at_ms"
+
+        private const val KEY_TRIAL_USED_BINDING = "trial_used_binding"
+        private const val KEY_TRIAL_EXPIRY_MS = "trial_expiry_ms"
+        private const val KEY_EMERGENCY_EXPIRY_MS = "emergency_expiry_ms"
+        private const val KEY_EMERGENCY_MONTH_TAG = "emergency_month_tag"
+        private const val KEY_TEMP_RECEIPT_EXPIRY_MS = "temp_receipt_expiry_ms"
+        private const val KEY_TEMP_RECEIPT_TIER = "temp_receipt_tier"
+        private const val KEY_SPECTRUM_SCANS_USED = "free_spectrum_scans_used"
+        private const val KEY_LAST_VERIFIED_EPOCH_MS = "last_verified_epoch_ms"
+        private const val KEY_CACHED_SUB_SETTINGS = "cached_subscription_settings_json"
+
+        private const val DAY_MS = 24L * 60L * 60L * 1000L
+        private const val HOUR_MS = 60L * 60L * 1000L
+        private const val CLOCK_SKEW_TOLERANCE_MS = 120_000L // 2 minutes
 
         // Rotated Embedded Public Key (X.509 SubjectPublicKeyInfo Base64)
         // Hardened: Private key is stored strictly on secure owner offline vault/cloud authority.
@@ -55,8 +77,18 @@ class LicenseManager(private val context: Context) {
         private var instance: LicenseManager? = null
 
         fun getInstance(context: Context): LicenseManager {
-            return instance ?: synchronized(this) {
-                instance ?: LicenseManager(context.applicationContext).also { instance = it }
+            val appCtx = context.applicationContext
+            val existing = instance
+            if (existing != null && existing.context === appCtx) {
+                return existing
+            }
+            return synchronized(this) {
+                val cur = instance
+                if (cur != null && cur.context === appCtx) {
+                    cur
+                } else {
+                    LicenseManager(appCtx).also { instance = it }
+                }
             }
         }
     }
@@ -104,7 +136,6 @@ class LicenseManager(private val context: Context) {
             return existing
         }
 
-        // Try getting ANDROID_ID
         var id = try {
             Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
         } catch (_: Exception) {
@@ -112,7 +143,6 @@ class LicenseManager(private val context: Context) {
         }
 
         if (id.isNullOrBlank() || id == "9774d56d682e549c") {
-            // Fallback to random deterministic UUID
             id = UUID.randomUUID().toString().replace("-", "").take(16)
         }
 
@@ -121,37 +151,200 @@ class LicenseManager(private val context: Context) {
         return formatted
     }
 
+    private fun currentMonthTag(): String {
+        val today = LocalDate.now()
+        return "${today.year}-${today.monthValue}"
+    }
+
+    /**
+     * Records a monotonic timestamp to prevent clock-rollback tampering.
+     * Returns pair(effectiveNowMs, clockTamperingDetected).
+     */
+    @Synchronized
+    fun recordVerifiedTimestamp(candidateNowMs: Long = System.currentTimeMillis()): Pair<Long, Boolean> {
+        val storedLast = prefs.getLong(KEY_LAST_VERIFIED_EPOCH_MS, 0L)
+        return if (storedLast > 0L && candidateNowMs + CLOCK_SKEW_TOLERANCE_MS < storedLast) {
+            // Clock was rolled back! Clamp to storedLast so expired trials/grace cannot be reopened.
+            storedLast to true
+        } else {
+            val monotonicNow = maxOf(candidateNowMs, storedLast)
+            if (monotonicNow > storedLast) {
+                prefs.edit().putLong(KEY_LAST_VERIFIED_EPOCH_MS, monotonicNow).apply()
+            }
+            monotonicNow to false
+        }
+    }
+
+    private fun hasUsedTrialInternal(): Boolean {
+        val storedBinding = prefs.getString(KEY_TRIAL_USED_BINDING, null)
+        return !storedBinding.isNullOrBlank() && storedBinding == hardwareDeviceId
+    }
+
+    private fun hasUsedEmergencyExtensionThisMonthInternal(): Boolean {
+        return prefs.getString(KEY_EMERGENCY_MONTH_TAG, null) == currentMonthTag()
+    }
+
+    private fun remainingSpectrumScansInternal(): Int {
+        val used = prefs.getInt(KEY_SPECTRUM_SCANS_USED, 0).coerceAtLeast(0)
+        return (SubscriptionLimits.FREE_MAX_SPECTRUM_SCANS - used).coerceAtLeast(0)
+    }
+
     private fun loadInitialStatus(): SubscriptionStatus {
+        val (effectiveNow, clockTampered) = recordVerifiedTimestamp()
+
+        if (AdminAuthPolicy.isAdmin(currentUserEmail)) {
+            return SubscriptionStatus(
+                tier = SubscriptionTier.ENTERPRISE,
+                isActive = true,
+                isPro = true,
+                expirationEpochMs = null,
+                activationKey = "ADMIN_ENTERPRISE",
+                hardwareDeviceId = hardwareDeviceId,
+                customerName = currentUserEmail,
+                hasUsedTrial = true,
+                hasUsedEmergencyExtensionThisMonth = false,
+                freeSpectrumScansRemaining = SubscriptionLimits.FREE_MAX_SPECTRUM_SCANS,
+                lastVerifiedEpochMs = effectiveNow,
+                clockTamperingDetected = clockTampered
+            )
+        }
+
         val key = prefs.getString(KEY_ACTIVATION_KEY, null)
-        val payloadJson = prefs.getString(KEY_PAYLOAD_JSON, null)
         val tierStr = prefs.getString(KEY_TIER, SubscriptionTier.FREE.name)
         val expiry = prefs.getLong(KEY_EXPIRY_MS, -1L)
         val customerName = prefs.getString(KEY_CUSTOMER_NAME, null)
         val issuedAt = prefs.getLong(KEY_ISSUED_AT, -1L)
 
-        val tier = runCatching { SubscriptionTier.valueOf(tierStr ?: "") }.getOrDefault(SubscriptionTier.FREE)
+        val savedTier = runCatching { SubscriptionTier.valueOf(tierStr ?: "") }.getOrDefault(SubscriptionTier.FREE)
+        val hasUsedTrial = hasUsedTrialInternal()
+        val usedEmergencyMonth = hasUsedEmergencyExtensionThisMonthInternal()
+        val emergencyEnd = prefs.getLong(KEY_EMERGENCY_EXPIRY_MS, -1L).takeIf { it > 0L }
+        val isEmergencyActive = emergencyEnd != null && effectiveNow <= emergencyEnd
+        val remainingScans = remainingSpectrumScansInternal()
 
-        val status = SubscriptionStatus(
-            tier = tier,
-            isActive = true,
-            isPro = tier == SubscriptionTier.PRO,
-            expirationEpochMs = if (expiry > 0L) expiry else null,
-            activationKey = key,
-            hardwareDeviceId = hardwareDeviceId,
-            issuedAtEpochMs = if (issuedAt > 0L) issuedAt else null,
-            customerName = customerName
-        )
-
-        // If saved license is expired, verify and downgrade if needed
-        if (status.isExpired) {
-            return status.copy(tier = SubscriptionTier.FREE, isPro = false)
+        // 1. Check active paid license (offline RSA or cloud)
+        if (savedTier.isPaidTier) {
+            val isLifetime = expiry <= 0L
+            if (isLifetime || effectiveNow <= expiry) {
+                return SubscriptionStatus(
+                    tier = savedTier,
+                    isActive = true,
+                    isPro = true,
+                    expirationEpochMs = if (expiry > 0L) expiry else null,
+                    activationKey = key,
+                    hardwareDeviceId = hardwareDeviceId,
+                    issuedAtEpochMs = if (issuedAt > 0L) issuedAt else null,
+                    customerName = customerName,
+                    isEmergencyExtensionActive = isEmergencyActive,
+                    emergencyExtensionEndsAtMs = emergencyEnd,
+                    hasUsedTrial = hasUsedTrial,
+                    hasUsedEmergencyExtensionThisMonth = usedEmergencyMonth,
+                    freeSpectrumScansRemaining = remainingScans,
+                    lastVerifiedEpochMs = effectiveNow,
+                    clockTamperingDetected = clockTampered
+                )
+            } else {
+                // Expired paid license -> check 7-day offline grace period (EXPIRED_GRACE_PERIOD)
+                // Only allowed if clock wasn't rolled backward
+                val graceEnd = expiry + (SubscriptionLimits.OFFLINE_GRACE_DAYS * DAY_MS)
+                if (!clockTampered && effectiveNow <= graceEnd) {
+                    return SubscriptionStatus(
+                        tier = savedTier,
+                        isActive = true,
+                        isPro = true,
+                        expirationEpochMs = expiry,
+                        activationKey = "EXPIRED_GRACE_PERIOD",
+                        hardwareDeviceId = hardwareDeviceId,
+                        issuedAtEpochMs = if (issuedAt > 0L) issuedAt else null,
+                        customerName = customerName,
+                        isGracePeriod = true,
+                        gracePeriodEndsAtMs = graceEnd,
+                        isEmergencyExtensionActive = isEmergencyActive,
+                        emergencyExtensionEndsAtMs = emergencyEnd,
+                        hasUsedTrial = hasUsedTrial,
+                        hasUsedEmergencyExtensionThisMonth = usedEmergencyMonth,
+                        freeSpectrumScansRemaining = remainingScans,
+                        lastVerifiedEpochMs = effectiveNow,
+                        clockTamperingDetected = false
+                    )
+                }
+            }
         }
 
-        return status
+        // 2. Check 24-hour temporary Pro activation from uploaded transfer receipt
+        val tempEnd = prefs.getLong(KEY_TEMP_RECEIPT_EXPIRY_MS, -1L).takeIf { it > 0L }
+        val tempTierName = prefs.getString(KEY_TEMP_RECEIPT_TIER, SubscriptionTier.PRO.name)
+        val tempTier = runCatching { SubscriptionTier.valueOf(tempTierName ?: "") }
+            .getOrDefault(SubscriptionTier.PRO)
+            .let { if (it.isPaidTier) it else SubscriptionTier.PRO }
+        if (!clockTampered && tempEnd != null && effectiveNow <= tempEnd) {
+            return SubscriptionStatus(
+                tier = tempTier,
+                isActive = true,
+                isPro = true,
+                expirationEpochMs = tempEnd,
+                activationKey = "TEMP_RECEIPT_24H",
+                hardwareDeviceId = hardwareDeviceId,
+                customerName = customerName,
+                isTempReceiptActive = true,
+                tempReceiptEndsAtMs = tempEnd,
+                isEmergencyExtensionActive = isEmergencyActive,
+                emergencyExtensionEndsAtMs = emergencyEnd,
+                hasUsedTrial = hasUsedTrial,
+                hasUsedEmergencyExtensionThisMonth = usedEmergencyMonth,
+                freeSpectrumScansRemaining = remainingScans,
+                lastVerifiedEpochMs = effectiveNow,
+                clockTamperingDetected = false
+            )
+        }
+
+        // 3. Check 7-day Pro Trial
+        val trialEnd = prefs.getLong(KEY_TRIAL_EXPIRY_MS, -1L).takeIf { it > 0L }
+        if (!clockTampered && trialEnd != null && effectiveNow <= trialEnd) {
+            return SubscriptionStatus(
+                tier = SubscriptionTier.PRO,
+                isActive = true,
+                isPro = true,
+                expirationEpochMs = trialEnd,
+                activationKey = "PRO_TRIAL_7D",
+                hardwareDeviceId = hardwareDeviceId,
+                customerName = "تجربة مجانية 7 أيام",
+                isTrial = true,
+                isEmergencyExtensionActive = isEmergencyActive,
+                emergencyExtensionEndsAtMs = emergencyEnd,
+                hasUsedTrial = true,
+                hasUsedEmergencyExtensionThisMonth = usedEmergencyMonth,
+                freeSpectrumScansRemaining = remainingScans,
+                lastVerifiedEpochMs = effectiveNow,
+                clockTamperingDetected = false
+            )
+        }
+
+        // 4. Default Free Tier
+        return SubscriptionStatus(
+            tier = SubscriptionTier.FREE,
+            isActive = true,
+            isPro = false,
+            expirationEpochMs = null,
+            activationKey = null,
+            hardwareDeviceId = hardwareDeviceId,
+            customerName = customerName,
+            isEmergencyExtensionActive = isEmergencyActive,
+            emergencyExtensionEndsAtMs = emergencyEnd,
+            hasUsedTrial = hasUsedTrial,
+            hasUsedEmergencyExtensionThisMonth = usedEmergencyMonth,
+            freeSpectrumScansRemaining = remainingScans,
+            lastVerifiedEpochMs = effectiveNow,
+            clockTamperingDetected = clockTampered
+        )
+    }
+
+    private fun refreshStatus() {
+        _subscriptionStatus.value = loadInitialStatus()
     }
 
     /**
-     * Activates an offline digital license key.
+     * Activates an offline digital license key (RSA-2048 signed).
      * Token format: <Base64Payload>.<Base64Signature>
      */
     @Synchronized
@@ -172,13 +365,13 @@ class LicenseManager(private val context: Context) {
 
             val payloadBytes = try {
                 Base64.decode(payloadBase64, Base64.DEFAULT)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 throw IllegalArgumentException("فشل قراءة بيانات الترخيص المشفرة.")
             }
 
             val signatureBytes = try {
                 Base64.decode(signatureBase64, Base64.DEFAULT)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 throw IllegalArgumentException("فشل قراءة التوقيع الرقمي.")
             }
 
@@ -206,9 +399,9 @@ class LicenseManager(private val context: Context) {
                 throw SecurityException("رمز التفعيل هذا مخصص لجهاز آخر ($tokenDeviceId) ولا يطابق هذا الجهاز ($myDeviceId).")
             }
 
-            // 4. Expiration Verification
-            val now = System.currentTimeMillis()
-            if (payload.expirationEpochMs != null && payload.expirationEpochMs > 0 && now > payload.expirationEpochMs) {
+            // 4. Expiration Verification (using monotonic clock)
+            val (now, _) = recordVerifiedTimestamp()
+            if (payload.expirationEpochMs != null && payload.expirationEpochMs > 0L && now > payload.expirationEpochMs) {
                 throw IllegalStateException("رمز التفعيل هذا منتهي الصلاحية بتاريخ سابق.")
             }
 
@@ -222,24 +415,13 @@ class LicenseManager(private val context: Context) {
                 .putLong(KEY_ISSUED_AT, payload.issuedAtEpochMs)
                 .apply()
 
-            val newStatus = SubscriptionStatus(
-                tier = payload.tier,
-                isActive = true,
-                isPro = payload.tier == SubscriptionTier.PRO,
-                expirationEpochMs = payload.expirationEpochMs,
-                activationKey = cleanToken,
-                hardwareDeviceId = myDeviceId,
-                issuedAtEpochMs = payload.issuedAtEpochMs,
-                customerName = payload.customerName
-            )
-
-            _subscriptionStatus.value = newStatus
-            newStatus
+            refreshStatus()
+            _subscriptionStatus.value
         }
     }
 
     /**
-     * Deactivates the current license and returns to Free tier.
+     * Deactivates paid/trial/temp licenses and reverts to Free tier.
      */
     @Synchronized
     fun deactivateLicense() {
@@ -250,20 +432,27 @@ class LicenseManager(private val context: Context) {
             .remove(KEY_EXPIRY_MS)
             .remove(KEY_CUSTOMER_NAME)
             .remove(KEY_ISSUED_AT)
+            .remove(KEY_TRIAL_EXPIRY_MS)
+            .remove(KEY_TEMP_RECEIPT_EXPIRY_MS)
+            .remove(KEY_TEMP_RECEIPT_TIER)
+            .remove(KEY_EMERGENCY_EXPIRY_MS)
             .apply()
 
-        _subscriptionStatus.value = SubscriptionStatus(
-            tier = SubscriptionTier.FREE,
-            isActive = true,
-            isPro = false,
-            expirationEpochMs = null,
-            activationKey = null,
-            hardwareDeviceId = hardwareDeviceId
-        )
+        refreshStatus()
+    }
+
+    /**
+     * Resets one-time test state (only for Robolectric/unit test isolation).
+     */
+    @Synchronized
+    fun resetAllForTesting() {
+        prefs.edit().clear().apply()
+        refreshStatus()
     }
 
     /**
      * Synchronize online subscription status from Firebase Firestore.
+     * Supports 7-day offline grace period if a previously active paid subscription expired recently.
      */
     @Synchronized
     fun applyCloudSubscription(
@@ -271,68 +460,172 @@ class LicenseManager(private val context: Context) {
         expirationEpochMs: Long?,
         customerName: String? = null
     ) {
-        val tier = runCatching { SubscriptionTier.valueOf(tierName) }.getOrDefault(SubscriptionTier.FREE)
-        val now = System.currentTimeMillis()
-        val isExpired = expirationEpochMs != null && expirationEpochMs > 0 && now > expirationEpochMs
+        val tier = runCatching { SubscriptionTier.valueOf(tierName.trim().uppercase()) }
+            .getOrDefault(SubscriptionTier.FREE)
+        val (now, clockTampered) = recordVerifiedTimestamp()
 
-        if (isExpired || tier == SubscriptionTier.FREE) {
+        if (!tier.isPaidTier) {
+            deactivateLicense()
+            return
+        }
+
+        val normalizedExpiry = if (expirationEpochMs != null && expirationEpochMs > 0L) expirationEpochMs else -1L
+        val graceEnd = if (normalizedExpiry > 0L) normalizedExpiry + (SubscriptionLimits.OFFLINE_GRACE_DAYS * DAY_MS) else Long.MAX_VALUE
+        val withinGrace = normalizedExpiry > 0L && !clockTampered && now <= graceEnd
+
+        if (normalizedExpiry > 0L && now > normalizedExpiry && !withinGrace) {
             deactivateLicense()
             return
         }
 
         prefs.edit()
+            .putString(KEY_ACTIVATION_KEY, "CLOUD_MANAGED")
             .putString(KEY_TIER, tier.name)
-            .putLong(KEY_EXPIRY_MS, expirationEpochMs ?: -1L)
+            .putLong(KEY_EXPIRY_MS, normalizedExpiry)
             .putString(KEY_CUSTOMER_NAME, customerName ?: "")
             .apply()
 
-        _subscriptionStatus.value = SubscriptionStatus(
-            tier = tier,
-            isActive = true,
-            isPro = true,
-            expirationEpochMs = expirationEpochMs,
-            activationKey = "CLOUD_MANAGED",
-            hardwareDeviceId = hardwareDeviceId,
-            customerName = customerName
-        )
+        refreshStatus()
+    }
+
+    /**
+     * Starts a 7-day Pro Trial once per device hardware fingerprint.
+     */
+    @Synchronized
+    fun startProTrial(): Result<SubscriptionStatus> {
+        return runCatching {
+            if (isPro()) {
+                throw IllegalStateException("اشتراكك الاحترافي مفعّل بالفعل.")
+            }
+            if (hasUsedTrialInternal()) {
+                throw IllegalStateException("تم استخدام الفترة التجريبية المجانية مسبقاً على هذا الجهاز.")
+            }
+            val (now, clockTampered) = recordVerifiedTimestamp()
+            if (clockTampered) {
+                throw SecurityException("تم رصد تعديل في تاريخ الجهاز. يرجى ضبط الوقت التلقائي ثم إعادة المحاولة.")
+            }
+            val trialEnd = now + (SubscriptionLimits.PRO_TRIAL_DAYS * DAY_MS)
+            prefs.edit()
+                .putString(KEY_TRIAL_USED_BINDING, hardwareDeviceId)
+                .putLong(KEY_TRIAL_EXPIRY_MS, trialEnd)
+                .apply()
+            refreshStatus()
+            _subscriptionStatus.value
+        }
+    }
+
+    /**
+     * Grants a one-time 48-hour emergency invoicing extension when Free tier hits 150 invoices mid-work.
+     */
+    @Synchronized
+    fun activateEmergencyExtension(): Result<SubscriptionStatus> {
+        return runCatching {
+            val (now, clockTampered) = recordVerifiedTimestamp()
+            if (clockTampered) {
+                throw SecurityException("يرجى ضبط وقت الجهاز الصحيح لتفعيل تمديد الطوارئ.")
+            }
+            if (hasUsedEmergencyExtensionThisMonthInternal()) {
+                throw IllegalStateException("تم استخدام تمديد الطوارئ (48 ساعة) لهذا الشهر مسبقاً.")
+            }
+            val emergencyEnd = now + (SubscriptionLimits.EMERGENCY_EXTENSION_HOURS * HOUR_MS)
+            prefs.edit()
+                .putLong(KEY_EMERGENCY_EXPIRY_MS, emergencyEnd)
+                .putString(KEY_EMERGENCY_MONTH_TAG, currentMonthTag())
+                .apply()
+            refreshStatus()
+            _subscriptionStatus.value
+        }
+    }
+
+    /**
+     * Grants 24-hour instant temporary paid access upon manual transfer receipt submission.
+     */
+    @Synchronized
+    fun activateTemporaryReceiptAccess(requestedTier: SubscriptionTier = SubscriptionTier.PRO): SubscriptionStatus {
+        val targetTier = if (requestedTier.isPaidTier) requestedTier else SubscriptionTier.PRO
+        val (now, _) = recordVerifiedTimestamp()
+        val tempEnd = now + (SubscriptionLimits.TEMP_RECEIPT_HOURS * HOUR_MS)
+        prefs.edit()
+            .putLong(KEY_TEMP_RECEIPT_EXPIRY_MS, tempEnd)
+            .putString(KEY_TEMP_RECEIPT_TIER, targetTier.name)
+            .apply()
+        refreshStatus()
+        return _subscriptionStatus.value
+    }
+
+    /**
+     * Consumes one free Wi-Fi Spectrum scan when on Free tier.
+     * Returns true if scan is permitted, false if free quota (3) is exhausted.
+     */
+    @Synchronized
+    fun consumeFreeSpectrumScan(): Boolean {
+        if (isPro()) return true
+        val remaining = remainingSpectrumScansInternal()
+        if (remaining <= 0) {
+            refreshStatus()
+            return false
+        }
+        val currentUsed = prefs.getInt(KEY_SPECTRUM_SCANS_USED, 0).coerceAtLeast(0)
+        prefs.edit().putInt(KEY_SPECTRUM_SCANS_USED, currentUsed + 1).apply()
+        refreshStatus()
+        return true
+    }
+
+    fun remainingFreeSpectrumScans(): Int {
+        if (isPro()) return Int.MAX_VALUE
+        return remainingSpectrumScansInternal()
+    }
+
+    fun saveCachedSubscriptionSettings(config: DynamicSubscriptionConfig) {
+        prefs.edit().putString(KEY_CACHED_SUB_SETTINGS, config.toJsonString()).apply()
+    }
+
+    fun loadCachedSubscriptionSettings(): DynamicSubscriptionConfig {
+        val raw = prefs.getString(KEY_CACHED_SUB_SETTINGS, null)
+        return DynamicSubscriptionConfig.fromJsonString(raw)
     }
 
     var currentUserEmail: String? = null
         set(value) {
             field = value
-            val isAdmin = com.example.domain.subscription.AdminAuthPolicy.isAdmin(value)
-            if (isAdmin) {
-                _subscriptionStatus.value = _subscriptionStatus.value.copy(
-                    tier = SubscriptionTier.PRO,
-                    isPro = true
-                )
-            } else {
-                _subscriptionStatus.value = loadInitialStatus()
-            }
+            refreshStatus()
         }
 
     /**
-     * Checks if current tier is Pro and not expired.
-     * System administrators automatically receive perpetual PRO privileges.
+     * Checks if current subscription unlocks Pro+ capabilities (PRO, ENTERPRISE, active Trial,
+     * active 24h Temp Receipt, or 7-day Offline Grace Period).
      */
     fun isPro(): Boolean {
-        if (com.example.domain.subscription.AdminAuthPolicy.isAdmin(currentUserEmail)) {
+        if (AdminAuthPolicy.isAdmin(currentUserEmail)) {
             return true
         }
         val current = _subscriptionStatus.value
         return current.isPro && !current.isExpired
     }
 
-    /**
-     * Invoice creation limit check (Sales + Purchases combined).
-     */
-    fun canCreateInvoice(currentInvoicesCount: Int): Boolean {
-        if (isPro()) return true
-        return currentInvoicesCount < SubscriptionLimits.FREE_MAX_INVOICES
+    fun isEnterprise(): Boolean {
+        if (AdminAuthPolicy.isAdmin(currentUserEmail)) return true
+        val current = _subscriptionStatus.value
+        return current.isPro && !current.isExpired && current.tier == SubscriptionTier.ENTERPRISE
+    }
+
+    fun hasWatermark(): Boolean {
+        return !isPro()
     }
 
     /**
-     * Network devices creation limit check.
+     * Monthly invoice creation limit check (Sales + Purchases in current calendar month).
+     * Allows bypassing 150 cap if 48h emergency extension is active.
+     */
+    fun canCreateInvoice(currentMonthlyInvoicesCount: Int): Boolean {
+        if (isPro()) return true
+        val status = loadInitialStatus()
+        _subscriptionStatus.value = status
+        return currentMonthlyInvoicesCount < status.entitlements.maxMonthlyInvoices
+    }
+
+    /**
+     * Network devices creation limit check (3 on Free, unlimited on Pro/Enterprise).
      */
     fun canCreateDevice(currentDevicesCount: Int): Boolean {
         if (isPro()) return true
@@ -340,9 +633,23 @@ class LicenseManager(private val context: Context) {
     }
 
     /**
-     * Wi-Fi Spectrum screen gate.
+     * Distributor agent limit check (1 on Free, 10 on Pro, unlimited on Enterprise).
+     */
+    fun canCreateAgent(currentAgentsCount: Int): Boolean {
+        if (AdminAuthPolicy.isAdmin(currentUserEmail)) return true
+        val status = loadInitialStatus()
+        _subscriptionStatus.value = status
+        return currentAgentsCount < status.entitlements.maxAgents
+    }
+
+    /**
+     * Wi-Fi Spectrum full unlock check (true on Pro/Enterprise/Trial/Grace, or if free teaser scans remain).
      */
     fun isWifiSpectrumAllowed(): Boolean {
         return isPro()
+    }
+
+    fun canPerformWifiSpectrumScan(): Boolean {
+        return isPro() || remainingFreeSpectrumScans() > 0
     }
 }

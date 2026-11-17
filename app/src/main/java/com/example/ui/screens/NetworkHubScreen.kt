@@ -98,6 +98,7 @@ import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.MikroTikNavy
 import com.example.ui.theme.MikroTikPrimary
 import com.example.ui.theme.SemanticExpenseRed
+import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.StatusOffline
 import com.example.ui.theme.StatusOnline
 import com.example.ui.theme.StatusOnlineBg
@@ -1009,10 +1010,23 @@ private fun NetworkDevicesTab(
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         if (!isPro) {
-            val limitReached = devices.size >= com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES
+            val maxDevices = com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES
+            val limitReached = devices.size >= maxDevices
+            val nearLimit = devices.size >= 2
             Surface(
-                color = if (limitReached) SemanticExpenseRed.copy(alpha = 0.15f) else CyberDarkCardElevated,
-                border = BorderStroke(1.dp, if (limitReached) SemanticExpenseRed else CyberBorder),
+                color = when {
+                    limitReached -> SemanticExpenseRed.copy(alpha = 0.15f)
+                    nearLimit -> SemanticWarningAmber.copy(alpha = 0.14f)
+                    else -> CyberDarkCardElevated
+                },
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        limitReached -> SemanticExpenseRed
+                        nearLimit -> SemanticWarningAmber
+                        else -> CyberBorder
+                    }
+                ),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1023,18 +1037,33 @@ private fun NetworkDevicesTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(
                             imageVector = if (limitReached) Icons.Default.Lock else Icons.Default.Router,
                             contentDescription = null,
-                            tint = if (limitReached) SemanticExpenseRed else MikroTikCyan,
+                            tint = when {
+                                limitReached -> SemanticExpenseRed
+                                nearLimit -> SemanticWarningAmber
+                                else -> MikroTikCyan
+                            },
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (limitReached) "تم استهلاك حد الأجهزة للخطة المجانية (50/50)" else "أجهزة الشبكة: ${devices.size} من 50 جهازاً مسموحاً",
-                            color = if (limitReached) SemanticExpenseRed else TextSecondaryDark,
-                            fontSize = 12.sp,
+                            text = if (limitReached) {
+                                "تم استهلاك حد الأجهزة للخطة المجانية ($maxDevices/$maxDevices)"
+                            } else {
+                                "أجهزة الشبكة: ${devices.size} من $maxDevices أجهزة مسموحة (ترقية لأجهزة غير محدودة)"
+                            },
+                            color = when {
+                                limitReached -> SemanticExpenseRed
+                                nearLimit -> SemanticWarningAmber
+                                else -> TextSecondaryDark
+                            },
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }

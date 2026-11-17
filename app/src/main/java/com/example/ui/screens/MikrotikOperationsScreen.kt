@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -67,6 +68,7 @@ import com.example.ui.components.CardQuotaAndExpiredDetailsCard
 import com.example.ui.components.LiveInternetTrafficCard
 import com.example.ui.components.MkCardsLiveTelemetryQuadRow
 import com.example.ui.theme.AiGeminiPurple
+import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
@@ -112,6 +114,7 @@ fun MikrotikOperationsScreen(
     onNavigateToRouterLogin: () -> Unit = {},
     onNavigateToHotspotUsers: () -> Unit = {},
     onNavigateToSmartEngineer: () -> Unit = {},
+    onNavigateToSubscription: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val telemetry by networkRepository.telemetry.collectAsState()
@@ -121,6 +124,7 @@ fun MikrotikOperationsScreen(
     val selectedIface by viewModel.selectedInterfaceTraffic.collectAsState()
     val cardQuota by viewModel.cardQuotaTelemetry.collectAsState()
     val isLiveConnected by viewModel.isRouterLiveConnected.collectAsState()
+    val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
 
     val services = listOf(
         ServiceGridItem(
@@ -202,6 +206,14 @@ fun MikrotikOperationsScreen(
             iconBgColor = Color(0xFFEC4899).copy(alpha = 0.14f),
             tag = "service_activity_log",
             onClick = onNavigateToDeviceMonitor
+        ),
+        ServiceGridItem(
+            title = "الاشتراك والباقات",
+            icon = Icons.Default.WorkspacePremium,
+            iconColor = Color(0xFFFFD700),
+            iconBgColor = Color(0xFFFFD700).copy(alpha = 0.16f),
+            tag = "service_subscription_plans",
+            onClick = onNavigateToSubscription
         )
     )
 
@@ -574,6 +586,88 @@ fun MikrotikOperationsScreen(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3.5. Featured Subscription & Plans Highlight Card
+        item {
+            val isPaidActive = subscriptionStatus.isPro && !subscriptionStatus.isExpired
+            val badgeText = subscriptionStatus.badgeLabelAr
+            val badgeColor = when {
+                subscriptionStatus.isGracePeriod -> SemanticWarningAmber
+                isPaidActive -> Color(0xFFFFD700)
+                else -> BrandCyanPrimary
+            }
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onNavigateToSubscription() }
+                    .testTag("card_hub_subscription_plans"),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isPaidActive) Color(0xFF192218) else Color(0xFF161E2E)
+                ),
+                border = BorderStroke(1.2.dp, badgeColor.copy(alpha = 0.7f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(badgeColor.copy(alpha = 0.18f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WorkspacePremium,
+                                contentDescription = "الاشتراك والباقات",
+                                tint = badgeColor,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "الاشتراك والباقات",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = if (isPaidActive) {
+                                    "${subscriptionStatus.tier.titleAr} مفعّلة"
+                                } else {
+                                    "ابدأ تجربة Pro المجانية 7 أيام أو اختر باقتك"
+                                },
+                                color = TextSecondaryDark,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = badgeColor.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.75f))
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = badgeColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }

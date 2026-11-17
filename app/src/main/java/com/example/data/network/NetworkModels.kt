@@ -389,32 +389,6 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
     private fun seedInitialDevices(): List<NetworkDevice> {
         val initial = listOf(
             NetworkDevice(
-                name = "360T6M_Pro",
-                ipAddress = "10.0.0.11",
-                deviceType = DeviceType.ACCESS_POINT,
-                macAddress = "E0:EF:02:01:DB:13",
-                towerLocation = "برج التوزيع الرئيسي",
-                frequency = "5500 MHz",
-                status = DeviceStatus.UNCHECKED,
-                pingLatencyMs = null,
-                lastCheckedTime = "لم يُفحص بعد",
-                source = "يدوي",
-                notes = "أكسس بوينت البث السريع 360T6M_Pro"
-            ),
-            NetworkDevice(
-                name = "راوتر السيرفر الرئيسي CCR2004",
-                ipAddress = "10.0.0.1",
-                deviceType = DeviceType.ROUTER,
-                macAddress = "D4:01:C3:A1:B2:C3",
-                towerLocation = "غرفة السيرفرات المركزية",
-                frequency = "Core Fiber",
-                status = DeviceStatus.UNCHECKED,
-                pingLatencyMs = null,
-                lastCheckedTime = "لم يُفحص بعد",
-                source = "يدوي",
-                notes = "سيرفر التوجيه وتوزيع الهوتسبوت الأساسي"
-            ),
-            NetworkDevice(
                 name = "سيكتور شمالي BaseBox 5 (برج السبعين)",
                 ipAddress = "10.10.1.11",
                 deviceType = DeviceType.ACCESS_POINT,
@@ -468,7 +442,7 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
         val current = _devices.value.toMutableList()
         val index = current.indexOfFirst { it.id == device.id }
 
-        // Freemium limit enforcement: Maximum 50 devices for Free tier
+        // Freemium limit enforcement: Maximum 3 devices for Free tier
         if (index < 0) {
             val lm = runCatching { com.example.util.LicenseManager.getInstance(context) }.getOrNull()
             if (lm != null && !lm.canCreateDevice(current.size)) {

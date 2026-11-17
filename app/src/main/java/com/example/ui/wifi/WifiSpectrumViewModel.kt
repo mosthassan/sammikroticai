@@ -39,7 +39,9 @@ data class WifiSpectrumUiState(
     val avgRssiDbm: Int = -60,
     val currentConnection: com.example.data.wifi.CurrentWifiConnection = com.example.data.wifi.CurrentWifiConnection(),
     val selectedViewTab: WifiSpectrumViewTab = WifiSpectrumViewTab.CHANNEL_RATING,
-    val isScanThrottlingEnabled: Boolean = true
+    val isScanThrottlingEnabled: Boolean = true,
+    val isFreeQuotaExhausted: Boolean = false,
+    val remainingFreeScans: Int = 3
 )
 
 enum class WifiSpectrumViewTab(val titleAr: String, val titleEn: String) {
@@ -52,11 +54,15 @@ enum class WifiSpectrumViewTab(val titleAr: String, val titleEn: String) {
 class WifiSpectrumViewModel(application: Application) : AndroidViewModel(application) {
 
     private val scannerManager = WifiScannerManager(application)
+    private val licenseManager = com.example.util.LicenseManager.getInstance(application)
 
     private val _uiState = MutableStateFlow(
         WifiSpectrumUiState(
             hasPermissions = scannerManager.hasRequiredPermissions(),
-            isWifiEnabled = scannerManager.isWifiEnabled()
+            isWifiEnabled = scannerManager.isWifiEnabled(),
+            refreshInterval = if (licenseManager.isPro()) ScanRefreshInterval.SECONDS_5 else ScanRefreshInterval.MANUAL,
+            remainingFreeScans = licenseManager.remainingFreeSpectrumScans(),
+            isFreeQuotaExhausted = !licenseManager.canPerformWifiSpectrumScan()
         )
     )
     val uiState: StateFlow<WifiSpectrumUiState> = _uiState.asStateFlow()
@@ -65,7 +71,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
     init {
         checkPermissionsAndScan()
-        startAutoRefreshLoop()
+        if (licenseManager.isPro()) {
+            startAutoRefreshLoop()
+        }
     }
 
     fun checkPermissionsAndScan() {
@@ -135,8 +143,20 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun performScan() {
+    fun performScan(consumeFreeQuota: Boolean = true) {
         viewModelScope.launch {
+            val isPro = licenseManager.isPro()
+            if (!isPro && consumeFreeQuota && !licenseManager.canPerformWifiSpectrumScan()) {
+                _uiState.update {
+                    it.copy(
+                        isScanning = false,
+                        isFreeQuotaExhausted = true,
+                        remainingFreeScans = 0
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(isScanning = true) }
             scannerManager.triggerHardwareScan()
 
@@ -147,6 +167,10 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             val hasPerms = scannerManager.hasRequiredPermissions()
             val wifiEnabled = scannerManager.isWifiEnabled()
             val currentBand = _uiState.value.selectedBand
+
+            if (!isPro && consumeFreeQuota && hasPerms && wifiEnabled) {
+                licenseManager.consumeFreeSpectrumScan()
+            }
 
             val rawAps = when (state) {
                 is ScanState.Ready -> state.accessPoints
@@ -182,6 +206,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             val avgRssi = if (newHistory.isNotEmpty()) newHistory.map { it.rssiDbm }.average().toInt() else -60
             val currentConn = scannerManager.getCurrentConnectionInfo()
 
+            val remainingAfter = licenseManager.remainingFreeSpectrumScans()
+            val quotaExhausted = !licenseManager.isPro() && remainingAfter <= 0
+
             _uiState.update {
                 it.copy(
                     scanState = state,
@@ -197,7 +224,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                     minRssiDbm = minRssi,
                     maxRssiDbm = maxRssi,
                     avgRssiDbm = avgRssi,
-                    currentConnection = currentConn
+                    currentConnection = currentConn,
+                    remainingFreeScans = remainingAfter,
+                    isFreeQuotaExhausted = quotaExhausted
                 )
             }
         }
@@ -207,15 +236,30 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update { it.copy(selectedViewTab = tab) }
     }
 
+    fun refreshSubscriptionQuotaState() {
+        val remaining = licenseManager.remainingFreeSpectrumScans()
+        val isPro = licenseManager.isPro()
+        _uiState.update {
+            it.copy(
+                remainingFreeScans = remaining,
+                isFreeQuotaExhausted = !isPro && remaining <= 0
+            )
+        }
+        if (isPro && autoRefreshJob == null) {
+            startAutoRefreshLoop()
+        }
+    }
+
     private fun startAutoRefreshLoop() {
         autoRefreshJob?.cancel()
+        if (!licenseManager.isPro()) return
         val interval = _uiState.value.refreshInterval
         if (interval == ScanRefreshInterval.MANUAL) return
 
         autoRefreshJob = viewModelScope.launch {
             while (isActive) {
                 delay(interval.seconds * 1000L)
-                performScan()
+                performScan(consumeFreeQuota = false)
             }
         }
     }

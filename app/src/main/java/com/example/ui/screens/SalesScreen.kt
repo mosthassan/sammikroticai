@@ -124,6 +124,7 @@ import java.time.LocalDate
 fun SalesScreen(
     viewModel: AppViewModel,
     onOpenPosInbox: (Int) -> Unit = {},
+    onNavigateToSubscription: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val documents by viewModel.allDocuments.collectAsState()
@@ -136,6 +137,9 @@ fun SalesScreen(
     val agentPermissions by viewModel.activeAgentPermissions.collectAsState()
     val documentVerifications by viewModel.documentVerifications.collectAsState()
     val pendingPosInboxCount by viewModel.pendingPosInboxCount.collectAsState()
+    val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
+    val monthlyInvoicesCount by viewModel.monthlyActiveInvoicesCount.collectAsState()
+    val networkDevices by viewModel.networkRepository.devices.collectAsState()
     val canCreateInvoices = com.example.data.auth.RoleAccessPolicy.canCreateSalesInvoices(activeRole, agentPermissions)
     val canViewStock = com.example.data.auth.RoleAccessPolicy.canViewAssignedStock(activeRole, agentPermissions)
 
@@ -261,6 +265,13 @@ fun SalesScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 14.dp, vertical = 6.dp)
         ) {
+            com.example.ui.components.SubscriptionCapacityBanner(
+                subscriptionStatus = subscriptionStatus,
+                monthlyInvoicesCount = monthlyInvoicesCount,
+                devicesCount = networkDevices.size,
+                onUpgradeClick = onNavigateToSubscription,
+                modifier = Modifier.padding(bottom = 6.dp)
+            )
             // 1. Header Bar
             Row(
                 modifier = Modifier
