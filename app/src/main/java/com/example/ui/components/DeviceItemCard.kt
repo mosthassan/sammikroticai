@@ -53,6 +53,7 @@ import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.MikroTikPrimary
+import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.StatusOffline
 import com.example.ui.theme.StatusOnline
 import com.example.ui.theme.StatusWarning
@@ -72,7 +73,7 @@ fun DeviceItemCard(
 ) {
     val statusColor = when (device.status) {
         DeviceStatus.ONLINE -> StatusOnline
-        DeviceStatus.WARNING -> StatusWarning
+        DeviceStatus.WARNING -> SemanticExpenseRed
         DeviceStatus.OFFLINE -> StatusOffline
         DeviceStatus.UNCHECKED -> Color(0xFF94A3B8)
     }
@@ -218,13 +219,37 @@ fun DeviceItemCard(
                         color = TextSecondaryDark,
                         fontSize = 11.sp
                     )
-                    if (device.pingLatencyMs != null) {
-                        Text(
-                            text = "استجابة ${device.pingLatencyMs} ms · ",
-                            color = if (device.pingLatencyMs < 20.0) StatusOnline else StatusWarning,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    when {
+                        device.status == DeviceStatus.ONLINE && device.pingLatencyMs != null -> {
+                            val lat = device.pingLatencyMs
+                            val latFormatted = when {
+                                lat <= 0.0 -> "< 1 ms"
+                                lat % 1.0 == 0.0 -> "${lat.toInt()} ms"
+                                else -> "${lat} ms"
+                            }
+                            Text(
+                                text = "استجابة $latFormatted · ",
+                                color = if (lat < 40.0) StatusOnline else StatusWarning,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        device.status == DeviceStatus.WARNING -> {
+                            Text(
+                                text = "بلا رد · ",
+                                color = SemanticExpenseRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        device.status == DeviceStatus.OFFLINE -> {
+                            Text(
+                                text = "تعذر الفحص · ",
+                                color = StatusOffline,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                     Text(
                         text = device.lastCheckedTime,

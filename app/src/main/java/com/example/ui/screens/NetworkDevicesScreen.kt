@@ -4,9 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,16 +11,19 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,16 +32,18 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lan
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SwapVert
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -49,8 +51,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -65,8 +65,10 @@ import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,17 +77,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.DeviceSaveResult
 import com.example.data.network.DeviceStatus
-import com.example.data.network.DeviceType
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
+import com.example.data.network.RouterNeighborDevice
 import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
@@ -96,19 +102,14 @@ import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.MikroTikPrimary
 import com.example.ui.theme.SemanticExpenseRed
-import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.StatusOffline
 import com.example.ui.theme.StatusOnline
-import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 
-/**
- * Screen for managing and monitoring Network Devices (APs, Stations, Switches, Routers).
- * Matches MkCards style with ARP table discovery, Ping latency, and instant Browser launch.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NetworkDevicesScreen(
@@ -120,11 +121,21 @@ fun NetworkDevicesScreen(
     val scope = rememberCoroutineScope()
     val devices by networkRepository.devices.collectAsState()
     val arpDevices by networkRepository.arpDiscoveredDevices.collectAsState()
+    val neighbors by networkRepository.neighbors.collectAsState()
+    val activeRouterHost by networkRepository.activeRouterHost.collectAsState()
+    val isRouterReachable by networkRepository.isRouterReachable.collectAsState()
+    val lastSyncTimeText by networkRepository.lastSyncTimeText.collectAsState()
+    val pingProgress by networkRepository.pingProgress.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedStatusFilter by remember { mutableStateOf<DeviceStatus?>(null) }
-    var activeSubTab by remember { mutableStateOf(0) } // 0: Monitored Devices, 1: ARP Discovered
+    var activeSubTab by remember { mutableIntStateOf(0) } // 0: Monitored, 1: ARP, 2: Neighbors
     var isPingingAll by remember { mutableStateOf(false) }
+
+    var isLoadingArp by remember { mutableStateOf(false) }
+    var arpErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isLoadingNeighbors by remember { mutableStateOf(false) }
+    var neighborsErrorMessage by remember { mutableStateOf<String?>(null) }
 
     var isAddingDevice by remember { mutableStateOf(false) }
     var deviceToEdit by remember { mutableStateOf<NetworkDevice?>(null) }
@@ -138,14 +149,73 @@ fun NetworkDevicesScreen(
         BackHandler { onNavigateBack() }
     }
 
-    // Counters for the status chips row
+    fun triggerRefreshNeighbors() {
+        if (isLoadingNeighbors) return
+        scope.launch {
+            isLoadingNeighbors = true
+            neighborsErrorMessage = null
+            val res = networkRepository.refreshNeighborsFromRouter()
+            res.onFailure { err ->
+                neighborsErrorMessage = err.localizedMessage ?: "تعذر جلب قائمة الجيران من الراوتر"
+            }
+            isLoadingNeighbors = false
+        }
+    }
+
+    fun triggerRefreshArp() {
+        if (isLoadingArp) return
+        scope.launch {
+            isLoadingArp = true
+            arpErrorMessage = null
+            val res = networkRepository.refreshArpFromRouter()
+            res.onFailure { err ->
+                arpErrorMessage = err.localizedMessage ?: "تعذر جلب جدول ARP من الراوتر"
+            }
+            isLoadingArp = false
+        }
+    }
+
+    fun triggerRefreshDiscovery() {
+        scope.launch {
+            isLoadingArp = true
+            isLoadingNeighbors = true
+            arpErrorMessage = null
+            neighborsErrorMessage = null
+            val arpDeferred = async { networkRepository.refreshArpFromRouter() }
+            val neighborsDeferred = async { networkRepository.refreshNeighborsFromRouter() }
+            arpDeferred.await().onFailure { err ->
+                arpErrorMessage = err.localizedMessage ?: "تعذر جلب جدول ARP"
+            }
+            neighborsDeferred.await().onFailure { err ->
+                neighborsErrorMessage = err.localizedMessage ?: "تعذر جلب الجيران"
+            }
+            isLoadingArp = false
+            isLoadingNeighbors = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        triggerRefreshDiscovery()
+    }
+
+    LaunchedEffect(activeSubTab) {
+        if (activeSubTab == 1 && arpDevices.isEmpty() && !isLoadingArp) {
+            triggerRefreshArp()
+        } else if (activeSubTab == 2 && neighbors.isEmpty() && !isLoadingNeighbors) {
+            triggerRefreshNeighbors()
+        }
+    }
+
+    val monitoredIps = remember(devices) {
+        devices.map { it.ipAddress.trim() }.filter { it.isNotBlank() }.toSet()
+    }
+
     val totalCount = devices.size
     val onlineCount = remember(devices) { devices.count { it.status == DeviceStatus.ONLINE } }
     val warningCount = remember(devices) { devices.count { it.status == DeviceStatus.WARNING } }
     val offlineCount = remember(devices) { devices.count { it.status == DeviceStatus.OFFLINE } }
     val uncheckedCount = remember(devices) { devices.count { it.status == DeviceStatus.UNCHECKED } }
 
-    // Filtered monitored devices
     val filteredDevices = remember(devices, searchQuery, selectedStatusFilter) {
         devices.filter { dev ->
             val matchesSearch = searchQuery.isBlank() ||
@@ -153,19 +223,30 @@ fun NetworkDevicesScreen(
                 dev.ipAddress.contains(searchQuery, ignoreCase = true) ||
                 dev.macAddress.contains(searchQuery, ignoreCase = true) ||
                 dev.model.contains(searchQuery, ignoreCase = true)
-
             val matchesStatus = selectedStatusFilter == null || dev.status == selectedStatusFilter
             matchesSearch && matchesStatus
         }
     }
 
-    // Filtered ARP devices
     val filteredArp = remember(arpDevices, searchQuery) {
         arpDevices.filter { arp ->
             searchQuery.isBlank() ||
                 arp.name.contains(searchQuery, ignoreCase = true) ||
                 arp.ipAddress.contains(searchQuery, ignoreCase = true) ||
-                arp.macAddress.contains(searchQuery, ignoreCase = true)
+                arp.macAddress.contains(searchQuery, ignoreCase = true) ||
+                arp.interfaceName.contains(searchQuery, ignoreCase = true)
+        }
+    }
+
+    val filteredNeighbors = remember(neighbors, searchQuery) {
+        neighbors.filter { n ->
+            searchQuery.isBlank() ||
+                n.identity.contains(searchQuery, ignoreCase = true) ||
+                n.ipAddress.contains(searchQuery, ignoreCase = true) ||
+                n.macAddress.contains(searchQuery, ignoreCase = true) ||
+                n.platform.contains(searchQuery, ignoreCase = true) ||
+                n.board.contains(searchQuery, ignoreCase = true) ||
+                n.interfaceName.contains(searchQuery, ignoreCase = true)
         }
     }
 
@@ -173,19 +254,25 @@ fun NetworkDevicesScreen(
         modifier = modifier
             .fillMaxSize()
             .background(CyberDarkCanvas)
-            .padding(14.dp)
+            .statusBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        // Top Bar: Back icon + Title ("مراقبة الأجهزة - 10.0.0.1") + Cloud status
+        // Top Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
                 if (onNavigateBack != null) {
                     IconButton(
                         onClick = onNavigateBack,
-                        modifier = Modifier.testTag("btn_back_network_devices")
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("btn_back_network_devices")
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.ArrowBack,
@@ -193,7 +280,6 @@ fun NetworkDevicesScreen(
                             tint = Color.White
                         )
                     }
-                    Spacer(modifier = Modifier.width(6.dp))
                 }
 
                 Box(
@@ -225,41 +311,68 @@ fun NetworkDevicesScreen(
                         Icon(Icons.Default.WifiTethering, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(14.dp))
                     }
                     Text(
-                        text = "الراوتر الأساسي: 10.0.0.1",
+                        text = "الراوتر النشط: ${activeRouterHost.ifBlank { "غير محدد" }}",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondaryDark,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            // Quick Status Capsule
-            Surface(
-                color = Color(0xFF0C243C),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.4f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { triggerRefreshDiscovery() },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("btn_refresh_devices_discovery")
                 ) {
-                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(StatusOnline))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("متصل", color = TextPrimaryDark, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "تحديث الجيران و ARP من الراوتر",
+                        tint = MikroTikCyan
+                    )
+                }
+
+                val pillColor = when (isRouterReachable) {
+                    true -> StatusOnline
+                    false -> SemanticExpenseRed
+                    null -> MikroTikCyan
+                }
+                val pillLabel = when (isRouterReachable) {
+                    true -> "متصل"
+                    false -> "غير متصل"
+                    null -> "جاهز"
+                }
+
+                Surface(
+                    color = Color(0xFF0C243C),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, pillColor.copy(alpha = 0.55f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(pillColor))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(pillLabel, color = TextPrimaryDark, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        // Search Bar (MkCards style: "بحث بالاسم أو IP أو MAC")
+        // Search Bar
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("search_device_input"),
-            placeholder = { Text("بحث بالاسم أو IP أو MAC", color = TextMutedDark, fontSize = 13.sp) },
+            placeholder = { Text("بحث بالاسم أو IP أو MAC أو الواجهة", color = TextMutedDark, fontSize = 13.sp) },
             leadingIcon = {
                 Icon(Icons.Default.Search, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(20.dp))
             },
@@ -282,9 +395,9 @@ fun NetworkDevicesScreen(
             singleLine = true
         )
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        // Status Summary Counters Row (MkCards style: [الكل] [متصل] [بلا رد] [خطأ] [لم يُفحص])
+        // Status Summary Counters Row: [الكل] [متصل] [بلا رد] [خطأ] [لم يُفحص]
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -308,7 +421,7 @@ fun NetworkDevicesScreen(
             StatusCounterChip(
                 label = "بلا رد",
                 count = warningCount,
-                color = StatusWarning,
+                color = SemanticExpenseRed,
                 isSelected = selectedStatusFilter == DeviceStatus.WARNING,
                 onClick = { selectedStatusFilter = if (selectedStatusFilter == DeviceStatus.WARNING) null else DeviceStatus.WARNING },
                 modifier = Modifier.weight(1f)
@@ -333,7 +446,7 @@ fun NetworkDevicesScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Secondary Tabs: [الأجهزة المراقبة] vs [جدول ARP المكتشف]
+        // 3 Tabs: Monitored Devices | ARP Discovered | Neighbors
         TabRow(
             selectedTabIndex = activeSubTab,
             containerColor = CyberDarkCardElevated,
@@ -353,30 +466,54 @@ fun NetworkDevicesScreen(
             Tab(
                 selected = activeSubTab == 0,
                 onClick = { activeSubTab = 0 },
+                modifier = Modifier.testTag("tab_monitored_devices"),
                 text = {
                     Text(
-                        "الأجهزة المراقبة (${filteredDevices.size})",
+                        "الأجهزة المراقبة\n(${filteredDevices.size})",
                         fontWeight = if (activeSubTab == 0) FontWeight.Bold else FontWeight.Medium,
                         color = if (activeSubTab == 0) MikroTikCyan else TextSecondaryDark,
-                        fontSize = 12.sp
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2
                     )
                 }
             )
             Tab(
                 selected = activeSubTab == 1,
                 onClick = { activeSubTab = 1 },
+                modifier = Modifier.testTag("tab_arp_table"),
                 text = {
                     Text(
-                        "جدول ARP المكتشف (${arpDevices.size})",
+                        "جدول ARP المكتشف\n(${arpDevices.size})",
                         fontWeight = if (activeSubTab == 1) FontWeight.Bold else FontWeight.Medium,
                         color = if (activeSubTab == 1) MikroTikCyan else TextSecondaryDark,
-                        fontSize = 12.sp
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2
+                    )
+                }
+            )
+            Tab(
+                selected = activeSubTab == 2,
+                onClick = { activeSubTab = 2 },
+                modifier = Modifier.testTag("tab_network_neighbors"),
+                text = {
+                    Text(
+                        "جيران الشبكة (Neighbors)\n(${neighbors.size})",
+                        fontWeight = if (activeSubTab == 2) FontWeight.Bold else FontWeight.Medium,
+                        color = if (activeSubTab == 2) MikroTikCyan else TextSecondaryDark,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2
                     )
                 }
             )
         }
 
-        if (isPingingAll) {
+        if (isPingingAll || (activeSubTab == 1 && isLoadingArp) || (activeSubTab == 2 && isLoadingNeighbors)) {
             Spacer(modifier = Modifier.height(6.dp))
             LinearProgressIndicator(
                 modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
@@ -389,114 +526,208 @@ fun NetworkDevicesScreen(
 
         // Main List Content
         Box(modifier = Modifier.weight(1f)) {
-            if (activeSubTab == 0) {
-                // Tab 0: Monitored Devices List
-                if (filteredDevices.isEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(Icons.Default.Router, contentDescription = null, tint = TextMutedDark, modifier = Modifier.size(48.dp))
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("لا توجد أجهزة مطابقة للتصفية", color = TextSecondaryDark, fontSize = 13.sp)
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(filteredDevices, key = { it.id }) { dev ->
-                            DeviceItemCard(
-                                device = dev,
-                                onEdit = { deviceToEdit = dev; isCloningDevice = false },
-                                onClone = {
-                                    if (!licenseManager.canCreateDevice(devices.size)) {
-                                        showLimitDialog = true
-                                    } else {
-                                        deviceToEdit = dev
-                                        isCloningDevice = true
+            when (activeSubTab) {
+                0 -> {
+                    if (filteredDevices.isEmpty()) {
+                        EmptyDevicesPlaceholder(
+                            icon = Icons.Default.Router,
+                            message = "لا توجد أجهزة مطابقة للتصفية"
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 8.dp)
+                        ) {
+                            items(filteredDevices, key = { it.id }) { dev ->
+                                DeviceItemCard(
+                                    device = dev,
+                                    onEdit = { deviceToEdit = dev; isCloningDevice = false },
+                                    onClone = {
+                                        if (!licenseManager.canCreateDevice(devices.size)) {
+                                            showLimitDialog = true
+                                        } else {
+                                            deviceToEdit = dev
+                                            isCloningDevice = true
+                                        }
+                                    },
+                                    onDelete = { deviceToDelete = dev },
+                                    onPing = {
+                                        scope.launch {
+                                            val updated = networkRepository.pingDevice(dev)
+                                            val feedback = when (updated.status) {
+                                                DeviceStatus.ONLINE -> {
+                                                    val lat = updated.pingLatencyMs
+                                                    val latText = when {
+                                                        lat == null -> "متصل"
+                                                        lat <= 0.0 -> "< 1 ms"
+                                                        lat % 1.0 == 0.0 -> "${lat.toInt()} ms"
+                                                        else -> "$lat ms"
+                                                    }
+                                                    "متصل ${updated.name}: استجابة $latText"
+                                                }
+                                                DeviceStatus.WARNING -> "بلا رد من ${updated.name} (انتهت مهلة Ping من الراوتر)"
+                                                DeviceStatus.OFFLINE -> "تعذر تنفيذ Ping من الراوتر نحو ${updated.ipAddress}"
+                                                DeviceStatus.UNCHECKED -> "لم يُفحص"
+                                            }
+                                            Toast.makeText(context, feedback, Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onOpenInBrowser = {
+                                        val port = if (dev.webManagementPort != 80) ":${dev.webManagementPort}" else ""
+                                        val url = "http://${dev.ipAddress}$port"
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                        }.onFailure {
+                                            Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
-                                },
-                                onDelete = { deviceToDelete = dev },
-                                onPing = {
-                                    scope.launch {
-                                        val updated = networkRepository.pingDevice(dev)
-                                        Toast.makeText(context, "استجابة ${updated.name}: ${updated.pingLatencyMs} ms", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                onOpenInBrowser = {
-                                    val port = if (dev.webManagementPort != 80) ":${dev.webManagementPort}" else ""
-                                    val url = "http://${dev.ipAddress}$port"
-                                    runCatching {
-                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                        context.startActivity(intent)
-                                    }.onFailure {
-                                        Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
-            } else {
-                // Tab 1: ARP Discovered Devices
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Surface(
-                        color = Color(0xFF0C243C),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, Color(0xFF1E3A5F)),
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Default.Lan, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "500 عنوان مكتشف ضمن جدول الـ ARP (منفذ bridge-LAN)",
-                                color = TextPrimaryDark,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
+
+                1 -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        DiscoveryHeaderBar(
+                            icon = Icons.Default.Lan,
+                            text = if (isLoadingArp) {
+                                "جاري جلب جدول ARP من الراوتر (/ip/arp/print)..."
+                            } else {
+                                "${filteredArp.size} عنوان مكتشف في جدول ARP الحقيقي"
+                            },
+                            onRefresh = { triggerRefreshArp() }
+                        )
+
+                        if (arpErrorMessage != null) {
+                            DiscoveryErrorBanner(
+                                message = arpErrorMessage.orEmpty(),
+                                onRetry = { triggerRefreshArp() }
                             )
                         }
-                    }
 
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(filteredArp, key = { it.id }) { arp ->
-                            ArpDiscoveredCard(
-                                device = arp,
-                                onAddToList = {
-                                    scope.launch {
-                                        val result = networkRepository.importFromArp(arp)
-                                        when (result) {
-                                            is DeviceSaveResult.Success -> {
-                                                Toast.makeText(context, "تمت إضافة الجهاز ${arp.name} للمراقبة بنجاح", Toast.LENGTH_SHORT).show()
+                        if (filteredArp.isEmpty() && !isLoadingArp) {
+                            EmptyDevicesPlaceholder(
+                                icon = Icons.Default.Lan,
+                                message = "لا توجد سجلات ARP مكتشفة حالياً. اضغط تحديث للاتصال بالراوتر."
+                            )
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(bottom = 8.dp)
+                            ) {
+                                items(filteredArp, key = { it.id }) { arp ->
+                                    ArpDiscoveredCard(
+                                        device = arp,
+                                        isAlreadyMonitored = arp.ipAddress.trim() in monitoredIps,
+                                        onAddToList = {
+                                            scope.launch {
+                                                when (val result = networkRepository.importFromArp(arp)) {
+                                                    is DeviceSaveResult.Success -> {
+                                                        Toast.makeText(context, "تمت إضافة ${arp.name} للمراقبة بنجاح", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                    is DeviceSaveResult.IpConflict -> {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "تنبيه تضارب IP: العنوان مستخدم مسبقاً بواسطة (${result.conflictingDevice.name})",
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                    }
+                                                    is DeviceSaveResult.LimitReached -> {
+                                                        showLimitDialog = true
+                                                    }
+                                                }
                                             }
-                                            is DeviceSaveResult.IpConflict -> {
-                                                Toast.makeText(context, "الجهاز مضاف مسبقاً بنفس الـ IP", Toast.LENGTH_SHORT).show()
-                                            }
-                                            is DeviceSaveResult.LimitReached -> {
-                                                showLimitDialog = true
+                                        },
+                                        onOpenInBrowser = {
+                                            val url = "http://${arp.ipAddress}"
+                                            runCatching {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                            }.onFailure {
+                                                Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
                                             }
                                         }
-                                    }
-                                },
-                                onOpenInBrowser = {
-                                    val url = "http://${arp.ipAddress}"
-                                    runCatching {
-                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                        context.startActivity(intent)
-                                    }.onFailure {
-                                        Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
-                                    }
+                                    )
                                 }
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        DiscoveryHeaderBar(
+                            icon = Icons.Default.Sensors,
+                            text = if (isLoadingNeighbors) {
+                                "جاري جلب جيران الشبكة من الراوتر (/ip/neighbor/print)..."
+                            } else {
+                                "${filteredNeighbors.size} جهاز مجاور مكتشف عبر /ip/neighbor/print"
+                            },
+                            onRefresh = { triggerRefreshNeighbors() }
+                        )
+
+                        if (neighborsErrorMessage != null) {
+                            DiscoveryErrorBanner(
+                                message = neighborsErrorMessage.orEmpty(),
+                                onRetry = { triggerRefreshNeighbors() }
                             )
+                        }
+
+                        if (filteredNeighbors.isEmpty() && !isLoadingNeighbors) {
+                            EmptyDevicesPlaceholder(
+                                icon = Icons.Default.Sensors,
+                                message = "لم يتم اكتشاف جيران عبر Neighbor Discovery حالياً. اضغط تحديث للفحص من الراوتر."
+                            )
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(bottom = 8.dp)
+                            ) {
+                                items(filteredNeighbors, key = { it.id }) { neighbor ->
+                                    NeighborDiscoveredCard(
+                                        neighbor = neighbor,
+                                        isAlreadyMonitored = neighbor.ipAddress.isNotBlank() && neighbor.ipAddress.trim() in monitoredIps,
+                                        onAddToMonitor = {
+                                            scope.launch {
+                                                when (val result = networkRepository.importFromNeighbor(neighbor)) {
+                                                    is DeviceSaveResult.Success -> {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "تمت إضافة (${neighbor.identity}) إلى الأجهزة المراقبة بنجاح",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                    is DeviceSaveResult.IpConflict -> {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "تنبيه تضارب IP: العنوان ${neighbor.ipAddress} مسجل مسبقاً (${result.conflictingDevice.name})",
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                    }
+                                                    is DeviceSaveResult.LimitReached -> {
+                                                        showLimitDialog = true
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onOpenInBrowser = {
+                                            if (neighbor.ipAddress.isBlank()) {
+                                                Toast.makeText(context, "لا يملك هذا الجهاز عنوان IP لفتحه بالمتصفح", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                val url = "http://${neighbor.ipAddress}"
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                                }.onFailure {
+                                                    Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -505,25 +736,37 @@ fun NetworkDevicesScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Bottom Action Dock (MkCards style)
+        // Bottom Action Dock with navigationBarsPadding()
         Surface(
             color = CyberDarkSurface,
             shape = RoundedCornerShape(14.dp),
             border = BorderStroke(1.dp, CyberBorder),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .testTag("network_devices_bottom_dock")
         ) {
             Column(modifier = Modifier.padding(10.dp)) {
-                // Status strip: "اكتمل الفحص."
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = StatusOnline, modifier = Modifier.size(14.dp))
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = if (isPingingAll) MikroTikCyan else StatusOnline,
+                            modifier = Modifier.size(14.dp)
+                        )
                         Spacer(modifier = Modifier.width(6.dp))
+                        val progress = pingProgress
                         Text(
-                            text = if (isPingingAll) "جاري فحص جميع الأجهزة..." else "اكتمل الفحص.",
+                            text = when {
+                                isPingingAll && progress != null -> "جاري الفحص عبر الراوتر (${progress.first}/${progress.second})..."
+                                isPingingAll -> "جاري فحص جميع الأجهزة..."
+                                else -> "جاهز للفحص الفعلي"
+                            },
                             color = if (isPingingAll) MikroTikCyan else StatusOnline,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -531,7 +774,7 @@ fun NetworkDevicesScreen(
                     }
 
                     Text(
-                        text = "آخر تحديث: 4:19 ص",
+                        text = "آخر فحص: $lastSyncTimeText",
                         color = TextMutedDark,
                         fontSize = 10.sp
                     )
@@ -539,7 +782,6 @@ fun NetworkDevicesScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Bottom 3 Action Buttons: [فحص الجميع] [استيراد الأجهزة] [إضافة جهاز]
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -549,32 +791,44 @@ fun NetworkDevicesScreen(
                             if (!isPingingAll) {
                                 isPingingAll = true
                                 scope.launch {
-                                    networkRepository.pingAllDevices()
+                                    val summary = networkRepository.pingAllDevices()
                                     isPingingAll = false
-                                    Toast.makeText(context, "تم فحص اتصال جميع الأجهزة بنجاح", Toast.LENGTH_SHORT).show()
+                                    val msg = if (summary.routerError != null) {
+                                        summary.routerError
+                                    } else {
+                                        "اكتمل الفحص: ${summary.onlineCount} متصل • ${summary.noResponseCount} بلا رد • ${summary.errorCount} خطأ"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 }
                             }
                         },
+                        enabled = !isPingingAll && devices.isNotEmpty(),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0F766E)),
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("btn_ping_all_devices")
                     ) {
-                        Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("فحص الجميع", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("فحص الجميع", fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
                     }
 
                     OutlinedButton(
                         onClick = { showBackupDialog = true },
                         border = BorderStroke(1.dp, CyberBorder),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.weight(1f)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_import_export_devices")
                     ) {
-                        Icon(Icons.Default.SwapVert, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.SwapVert, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("استيراد الأجهزة", color = TextPrimaryDark, fontSize = 12.sp)
+                        Text("استيراد الأجهزة", color = TextPrimaryDark, fontSize = 11.sp, maxLines = 1)
                     }
 
                     Button(
@@ -589,20 +843,22 @@ fun NetworkDevicesScreen(
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = MikroTikPrimary),
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("btn_add_device_main")
                     ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("إضافة جهاز", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("إضافة جهاز", fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
                     }
                 }
             }
         }
     }
 
-    // Dialogs: Add/Edit, Delete, Limit, Backup
+    // Dialogs
     if (isAddingDevice || deviceToEdit != null) {
         AddEditDeviceDialog(
             device = deviceToEdit,
@@ -615,13 +871,12 @@ fun NetworkDevicesScreen(
             },
             onSave = { updated ->
                 scope.launch {
-                    val result = networkRepository.addOrUpdateDevice(updated)
-                    when (result) {
+                    when (val result = networkRepository.addOrUpdateDevice(updated)) {
                         is DeviceSaveResult.Success -> {
                             isAddingDevice = false
                             deviceToEdit = null
                             isCloningDevice = false
-                            Toast.makeText(context, "تم حفظ بيانات الجهاز بنجاح", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "تم حفظ بيانات الجهاز بحالة (لم يُفحص بعد)", Toast.LENGTH_SHORT).show()
                         }
                         is DeviceSaveResult.IpConflict -> {
                             Toast.makeText(context, "خطأ: عنوان الـ IP مستخدم مسبقاً (${result.conflictingDevice.name})", Toast.LENGTH_LONG).show()
@@ -673,6 +928,134 @@ fun NetworkDevicesScreen(
             onDismissRequest = { showBackupDialog = false }
         )
     }
+
+    if (showLimitDialog) {
+        AlertDialog(
+            onDismissRequest = { showLimitDialog = false },
+            title = { Text("حد الخطة المجانية", fontWeight = FontWeight.Bold) },
+            text = { Text(com.example.domain.subscription.SubscriptionLimits.LIMIT_EXCEEDED_MESSAGE_AR) },
+            confirmButton = {
+                Button(onClick = { showLimitDialog = false }) {
+                    Text("حسناً")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DiscoveryHeaderBar(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    onRefresh: () -> Unit
+) {
+    Surface(
+        color = Color(0xFF0C243C),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, Color(0xFF1E3A5F)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(icon, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = text,
+                    color = TextPrimaryDark,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "تحديث",
+                    tint = MikroTikCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoveryErrorBanner(
+    message: String,
+    onRetry: () -> Unit
+) {
+    Surface(
+        color = SemanticExpenseRed.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.55f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = SemanticExpenseRed, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = message,
+                    color = TextPrimaryDark,
+                    fontSize = 11.sp
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            OutlinedButton(
+                onClick = onRetry,
+                border = BorderStroke(1.dp, SemanticExpenseRed),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text("إعادة المحاولة", color = SemanticExpenseRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyDevicesPlaceholder(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    message: String
+) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(24.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = TextMutedDark, modifier = Modifier.size(46.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = message,
+                color = TextSecondaryDark,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
 }
 
 @Composable
@@ -716,10 +1099,14 @@ fun StatusCounterChip(
 @Composable
 fun ArpDiscoveredCard(
     device: NetworkDevice,
+    isAlreadyMonitored: Boolean,
     onAddToList: () -> Unit,
     onOpenInBrowser: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
@@ -736,32 +1123,86 @@ fun ArpDiscoveredCard(
                     text = device.name,
                     color = TextPrimaryDark,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
+                    fontSize = 15.sp,
+                    modifier = Modifier.weight(1f)
                 )
 
-                Surface(
-                    color = Color(0xFF0F1E36),
-                    shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(1.dp, Color(0xFF1E3A5F))
-                ) {
-                    Text(
-                        text = device.interfaceName,
-                        color = MikroTikCyan,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (device.arpStatusText.isNotBlank()) {
+                        Surface(
+                            color = StatusOnline.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, StatusOnline.copy(alpha = 0.4f))
+                        ) {
+                            Text(
+                                text = device.arpStatusText,
+                                color = StatusOnline,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = Color(0xFF0F1E36),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, Color(0xFF1E3A5F))
+                    ) {
+                        Text(
+                            text = device.interfaceName,
+                            color = MikroTikCyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            Text(
-                text = "جدول ARP · MAC: ${device.macAddress} · IP: ${device.ipAddress}",
-                color = TextSecondaryDark,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
+            Surface(
+                color = Color(0xFF0F172A),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "IP: ${device.ipAddress}",
+                        color = MikroTikCyan,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "MAC: ${device.macAddress.ifBlank { "-" }}",
+                            color = TextSecondaryDark,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        if (device.macAddress.isNotBlank()) {
+                            IconButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(device.macAddress))
+                                    Toast.makeText(context, "تم نسخ MAC: ${device.macAddress}", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "نسخ MAC", tint = MikroTikCyan, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                }
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -773,20 +1214,264 @@ fun ArpDiscoveredCard(
                     onClick = onOpenInBrowser,
                     border = BorderStroke(1.dp, Color(0xFF0369A1)),
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.weight(0.45f)
+                    modifier = Modifier
+                        .weight(0.45f)
+                        .heightIn(min = 48.dp)
                 ) {
+                    Icon(Icons.Default.Language, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text("فتح بالمتصفح", fontSize = 11.sp, color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold)
                 }
 
                 Button(
                     onClick = onAddToList,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isAlreadyMonitored) Color(0xFF334155) else Color(0xFF0284C7)
+                    ),
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.weight(0.55f)
+                    modifier = Modifier
+                        .weight(0.55f)
+                        .heightIn(min = 48.dp)
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Icon(
+                        imageVector = if (isAlreadyMonitored) Icons.Default.CheckCircle else Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("إضافة للقائمة +", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (isAlreadyMonitored) "مضاف مسبقاً" else "إضافة للمراقبة",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NeighborDiscoveredCard(
+    neighbor: RouterNeighborDevice,
+    isAlreadyMonitored: Boolean,
+    onAddToMonitor: () -> Unit,
+    onOpenInBrowser: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("neighbor_card_${neighbor.id}"),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+        border = BorderStroke(1.dp, CyberBorder),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            // Identity + Interface Badge
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MikroTikCyan.copy(alpha = 0.14f))
+                            .border(BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.35f)), RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Sensors, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = neighbor.identity,
+                            color = TextPrimaryDark,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val modelText = listOf(neighbor.platform, neighbor.board)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                        if (modelText.isNotBlank()) {
+                            Text(
+                                text = modelText,
+                                color = TextSecondaryDark,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    color = Color(0xFF0F1E36),
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, Color(0xFF1E3A5F))
+                ) {
+                    Text(
+                        text = neighbor.interfaceName,
+                        color = MikroTikCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // IP & MAC box with quick copy buttons
+            Surface(
+                color = Color(0xFF0F172A),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("IP: ", color = TextSecondaryDark, fontSize = 11.sp)
+                            Text(
+                                text = neighbor.ipAddress.ifBlank { "بدون IP" },
+                                color = MikroTikCyan,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (neighbor.ipAddress.isNotBlank()) {
+                            IconButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(neighbor.ipAddress))
+                                    Toast.makeText(context, "تم نسخ IP: ${neighbor.ipAddress}", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "نسخ IP", tint = MikroTikCyan, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("MAC: ", color = TextSecondaryDark, fontSize = 11.sp)
+                            Text(
+                                text = neighbor.macAddress.ifBlank { "-" },
+                                color = TextPrimaryDark,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                        }
+                        if (neighbor.macAddress.isNotBlank()) {
+                            IconButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(neighbor.macAddress))
+                                    Toast.makeText(context, "تم نسخ MAC: ${neighbor.macAddress}", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "نسخ MAC", tint = MikroTikCyan, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Uptime & Version metadata row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Schedule, contentDescription = null, tint = TextMutedDark, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "التشغيل: ${neighbor.uptime}",
+                        color = TextSecondaryDark,
+                        fontSize = 10.sp
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Memory, contentDescription = null, tint = TextMutedDark, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "النظام: ${neighbor.version}",
+                        color = TextSecondaryDark,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Actions: Open in Browser | Add to Monitored Devices
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenInBrowser,
+                    enabled = neighbor.ipAddress.isNotBlank(),
+                    border = BorderStroke(1.dp, Color(0xFF0369A1)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .weight(0.45f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_neighbor_open_browser_${neighbor.id}")
+                ) {
+                    Icon(Icons.Default.Language, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("فتح بالمتصفح", fontSize = 11.sp, color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold)
+                }
+
+                Button(
+                    onClick = onAddToMonitor,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isAlreadyMonitored) Color(0xFF334155) else Color(0xFF0284C7)
+                    ),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .weight(0.55f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_neighbor_add_monitor_${neighbor.id}")
+                ) {
+                    Icon(
+                        imageVector = if (isAlreadyMonitored) Icons.Default.CheckCircle else Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (isAlreadyMonitored) "مضاف مسبقاً" else "إضافة للمراقبة",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
