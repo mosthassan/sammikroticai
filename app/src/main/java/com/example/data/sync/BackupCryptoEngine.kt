@@ -124,6 +124,13 @@ data class BackupPackage(
     val chunks: List<BackupChunk>
 )
 
+data class BackupPayloadMetadata(
+    val organizationName: String = "",
+    val networkName: String = "",
+    val tableRowCounts: Map<String, Int> = emptyMap(),
+    val totalRecords: Int = 0
+)
+
 /**
  * Enterprise-grade encryption, compression, and chunking pipeline for SamMikrotik cloud backups.
  * Exact Sequential Order:
@@ -238,7 +245,8 @@ object BackupCryptoEngine {
         appVersionCode: Int = 10,
         rawSliceSize: Int = DEFAULT_RAW_CHUNK_SLICE_BYTES,
         isEncrypted: Boolean = true,
-        onProgress: ((String, Float) -> Unit)? = null
+        onProgress: ((String, Float) -> Unit)? = null,
+        precomputedMetadata: BackupPayloadMetadata? = null
     ): BackupPackage {
         require(jsonString.isNotBlank()) { "ملف البيانات الاحتياطية فارغ" }
         require(passphrase.length >= 8) { "يجب ألا تقل عبارة المرور عن 8 أحرف" }
@@ -248,44 +256,56 @@ object BackupCryptoEngine {
         val plainBytes = jsonString.toByteArray(StandardCharsets.UTF_8)
         val preEncryptionSha256 = sha256Hex(plainBytes)
 
-        // Parse table counts and metadata from the unencrypted JSON
-        val root = JSONObject(jsonString)
-        val orgObj = root.optJSONObject("organization")
-        val orgName = orgObj?.optString("name", "") ?: ""
-        val profileObj = root.optJSONObject("network_profile") ?: root.optJSONObject("networkProfile")
-        val netName = profileObj?.optString("networkName", "") ?: ""
+        val orgName: String
+        val netName: String
+        val tableRowCounts: Map<String, Int>
+        val totalRecords: Int
 
-        val docsArr = root.optJSONArray("documents")
-        val linesArr = root.optJSONArray("journal_lines")
-        val partiesArr = root.optJSONArray("parties")
-        val pkgsArr = root.optJSONArray("packages")
-        val treasuriesArr = root.optJSONArray("treasuries")
-        val entriesArr = root.optJSONArray("journal_entries")
-        val itemsArr = root.optJSONArray("document_items")
-        val allocArr = root.optJSONArray("allocations")
-        val assetsArr = root.optJSONArray("assets")
-        val ratesArr = root.optJSONArray("currency_rates")
-        val devicesArr = root.optJSONArray("network_devices") ?: root.optJSONArray("networkDevices")
-        val cardTemplatesArr = root.optJSONArray("card_templates") ?: root.optJSONArray("cardTemplates")
-        val cardBatchesArr = root.optJSONArray("card_batches") ?: root.optJSONArray("cardBatches")
+        if (precomputedMetadata != null) {
+            orgName = precomputedMetadata.organizationName
+            netName = precomputedMetadata.networkName
+            tableRowCounts = precomputedMetadata.tableRowCounts
+            totalRecords = precomputedMetadata.totalRecords
+        } else {
+            // Parse table counts and metadata from the unencrypted JSON
+            val root = JSONObject(jsonString)
+            val orgObj = root.optJSONObject("organization")
+            orgName = orgObj?.optString("name", "") ?: ""
+            val profileObj = root.optJSONObject("network_profile") ?: root.optJSONObject("networkProfile")
+            netName = profileObj?.optString("networkName", "") ?: ""
 
-        val tableRowCounts = mapOf(
-            "documents" to (docsArr?.length() ?: 0),
-            "journal_entries" to (entriesArr?.length() ?: 0),
-            "journal_lines" to (linesArr?.length() ?: 0),
-            "parties" to (partiesArr?.length() ?: 0),
-            "packages" to (pkgsArr?.length() ?: 0),
-            "treasuries" to (treasuriesArr?.length() ?: 0),
-            "document_items" to (itemsArr?.length() ?: 0),
-            "allocations" to (allocArr?.length() ?: 0),
-            "assets" to (assetsArr?.length() ?: 0),
-            "currency_rates" to (ratesArr?.length() ?: 0),
-            "network_devices" to (devicesArr?.length() ?: 0),
-            "card_templates" to (cardTemplatesArr?.length() ?: 0),
-            "card_batches" to (cardBatchesArr?.length() ?: 0)
-        )
+            val docsArr = root.optJSONArray("documents")
+            val linesArr = root.optJSONArray("journal_lines")
+            val partiesArr = root.optJSONArray("parties")
+            val pkgsArr = root.optJSONArray("packages")
+            val treasuriesArr = root.optJSONArray("treasuries")
+            val entriesArr = root.optJSONArray("journal_entries")
+            val itemsArr = root.optJSONArray("document_items")
+            val allocArr = root.optJSONArray("allocations")
+            val assetsArr = root.optJSONArray("assets")
+            val ratesArr = root.optJSONArray("currency_rates")
+            val devicesArr = root.optJSONArray("network_devices") ?: root.optJSONArray("networkDevices")
+            val cardTemplatesArr = root.optJSONArray("card_templates") ?: root.optJSONArray("cardTemplates")
+            val cardBatchesArr = root.optJSONArray("card_batches") ?: root.optJSONArray("cardBatches")
 
-        val totalRecords = tableRowCounts.values.sum() + (if (orgObj != null) 1 else 0) + (if (profileObj != null) 1 else 0)
+            tableRowCounts = mapOf(
+                "documents" to (docsArr?.length() ?: 0),
+                "journal_entries" to (entriesArr?.length() ?: 0),
+                "journal_lines" to (linesArr?.length() ?: 0),
+                "parties" to (partiesArr?.length() ?: 0),
+                "packages" to (pkgsArr?.length() ?: 0),
+                "treasuries" to (treasuriesArr?.length() ?: 0),
+                "document_items" to (itemsArr?.length() ?: 0),
+                "allocations" to (allocArr?.length() ?: 0),
+                "assets" to (assetsArr?.length() ?: 0),
+                "currency_rates" to (ratesArr?.length() ?: 0),
+                "network_devices" to (devicesArr?.length() ?: 0),
+                "card_templates" to (cardTemplatesArr?.length() ?: 0),
+                "card_batches" to (cardBatchesArr?.length() ?: 0)
+            )
+
+            totalRecords = tableRowCounts.values.sum() + (if (orgObj != null) 1 else 0) + (if (profileObj != null) 1 else 0)
+        }
 
         // 1. GZIP Compression
         onProgress?.invoke("ضغط", 0.25f)

@@ -983,6 +983,7 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
     val autoSync by viewModel.autoSyncEnabled.collectAsState()
     val lastLocalBackupTime by viewModel.lastLocalBackupTime.collectAsState()
     val isBackupExporting by viewModel.isBackupExporting.collectAsState()
+    val localBackupState by viewModel.localBackupState.collectAsState()
 
     var backupJson by remember { mutableStateOf("") }
     var restoreJsonText by remember { mutableStateOf("") }
@@ -990,6 +991,7 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
     var showFileRestoreConfirmDialog by remember { mutableStateOf(false) }
     var selectedFileRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -1399,16 +1401,57 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                     }
 
                     Text(
-                        text = "يشمل التصدير: دليل الحسابات IFRS، الأطراف والوكلاء، الباقات، الخزائن، الفواتير، السندات، الأصول الثابتة، سجل اليومية الكامل، وأجهزة الشبكة مع التوقيع الرقمي SHA-256.",
+                        text = "يشمل التصدير المضغوط (.json.gz): دليل الحسابات IFRS، الأطراف والوكلاء، الباقات، الخزائن، الفواتير، السندات، الأصول الثابتة، سجل اليومية، وأكواد وقوالب الكروت (دون الصور الثقيلة) مع التوقيع الرقمي SHA-256.",
                         fontSize = 11.sp,
                         color = TextSecondaryDark,
                         lineHeight = 16.sp
                     )
 
-                    // One-Tap Share Local Backup File
+                    val activeLocalProgress = localBackupState
+                    if (activeLocalProgress is com.example.ui.viewmodel.LocalBackupProgressState.InProgress) {
+                        Surface(
+                            color = MikroTikCyan.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = activeLocalProgress.message,
+                                        color = MikroTikCyan,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${(activeLocalProgress.progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                        color = MikroTikCyan,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { activeLocalProgress.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp),
+                                    color = MikroTikCyan,
+                                    trackColor = MikroTikCyan.copy(alpha = 0.2f)
+                                )
+                            }
+                        }
+                    }
+
+                    // One-Tap Share Compressed Local Backup File
                     Button(
                         onClick = {
+                            statusIsError = false
                             viewModel.exportAndShareLocalBackup(context) { success, msg ->
+                                statusIsError = !success
                                 statusMessage = msg
                             }
                         },
@@ -1423,22 +1466,30 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                         Icon(Icons.Default.Share, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (isBackupExporting) "جاري إعداد النسخة والمشاركة..." else "عمل نسخة كاملة ومشاركتها (Share Backup)",
+                            text = if (isBackupExporting) "جاري التجهيز بالخلفية..." else "نسخة مضغوطة ومشاركة (GZIP Backup)",
                             color = Color.Black,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
                         )
                     }
 
-                    // Secondary Action: Copy JSON Text
+                    // Secondary Action: Safe Copy JSON Text
                     OutlinedButton(
                         onClick = {
-                            viewModel.exportBackup { json ->
-                                backupJson = json
-                                clipboard.setText(AnnotatedString(json))
-                                statusMessage = "تم إنشاء النسخة ونسخها إلى الحافظة بنجاح (${json.length} حرف)"
-                            }
+                            viewModel.exportBackupForClipboard(
+                                onCopySafe = { json ->
+                                    backupJson = json
+                                    clipboard.setText(AnnotatedString(json))
+                                    statusIsError = false
+                                    statusMessage = "تم إنشاء النسخة ونسخها إلى الحافظة بنجاح (${json.length} حرف)"
+                                },
+                                onTooLarge = { warnMsg ->
+                                    statusIsError = true
+                                    statusMessage = warnMsg
+                                }
+                            )
                         },
+                        enabled = !isBackupExporting,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.5f)),
                         modifier = Modifier
@@ -1479,7 +1530,7 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                     .testTag("local_restore_card_reports")
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionHeader(title = "استعادة نسخة احتياطية محلية (JSON Restore)")
+                    SectionHeader(title = "استعادة نسخة احتياطية محلية (.json.gz / .json)")
                     Text(
                         text = "تنبيه: ستخضع النسخة المسترجعة لفحص التوازن الرياضي IFRS والتحقق من التوقيع الرقمي تلقائياً قبل الحفظ.",
                         fontSize = 11.sp,
@@ -1489,6 +1540,7 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                     // Primary Restore: File Picker
                     Button(
                         onClick = { filePickerLauncher.launch("*/*") },
+                        enabled = !isBackupExporting,
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3B82F6)),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -1498,7 +1550,7 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("استعادة من ملف النسخة (.json)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("استعادة من ملف النسخة (.json.gz / .json)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
 
                     HorizontalDivider(color = CyberBorder, modifier = Modifier.padding(vertical = 4.dp))
@@ -1515,7 +1567,7 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
 
                     OutlinedButton(
                         onClick = { showRestoreDialog = true },
-                        enabled = restoreJsonText.isNotBlank(),
+                        enabled = !isBackupExporting && restoreJsonText.isNotBlank(),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -1529,14 +1581,15 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
 
         statusMessage?.let { msg ->
             item {
+                val msgColor = if (statusIsError) SemanticExpenseRed else SemanticIncomeGreen
                 Surface(
-                    color = SemanticIncomeGreen.copy(alpha = 0.15f),
+                    color = msgColor.copy(alpha = 0.15f),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
                         text = msg,
-                        color = SemanticIncomeGreen,
+                        color = msgColor,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(12.dp)
@@ -1596,6 +1649,7 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                         showFileRestoreConfirmDialog = false
                         selectedFileRestoreUri = null
                         viewModel.restoreBackupFromUri(context, currentUri) { success, msg ->
+                            statusIsError = !success
                             statusMessage = msg
                         }
                     },

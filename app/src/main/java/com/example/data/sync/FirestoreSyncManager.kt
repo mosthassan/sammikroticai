@@ -503,14 +503,17 @@ class FirestoreSyncManager(
             _syncState.value = SyncState.InProgress("تحضير البيانات وتجميع السجلات...", 0.1f)
             onProgress?.invoke("تحضير", 0.1f)
 
-            // 1. Export verifiable snapshot
-            val jsonSnapshot = backupRestoreUseCase.exportDatabaseToJson()
+            // 1. Export lightweight verifiable snapshot (omitting heavy studio photos) + precomputed metadata
+            val exportResult = backupRestoreUseCase.exportDatabaseWithMetadata { msg, p ->
+                val scaled = 0.1f + (p * 0.2f)
+                _syncState.value = SyncState.InProgress(msg, scaled)
+            }
 
             // 2. Encrypt, compress, and chunk (JSON -> GZIP -> AES-256-GCM -> Base64 -> Chunks <= 400KB)
             val encLabel = if (isCustomEncryptionEnabled) "AES-256-GCM بكلمة مرور مخصصة" else "AES-256-GCM تلقائي"
             _syncState.value = SyncState.InProgress("ضغط وتشفير البيانات ($encLabel)...", 0.3f)
             val backupPackage = BackupCryptoEngine.createBackupPackage(
-                jsonString = jsonSnapshot,
+                jsonString = exportResult.json,
                 passphrase = effectivePassphrase,
                 uid = safeUid,
                 userEmail = userEmail,
@@ -519,7 +522,8 @@ class FirestoreSyncManager(
                 onProgress = { step, p ->
                     _syncState.value = SyncState.InProgress(step, p)
                     onProgress?.invoke(step, p)
-                }
+                },
+                precomputedMetadata = exportResult.metadata
             )
 
             val manifest = backupPackage.manifest
@@ -680,12 +684,19 @@ class FirestoreSyncManager(
             )
             logSync("رفع سحابي مشفر", userEmail, totalRecords, true, successMsg)
             Result.success(successMsg)
-        } catch (e: Exception) {
-            Log.e("FirestoreSyncManager", "SyncPush error: ${e.message}", e)
-            val err = "فشل الرفع السحابي: ${e.localizedMessage ?: "تعذر إكمال الرفع"}"
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.e("FirestoreSyncManager", "SyncPush error: ${t.message}", t)
+            val detail = if (t is OutOfMemoryError) {
+                "حجم البيانات يتجاوز الذاكرة المتاحة على الجهاز"
+            } else {
+                t.localizedMessage ?: "تعذر إكمال الرفع"
+            }
+            val err = "فشل الرفع السحابي: $detail"
             _syncState.value = SyncState.Error(err)
             logSync("رفع سحابي مشفر", userEmail, 0, false, err)
-            Result.failure(e)
+            Result.failure(if (t is Exception) t else IllegalStateException(err, t))
         } finally {
             isBackupInProgress.set(false)
         }

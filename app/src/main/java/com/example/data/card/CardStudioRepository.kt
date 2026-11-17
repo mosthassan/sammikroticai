@@ -68,11 +68,25 @@ class CardStudioRepository(
 
     fun getBatchesSync(): List<CardBatch> = _batches.value
 
-    private fun ensureCustomBgBase64Populated(template: CardTemplate): CardTemplate {
+    private fun ensureCustomBgBase64Populated(
+        template: CardTemplate,
+        maxInlineBytes: Int = MAX_INLINE_BACKUP_BG_BYTES
+    ): CardTemplate {
+        if (maxInlineBytes <= 0) {
+            return if (template.customBackgroundImageBase64 != null) {
+                template.copy(customBackgroundImageBase64 = null)
+            } else {
+                template
+            }
+        }
         val path = template.customBackgroundImagePath
         if (!path.isNullOrBlank()) {
             val file = File(path)
             if (file.exists() && file.length() > 0L) {
+                if (file.length() > maxInlineBytes.toLong()) {
+                    // Heavy background image (> 64 KB): omit binary Base64 from backup payload to avoid OOM/ANR
+                    return template.copy(customBackgroundImageBase64 = null)
+                }
                 val b64 = runCatching {
                     android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
                 }.getOrNull()
@@ -80,6 +94,10 @@ class CardStudioRepository(
                     return template.copy(customBackgroundImageBase64 = b64)
                 }
             }
+        }
+        val existingB64 = template.customBackgroundImageBase64
+        if (!existingB64.isNullOrBlank() && existingB64.length > (maxInlineBytes * 4 / 3 + 16)) {
+            return template.copy(customBackgroundImageBase64 = null)
         }
         return template
     }
@@ -104,15 +122,21 @@ class CardStudioRepository(
                 expectedFile
             }
             if (targetFile.exists() && targetFile.length() > 0L) {
-                return template.copy(customBackgroundImagePath = targetFile.absolutePath)
+                val keepInline = if (targetFile.length() <= MAX_INLINE_BACKUP_BG_BYTES.toLong()) b64 else null
+                return template.copy(
+                    customBackgroundImagePath = targetFile.absolutePath,
+                    customBackgroundImageBase64 = keepInline
+                )
             }
         } else if (!template.customBackgroundImagePath.isNullOrBlank()) {
             val currentFile = File(template.customBackgroundImagePath)
             if (!currentFile.exists()) {
                 if (expectedFile.exists() && expectedFile.length() > 0L) {
-                    val recB64 = runCatching {
-                        android.util.Base64.encodeToString(expectedFile.readBytes(), android.util.Base64.NO_WRAP)
-                    }.getOrNull()
+                    val recB64 = if (expectedFile.length() <= MAX_INLINE_BACKUP_BG_BYTES.toLong()) {
+                        runCatching {
+                            android.util.Base64.encodeToString(expectedFile.readBytes(), android.util.Base64.NO_WRAP)
+                        }.getOrNull()
+                    } else null
                     return template.copy(
                         customBackgroundImagePath = expectedFile.absolutePath,
                         customBackgroundImageBase64 = recB64
@@ -121,16 +145,20 @@ class CardStudioRepository(
                     return template.copy(customBackgroundImagePath = null)
                 }
             }
+        } else if (expectedFile.exists() && expectedFile.length() > 0L) {
+            // Preserve local studio background file already present on this device even if backup omitted heavy image
+            return template.copy(customBackgroundImagePath = expectedFile.absolutePath)
         }
         return template
     }
 
-    fun exportTemplatesJsonArray(): org.json.JSONArray {
+    fun exportTemplatesJsonArray(includeHeavyBackgrounds: Boolean = false): org.json.JSONArray {
         return try {
-            val enriched = _templates.value.map { ensureCustomBgBase64Populated(it) }
+            val limit = if (includeHeavyBackgrounds) Int.MAX_VALUE else MAX_INLINE_BACKUP_BG_BYTES
+            val lightweight = _templates.value.map { ensureCustomBgBase64Populated(it, limit) }
             val type = Types.newParameterizedType(List::class.java, CardTemplate::class.java)
             val adapter = moshi.adapter<List<CardTemplate>>(type)
-            org.json.JSONArray(adapter.toJson(enriched))
+            org.json.JSONArray(adapter.toJson(lightweight))
         } catch (_: Exception) {
             org.json.JSONArray()
         }
@@ -138,12 +166,15 @@ class CardStudioRepository(
 
     fun exportBatchesJsonArray(): org.json.JSONArray {
         return try {
-            val enriched = _batches.value.map { batch ->
-                batch.copy(templateSnapshot = ensureCustomBgBase64Populated(batch.templateSnapshot))
+            // Never duplicate heavy template background Base64 inside individual card batches
+            val lightweight = _batches.value.map { batch ->
+                batch.copy(
+                    templateSnapshot = batch.templateSnapshot.copy(customBackgroundImageBase64 = null)
+                )
             }
             val type = Types.newParameterizedType(List::class.java, CardBatch::class.java)
             val adapter = moshi.adapter<List<CardBatch>>(type)
-            org.json.JSONArray(adapter.toJson(enriched))
+            org.json.JSONArray(adapter.toJson(lightweight))
         } catch (_: Exception) {
             org.json.JSONArray()
         }
@@ -156,7 +187,7 @@ class CardStudioRepository(
             val adapter = moshi.adapter<List<CardTemplate>>(type)
             val parsed = adapter.fromJson(arr.toString()) ?: emptyList()
             if (parsed.isNotEmpty()) {
-                val materialized = parsed.map { ensureCustomBgBase64Populated(materializeCustomBgFile(it)) }
+                val materialized = parsed.map { ensureCustomBgBase64Populated(materializeCustomBgFile(it), MAX_INLINE_BACKUP_BG_BYTES) }
                 _templates.value = materialized
                 saveTemplatesSync(materialized)
                 materialized.size
@@ -174,9 +205,9 @@ class CardStudioRepository(
             val parsed = adapter.fromJson(arr.toString()) ?: emptyList()
             val materialized = parsed.map { batch ->
                 batch.copy(
-                    templateSnapshot = ensureCustomBgBase64Populated(
-                        materializeCustomBgFile(batch.templateSnapshot)
-                    )
+                    templateSnapshot = materializeCustomBgFile(
+                        batch.templateSnapshot.copy(customBackgroundImageBase64 = null)
+                    ).copy(customBackgroundImageBase64 = null)
                 )
             }
             _batches.value = materialized
@@ -241,13 +272,13 @@ class CardStudioRepository(
     }
 
     suspend fun saveTemplate(template: CardTemplate) = withContext(ioDispatcher) {
-        val enriched = ensureCustomBgBase64Populated(template)
+        val lightweight = ensureCustomBgBase64Populated(template, MAX_INLINE_BACKUP_BG_BYTES)
         val current = _templates.value.toMutableList()
-        val index = current.indexOfFirst { it.id == enriched.id }
+        val index = current.indexOfFirst { it.id == lightweight.id }
         if (index >= 0) {
-            current[index] = enriched
+            current[index] = lightweight
         } else {
-            current.add(0, enriched)
+            current.add(0, lightweight)
         }
         _templates.value = current
         saveTemplatesSync(current)
@@ -332,7 +363,7 @@ class CardStudioRepository(
             internalNote = internalNote,
             injectionTarget = injectionTarget,
             templateId = template.id,
-            templateSnapshot = template,
+            templateSnapshot = template.copy(customBackgroundImageBase64 = null),
             profileName = profile,
             cardCount = count,
             prefix = prefix,
@@ -723,6 +754,8 @@ class CardStudioRepository(
     }
 
     companion object {
+        const val MAX_INLINE_BACKUP_BG_BYTES = 64 * 1024
+
         @Volatile
         private var instance: CardStudioRepository? = null
 

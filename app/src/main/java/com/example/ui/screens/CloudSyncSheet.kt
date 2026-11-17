@@ -54,6 +54,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -87,6 +88,7 @@ import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.viewmodel.AppViewModel
+import com.example.ui.viewmodel.LocalBackupProgressState
 import com.example.util.findActivity
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -113,9 +115,11 @@ fun CloudSyncSheet(
 
     val lastLocalBackupTime by viewModel.lastLocalBackupTime.collectAsState()
     val isBackupExporting by viewModel.isBackupExporting.collectAsState()
+    val localBackupState by viewModel.localBackupState.collectAsState()
     val clipboard = LocalClipboardManager.current
     var showLocalRestoreConfirmDialog by remember { mutableStateOf<Uri?>(null) }
     var localBackupMessage by remember { mutableStateOf<String?>(null) }
+    var localBackupIsError by remember { mutableStateOf(false) }
 
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val passphraseStorage = remember { com.example.data.sync.BackupPassphraseStorage(context) }
@@ -446,21 +450,43 @@ fun CloudSyncSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(22.dp),
-                                    strokeWidth = 2.5.dp,
-                                    color = BrandCyanPrimary
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = BrandCyanPrimary
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = state.message,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = BrandCyanPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                                 Text(
-                                    text = state.message,
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = "${(state.progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = BrandCyanPrimary,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                            LinearProgressIndicator(
+                                progress = { state.progress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp)),
+                                color = BrandCyanPrimary,
+                                trackColor = BrandCyanPrimary.copy(alpha = 0.2f)
+                            )
                             // Localized stages pipeline indicator
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
@@ -794,7 +820,7 @@ fun CloudSyncSheet(
                     }
 
                     Text(
-                        text = "ملف نسخة احتياطية محلي كامل (.json) يحتوي على كامل القيود المحاسبية، السندات، الفواتير، أرصدة العملاء، أجهزة الشبكة، وقوالب تصميم الكروت وخلفيات الاستديو مع التوقيع الرقمي SHA-256.",
+                        text = "ملف نسخة احتياطية مضغوط (.json.gz) خفيف وسريع يشمل القيود المحاسبية، السندات، الفواتير، أرصدة العملاء، أجهزة الشبكة، وأكواد وقوالب الكروت (دون الصور الثقيلة) مع التوقيع الرقمي SHA-256.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         lineHeight = 16.sp
@@ -819,10 +845,58 @@ fun CloudSyncSheet(
                         }
                     }
 
-                    // 1-Tap Share Full Backup Button
+                    // Background progress indicator for local export / restore
+                    val currentLocalProgress = localBackupState
+                    if (currentLocalProgress is LocalBackupProgressState.InProgress) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("local_backup_progress_card"),
+                            shape = RoundedCornerShape(10.dp),
+                            color = BrandCyanPrimary.copy(alpha = 0.12f)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = currentLocalProgress.message,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BrandCyanPrimary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${(currentLocalProgress.progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BrandCyanPrimary
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { currentLocalProgress.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = BrandCyanPrimary,
+                                    trackColor = BrandCyanPrimary.copy(alpha = 0.2f)
+                                )
+                            }
+                        }
+                    }
+
+                    // 1-Tap Share Compressed Full Backup Button
                     Button(
                         onClick = {
+                            localBackupIsError = false
                             viewModel.exportAndShareLocalBackup(context) { success, msg ->
+                                localBackupIsError = !success
                                 localBackupMessage = msg
                             }
                         },
@@ -840,7 +914,7 @@ fun CloudSyncSheet(
                                 color = Color.White
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("جاري استخراج وتجهيز الملف...", fontSize = 12.sp, color = Color.White)
+                            Text("جاري المعالجة بالخلفية...", fontSize = 12.sp, color = Color.White)
                         } else {
                             Icon(
                                 imageVector = Icons.Default.Share,
@@ -849,7 +923,7 @@ fun CloudSyncSheet(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "عمل نسخة كاملة ومشاركتها (Share Backup)",
+                                text = "نسخة مضغوطة ومشاركة (GZIP Backup)",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
                                 color = Color.White
@@ -857,15 +931,16 @@ fun CloudSyncSheet(
                         }
                     }
 
-                    // Secondary Actions: Restore from file & Copy JSON Text
+                    // Secondary Actions: Restore from file (.json.gz or .json) & Safe Copy JSON Text
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
                             onClick = {
-                                restoreFilePickerLauncher.launch("application/json")
+                                restoreFilePickerLauncher.launch("*/*")
                             },
+                            enabled = !isBackupExporting,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("btn_restore_local_backup_file"),
@@ -882,11 +957,19 @@ fun CloudSyncSheet(
 
                         OutlinedButton(
                             onClick = {
-                                viewModel.exportBackup { json ->
-                                    clipboard.setText(AnnotatedString(json))
-                                    localBackupMessage = "تم نسخ نص النسخة الاحتياطية إلى الحافظة بنجاح (${json.length} حرف)"
-                                }
+                                viewModel.exportBackupForClipboard(
+                                    onCopySafe = { json ->
+                                        clipboard.setText(AnnotatedString(json))
+                                        localBackupIsError = false
+                                        localBackupMessage = "تم نسخ كود النسخة الاحتياطية إلى الحافظة بنجاح (${json.length} حرف)"
+                                    },
+                                    onTooLarge = { warnMsg ->
+                                        localBackupIsError = true
+                                        localBackupMessage = warnMsg
+                                    }
+                                )
                             },
+                            enabled = !isBackupExporting,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("btn_copy_local_backup_json"),
@@ -903,15 +986,16 @@ fun CloudSyncSheet(
                     }
 
                     localBackupMessage?.let { msg ->
+                        val msgColor = if (localBackupIsError) SemanticExpenseRed else SemanticIncomeGreen
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(8.dp),
-                            color = SemanticIncomeGreen.copy(alpha = 0.12f)
+                            color = msgColor.copy(alpha = 0.12f)
                         ) {
                             Text(
                                 text = msg,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = SemanticIncomeGreen,
+                                color = msgColor,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(8.dp)
                             )
@@ -1078,7 +1162,9 @@ fun CloudSyncSheet(
                     onClick = {
                         val uri = fileUri
                         showLocalRestoreConfirmDialog = null
+                        localBackupIsError = false
                         viewModel.restoreBackupFromUri(context, uri) { success, msg ->
+                            localBackupIsError = !success
                             localBackupMessage = msg
                         }
                     },

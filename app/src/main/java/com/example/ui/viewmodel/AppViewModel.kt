@@ -122,6 +122,13 @@ data class SmartEngineerUiState(
         get() = isAuditing || isAutoFixing || runningTool != null
 }
 
+sealed class LocalBackupProgressState {
+    object Idle : LocalBackupProgressState()
+    data class InProgress(val message: String, val progress: Float = 0f) : LocalBackupProgressState()
+    data class Success(val message: String) : LocalBackupProgressState()
+    data class Error(val message: String) : LocalBackupProgressState()
+}
+
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val db = AppDatabase.getInstance(application)
     val repository = AccountingRepository(db)
@@ -413,6 +420,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _isBackupExporting = MutableStateFlow(false)
     val isBackupExporting: StateFlow<Boolean> = _isBackupExporting.asStateFlow()
 
+    private val _localBackupState = MutableStateFlow<LocalBackupProgressState>(LocalBackupProgressState.Idle)
+    val localBackupState: StateFlow<LocalBackupProgressState> = _localBackupState.asStateFlow()
+
     // Freemium & Subscription Management
     val licenseManager = com.example.util.LicenseManager.getInstance(application)
     val subscriptionStatus = licenseManager.subscriptionStatus
@@ -548,8 +558,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }.getOrNull() ?: ""
                 }
                 if (safeUid.isBlank()) return@launch
-                val docCount = db.documentDao().getAllDocumentsSync().size
-                val linesCount = db.journalDao().getAllLinesSync().size
+                val (docCount, linesCount) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    db.documentDao().getAllDocumentsSync().size to db.journalDao().getAllLinesSync().size
+                }
                 val isNewDeviceOrEmpty = docCount == 0 && linesCount == 0
 
                 val remoteMeta = syncManager.checkRemoteBackup(safeUid, user.email)
@@ -1762,60 +1773,159 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportBackup(onExported: (String) -> Unit) {
+        if (_isBackupExporting.value) return
         viewModelScope.launch {
+            _isBackupExporting.value = true
+            _localBackupState.value = LocalBackupProgressState.InProgress("جاري تجهيز بيانات النسخة الاحتياطية...", 0.25f)
             try {
-                val json = backupRestoreUseCase.exportDatabaseToJson()
-                onExported(json)
-                _userMessage.emit("تم تصدير النسخة الاحتياطية بنجاح")
-            } catch (e: Exception) {
-                _userMessage.emit("فشل تصدير النسخة: ${e.message}")
-            }
-        }
-    }
-
-    fun restoreBackup(json: String, onComplete: () -> Unit) {
-        viewModelScope.launch {
-            try {
-                val res = backupRestoreUseCase.restoreDatabaseFromJson(json)
-                if (res.isSuccess) {
-                    _userMessage.emit(res.getOrNull() ?: "تمت الاستعادة بنجاح")
-                    refreshDashboard()
-                    onComplete()
-                } else {
-                    _userMessage.emit("فشل استعادة النسخة: ${res.exceptionOrNull()?.message}")
+                val exportResult = backupRestoreUseCase.exportDatabaseWithMetadata { msg, p ->
+                    _localBackupState.value = LocalBackupProgressState.InProgress(msg, p)
                 }
-            } catch (e: Exception) {
-                _userMessage.emit("خطأ أثناء الاستعادة: ${e.message}")
+                _localBackupState.value = LocalBackupProgressState.Success("تم تجهيز النسخة الاحتياطية بنجاح")
+                onExported(exportResult.json)
+                _userMessage.emit("تم تصدير النسخة الاحتياطية بنجاح")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val errMsg = if (t is OutOfMemoryError) {
+                    "حجم البيانات كبير جداً على الحافظة، استخدم المشاركة المضغوطة"
+                } else {
+                    t.message ?: "خطأ غير متوقع"
+                }
+                _localBackupState.value = LocalBackupProgressState.Error("فشل تصدير النسخة: $errMsg")
+                _userMessage.emit("فشل تصدير النسخة: $errMsg")
+            } finally {
+                _isBackupExporting.value = false
             }
         }
     }
 
     /**
-     * Creates a full offline-first IFRS compliant database backup, saves it as a JSON file,
-     * and triggers the system share chooser (WhatsApp, Telegram, Drive, Gmail, Files, etc.).
+     * Safely prepares a JSON backup for clipboard copy, blocking oversized payloads (> 256 KB)
+     * before Android Binder IPC throws TransactionTooLargeException.
      */
-    fun exportAndShareLocalBackup(context: Context, onResult: ((Boolean, String) -> Unit)? = null) {
+    fun exportBackupForClipboard(
+        onCopySafe: (String) -> Unit,
+        onTooLarge: (String) -> Unit
+    ) {
+        if (_isBackupExporting.value) return
         viewModelScope.launch {
             _isBackupExporting.value = true
+            _localBackupState.value = LocalBackupProgressState.InProgress("جاري فحص حجم النسخة للنسخ الآمن...", 0.2f)
             try {
-                val json = backupRestoreUseCase.exportDatabaseToJson()
-                val now = System.currentTimeMillis()
-                localBackupPrefs.edit().putLong("last_local_backup_epoch", now).apply()
-                _lastLocalBackupTime.value = now
+                val exportResult = backupRestoreUseCase.exportDatabaseWithMetadata { msg, p ->
+                    _localBackupState.value = LocalBackupProgressState.InProgress(msg, p * 0.9f)
+                }
+                if (com.example.util.BackupShareHelper.isSafeForClipboard(exportResult.json)) {
+                    val sizeStr = com.example.util.BackupShareHelper.formatFileSize(
+                        exportResult.json.toByteArray(Charsets.UTF_8).size.toLong()
+                    )
+                    val okMsg = "تم نسخ كود النسخة الاحتياطية إلى الحافظة بنجاح ($sizeStr)"
+                    _localBackupState.value = LocalBackupProgressState.Success(okMsg)
+                    onCopySafe(exportResult.json)
+                    _userMessage.emit(okMsg)
+                } else {
+                    val sizeBytes = exportResult.json.toByteArray(Charsets.UTF_8).size.toLong()
+                    val sizeStr = com.example.util.BackupShareHelper.formatFileSize(sizeBytes)
+                    val warnMsg = "حجم النسخة ($sizeStr) يتجاوز الحد الآمن للحافظة في أندرويد (256 KB). استخدم زر 'نسخة مضغوطة ومشاركة' بدلاً من النسخ النصي لحماية التطبيق."
+                    _localBackupState.value = LocalBackupProgressState.Error(warnMsg)
+                    onTooLarge(warnMsg)
+                    _userMessage.emit(warnMsg)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val errMsg = if (t is OutOfMemoryError) {
+                    "حجم النسخة يتجاوز الذاكرة المتاحة للنسخ النصي؛ استخدم خيار المشاركة المضغوطة"
+                } else {
+                    t.message ?: "تعذر تجهيز النسخة"
+                }
+                _localBackupState.value = LocalBackupProgressState.Error(errMsg)
+                onTooLarge(errMsg)
+                _userMessage.emit(errMsg)
+            } finally {
+                _isBackupExporting.value = false
+            }
+        }
+    }
 
-                val shareRes = com.example.util.BackupShareHelper.writeAndShareBackup(context, json)
+    fun restoreBackup(json: String, onComplete: () -> Unit) {
+        if (_isBackupExporting.value) return
+        viewModelScope.launch {
+            _isBackupExporting.value = true
+            _localBackupState.value = LocalBackupProgressState.InProgress("جاري التحقق من النسخة واستعادتها في الخلفية...", 0.2f)
+            try {
+                val res = backupRestoreUseCase.restoreDatabaseFromJson(json) { msg, p ->
+                    _localBackupState.value = LocalBackupProgressState.InProgress(msg, p)
+                }
+                if (res.isSuccess) {
+                    val okMsg = res.getOrNull() ?: "تمت الاستعادة بنجاح"
+                    _localBackupState.value = LocalBackupProgressState.Success(okMsg)
+                    _userMessage.emit(okMsg)
+                    refreshDashboard()
+                    runInvariantCheck()
+                    onComplete()
+                } else {
+                    val err = "فشل استعادة النسخة: ${res.exceptionOrNull()?.message}"
+                    _localBackupState.value = LocalBackupProgressState.Error(err)
+                    _userMessage.emit(err)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val err = "خطأ أثناء الاستعادة: ${t.message ?: "خطأ غير متوقع"}"
+                _localBackupState.value = LocalBackupProgressState.Error(err)
+                _userMessage.emit(err)
+            } finally {
+                _isBackupExporting.value = false
+            }
+        }
+    }
+
+    /**
+     * Creates a full offline-first IFRS compliant database backup in background (Dispatchers.IO),
+     * streams it to a GZIP compressed cache file (.json.gz), and opens the system share chooser.
+     */
+    fun exportAndShareLocalBackup(context: Context, onResult: ((Boolean, String) -> Unit)? = null) {
+        if (_isBackupExporting.value) return
+        viewModelScope.launch {
+            _isBackupExporting.value = true
+            _localBackupState.value = LocalBackupProgressState.InProgress("تحضير السجلات المحاسبية والكروت...", 0.1f)
+            try {
+                val exportResult = backupRestoreUseCase.exportDatabaseWithMetadata { msg, p ->
+                    _localBackupState.value = LocalBackupProgressState.InProgress(msg, p * 0.65f)
+                }
+                _localBackupState.value = LocalBackupProgressState.InProgress("ضغط النسخة الاحتياطية (GZIP)...", 0.78f)
+                val file = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val now = System.currentTimeMillis()
+                    localBackupPrefs.edit().putLong("last_local_backup_epoch", now).apply()
+                    _lastLocalBackupTime.value = now
+                    com.example.util.BackupShareHelper.createCompressedBackupFile(context, exportResult.json)
+                }
+
+                _localBackupState.value = LocalBackupProgressState.InProgress("فتح خيارات المشاركة...", 0.94f)
+                val shareRes = com.example.util.BackupShareHelper.shareBackupFile(context, file)
                 if (shareRes.isSuccess) {
-                    val file = shareRes.getOrThrow()
-                    val msg = "تم تجهيز النسخة الاحتياطية (${com.example.util.BackupShareHelper.formatFileSize(file.length())}) وفتح خيارات المشاركة ✓"
+                    val sizeLabel = com.example.util.BackupShareHelper.formatFileSize(file.length())
+                    val msg = "تم تجهيز النسخة المضغوطة ($sizeLabel) وفتح خيارات المشاركة ✓"
+                    _localBackupState.value = LocalBackupProgressState.Success(msg)
                     _userMessage.emit(msg)
                     onResult?.invoke(true, msg)
                 } else {
                     val errMsg = shareRes.exceptionOrNull()?.message ?: "فشلت مشاركة الملف"
+                    _localBackupState.value = LocalBackupProgressState.Error("تعذر فتح مشاركة الملف: $errMsg")
                     _userMessage.emit("تعذر فتح مشاركة الملف: $errMsg")
                     onResult?.invoke(false, errMsg)
                 }
-            } catch (e: Exception) {
-                val errMsg = e.message ?: "خطأ غير متوقع أثناء النسخ الاحتياطي"
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val errMsg = if (t is OutOfMemoryError) {
+                    "الذاكرة المتاحة غير كافية أثناء تجهيز النسخة الاحتياطية"
+                } else {
+                    t.message ?: "خطأ غير متوقع أثناء النسخ الاحتياطي"
+                }
+                _localBackupState.value = LocalBackupProgressState.Error("فشل تصدير النسخة: $errMsg")
                 _userMessage.emit("فشل تصدير النسخة: $errMsg")
                 onResult?.invoke(false, errMsg)
             } finally {
@@ -1825,35 +1935,56 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Reads a backup JSON file from an external URI (selected from file picker or storage)
-     * and restores all accounts, documents, ledger, and network configurations.
+     * Reads a local backup file (.json.gz or .json) on Dispatchers.IO, verifies SHA-256 & IFRS balance,
+     * and restores all accounts, documents, ledger, and network configurations safely.
      */
     fun restoreBackupFromUri(context: Context, uri: Uri, onComplete: ((Boolean, String) -> Unit)? = null) {
+        if (_isBackupExporting.value) return
         viewModelScope.launch {
+            _isBackupExporting.value = true
+            _localBackupState.value = LocalBackupProgressState.InProgress("قراءة وفك ضغط ملف النسخة المحلية...", 0.15f)
             try {
-                val readRes = com.example.util.BackupShareHelper.readTextFromUri(context, uri)
+                val readRes = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    com.example.util.BackupShareHelper.readTextFromUri(context, uri)
+                }
                 if (readRes.isSuccess) {
                     val json = readRes.getOrThrow()
-                    val res = backupRestoreUseCase.restoreDatabaseFromJson(json)
+                    val res = backupRestoreUseCase.restoreDatabaseFromJson(json) { msg, p ->
+                        val scaled = 0.30f + (p * 0.68f)
+                        _localBackupState.value = LocalBackupProgressState.InProgress(msg, scaled)
+                    }
                     if (res.isSuccess) {
                         val msg = res.getOrNull() ?: "تمت استعادة النسخة الاحتياطية وتحديث الأرصدة بنجاح ✓"
+                        _localBackupState.value = LocalBackupProgressState.Success(msg)
                         _userMessage.emit(msg)
                         refreshDashboard()
+                        runInvariantCheck()
                         onComplete?.invoke(true, msg)
                     } else {
                         val err = res.exceptionOrNull()?.message ?: "فشلت استعادة البيانات"
+                        _localBackupState.value = LocalBackupProgressState.Error("فشل استعادة النسخة: $err")
                         _userMessage.emit("فشل استعادة النسخة: $err")
                         onComplete?.invoke(false, err)
                     }
                 } else {
                     val err = readRes.exceptionOrNull()?.message ?: "تعذر قراءة الملف"
+                    _localBackupState.value = LocalBackupProgressState.Error("خطأ في قراءة ملف النسخة: $err")
                     _userMessage.emit("خطأ في قراءة ملف النسخة: $err")
                     onComplete?.invoke(false, err)
                 }
-            } catch (e: Exception) {
-                val errMsg = e.message ?: "خطأ أثناء استعادة النسخة"
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val errMsg = if (t is OutOfMemoryError) {
+                    "حجم ملف النسخة يتجاوز الذاكرة المتاحة للجهاز"
+                } else {
+                    t.message ?: "خطأ أثناء استعادة النسخة"
+                }
+                _localBackupState.value = LocalBackupProgressState.Error(errMsg)
                 _userMessage.emit(errMsg)
                 onComplete?.invoke(false, errMsg)
+            } finally {
+                _isBackupExporting.value = false
             }
         }
     }
@@ -2089,8 +2220,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     _userMessage.emit(res.exceptionOrNull()?.localizedMessage ?: "فشل استعادة البيانات السحابية")
                 }
-            } catch (e: Exception) {
-                _userMessage.emit("خطأ أثناء استعادة البيانات: ${e.localizedMessage ?: e.message}")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _userMessage.emit("خطأ أثناء استعادة البيانات: ${t.localizedMessage ?: t.message}")
             }
         }
     }
@@ -2124,8 +2257,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _userMessage.emit(msg)
                     onComplete?.invoke(false, msg)
                 }
-            } catch (e: Exception) {
-                val msg = "خطأ أثناء استعادة البيانات: ${e.localizedMessage ?: e.message}"
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val msg = "خطأ أثناء استعادة البيانات: ${t.localizedMessage ?: t.message}"
                 _userMessage.emit(msg)
                 onComplete?.invoke(false, msg)
             }
@@ -2172,8 +2307,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     _userMessage.emit(res.exceptionOrNull()?.localizedMessage ?: "فشل الرفع السحابي")
                 }
-            } catch (e: Exception) {
-                _userMessage.emit("خطأ أثناء الرفع السحابي: ${e.localizedMessage ?: e.message}")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val detail = if (t is OutOfMemoryError) "حجم البيانات يتجاوز الذاكرة المتاحة" else (t.localizedMessage ?: t.message)
+                _userMessage.emit("خطأ أثناء الرفع السحابي: $detail")
             }
         }
     }

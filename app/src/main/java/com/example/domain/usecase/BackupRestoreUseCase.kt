@@ -11,19 +11,30 @@ import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.toBackupDto
 import com.example.data.network.toNetworkConfig
+import com.example.data.sync.BackupPayloadMetadata
 import com.example.util.AppBackupData
 import com.example.util.DataJsonHelper
 import com.example.util.NetworkProfileBackupDto
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 
+data class BackupExportResult(
+    val json: String,
+    val metadata: BackupPayloadMetadata
+)
+
 class BackupRestoreUseCase(
     private val db: AppDatabase,
     private val deviceDao: DeviceDao? = null,
     private val networkRepository: NetworkRepository? = null,
-    private val context: Context? = null
+    private val context: Context? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
 
     private val invariants = LedgerInvariants(db)
@@ -34,7 +45,12 @@ class BackupRestoreUseCase(
     private val effectiveNetworkRepository: NetworkRepository?
         get() = networkRepository ?: (deviceDao as? NetworkRepository) ?: context?.let { NetworkRepository(it) }
 
-    suspend fun exportDatabaseToJson(): String {
+    suspend fun exportDatabaseToJson(): String = exportDatabaseWithMetadata().json
+
+    suspend fun exportDatabaseWithMetadata(
+        onProgress: ((String, Float) -> Unit)? = null
+    ): BackupExportResult = withContext(ioDispatcher) {
+        onProgress?.invoke("قراءة البيانات المحاسبية والأطراف...", 0.1f)
         val root = JSONObject()
         root.put("schemaVersion", 1)
         root.put("timestamp", System.currentTimeMillis())
@@ -306,7 +322,6 @@ class BackupRestoreUseCase(
             devArr.put(obj)
         }
         root.put("network_devices", devArr)
-        root.put("networkDevices", devArr)
 
         // 16. Network Profile & FX Configuration
         val config = effectiveNetworkRepository?.config?.value
@@ -332,22 +347,24 @@ class BackupRestoreUseCase(
             profObj.put("defaultSarRateMicros", profile.defaultSarRateMicros)
             profObj.put("updatedAt", profile.updatedAt)
             root.put("network_profile", profObj)
-            root.put("networkProfile", profObj)
         }
 
-        // 17. Card Studio Templates & Custom Studio Designs (قوالب تصميم الكروت وخلفيات الاستديو)
-        // 18. Card Studio Batches (دفعات الكروت المولدة)
-        // 19. Saved Router Connection Profiles (ملفات اتصال الميكروتك)
+        // 17. Card Studio Templates (lightweight, omitting heavy custom background images > 64KB)
+        // 18. Card Studio Batches (generated card numbers & profiles without image duplication)
+        // 19. Saved Router Connection Profiles
+        onProgress?.invoke("تجهيز أجهزة الشبكة وقوالب وكروت الاستديو...", 0.55f)
+        var cardTemplatesCount = 0
+        var cardBatchesCount = 0
         context?.let { ctx ->
             runCatching {
                 val studioRepo = com.example.data.card.CardStudioRepository.getInstance(ctx)
-                val templatesArr = studioRepo.exportTemplatesJsonArray()
+                val templatesArr = studioRepo.exportTemplatesJsonArray(includeHeavyBackgrounds = false)
+                cardTemplatesCount = templatesArr.length()
                 root.put("card_templates", templatesArr)
-                root.put("cardTemplates", templatesArr)
 
                 val batchesArr = studioRepo.exportBatchesJsonArray()
+                cardBatchesCount = batchesArr.length()
                 root.put("card_batches", batchesArr)
-                root.put("cardBatches", batchesArr)
             }
             runCatching {
                 val routerRepo = com.example.data.network.RouterProfilesRepository(ctx)
@@ -356,29 +373,66 @@ class BackupRestoreUseCase(
             }
         }
 
-        val rawJson = root.toString(2)
+        val tableRowCounts = mapOf(
+            "documents" to docsArr.length(),
+            "journal_entries" to entriesArr.length(),
+            "journal_lines" to linesArr.length(),
+            "parties" to partiesArr.length(),
+            "packages" to pkgsArr.length(),
+            "treasuries" to treasuriesArr.length(),
+            "document_items" to itemsArr.length(),
+            "allocations" to allocArr.length(),
+            "assets" to assetsArr.length(),
+            "currency_rates" to ratesArr.length(),
+            "network_devices" to devArr.length(),
+            "card_templates" to cardTemplatesCount,
+            "card_batches" to cardBatchesCount
+        )
+        val totalRecords = tableRowCounts.values.sum() + (if (org != null) 1 else 0) + (if (profile != null) 1 else 0)
+        val metadata = BackupPayloadMetadata(
+            organizationName = org?.name ?: "",
+            networkName = profile?.networkName ?: "",
+            tableRowCounts = tableRowCounts,
+            totalRecords = totalRecords
+        )
+
+        onProgress?.invoke("حساب البصمة الرقمية SHA-256...", 0.85f)
+        val rawJson = root.toString()
         val hash = sha256(rawJson)
-        root.put("sha256", hash)
-        return root.toString(2)
+        val finalJson = if (rawJson.endsWith("}")) {
+            rawJson.dropLast(1) + ",\"sha256\":\"$hash\"}"
+        } else {
+            root.put("sha256", hash)
+            root.toString()
+        }
+        BackupExportResult(json = finalJson, metadata = metadata)
     }
 
-    suspend fun restoreDatabaseFromJson(jsonString: String): Result<String> = runCatching {
-        val root = JSONObject(jsonString)
-        val schemaVer = root.optInt("schemaVersion", -1)
-        require(schemaVer == 1) { "Unsupported backup schema version: $schemaVer" }
+    suspend fun restoreDatabaseFromJson(
+        jsonString: String,
+        onProgress: ((String, Float) -> Unit)? = null
+    ): Result<String> = withContext(ioDispatcher) {
+        try {
+            onProgress?.invoke("التحقق من البصمة الرقمية وهيكل النسخة...", 0.15f)
+            val root = JSONObject(jsonString)
+            val schemaVer = root.optInt("schemaVersion", -1)
+            require(schemaVer == 1) { "Unsupported backup schema version: $schemaVer" }
 
-        // Verify SHA-256 integrity if present
-        if (root.has("sha256")) {
-            val declaredHash = root.getString("sha256")
-            root.remove("sha256")
-            val payload = root.toString(2)
-            val computedHash = sha256(payload)
-            require(computedHash.equals(declaredHash, ignoreCase = true)) {
-                "فشل التحقق من البصمة الرقمية للنسخة الاحتياطية (SHA-256 Mismatch)"
+            // Verify SHA-256 integrity if present (supports both compact v2 and legacy pretty-printed v1)
+            if (root.has("sha256")) {
+                val declaredHash = root.getString("sha256")
+                root.remove("sha256")
+                val compactMatches = sha256(root.toString()).equals(declaredHash, ignoreCase = true)
+                val indentedMatches = if (!compactMatches) {
+                    sha256(root.toString(2)).equals(declaredHash, ignoreCase = true)
+                } else false
+                require(compactMatches || indentedMatches) {
+                    "فشل التحقق من البصمة الرقمية للنسخة الاحتياطية (SHA-256 Mismatch)"
+                }
             }
-        }
 
-        db.withTransaction {
+            onProgress?.invoke("استعادة السجلات المحاسبية والتحقق من توازن IFRS...", 0.55f)
+            db.withTransaction {
             val sdb = db.openHelper.writableDatabase
 
             // Temporarily disable SQLite update/delete triggers during clean bulk restore
@@ -819,7 +873,15 @@ class BackupRestoreUseCase(
             invariants.verifyAll(failFast = true)
         }
 
-        "تمت استعادة كافة البيانات المحاسبية وقوالب تصميم الكروت والاستديو بنجاح 100%"
+            onProgress?.invoke("اكتمال الاستعادة والتحقق المحاسبي ✓", 1.0f)
+            Result.success("تمت استعادة كافة البيانات المحاسبية وقوالب تصميم الكروت ودفعاتها بنجاح 100%")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (oom: OutOfMemoryError) {
+            Result.failure(IllegalStateException("حجم ملف النسخة الاحتياطية يتجاوز الذاكرة المتاحة على الجهاز", oom))
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     suspend fun createBackupPayload(): AppBackupData {

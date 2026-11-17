@@ -362,16 +362,21 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun setCustomBackgroundImage(uri: Uri, context: Context) {
         viewModelScope.launch {
             try {
-                val dir = File(context.filesDir, "card_templates").apply { mkdirs() }
-                val targetFile = File(dir, "template_${_uiState.value.editingTemplate.id}_bg.png")
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(targetFile).use { output ->
-                        input.copyTo(output)
+                val targetFile = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val dir = File(context.filesDir, "card_templates").apply { mkdirs() }
+                    val file = File(dir, "template_${_uiState.value.editingTemplate.id}_bg.png")
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(file).use { output ->
+                            input.copyTo(output)
+                        }
                     }
+                    file
                 }
-                val encodedB64 = runCatching {
-                    android.util.Base64.encodeToString(targetFile.readBytes(), android.util.Base64.NO_WRAP)
-                }.getOrNull()
+                val encodedB64 = if (targetFile.exists() && targetFile.length() <= com.example.data.card.CardStudioRepository.MAX_INLINE_BACKUP_BG_BYTES.toLong()) {
+                    runCatching {
+                        android.util.Base64.encodeToString(targetFile.readBytes(), android.util.Base64.NO_WRAP)
+                    }.getOrNull()
+                } else null
                 val updated = _uiState.value.editingTemplate.copy(
                     customBackgroundImagePath = targetFile.absolutePath,
                     customBackgroundImageUri = uri.toString(),
