@@ -204,14 +204,14 @@ data class AccessCodeEntry(
     fun matchesPinOrName(input: String): Boolean {
         val cleanInput = input.trim()
         if (!requiresPinVerification()) return true
-        if (agentName.isNotBlank() && cleanInput.equals(agentName.trim(), ignoreCase = true)) {
-            return true
-        }
         if (cleanInput.isBlank()) return false
         return if (agentPinHash.isNotBlank()) {
-            computePinHash(code, cleanInput).equals(agentPinHash, ignoreCase = true)
+            verifyPinHash(code, cleanInput, agentPinHash)
         } else {
-            cleanInput == agentPin
+            MessageDigest.isEqual(
+                cleanInput.toByteArray(Charsets.UTF_8),
+                agentPin.trim().toByteArray(Charsets.UTF_8)
+            )
         }
     }
 
@@ -223,7 +223,6 @@ data class AccessCodeEntry(
         "email" to email,
         "agentId" to agentId,
         "agentName" to agentName,
-        "agentPin" to agentPin,
         "agentPinHash" to effectivePinHash,
         "agentPhone" to agentPhone,
         "partyId" to partyId,
@@ -262,7 +261,6 @@ data class AccessCodeEntry(
         put("email", email)
         put("agentId", agentId ?: "")
         put("agentName", agentName)
-        put("agentPin", agentPin)
         put("agentPinHash", effectivePinHash)
         put("agentPhone", agentPhone)
         put("partyId", partyId ?: "")
@@ -276,15 +274,55 @@ data class AccessCodeEntry(
 
     companion object {
         private const val CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+        private const val SALTED_PIN_PREFIX = "v2"
+        private const val SALT_BYTE_LENGTH = 16
         private val secureRandom = SecureRandom()
 
+        fun computeSaltedPinHash(code: String, pin: String, saltHex: String): String {
+            val cleanPin = pin.trim()
+            val cleanSalt = saltHex.trim().lowercase()
+            if (cleanPin.isBlank() || cleanSalt.isBlank()) return ""
+            val cleanCode = code.trim().uppercase()
+            val digest = MessageDigest.getInstance("SHA-256")
+            val bytes = digest.digest("$cleanSalt:$cleanCode:$cleanPin".toByteArray(Charsets.UTF_8))
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            return "$SALTED_PIN_PREFIX$$cleanSalt$$hex"
+        }
+
         fun computePinHash(code: String, pin: String): String {
+            val cleanPin = pin.trim()
+            if (cleanPin.isBlank()) return ""
+            val saltBytes = ByteArray(SALT_BYTE_LENGTH)
+            secureRandom.nextBytes(saltBytes)
+            val saltHex = saltBytes.joinToString("") { "%02x".format(it) }
+            return computeSaltedPinHash(code, cleanPin, saltHex)
+        }
+
+        private fun computeLegacyUnsaltedPinHash(code: String, pin: String): String {
             val cleanPin = pin.trim()
             if (cleanPin.isBlank()) return ""
             val cleanCode = code.trim().uppercase()
             val digest = MessageDigest.getInstance("SHA-256")
             val bytes = digest.digest((cleanCode + cleanPin).toByteArray(Charsets.UTF_8))
             return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        fun verifyPinHash(code: String, pinInput: String, storedHash: String): Boolean {
+            val cleanInput = pinInput.trim()
+            val cleanStored = storedHash.trim().lowercase()
+            if (cleanInput.isBlank() || cleanStored.isBlank()) return false
+            val computed = if (cleanStored.startsWith("$SALTED_PIN_PREFIX$")) {
+                val parts = cleanStored.split("$")
+                if (parts.size != 3 || parts[1].isBlank() || parts[2].isBlank()) return false
+                computeSaltedPinHash(code, cleanInput, parts[1])
+            } else {
+                computeLegacyUnsaltedPinHash(code, cleanInput)
+            }
+            if (computed.isBlank()) return false
+            return MessageDigest.isEqual(
+                computed.toByteArray(Charsets.UTF_8),
+                cleanStored.toByteArray(Charsets.UTF_8)
+            )
         }
 
         /**
@@ -399,7 +437,7 @@ data class AccessCodeEntry(
                 email = map["email"]?.toString()?.lowercase()?.trim().orEmpty(),
                 agentId = map["agentId"]?.toString()?.takeIf { it.isNotBlank() },
                 agentName = (map["agentName"] ?: map["displayName"])?.toString().orEmpty(),
-                agentPin = plainPin,
+                agentPin = "",
                 agentPinHash = pinHash,
                 agentPhone = map["agentPhone"]?.toString().orEmpty(),
                 partyId = map["partyId"]?.toString()?.takeIf { it.isNotBlank() },
@@ -429,7 +467,7 @@ data class AccessCodeEntry(
                 email = json.optString("email", "").trim().lowercase(),
                 agentId = json.optString("agentId", "").takeIf { it.isNotBlank() },
                 agentName = json.optString("agentName", ""),
-                agentPin = plainPin,
+                agentPin = "",
                 agentPinHash = pinHash,
                 agentPhone = json.optString("agentPhone", ""),
                 partyId = json.optString("partyId", "").takeIf { it.isNotBlank() },

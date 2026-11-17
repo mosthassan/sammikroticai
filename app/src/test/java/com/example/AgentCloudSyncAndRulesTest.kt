@@ -220,13 +220,22 @@ class RulesSimulatingFirestoreAdapter(
                     val reqOwner = merged["ownerUid"] as? String ?: ""
                     val reqRole = merged["role"] as? String ?: ""
                     val reqNet = merged["networkId"] as? String ?: ""
-                    val allowed = docEmail == emailKey && (
-                        (!isCallerSubordinateRole() && reqOwner == uid) ||
-                            (tokenEmail != null && tokenEmail == docEmail) ||
-                            (reqRole == "POS_MERCHANT" && isAuthorizedAgentForPosCodes(reqNet))
-                        )
-                    if (!allowed) {
-                        throw SecurityException("PERMISSION_DENIED: global_role_directory create rule failed for $emailKey")
+                    val netUnclaimedOrSelf = docs.keys.none { it.startsWith("users/$reqNet/") } || reqNet == uid
+                    val isSelfOwner = tokenEmail != null && tokenEmail == emailKey &&
+                        !isCallerSubordinateRole() &&
+                        reqRole == "NETWORK_OWNER" &&
+                        reqOwner == uid &&
+                        netUnclaimedOrSelf
+                    val isOwnerCreatingSubordinate = !isCallerSubordinateRole() &&
+                        (tokenEmail == null || tokenEmail != emailKey) &&
+                        reqOwner == uid &&
+                        reqRole in setOf("DISTRIBUTOR_AGENT", "POS_MERCHANT") &&
+                        netUnclaimedOrSelf
+                    val isAgentCreatingPos = (tokenEmail == null || tokenEmail != emailKey) &&
+                        reqRole == "POS_MERCHANT" &&
+                        isAuthorizedAgentForPosCodes(reqNet)
+                    if (docEmail != emailKey || (!isSelfOwner && !isOwnerCreatingSubordinate && !isAgentCreatingPos)) {
+                        throw SecurityException("PERMISSION_DENIED: global_role_directory create rule failed for $emailKey (role=$reqRole, ownerUid=$reqOwner, net=$reqNet)")
                     }
                 } else {
                     val existingOwner = existing["ownerUid"] as? String ?: ""
@@ -234,15 +243,26 @@ class RulesSimulatingFirestoreAdapter(
                     val existingEmail = (existing["email"] as? String)?.trim()?.lowercase().orEmpty()
                     val existingRole = existing["role"] as? String ?: ""
                     val existingNet = existing["networkId"] as? String ?: ""
+                    val reqRole = merged["role"] as? String ?: ""
+                    val reqNet = merged["networkId"] as? String ?: ""
                     val affectedKeys = merged.keys.filter { merged[it] != existing[it] }.toSet()
-                    val isOwnerAllowed = !isCallerSubordinateRole() && existingOwner.isNotBlank() && (existingOwner == uid || existingNet == uid) && reqOwner == existingOwner
+                    val isOwnerAllowed = !isCallerSubordinateRole() && existingOwner.isNotBlank() &&
+                        (existingOwner == uid || existingNet == uid) &&
+                        reqOwner == existingOwner &&
+                        reqNet == existingNet &&
+                        !(tokenEmail != null && tokenEmail == emailKey && reqRole == "DISTRIBUTOR_AGENT")
                     val isSelfAllowed = tokenEmail != null && tokenEmail == existingEmail && (
-                        existingRole == "NETWORK_OWNER" ||
+                        (existingRole == "NETWORK_OWNER" &&
+                            reqRole == "NETWORK_OWNER" &&
+                            reqOwner == existingOwner &&
+                            reqNet == existingNet) ||
                             affectedKeys.all { it in setOf("uid", "displayName", "updatedAtEpochMs", "updatedAt") }
                         )
                     val isAgentPosAllowed = existingRole == "POS_MERCHANT" &&
-                        (merged["role"] as? String) == "POS_MERCHANT" &&
-                        isAuthorizedAgentForPosCodes(existingNet)
+                        reqRole == "POS_MERCHANT" &&
+                        isAuthorizedAgentForPosCodes(existingNet) &&
+                        reqNet == existingNet &&
+                        reqOwner == existingOwner
                     if (!isOwnerAllowed && !isSelfAllowed && !isAgentPosAllowed) {
                         throw SecurityException("PERMISSION_DENIED: global_role_directory update rule failed for $emailKey (affectedKeys=$affectedKeys)")
                     }
@@ -257,16 +277,28 @@ class RulesSimulatingFirestoreAdapter(
                 if (existing == null) {
                     val sanitized = merged["sanitizedEmail"] as? String ?: ""
                     val docEmail = (merged["email"] as? String)?.trim()?.lowercase().orEmpty()
-                    if (sanitized != emailKey || tokenEmail == null || tokenEmail != docEmail) {
-                        throw SecurityException("PERMISSION_DENIED: users_by_email create rule failed for $emailKey")
+                    val reqRole = merged["role"] as? String ?: ""
+                    val reqNet = merged["networkId"] as? String ?: ""
+                    val netUnclaimedOrSelf = docs.keys.none { it.startsWith("users/$reqNet/") } || reqNet == uid
+                    val roleAllowed = when (reqRole) {
+                        "NETWORK_OWNER" -> !isCallerSubordinateRole() && netUnclaimedOrSelf
+                        "DISTRIBUTOR_AGENT" -> isAuthorizedAgentOfNetwork(reqNet)
+                        "POS_MERCHANT" -> true
+                        else -> false
+                    }
+                    if (sanitized != emailKey || tokenEmail == null || tokenEmail != docEmail || !roleAllowed) {
+                        throw SecurityException("PERMISSION_DENIED: users_by_email create rule failed for $emailKey (role=$reqRole, net=$reqNet)")
                     }
                 } else {
                     val existingUid = existing["uid"] as? String ?: ""
                     val existingEmail = (existing["email"] as? String)?.trim()?.lowercase().orEmpty()
                     val existingRole = existing["role"] as? String ?: ""
+                    val existingNet = existing["networkId"] as? String ?: ""
+                    val reqRole = merged["role"] as? String ?: ""
+                    val reqNet = merged["networkId"] as? String ?: ""
                     val affectedKeys = merged.keys.filter { merged[it] != existing[it] }.toSet()
                     val isIdentityMatch = (existingUid.isNotBlank() && existingUid == uid) || (tokenEmail != null && tokenEmail == existingEmail)
-                    val isFieldAllowed = existingRole == "NETWORK_OWNER" ||
+                    val isFieldAllowed = (existingRole == "NETWORK_OWNER" && reqRole == "NETWORK_OWNER" && reqNet == existingNet) ||
                         affectedKeys.all { it in setOf("uid", "displayName", "updatedAt", "sanitizedEmail") }
                     if (!isIdentityMatch || !isFieldAllowed) {
                         throw SecurityException("PERMISSION_DENIED: users_by_email update rule failed for $emailKey")
@@ -769,7 +801,7 @@ class AgentCloudSyncAndRulesTest {
     }
 
     @Test
-    fun `11 - Phase 6 PIN Hardening verifies SHA-256 hash, blocks wrong PIN when plain PIN stripped, supports legacy PIN and agentName`() = runBlocking {
+    fun `11 - Security PIN Hardening uses salted SHA-256 hash, blocks wrong PIN and rejects agentName bypass`() = runBlocking {
         val adapter = RulesSimulatingFirestoreAdapter(authUid = "uid_owner_1", authEmail = "owner@isp.com")
         val syncManager = FirestoreSyncManager(
             context = context,
@@ -785,10 +817,14 @@ class AgentCloudSyncAndRulesTest {
         )
         assertTrue(syncManager.syncAccessCodeToCloud("NET_PIN_TEST", entry).isSuccess)
 
-        // Confirm access_codes_index has NO plain agentPin, only agentPinHash
+        // Confirm access_codes_index and networks/{id}/access_codes have NO plain agentPin, only salted SHA-256 agentPinHash
         val indexMap = adapter.docs["access_codes_index/${entry.code}"]!!
+        val netMap = adapter.docs["networks/NET_PIN_TEST/access_codes/${entry.code}"]!!
         assertNull(indexMap["agentPin"])
-        assertEquals(AccessCodeEntry.computePinHash(entry.code, "7788"), indexMap["agentPinHash"])
+        assertNull(netMap["agentPin"])
+        val storedHash = indexMap["agentPinHash"] as? String ?: ""
+        assertTrue("Expected salted v2$ hash, got: $storedHash", storedHash.startsWith("v2$"))
+        assertTrue(AccessCodeEntry.verifyPinHash(entry.code, "7788", storedHash))
 
         // 1. Wrong PIN on Device 2 MUST fail even though plain agentPin is absent from access_codes_index
         clearDevicePrefs()
@@ -799,7 +835,7 @@ class AgentCloudSyncAndRulesTest {
             cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
         )
         assertTrue(wrongPinRes.isFailure)
-        assertEquals("رمز التحقق (PIN) أو اسم الوكيل غير مطابق للكود المدخل.", wrongPinRes.exceptionOrNull()?.message)
+        assertEquals("رمز التحقق (PIN) غير صحيح أو غير مطابق للكود المدخل.", wrongPinRes.exceptionOrNull()?.message)
 
         // 2. Blank PIN on Device 2 MUST also fail when owner set a PIN
         clearDevicePrefs()
@@ -810,7 +846,7 @@ class AgentCloudSyncAndRulesTest {
         )
         assertTrue(blankPinRes.isFailure)
 
-        // 3. Correct PIN on Device 2 succeeds via SHA-256 hash comparison
+        // 3. Correct PIN on Device 2 succeeds via salted SHA-256 hash comparison
         clearDevicePrefs()
         val correctPinRes = AuthManager(context).loginWithAgentInviteCode(
             codeInput = entry.code,
@@ -819,14 +855,14 @@ class AgentCloudSyncAndRulesTest {
         )
         assertTrue(correctPinRes.isSuccess)
 
-        // 4. Entering agentName instead of PIN still succeeds
+        // 4. Entering agentName instead of PIN MUST fail (agentName PIN bypass removed)
         clearDevicePrefs()
         val nameMatchRes = AuthManager(context).loginWithAgentInviteCode(
             codeInput = entry.code,
             nameOrPinInput = "خالد المندوب",
             cloudResultLookup = { code -> syncManager.fetchAccessCodeResultFromCloud("DEFAULT_ORG", code) }
         )
-        assertTrue(nameMatchRes.isSuccess)
+        assertTrue("Entering agentName must no longer bypass PIN check", nameMatchRes.isFailure)
 
         // 5. Legacy plain agentPin (without agentPinHash in map) still works
         val legacyEntry = AccessCodeEntry(

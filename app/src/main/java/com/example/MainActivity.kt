@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -1053,6 +1054,81 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.testTag("btn_dismiss_restore_cloud")
                             ) {
                                 Text("تخطي والبدء بحساب فارغ")
+                            }
+                        }
+                    )
+                }
+
+                // Alert when automatic cloud pull is halted to protect newer local accounting data
+                val pendingSyncConflict by appViewModel.pendingSyncOverwriteConflictPrompt.collectAsState()
+                pendingSyncConflict?.let { conflict ->
+                    val cloudDateStr = if (conflict.remoteMeta.timestamp > 0L) {
+                        com.example.util.TransactionDateUtils.formatDateTime(conflict.remoteMeta.timestamp)
+                    } else "غير محدد"
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { appViewModel.dismissSyncConflictPrompt() },
+                        title = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = "تنبيه حماية البيانات المحلية",
+                                    tint = SemanticExpenseRed
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("تنبيه تعارض المزامنة السحابية", fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "تم إيقاف السحب السحابي التلقائي لحماية بياناتك المحلية من الفقدان؛ حيث توجد ${conflict.localReport.newerDocumentsCount} فواتير/مستندات و ${conflict.localReport.newerJournalEntriesCount} قيود يومية أُنشئت محلياً بعد آخر مزامنة.",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = "النسخة السحابية المتاحة (${conflict.remoteMeta.userEmail}) بتاريخ $cloudDateStr تحتوي على ${conflict.remoteMeta.documentsCount} مستنداً و ${conflict.remoteMeta.journalLinesCount} قيداً.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "يرجى اختيار ما إذا كنت تريد استبدال قاعدة البيانات المحلية بالنسخة السحابية، أو رفع بياناتك المحلية إلى السحابة.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                androidx.compose.material3.Button(
+                                    onClick = { appViewModel.pushLocalChangesInsteadOfPull() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("btn_sync_conflict_push_local")
+                                ) {
+                                    Text("رفع بياناتي المحلية للسحابة", fontWeight = FontWeight.Bold)
+                                }
+                                androidx.compose.material3.Button(
+                                    onClick = { appViewModel.confirmOverwriteLocalWithCloudBackup() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("btn_sync_conflict_confirm_overwrite")
+                                ) {
+                                    Text("استبدال المحلي بالسحابة (تأكيد)", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = { appViewModel.dismissSyncConflictPrompt() },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("btn_sync_conflict_dismiss")
+                            ) {
+                                Text("إلغاء والإبقاء على المحلي")
                             }
                         }
                     )

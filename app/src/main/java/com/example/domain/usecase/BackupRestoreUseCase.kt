@@ -29,6 +29,16 @@ data class BackupExportResult(
     val metadata: BackupPayloadMetadata
 )
 
+data class LocalChangesSinceSyncReport(
+    val lastSyncTimestampEpochMs: Long,
+    val newerDocumentsCount: Int,
+    val newerJournalEntriesCount: Int,
+    val latestLocalChangeEpochMs: Long
+) {
+    val hasNewerLocalData: Boolean
+        get() = newerDocumentsCount > 0 || newerJournalEntriesCount > 0
+}
+
 class BackupRestoreUseCase(
     private val db: AppDatabase,
     private val deviceDao: DeviceDao? = null,
@@ -44,6 +54,22 @@ class BackupRestoreUseCase(
 
     private val effectiveNetworkRepository: NetworkRepository?
         get() = networkRepository ?: (deviceDao as? NetworkRepository) ?: context?.let { NetworkRepository(it) }
+
+    suspend fun inspectLocalChangesSince(lastSyncTimestampEpochMs: Long): LocalChangesSinceSyncReport =
+        withContext(ioDispatcher) {
+            val allDocs = db.documentDao().getAllDocumentsSync()
+            val allEntries = db.journalDao().getAllEntriesSync()
+            val newerDocs = allDocs.filter { it.createdAt > lastSyncTimestampEpochMs }
+            val newerEntries = allEntries.filter { it.createdAt > lastSyncTimestampEpochMs }
+            val latestDocAt = allDocs.maxOfOrNull { it.createdAt } ?: 0L
+            val latestEntryAt = allEntries.maxOfOrNull { it.createdAt } ?: 0L
+            LocalChangesSinceSyncReport(
+                lastSyncTimestampEpochMs = lastSyncTimestampEpochMs,
+                newerDocumentsCount = newerDocs.size,
+                newerJournalEntriesCount = newerEntries.size,
+                latestLocalChangeEpochMs = maxOf(latestDocAt, latestEntryAt)
+            )
+        }
 
     suspend fun exportDatabaseToJson(): String = exportDatabaseWithMetadata().json
 

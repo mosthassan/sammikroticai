@@ -2238,7 +2238,7 @@ private fun DistributorAgentCodeLoginCard(
                                 OutlinedButton(
                                     onClick = {
                                         onInviteCodeChange(entry.code)
-                                        onAgentNameOrPinChange(entry.agentPin.ifBlank { entry.agentName })
+                                        onAgentNameOrPinChange("")
                                     },
                                     border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.5f))
                                 ) {

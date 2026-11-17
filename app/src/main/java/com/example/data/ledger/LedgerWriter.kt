@@ -36,7 +36,7 @@ data class InKindAssetItem(
     val unitValueMinor: Long,
     val usefulLifeMonths: Int = 36
 ) {
-    val totalMinor: Long get() = unitValueMinor * quantity
+    val totalMinor: Long get() = Math.multiplyExact(unitValueMinor, quantity.toLong())
 }
 
 class LedgerWriter(
@@ -138,9 +138,13 @@ class LedgerWriter(
             }
         }
 
-        val cardTotalOrig = cardItems.sumOf { it.quantity * it.unitPriceMinor }
-        val serviceTotalOrig = serviceItems.sumOf { it.quantity * it.unitPriceMinor }
-        val totalOrig = cardTotalOrig + serviceTotalOrig
+        val cardTotalOrig = cardItems.fold(0L) { acc, it ->
+            Math.addExact(acc, Math.multiplyExact(it.quantity.toLong(), it.unitPriceMinor))
+        }
+        val serviceTotalOrig = serviceItems.fold(0L) { acc, it ->
+            Math.addExact(acc, Math.multiplyExact(it.quantity.toLong(), it.unitPriceMinor))
+        }
+        val totalOrig = Math.addExact(cardTotalOrig, serviceTotalOrig)
         requirePositiveTotal(totalOrig, "إجمالي فاتورة المبيعات")
         val totalBase = exchangeRate.convert(totalOrig)
 
@@ -180,7 +184,7 @@ class LedgerWriter(
                     accountCode = AccountConstants.CARD_SALES_REVENUE,
                     quantity = item.quantity,
                     unitPriceMinor = item.unitPriceMinor,
-                    totalMinor = item.quantity * item.unitPriceMinor,
+                    totalMinor = Math.multiplyExact(item.quantity.toLong(), item.unitPriceMinor),
                     isAsset = false
                 )
             )
@@ -211,7 +215,7 @@ class LedgerWriter(
                     accountCode = AccountConstants.DIRECT_SERVICE_REVENUE,
                     quantity = item.quantity,
                     unitPriceMinor = item.unitPriceMinor,
-                    totalMinor = item.quantity * item.unitPriceMinor,
+                    totalMinor = Math.multiplyExact(item.quantity.toLong(), item.unitPriceMinor),
                     isAsset = false
                 )
             )
@@ -272,7 +276,7 @@ class LedgerWriter(
 
         // Validate allocations
         if (allocations.isNotEmpty()) {
-            val totalAllocated = allocations.sumOf { it.allocatedOrigMinor }
+            val totalAllocated = allocations.fold(0L) { acc, it -> Math.addExact(acc, it.allocatedOrigMinor) }
             require(totalAllocated <= amountOrigMinor) {
                 "Total allocated amount ($totalAllocated) exceeds receipt amount ($amountOrigMinor)"
             }
@@ -287,7 +291,7 @@ class LedgerWriter(
                     "Allocated invoice party (${invDoc.partyId}) does not match receipt party ($partyId)"
                 }
                 val activeAllocs = db.allocationDao().getActiveAllocationsForInvoice(alloc.invoiceDocId)
-                val previouslyAllocated = activeAllocs.sumOf { it.allocatedOrigMinor }
+                val previouslyAllocated = activeAllocs.fold(0L) { acc, it -> Math.addExact(acc, it.allocatedOrigMinor) }
                 val remainingInvoiceBalance = invDoc.totalMinor - previouslyAllocated
                 require(alloc.allocatedOrigMinor <= remainingInvoiceBalance) {
                     "Allocated amount (${alloc.allocatedOrigMinor}) exceeds remaining invoice balance ($remainingInvoiceBalance)"
@@ -336,14 +340,14 @@ class LedgerWriter(
                 )
             }
 
-            val totalRelievedOrig = allocations.sumOf { it.allocatedOrigMinor }
+            val totalRelievedOrig = allocations.fold(0L) { acc, it -> Math.addExact(acc, it.allocatedOrigMinor) }
             val unallocatedOrig = amountOrigMinor - totalRelievedOrig
-            val totalReceivableRelievedBase = allocationReliefs.sumOf { it.receivableRelievedBaseMinor }
+            val totalReceivableRelievedBase = allocationReliefs.fold(0L) { acc, it -> Math.addExact(acc, it.receivableRelievedBaseMinor) }
             val cashReceivedBase = exchangeRate.convert(amountOrigMinor)
             val unallocatedBase = if (unallocatedOrig > 0L) exchangeRate.convert(unallocatedOrig) else 0L
 
             val hasFxDifference = allocationReliefs.any { it.invoiceRate.rateMicros != exchangeRate.rateMicros || it.invoiceCurrency != currency } ||
-                    (cashReceivedBase != totalReceivableRelievedBase + unallocatedBase)
+                    (cashReceivedBase != Math.addExact(totalReceivableRelievedBase, unallocatedBase))
 
             if (hasFxDifference) {
                 val draft = PostingRules.createCustomerReceiptWithMultiAllocFxDraft(
@@ -430,6 +434,13 @@ class LedgerWriter(
         rateSource: RateSource = RateSource.SYSTEM_DAILY,
         idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(currency, exchangeRate)
         requirePositiveTotal(amountOrigMinor, "مبلغ المساهمة الرأسمالية النقدية")
@@ -502,6 +513,13 @@ class LedgerWriter(
         rateSource: RateSource = RateSource.SYSTEM_DAILY,
         idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(currency, exchangeRate)
         requirePositiveTotal(amountOrigMinor, "قيمة الأصل العيني")
@@ -581,6 +599,13 @@ class LedgerWriter(
         rateSource: RateSource = RateSource.SYSTEM_DAILY,
         idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         require(assets.isNotEmpty()) { "يجب إضافة أصل واحد على الأقل" }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(currency, exchangeRate)
@@ -589,7 +614,7 @@ class LedgerWriter(
             requirePositiveUnitPrice(item.unitValueMinor, "قيمة وحدة الأصل (${item.name})")
             requireValidUsefulLife(item.usefulLifeMonths, "العمر الإنتاجي للأصل (${item.name})")
         }
-        val totalAmountOrigMinor = assets.sumOf { it.totalMinor }
+        val totalAmountOrigMinor = assets.fold(0L) { acc, it -> Math.addExact(acc, it.totalMinor) }
         requirePositiveTotal(totalAmountOrigMinor, "إجمالي مساهمة الأصول العينية")
         val docNumber = allocateNextDocNumber(DocumentType.RECEIPT_VOUCHER.name, fiscalYear)
         val docId = UuidUtils.newTimeOrderedId()
@@ -687,6 +712,13 @@ class LedgerWriter(
         rateSource: RateSource = RateSource.SYSTEM_DAILY,
         idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(currency, exchangeRate)
         require(items.isNotEmpty()) { "يجب أن تحتوي فاتورة المشتريات على بنود" }
@@ -698,7 +730,7 @@ class LedgerWriter(
             }
         }
 
-        val totalOrig = items.sumOf { it.totalMinor }
+        val totalOrig = items.fold(0L) { acc, it -> Math.addExact(acc, it.totalMinor) }
         requirePositiveTotal(totalOrig, "إجمالي فاتورة المشتريات")
         val totalBase = exchangeRate.convert(totalOrig)
         val docNumber = allocateNextDocNumber(DocumentType.PURCHASE_INVOICE.name, fiscalYear)
@@ -833,7 +865,7 @@ class LedgerWriter(
         if (invoiceAllocations.isNotEmpty()) {
             val firstAllocDoc = db.documentDao().getDocumentById(invoiceAllocations.first().invoiceDocId)
             if (firstAllocDoc != null && firstAllocDoc.currency == currency.name) {
-                val totalAllocated = invoiceAllocations.sumOf { it.allocatedOrigMinor }
+                val totalAllocated = invoiceAllocations.fold(0L) { acc, it -> Math.addExact(acc, it.allocatedOrigMinor) }
                 require(totalAllocated <= amountOrigMinor) {
                     "Total allocated amount ($totalAllocated) exceeds payment amount ($amountOrigMinor)"
                 }
@@ -849,7 +881,7 @@ class LedgerWriter(
                     "Allocated purchase invoice party (${invDoc.partyId}) does not match vendor ($recipientPartyId)"
                 }
                 val activeAllocs = db.allocationDao().getActiveAllocationsForInvoice(alloc.invoiceDocId)
-                val previouslyAllocated = activeAllocs.sumOf { it.allocatedOrigMinor }
+                val previouslyAllocated = activeAllocs.fold(0L) { acc, it -> Math.addExact(acc, it.allocatedOrigMinor) }
                 val remainingInvoiceBalance = invDoc.totalMinor - previouslyAllocated
                 require(alloc.allocatedOrigMinor <= remainingInvoiceBalance) {
                     "Allocated amount (${alloc.allocatedOrigMinor}) exceeds remaining purchase invoice balance ($remainingInvoiceBalance)"
@@ -881,7 +913,9 @@ class LedgerWriter(
         db.documentDao().insertDocument(docEntity)
 
         val draft = if (paymentSource == PaymentSource.PARTNER_PERSONAL) {
-            val totalRelievedOrig = if (invoiceAllocations.isNotEmpty()) invoiceAllocations.sumOf { it.allocatedOrigMinor } else amountOrigMinor
+            val totalRelievedOrig = if (invoiceAllocations.isNotEmpty()) {
+                invoiceAllocations.fold(0L) { acc, it -> Math.addExact(acc, it.allocatedOrigMinor) }
+            } else amountOrigMinor
             val invDoc = if (invoiceAllocations.isNotEmpty()) db.documentDao().getDocumentById(invoiceAllocations.first().invoiceDocId) else null
             val invCurrency = if (invDoc != null) CurrencyCode.fromString(invDoc.currency) else currency
             val invRate = if (invDoc != null) ExchangeRate(invCurrency, CurrencyCode.FUNCTIONAL, invDoc.exchangeRateMicros) else exchangeRate
@@ -909,7 +943,7 @@ class LedgerWriter(
                             ?: throw IllegalStateException("Invoice document not found: ${firstAlloc.invoiceDocId}")
                         val invCurrency = CurrencyCode.fromString(invDoc.currency)
                         val invRate = ExchangeRate(invCurrency, CurrencyCode.FUNCTIONAL, invDoc.exchangeRateMicros)
-                        val totalRelievedOrig = invoiceAllocations.sumOf { it.allocatedOrigMinor }
+                        val totalRelievedOrig = invoiceAllocations.fold(0L) { acc, it -> Math.addExact(acc, it.allocatedOrigMinor) }
                         val cashPaidBase = exchangeRate.convert(amountOrigMinor)
                         val payableRelievedBase = invRate.convert(totalRelievedOrig)
                         if (cashPaidBase != payableRelievedBase || invCurrency != currency) {
@@ -1028,8 +1062,17 @@ class LedgerWriter(
         dateEpochDay: Long,
         notes: String = "",
         rateZone: RateZone = RateZone.DEFAULT,
-        rateSource: RateSource = RateSource.SYSTEM_DAILY
+        rateSource: RateSource = RateSource.SYSTEM_DAILY,
+        idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
+
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(sourceCurrency, sourceRate)
         validateExchangeRateGuardrail(destCurrency, destRate)
@@ -1089,6 +1132,7 @@ class LedgerWriter(
         persistJournalDraft(docId, docNumber, draft)
 
         recordAuditLog("DOCUMENT", docId, "POST_TREASURY_TRANSFER", null, "Posted Treasury Transfer #$docNumber")
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
     }
@@ -1156,7 +1200,7 @@ class LedgerWriter(
 
         // Derived exchange rate (sourceMinor / destMinor) scaled to micros
         val derivedRateMicros: Long = if (destAmountOrigMinor > 0L) {
-            (sourceAmountOrigMinor * ExchangeRate.SCALE_MICROS) / destAmountOrigMinor
+            Math.multiplyExact(sourceAmountOrigMinor, ExchangeRate.SCALE_MICROS) / destAmountOrigMinor
         } else {
             ExchangeRate.SCALE_MICROS
         }
@@ -1586,8 +1630,17 @@ class LedgerWriter(
         newCardItems: List<SalesItemSpec>,
         newServiceItems: List<SalesItemSpec>,
         newNotes: String,
-        reason: String
+        reason: String,
+        idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
+
         val originalDoc = db.documentDao().getDocumentById(originalDocId)
             ?: error("Original document $originalDocId not found")
         require(originalDoc.status == DocumentStatus.POSTED.name) {
@@ -1630,9 +1683,13 @@ class LedgerWriter(
             requirePositiveUnitPrice(item.unitPriceMinor, "سعر بيع الخدمة في الفاتورة المعدلة")
         }
 
-        val cardTotalOrig = newCardItems.sumOf { it.quantity * it.unitPriceMinor }
-        val serviceTotalOrig = newServiceItems.sumOf { it.quantity * it.unitPriceMinor }
-        val totalOrig = cardTotalOrig + serviceTotalOrig
+        val cardTotalOrig = newCardItems.fold(0L) { acc, it ->
+            Math.addExact(acc, Math.multiplyExact(it.quantity.toLong(), it.unitPriceMinor))
+        }
+        val serviceTotalOrig = newServiceItems.fold(0L) { acc, it ->
+            Math.addExact(acc, Math.multiplyExact(it.quantity.toLong(), it.unitPriceMinor))
+        }
+        val totalOrig = Math.addExact(cardTotalOrig, serviceTotalOrig)
         requirePositiveTotal(totalOrig, "إجمالي الفاتورة المعدلة")
         val totalBase = newExchangeRate.convert(totalOrig)
 
@@ -1675,7 +1732,7 @@ class LedgerWriter(
                     accountCode = AccountConstants.CARD_SALES_REVENUE,
                     quantity = item.quantity,
                     unitPriceMinor = item.unitPriceMinor,
-                    totalMinor = item.quantity * item.unitPriceMinor,
+                    totalMinor = Math.multiplyExact(item.quantity.toLong(), item.unitPriceMinor),
                     isAsset = false
                 )
             )
@@ -1705,7 +1762,7 @@ class LedgerWriter(
                     accountCode = AccountConstants.DIRECT_SERVICE_REVENUE,
                     quantity = item.quantity,
                     unitPriceMinor = item.unitPriceMinor,
-                    totalMinor = item.quantity * item.unitPriceMinor,
+                    totalMinor = Math.multiplyExact(item.quantity.toLong(), item.unitPriceMinor),
                     isAsset = false
                 )
             )
@@ -1731,6 +1788,7 @@ class LedgerWriter(
             before = "Doc ${originalDoc.type} #${originalDoc.docNumber} (rev ${originalDoc.revision})",
             after = "Amended as #${docNumber} (rev ${amendedDocEntity.revision})"
         )
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, newDocId, createdAt = System.currentTimeMillis())) }
 
         if (enableInvariantValidation) invariants.verifyAll()
         amendedDocEntity
@@ -1755,6 +1813,18 @@ class LedgerWriter(
         notes: String = "",
         idempotencyKey: String? = null
     ): QuickSaleResult = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingInvId = db.idempotencyDao().getDocIdForKey("${key}_inv")
+            if (existingInvId != null) {
+                val existingInv = db.documentDao().getDocumentById(existingInvId)
+                if (existingInv != null) {
+                    val existingRcv = db.idempotencyDao().getDocIdForKey("${key}_rcv")?.let { rcvId ->
+                        db.documentDao().getDocumentById(rcvId)
+                    }
+                    return@withTransaction QuickSaleResult(invoice = existingInv, receipt = existingRcv)
+                }
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(currency, exchangeRate)
         requirePositiveQuantity(quantity, "كمية البيع السريع")
@@ -1812,8 +1882,16 @@ class LedgerWriter(
         returnQty: Int = 0,
         notes: String = "",
         rateZone: RateZone = RateZone.DEFAULT,
-        rateSource: RateSource = RateSource.SYSTEM_DAILY
+        rateSource: RateSource = RateSource.SYSTEM_DAILY,
+        idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(currency, exchangeRate)
         requirePositiveTotal(amountOrigMinor, "مبلغ الإشعار الدائن")
@@ -1868,6 +1946,7 @@ class LedgerWriter(
         }
 
         recordAuditLog("DOCUMENT", docId, "POST_CREDIT_NOTE", null, "Posted Credit Note #$docNumber")
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
     }
@@ -1880,8 +1959,16 @@ class LedgerWriter(
         fiscalYear: Int,
         dateEpochDay: Long,
         lines: List<com.example.core.ledger.OpeningBalanceLineSpec>,
-        notes: String = ""
+        notes: String = "",
+        idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(CurrencyCode.FUNCTIONAL, ExchangeRate.parity(CurrencyCode.FUNCTIONAL))
         lines.forEach { line ->
@@ -1921,6 +2008,7 @@ class LedgerWriter(
         persistJournalDraft(docId, docNumber, draft)
 
         recordAuditLog("DOCUMENT", docId, "POST_OPENING_BALANCE", null, "Posted Opening Balance #$docNumber")
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
     }
@@ -1934,8 +2022,16 @@ class LedgerWriter(
         disposalDateEpochDay: Long,
         salvageProceedsMinor: Long = 0L,
         treasuryId: String? = null,
-        notes: String = ""
+        notes: String = "",
+        idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(disposalDateEpochDay)
         validateExchangeRateGuardrail(CurrencyCode.FUNCTIONAL, ExchangeRate.parity(CurrencyCode.FUNCTIONAL))
         requireNonNegative(salvageProceedsMinor, "عائدات بيع/استبعاد الأصل")
@@ -1978,6 +2074,7 @@ class LedgerWriter(
 
         db.assetDao().setAssetDisposed(assetId, true)
         recordAuditLog("ASSET", assetId, "DISPOSE", "isDisposed=false", "isDisposed=true, proceeds=$salvageProceedsMinor")
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
     }
@@ -1992,8 +2089,15 @@ class LedgerWriter(
         fiscalYear: Int,
         dateEpochDay: Long,
         notes: String = "",
-        rateZone: RateZone = RateZone.DEFAULT
+        rateZone: RateZone = RateZone.DEFAULT,
+        idempotencyKey: String? = null
     ): DocumentEntity? = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                return@withTransaction db.documentDao().getDocumentById(existingDocId)
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         requireNonNegative(actualCountMinor, "العد الفعلي للنقدية")
         val treasury = db.treasuryDao().getTreasuryById(treasuryId) ?: error("Treasury $treasuryId not found")
@@ -2046,6 +2150,7 @@ class LedgerWriter(
         persistJournalDraft(docId, docNumber, draft)
 
         recordAuditLog("TREASURY", treasuryId, "RECONCILE", "book=$bookDebitBalance", "actual=$actualCountMinor, diff=$discrepancyMinor")
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
     }
@@ -2059,8 +2164,16 @@ class LedgerWriter(
         partnerShares: List<com.example.core.ledger.PartnerDividendSpec>,
         fiscalYear: Int,
         dateEpochDay: Long,
-        notes: String = ""
+        notes: String = "",
+        idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(dateEpochDay)
         validateExchangeRateGuardrail(CurrencyCode.FUNCTIONAL, ExchangeRate.parity(CurrencyCode.FUNCTIONAL))
         requirePositiveTotal(totalDividendMinor, "إجمالي الأرباح الموزعة")
@@ -2097,6 +2210,7 @@ class LedgerWriter(
         persistJournalDraft(docId, docNumber, draft)
 
         recordAuditLog("DIVIDEND", docId, "DISTRIBUTE_DIVIDENDS", null, "Distributed $totalDividendMinor YER")
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
     }
@@ -2110,8 +2224,16 @@ class LedgerWriter(
     suspend fun executeYearEndClosing(
         fiscalYear: Int,
         closingDateEpochDay: Long,
-        memo: String = ""
+        memo: String = "",
+        idempotencyKey: String? = null
     ): DocumentEntity = db.withTransaction {
+        idempotencyKey?.let { key ->
+            val existingDocId = db.idempotencyDao().getDocIdForKey(key)
+            if (existingDocId != null) {
+                val existing = db.documentDao().getDocumentById(existingDocId)
+                if (existing != null) return@withTransaction existing
+            }
+        }
         validatePeriodIsOpen(closingDateEpochDay)
         validateExchangeRateGuardrail(CurrencyCode.FUNCTIONAL, ExchangeRate.parity(CurrencyCode.FUNCTIONAL))
 
@@ -2183,6 +2305,7 @@ class LedgerWriter(
         }
 
         recordAuditLog("DOCUMENT", docId, "EXECUTE_CLOSING", null, "Executed Year End Closing for $fiscalYear")
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
     }
@@ -2349,7 +2472,7 @@ data class PurchaseItemSpec(
     val isAsset: Boolean = false,
     val usefulLifeMonths: Int? = null
 ) {
-    val totalMinor: Long get() = quantity * unitPriceMinor
+    val totalMinor: Long get() = Math.multiplyExact(quantity.toLong(), unitPriceMinor)
 }
 
 data class InvoiceAllocationSpec(

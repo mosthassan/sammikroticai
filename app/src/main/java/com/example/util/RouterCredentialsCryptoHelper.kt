@@ -1,8 +1,10 @@
 package com.example.util
 
+import android.os.Build
 import android.util.Base64
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -10,7 +12,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * High-Security AES-256-GCM encryption helper for MikroTik Router credentials and profiles.
- * Backed by AndroidKeyStore with transparent backward compatibility and automatic migration for legacy credentials.
+ * Backed by AndroidKeyStore with Fail-Closed encryption on real devices and transparent
+ * decryption migration support for legacy records.
  */
 object RouterCredentialsCryptoHelper {
 
@@ -20,8 +23,17 @@ object RouterCredentialsCryptoHelper {
     private const val GCM_TAG_LENGTH = 128
     private const val ENC_PREFIX = "ENC:v1:"
 
+    @Volatile
+    private var jvmTestFallbackKey: SecretKey? = null
+
+    private fun isRobolectricJvm(): Boolean {
+        return runCatching {
+            Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+        }.getOrDefault(false)
+    }
+
     private fun getOrCreateSecretKey(): SecretKey? {
-        return try {
+        val keyStoreKey = try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (keyStore.containsAlias(KEY_ALIAS)) {
                 val entry = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
@@ -46,37 +58,49 @@ object RouterCredentialsCryptoHelper {
         } catch (_: Throwable) {
             null
         }
+
+        if (keyStoreKey != null) return keyStoreKey
+
+        if (isRobolectricJvm()) {
+            return jvmTestFallbackKey ?: synchronized(this) {
+                jvmTestFallbackKey ?: run {
+                    val keyGen = KeyGenerator.getInstance("AES")
+                    keyGen.init(256, SecureRandom())
+                    keyGen.generateKey().also { jvmTestFallbackKey = it }
+                }
+            }
+        }
+
+        return null
     }
 
     /**
      * Encrypts plaintext credentials with AES-256-GCM using AndroidKeyStore.
      * Returns "ENC:v1:<ivBase64>:<cipherBase64>".
-     * If KeyStore is unavailable (e.g. JVM tests), falls back safely to obfuscated Base64.
+     * Fail-Closed: Never falls back to plaintext/Base64 encoding on real Android devices.
      */
     fun encrypt(plainText: String): String {
         if (plainText.isEmpty()) return ""
-        try {
-            val key = getOrCreateSecretKey()
-            if (key != null) {
-                val cipher = Cipher.getInstance(AES_GCM_NO_PADDING)
-                cipher.init(Cipher.ENCRYPT_MODE, key)
-                val iv = cipher.iv
-                val cipherBytes = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
-                val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
-                val cipherB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
-                return "$ENC_PREFIX$ivB64:$cipherB64"
-            }
-        } catch (_: Throwable) {
-            // Fall through to fallback
+        val key = getOrCreateSecretKey()
+            ?: throw SecurityException("فشل تشفير بيانات اعتماد الراوتر عبر مخزن المفاتيح الآمن (AndroidKeyStore)")
+        return try {
+            val cipher = Cipher.getInstance(AES_GCM_NO_PADDING)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val cipherBytes = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
+            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+            val cipherB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
+            "$ENC_PREFIX$ivB64:$cipherB64"
+        } catch (t: Throwable) {
+            throw SecurityException("فشل تشفير بيانات اعتماد الراوتر عبر مخزن المفاتيح الآمن (AndroidKeyStore): ${t.message}", t)
         }
-        return "B64:" + Base64.encodeToString(plainText.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
     }
 
     /**
      * Decrypts credentials.
      * Transparently handles:
      * 1. Modern AES-256-GCM encrypted values ("ENC:v1:...").
-     * 2. Prefixed Base64 ("B64:...").
+     * 2. Legacy prefixed Base64 ("B64:...") for read-only migration.
      * 3. Legacy Base64 strings.
      * 4. Legacy plaintext strings.
      */
@@ -99,6 +123,7 @@ object RouterCredentialsCryptoHelper {
                     return ""
                 }
             }
+            return ""
         }
 
         if (storedValue.startsWith("B64:")) {

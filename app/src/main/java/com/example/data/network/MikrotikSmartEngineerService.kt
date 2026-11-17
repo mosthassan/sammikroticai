@@ -1133,14 +1133,18 @@ class MikrotikSmartEngineerService(
 
     private fun detectPreferredTimezone(): String {
         val ipApiTz = runCatching {
-            val conn = URL("http://ip-api.com/json/?fields=timezone").openConnection() as HttpURLConnection
+            val conn = URL("https://ipwho.is/?fields=timezone").openConnection() as HttpURLConnection
             try {
                 conn.connectTimeout = 1200
                 conn.readTimeout = 1500
                 conn.requestMethod = "GET"
                 if (conn.responseCode in 200..299) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    JSONObject(body).optString("timezone", "").takeIf {
+                    val json = JSONObject(body)
+                    val tzValue = json.optJSONObject("timezone")?.optString("id", "")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: json.optString("timezone", "")
+                    tzValue.takeIf {
                         it.contains("/") && it.all { ch -> ch.code in 0x20..0x7E }
                     }
                 } else null

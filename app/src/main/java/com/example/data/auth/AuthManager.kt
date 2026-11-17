@@ -713,6 +713,13 @@ class AuthManager(private val context: Context) {
         }
 
         val cleanPin = agentPin.trim()
+        val resolvedPinHash = if (cleanPin.isNotBlank()) {
+            AccessCodeEntry.computePinHash(targetCode, cleanPin)
+        } else if (existingIndex >= 0) {
+            currentList[existingIndex].agentPinHash
+        } else {
+            ""
+        }
         val entry = AccessCodeEntry(
             code = targetCode,
             role = AppUserRole.DISTRIBUTOR_AGENT,
@@ -721,8 +728,8 @@ class AuthManager(private val context: Context) {
             email = agentEmail.trim().lowercase(),
             agentId = agentId,
             agentName = cleanName,
-            agentPin = cleanPin,
-            agentPinHash = AccessCodeEntry.computePinHash(targetCode, cleanPin),
+            agentPin = "",
+            agentPinHash = resolvedPinHash,
             agentPhone = agentPhone.trim(),
             permissions = permissions,
             isActive = true,
@@ -969,7 +976,7 @@ class AuthManager(private val context: Context) {
 
         val cleanPinInput = nameOrPinInput.trim()
         if (!matched.matchesPinOrName(cleanPinInput)) {
-            val err = "رمز التحقق (PIN) أو اسم الوكيل غير مطابق للكود المدخل."
+            val err = "رمز التحقق (PIN) غير صحيح أو غير مطابق للكود المدخل."
             _authError.value = err
             return@withContext Result.failure(IllegalArgumentException(err))
         }
