@@ -16,7 +16,10 @@
 }
 -dontwarn androidx.room.paging.**
 
-# 3. JSON Serialization (Moshi)
+# 3. Domain Models and Business Entities
+-keep class com.example.domain.model.** { *; }
+
+# 4. JSON Serialization (Moshi)
 -keepclasseswithmembers class * {
     @com.squareup.moshi.* <methods>;
 }

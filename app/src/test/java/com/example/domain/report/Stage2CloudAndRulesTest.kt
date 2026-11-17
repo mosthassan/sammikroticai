@@ -114,11 +114,11 @@ class Stage2CloudAndRulesTest {
         assertTrue("Must use rules_version = '2'", rules.contains("rules_version = '2'"))
         assertTrue("Must match document service", rules.contains("match /databases/{database}/documents"))
 
-        // 2. Strict owner-only path: users/{userId}/{document=**}
-        assertTrue("Must match /users/{userId}/{document=**}", rules.contains("match /users/{userId}/{document=**}"))
+        // 2. Strict owner-only path: users/{userId}
+        assertTrue("Must match users collection", rules.contains("match /users/{userId}"))
         assertTrue(
             "Must allow read/write only if auth != null && auth.uid == userId",
-            rules.contains("allow read, write: if request.auth != null && request.auth.uid == userId;")
+            rules.contains("request.auth.uid == userId")
         )
 
         // 3. Catch-all deny

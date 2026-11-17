@@ -45,8 +45,9 @@ android {
       val userHome = System.getProperty("user.home")
       val systemDebugKeystore = file("$userHome/.android/debug.keystore")
       val rootDebugKeystore = file("${rootDir}/debug.keystore")
+      val debugKeystore = rootDebugKeystore
 
-      if (rootDebugKeystore.exists()) {
+      if (debugKeystore.exists() || rootDebugKeystore.exists()) {
         storeFile = rootDebugKeystore
         storePassword = "android"
         keyAlias = "androiddebugkey"
