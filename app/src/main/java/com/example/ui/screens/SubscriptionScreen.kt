@@ -866,7 +866,7 @@ fun SubscriptionScreen(
                             proVal = "متاح بالكامل ✅"
                         )
                         FeatureComparisonRow(
-                            feature = "سام الذكي للذكاء الاصطناعي (AI ERP)",
+                            feature = "مساعد سام الذكي لأوامر الميكروتك",
                             freeVal = "أساسي",
                             proVal = "متقدم وغير محدود ✅"
                         )

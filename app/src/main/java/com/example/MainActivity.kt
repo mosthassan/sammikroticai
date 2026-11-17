@@ -661,7 +661,7 @@ class MainActivity : ComponentActivity() {
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.AutoAwesome,
-                                                contentDescription = "سام الذكي (ERP AI)",
+                                                contentDescription = "مساعد سام الذكي",
                                                 tint = BrandCyanPrimary,
                                                 modifier = Modifier.size(22.dp)
                                             )

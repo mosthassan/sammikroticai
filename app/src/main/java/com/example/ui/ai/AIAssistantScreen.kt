@@ -1,23 +1,22 @@
 package com.example.ui.ai
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,20 +27,20 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
-import com.example.domain.ai.AiProvider
-import com.example.domain.ai.AiSettings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -77,6 +76,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -84,16 +84,20 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.domain.ai.CopilotCommandSeverity
 import com.example.ui.theme.BrandCyanPrimary
+import com.example.ui.theme.SamAccentCyan
+import com.example.ui.theme.SamAccentGreen
+import com.example.ui.theme.SamPrimaryBlue
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -106,41 +110,41 @@ fun AIAssistantScreen(
 
     val messages by viewModel.messages.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
-    val activeToolStatus by viewModel.activeToolStatus.collectAsState()
-    val settings by viewModel.settings.collectAsState()
-    val connectionTestState by viewModel.connectionTestState.collectAsState()
+    val activeRouter by viewModel.activeRouterProfile.collectAsState()
 
     var inputPrompt by rememberSaveable { mutableStateOf("") }
-    var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var showClearChatDialog by rememberSaveable { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
-    // Scroll to bottom when new messages arrive or loading begins
+    LaunchedEffect(Unit) {
+        viewModel.refreshActiveRouter()
+    }
+
     LaunchedEffect(messages.size, isLoading) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
     }
 
-    // Force Arabic RTL layout for natural reading
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Scaffold(
             modifier = modifier.fillMaxSize(),
+            containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 TopAppBar(
                     title = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Surface(
                                 shape = CircleShape,
-                                color = BrandCyanPrimary.copy(alpha = 0.15f),
+                                color = SamAccentCyan.copy(alpha = 0.16f),
                                 modifier = Modifier.size(40.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Default.AutoAwesome,
                                         contentDescription = null,
-                                        tint = BrandCyanPrimary,
+                                        tint = SamAccentCyan,
                                         modifier = Modifier.size(22.dp)
                                     )
                                 }
@@ -148,20 +152,36 @@ fun AIAssistantScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = "سام الذكي",
+                                    text = "مساعد سام الذكي",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.clickable { showSettingsDialog = true }
-                                ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Router,
+                                        contentDescription = null,
+                                        tint = if (activeRouter != null && activeRouter?.host?.isNotBlank() == true) {
+                                            SamAccentGreen
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = "${settings.provider.displayName} • ${settings.model}",
+                                        text = activeRouter?.let { profile ->
+                                            if (profile.name.isNotBlank() && profile.name != profile.host) {
+                                                "الراوتر النشط: ${profile.name} (${profile.host})"
+                                            } else {
+                                                "الراوتر النشط: ${profile.host}:${profile.apiPort}"
+                                            }
+                                        } ?: "RouterOS Copilot • يعمل بدون مفاتيح API",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = BrandCyanPrimary,
-                                        fontWeight = FontWeight.SemiBold
+                                        color = SamAccentCyan,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -170,7 +190,9 @@ fun AIAssistantScreen(
                     navigationIcon = {
                         IconButton(
                             onClick = onNavigateBack,
-                            modifier = Modifier.testTag("ai_assistant_back_btn")
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("ai_assistant_back_btn")
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -180,18 +202,10 @@ fun AIAssistantScreen(
                     },
                     actions = {
                         IconButton(
-                            onClick = { showSettingsDialog = true },
-                            modifier = Modifier.testTag("ai_assistant_settings_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Settings,
-                                contentDescription = "إعدادات محرك الذكاء الاصطناعي",
-                                tint = if (settings.apiKey.isNotBlank()) BrandCyanPrimary else SemanticExpenseRed
-                            )
-                        }
-                        IconButton(
                             onClick = { showClearChatDialog = true },
-                            modifier = Modifier.testTag("ai_assistant_clear_chat_btn")
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("ai_assistant_clear_chat_btn")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.DeleteSweep,
@@ -205,102 +219,126 @@ fun AIAssistantScreen(
                 )
             },
             bottomBar = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surface)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 ) {
-                    // Quick Suggestions Row
-                    val suggestions = listOf(
-                        "📊 أرباح هذا الشهر",
-                        "💵 التدفقات النقدية للصندوق",
-                        "👥 ديون العملاء والوكلاء",
-                        "🏢 الأصول الثابتة والإهلاك",
-                        "📡 حالة أجهزة الميكروتك",
-                        "📉 مستحقات الموردين"
-                    )
-
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(bottom = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
                     ) {
-                        suggestions.forEach { suggestion ->
-                            FilterChip(
-                                selected = false,
-                                onClick = {
-                                    val cleaned = suggestion.substringAfter(" ")
-                                    val prompt = when {
-                                        cleaned.contains("أرباح") -> "ما هي أرباح ومبيعات الشهر الحالي ونسبة الهامش؟"
-                                        cleaned.contains("التدفقات") -> "ما هو موقف الصندوق وقائمة التدفقات النقدية للشهر الحالي؟"
-                                        cleaned.contains("العملاء") -> "كم إجمالي ديون العملاء والوكلاء الآجلة ومن هم الأكثر مديونية؟"
-                                        cleaned.contains("الأصول") -> "ما هو ملخص الأصول الثابتة وقيمتها ومجمع إهلاكها؟"
-                                        cleaned.contains("الميكروتك") -> "ما هي حالة أجهزة وشبكة الميكروتك وهل توجد أجهزة متوقفة؟"
-                                        cleaned.contains("الموردين") -> "ما هي مستحقات الموردين ومزودي الإنترنت الآجلة؟"
-                                        else -> cleaned
-                                    }
-                                    viewModel.sendMessage(prompt)
-                                },
-                                label = { Text(suggestion, fontSize = 12.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                                ),
-                                shape = RoundedCornerShape(16.dp)
-                            )
-                        }
-                    }
-
-                    // Input Text Field Row
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = inputPrompt,
-                            onValueChange = { inputPrompt = it },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("ai_assistant_input_field"),
-                            placeholder = {
-                                Text(
-                                    text = "اسأل عن الأرباح، الصندوق، العملاء، أو الأجهزة...",
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                                )
-                            },
-                            shape = RoundedCornerShape(24.dp),
-                            maxLines = 4,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = BrandCyanPrimary,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
-                            )
+                        val quickPrompts = listOf(
+                            Triple("أكثر 5 سحباً للسرعة", "copilot_quick_chip_top_consumers", true),
+                            Triple("فحص حالة الراوتر", "copilot_quick_chip_router_health", true),
+                            Triple("فتح موقع مجاناً", "copilot_quick_chip_walled_garden", false),
+                            Triple("إيقاف كرت محدد", "copilot_quick_chip_disable_voucher", false)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            shape = CircleShape,
-                            color = if (inputPrompt.isNotBlank() && !isLoading) BrandCyanPrimary else MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.size(48.dp)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            IconButton(
-                                onClick = {
-                                    if (inputPrompt.isNotBlank() && !isLoading) {
-                                        val prompt = inputPrompt
-                                        inputPrompt = ""
-                                        viewModel.sendMessage(prompt)
-                                    }
-                                },
-                                enabled = inputPrompt.isNotBlank() && !isLoading,
-                                modifier = Modifier.testTag("ai_assistant_send_btn")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "إرسال",
-                                    tint = if (inputPrompt.isNotBlank() && !isLoading) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                                    modifier = Modifier.size(20.dp)
+                            quickPrompts.forEach { (label, tag, sendImmediately) ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        if (sendImmediately) {
+                                            viewModel.sendMessage(label)
+                                        } else {
+                                            inputPrompt = when (label) {
+                                                "فتح موقع مجاناً" -> "افتح موقع su.edu.ye مجاناً"
+                                                "إيقاف كرت محدد" -> "أوقف الإنترنت عن الكرت "
+                                                else -> label
+                                            }
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                        labelColor = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = false,
+                                        borderColor = SamAccentCyan.copy(alpha = 0.35f)
+                                    ),
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 40.dp)
+                                        .testTag(tag)
                                 )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = inputPrompt,
+                                onValueChange = { inputPrompt = it },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("ai_assistant_input_field"),
+                                placeholder = {
+                                    Text(
+                                        text = "اكتب طلبك للميكروتك بالعربية (كرت، موقع، ماك، فحص)...",
+                                        fontSize = 13.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                                    )
+                                },
+                                shape = RoundedCornerShape(24.dp),
+                                maxLines = 4,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = SamAccentCyan,
+                                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                                )
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = if (inputPrompt.isNotBlank() && !isLoading) {
+                                    SamAccentCyan
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        if (inputPrompt.isNotBlank() && !isLoading) {
+                                            val prompt = inputPrompt
+                                            inputPrompt = ""
+                                            viewModel.sendMessage(prompt)
+                                        }
+                                    },
+                                    enabled = inputPrompt.isNotBlank() && !isLoading,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("ai_assistant_send_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "إرسال",
+                                        tint = if (inputPrompt.isNotBlank() && !isLoading) {
+                                            Color.White
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                        },
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -323,43 +361,26 @@ fun AIAssistantScreen(
                     items(messages, key = { it.id }) { message ->
                         ChatMessageItem(
                             message = message,
+                            onExecuteCommand = { viewModel.executeCommand(message.id) },
+                            onUseSuggestedPrompt = { prompt -> viewModel.sendMessage(prompt) },
                             onRetry = { viewModel.retryLastMessage() }
                         )
                     }
 
                     if (isLoading) {
                         item {
-                            ActiveLoadingIndicator(status = activeToolStatus)
+                            ActiveLoadingIndicator()
                         }
                     }
                 }
             }
         }
 
-        if (showSettingsDialog) {
-            AiSettingsDialog(
-                currentSettings = settings,
-                connectionTestState = connectionTestState,
-                onTestConnection = { viewModel.testConnection(it) },
-                onResetTestState = { viewModel.resetConnectionTestState() },
-                onResetToDefaults = { viewModel.resetToDefaults() },
-                onDismiss = {
-                    viewModel.resetConnectionTestState()
-                    showSettingsDialog = false
-                },
-                onSave = { newSettings ->
-                    viewModel.saveSettings(newSettings)
-                    viewModel.resetConnectionTestState()
-                    showSettingsDialog = false
-                }
-            )
-        }
-
         if (showClearChatDialog) {
             AlertDialog(
                 onDismissRequest = { showClearChatDialog = false },
                 title = { Text("مسح سجل المحادثة", fontWeight = FontWeight.Bold) },
-                text = { Text("هل ترغب في مسح سجل المحادثة والبدء بجلسة جديدة مع المساعد الذكي؟") },
+                text = { Text("هل ترغب في مسح المحادثة الحالية والبدء بجلسة جديدة مع مساعد الميكروتك؟") },
                 confirmButton = {
                     Button(
                         onClick = {
@@ -381,9 +402,12 @@ fun AIAssistantScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatMessageItem(
     message: ChatMessage,
+    onExecuteCommand: () -> Unit,
+    onUseSuggestedPrompt: (String) -> Unit,
     onRetry: () -> Unit
 ) {
     val isUser = message.role == MessageRole.USER
@@ -395,7 +419,7 @@ fun ChatMessageItem(
         if (!isUser) {
             Surface(
                 shape = CircleShape,
-                color = BrandCyanPrimary.copy(alpha = 0.12f),
+                color = SamAccentCyan.copy(alpha = 0.14f),
                 modifier = Modifier
                     .size(34.dp)
                     .padding(top = 4.dp)
@@ -404,7 +428,7 @@ fun ChatMessageItem(
                     Icon(
                         imageVector = Icons.Default.AutoAwesome,
                         contentDescription = null,
-                        tint = BrandCyanPrimary,
+                        tint = SamAccentCyan,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -413,7 +437,7 @@ fun ChatMessageItem(
         }
 
         Column(
-            modifier = Modifier.widthIn(max = 340.dp),
+            modifier = Modifier.widthIn(max = 360.dp),
             horizontalAlignment = if (isUser) Alignment.Start else Alignment.End
         ) {
             Surface(
@@ -423,44 +447,20 @@ fun ChatMessageItem(
                     bottomStart = if (isUser) 4.dp else 16.dp,
                     bottomEnd = if (isUser) 16.dp else 4.dp
                 ),
-                color = if (isUser) {
-                    BrandCyanPrimary
-                } else if (message.status == MessageStatus.ERROR) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                color = when {
+                    isUser -> SamPrimaryBlue
+                    message.status == MessageStatus.ERROR -> MaterialTheme.colorScheme.errorContainer
+                    else -> MaterialTheme.colorScheme.surface
                 },
                 border = if (!isUser && message.status != MessageStatus.ERROR) {
-                    androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
                 } else null,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    if (message.toolExecutionNote != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .padding(bottom = 8.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(BrandCyanPrimary.copy(alpha = 0.12f))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CheckCircle,
-                                contentDescription = null,
-                                tint = BrandCyanPrimary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = message.toolExecutionNote,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = BrandCyanPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     if (isUser) {
                         Text(
                             text = message.content,
@@ -470,24 +470,60 @@ fun ChatMessageItem(
                         )
                     } else {
                         MarkdownFormattedText(markdown = message.content)
+
+                        message.commandCard?.let { cardState ->
+                            CopilotCommandPreviewCard(
+                                messageId = message.id,
+                                cardState = cardState,
+                                onExecute = onExecuteCommand
+                            )
+                        }
+
+                        if (message.suggestedPrompts.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                message.suggestedPrompts.forEach { suggestion ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = SamAccentCyan.copy(alpha = 0.12f),
+                                        border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable { onUseSuggestedPrompt(suggestion) }
+                                    ) {
+                                        Text(
+                                            text = suggestion,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = SamAccentCyan,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
 
             if (message.status == MessageStatus.ERROR) {
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 OutlinedButton(
                     onClick = onRetry,
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.testTag("ai_assistant_retry_btn")
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("ai_assistant_retry_btn")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Refresh,
                         contentDescription = null,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text("إعادة المحاولة", fontSize = 12.sp)
                 }
             }
@@ -496,7 +532,328 @@ fun ChatMessageItem(
 }
 
 @Composable
-fun ActiveLoadingIndicator(status: String?) {
+fun CopilotCommandPreviewCard(
+    messageId: String,
+    cardState: CopilotCommandCardState,
+    onExecute: () -> Unit
+) {
+    val plan = cardState.plan
+    val clipboardManager = LocalClipboardManager.current
+    var copiedFeedback by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            delay(1_800)
+            copiedFeedback = false
+        }
+    }
+
+    val isSensitive = plan.severity == CopilotCommandSeverity.SENSITIVE_DESTRUCTIVE
+    val isSuccess = cardState.executionStatus == CommandExecutionStatus.SUCCESS
+    val isExecuting = cardState.executionStatus == CommandExecutionStatus.EXECUTING
+    val isError = cardState.executionStatus == CommandExecutionStatus.ERROR
+
+    val cardBorderColor = when {
+        isSuccess -> SamAccentGreen.copy(alpha = 0.7f)
+        isSensitive -> SemanticExpenseRed.copy(alpha = 0.65f)
+        else -> SamAccentCyan.copy(alpha = 0.45f)
+    }
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        ),
+        border = BorderStroke(1.dp, cardBorderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("copilot_command_card_$messageId")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Card Header + Severity Pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Terminal,
+                        contentDescription = null,
+                        tint = if (isSensitive) SemanticExpenseRed else SamAccentCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = plan.titleArabic,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                val badgeColor = when {
+                    isSuccess -> SamAccentGreen
+                    isSensitive -> SemanticExpenseRed
+                    plan.severity == CopilotCommandSeverity.READ_ONLY -> SamAccentCyan
+                    else -> SamPrimaryBlue
+                }
+                val badgeText = when {
+                    isSuccess -> "تم التنفيذ بنجاح ✓"
+                    isSensitive -> "أمر حساس"
+                    plan.severity == CopilotCommandSeverity.READ_ONLY -> "فحص وقراءة"
+                    else -> "تعديل بالراوتر"
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = badgeColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            // Arabic Explanation
+            Text(
+                text = plan.explanationArabic,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            // Red Sensitivity Warning Banner
+            if (isSensitive && !plan.warningMessageArabic.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = SemanticExpenseRed.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("copilot_sensitive_warning_$messageId")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "تحذير حساس",
+                            tint = SemanticExpenseRed,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = plan.warningMessageArabic,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SemanticExpenseRed,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            // Monospace Command Preview Box (forced LTR for RouterOS commands)
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF0B1220),
+                    border = BorderStroke(1.dp, Color(0xFF283548)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = plan.previewCommand,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = Color(0xFF38BDF8),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
+
+            // Action Buttons: Green Execute + Secondary Copy
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val executeButtonColor = when {
+                    isSuccess -> SamAccentGreen.copy(alpha = 0.85f)
+                    isSensitive -> SemanticExpenseRed
+                    else -> SemanticIncomeGreen
+                }
+
+                Button(
+                    onClick = onExecute,
+                    enabled = !isExecuting,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = executeButtonColor,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .heightIn(min = 48.dp)
+                        .testTag("copilot_execute_btn_$messageId")
+                ) {
+                    if (isExecuting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "جاري التنفيذ...",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isSuccess) Icons.Default.CheckCircle else Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = when {
+                                isSuccess -> "تنفيذ مرة أخرى"
+                                isError -> "إعادة التنفيذ"
+                                else -> "تنفيذ في الراوتر"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(plan.previewCommand))
+                        copiedFeedback = true
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .heightIn(min = 48.dp)
+                        .testTag("copilot_copy_btn_$messageId")
+                ) {
+                    Icon(
+                        imageVector = if (copiedFeedback) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                        contentDescription = "نسخ الأمر",
+                        tint = if (copiedFeedback) SamAccentGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (copiedFeedback) "تم النسخ ✓" else "نسخ الأمر",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (copiedFeedback) SamAccentGreen else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            // Execution Result Banner & Formatted Details
+            if (isSuccess) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = SamAccentGreen.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, SamAccentGreen.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("copilot_execution_success_$messageId")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = SamAccentGreen,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "تم التنفيذ بنجاح ✓" +
+                                    (cardState.executedRouterLabel?.let { " • $it" } ?: ""),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = SamAccentGreen
+                            )
+                        }
+
+                        if (!cardState.executionSummary.isNullOrBlank()) {
+                            Text(
+                                text = cardState.executionSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        if (!cardState.executionResultMarkdown.isNullOrBlank()) {
+                            MarkdownFormattedText(markdown = cardState.executionResultMarkdown)
+                        }
+                    }
+                }
+            }
+
+            if (isError && !cardState.executionError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = SemanticExpenseRed.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("copilot_execution_error_$messageId")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = SemanticExpenseRed,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = cardState.executionError,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SemanticExpenseRed
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ActiveLoadingIndicator() {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -505,14 +862,14 @@ fun ActiveLoadingIndicator(status: String?) {
     ) {
         Surface(
             shape = CircleShape,
-            color = BrandCyanPrimary.copy(alpha = 0.12f),
+            color = SamAccentCyan.copy(alpha = 0.14f),
             modifier = Modifier.size(34.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = Icons.Default.AutoAwesome,
                     contentDescription = null,
-                    tint = BrandCyanPrimary,
+                    tint = SamAccentCyan,
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -521,7 +878,7 @@ fun ActiveLoadingIndicator(status: String?) {
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
             ),
             modifier = Modifier.widthIn(max = 320.dp)
         ) {
@@ -532,11 +889,11 @@ fun ActiveLoadingIndicator(status: String?) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(18.dp),
                     strokeWidth = 2.dp,
-                    color = BrandCyanPrimary
+                    color = SamAccentCyan
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = status ?: "جاري التفكير وتحليل البيانات المحاسبية...",
+                    text = "جاري تحليل الطلب وتجهيز أمر الميكروتك...",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -545,14 +902,6 @@ fun ActiveLoadingIndicator(status: String?) {
     }
 }
 
-/**
- * Parses and renders Markdown text into beautiful Compose components, supporting:
- * - Markdown Tables with headers and borders
- * - Bold text (**text**)
- * - Bullet lists (* or -)
- * - Numbered lists (1. 2.)
- * - Headers (# ## ###)
- */
 @Composable
 fun MarkdownFormattedText(markdown: String) {
     val lines = markdown.lines()
@@ -563,7 +912,6 @@ fun MarkdownFormattedText(markdown: String) {
             val line = lines[i].trim()
 
             if (line.startsWith("|") && line.endsWith("|")) {
-                // Table detection: collect all table lines
                 val tableLines = mutableListOf<String>()
                 while (i < lines.size && lines[i].trim().startsWith("|") && lines[i].trim().endsWith("|")) {
                     tableLines.add(lines[i].trim())
@@ -615,7 +963,7 @@ fun MarkdownFormattedText(markdown: String) {
                             modifier = Modifier.padding(end = 6.dp)
                         )
                         Text(
-                            text = parseBoldMarkdown(bulletContent),
+                            text = parseStyledMarkdown(bulletContent),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -636,7 +984,7 @@ fun MarkdownFormattedText(markdown: String) {
                             modifier = Modifier.padding(end = 6.dp)
                         )
                         Text(
-                            text = parseBoldMarkdown(content),
+                            text = parseStyledMarkdown(content),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -644,7 +992,7 @@ fun MarkdownFormattedText(markdown: String) {
                 }
                 line.isNotBlank() -> {
                     Text(
-                        text = parseBoldMarkdown(line),
+                        text = parseStyledMarkdown(line),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -666,35 +1014,33 @@ fun RenderMarkdownTable(tableLines: List<String>) {
         row.trim().removeSurrounding("|").split("|").map { it.trim() }
     }
 
-    // Filter out separator rows like |---|---|
-    val headerRow = parsedRows.firstOrNull() ?: return
     val contentRows = parsedRows.drop(1).filter { row ->
         !row.all { cell -> cell.matches(Regex("^:?-+:?$")) }
     }
+    val headerRow = parsedRows.firstOrNull() ?: return
 
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp)
+            .padding(vertical = 4.dp)
     ) {
         Column {
-            // Header Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(BrandCyanPrimary.copy(alpha = 0.15f))
+                    .background(SamAccentCyan.copy(alpha = 0.14f))
                     .padding(vertical = 8.dp, horizontal = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                headerRow.forEachIndexed { index, title ->
+                headerRow.forEach { title ->
                     Text(
-                        text = parseBoldMarkdown(title),
+                        text = parseStyledMarkdown(title),
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        color = BrandCyanPrimary,
+                        color = SamAccentCyan,
                         modifier = Modifier.weight(1f),
                         textAlign = TextAlign.Start
                     )
@@ -703,7 +1049,6 @@ fun RenderMarkdownTable(tableLines: List<String>) {
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Content Rows
             contentRows.forEachIndexed { index, rowCells ->
                 val rowBg = if (index % 2 == 1) {
                     MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)
@@ -719,9 +1064,9 @@ fun RenderMarkdownTable(tableLines: List<String>) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    rowCells.forEachIndexed { colIndex, cellText ->
+                    rowCells.forEach { cellText ->
                         Text(
-                            text = parseBoldMarkdown(cellText),
+                            text = parseStyledMarkdown(cellText),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.weight(1f),
@@ -738,10 +1083,10 @@ fun RenderMarkdownTable(tableLines: List<String>) {
     }
 }
 
-fun parseBoldMarkdown(text: String): AnnotatedString {
+fun parseStyledMarkdown(text: String): AnnotatedString {
     return buildAnnotatedString {
         var cursor = 0
-        val regex = Regex("\\*\\*(.*?)\\*\\*")
+        val regex = Regex("""\*\*(.*?)\*\*|`([^`]+)`""")
         val matches = regex.findAll(text)
 
         for (match in matches) {
@@ -750,10 +1095,25 @@ fun parseBoldMarkdown(text: String): AnnotatedString {
             if (start > cursor) {
                 append(text.substring(cursor, start))
             }
-            val boldContent = match.groupValues[1]
-            val boldStart = length
-            append(boldContent)
-            addStyle(SpanStyle(fontWeight = FontWeight.Bold), boldStart, length)
+            val boldContent = match.groups[1]?.value
+            val codeContent = match.groups[2]?.value
+            if (boldContent != null) {
+                val boldStart = length
+                append(boldContent)
+                addStyle(SpanStyle(fontWeight = FontWeight.Bold), boldStart, length)
+            } else if (codeContent != null) {
+                val codeStart = length
+                append(codeContent)
+                addStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF00AEEF)
+                    ),
+                    codeStart,
+                    length
+                )
+            }
             cursor = end
         }
 
@@ -761,401 +1121,4 @@ fun parseBoldMarkdown(text: String): AnnotatedString {
             append(text.substring(cursor))
         }
     }
-}
-
-@Composable
-fun AiSettingsDialog(
-    currentSettings: AiSettings,
-    connectionTestState: ConnectionTestState,
-    onTestConnection: (AiSettings) -> Unit,
-    onResetTestState: () -> Unit,
-    onResetToDefaults: () -> Unit,
-    onDismiss: () -> Unit,
-    onSave: (AiSettings) -> Unit
-) {
-    var selectedProvider by rememberSaveable { mutableStateOf(currentSettings.provider) }
-    var apiKeyInput by rememberSaveable { mutableStateOf(currentSettings.apiKey) }
-    var modelInput by rememberSaveable { mutableStateOf(currentSettings.model) }
-    var fallbackModelInput by rememberSaveable { mutableStateOf(currentSettings.fallbackModel) }
-    var customBaseUrlInput by rememberSaveable { mutableStateOf(currentSettings.customBaseUrl) }
-    var passwordVisible by rememberSaveable { mutableStateOf(false) }
-
-    val currentWorkingSettings = remember(selectedProvider, apiKeyInput, modelInput, fallbackModelInput, customBaseUrlInput) {
-        AiSettings(
-            provider = selectedProvider,
-            apiKey = apiKeyInput,
-            model = modelInput,
-            fallbackModel = fallbackModelInput,
-            customBaseUrl = customBaseUrlInput
-        )
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = CircleShape,
-                    color = BrandCyanPrimary.copy(alpha = 0.15f),
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = null,
-                            tint = BrandCyanPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = "إعدادات محرك الذكاء الاصطناعي",
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = "تخصيص المزود والمفتاح والنماذج البديلة",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                // 1. API Provider Selection
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "مزود الخدمة (API Provider)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AiProvider.entries.forEach { prov ->
-                            val isSelected = selectedProvider == prov
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = {
-                                    if (selectedProvider != prov) {
-                                        selectedProvider = prov
-                                        modelInput = prov.defaultModel
-                                        fallbackModelInput = prov.defaultFallbackModel
-                                        onResetTestState()
-                                    }
-                                },
-                                label = {
-                                    Text(
-                                        text = prov.displayName,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                        fontSize = 12.sp
-                                    )
-                                },
-                                leadingIcon = if (isSelected) {
-                                    {
-                                        Icon(
-                                            imageVector = Icons.Default.CheckCircle,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                            tint = BrandCyanPrimary
-                                        )
-                                    }
-                                } else null,
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BrandCyanPrimary.copy(alpha = 0.15f),
-                                    selectedLabelColor = BrandCyanPrimary
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("ai_provider_chip_${prov.id.lowercase()}")
-                            )
-                        }
-                    }
-                }
-
-                // 2. Custom Base URL (shown when OpenAI-Compatible selected)
-                if (selectedProvider == AiProvider.OPENAI_COMPATIBLE) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "عنوان الخادم الأساسي (Base URL)",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        OutlinedTextField(
-                            value = customBaseUrlInput,
-                            onValueChange = {
-                                customBaseUrlInput = it
-                                onResetTestState()
-                            },
-                            placeholder = { Text(selectedProvider.defaultBaseUrl) },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("api_custom_base_url_field"),
-                            shape = RoundedCornerShape(10.dp)
-                        )
-                        Text(
-                            text = "يدعم OpenAI, Groq, OpenRouter, DeepSeek أو خوادم محلية (Ollama)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                // 3. API Key Field
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "مفتاح الوصول (API Key)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    OutlinedTextField(
-                        value = apiKeyInput,
-                        onValueChange = {
-                            apiKeyInput = it
-                            onResetTestState()
-                        },
-                        placeholder = {
-                            Text(if (selectedProvider == AiProvider.GEMINI) "AIzaSy..." else "sk-...")
-                        },
-                        singleLine = true,
-                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                Icon(
-                                    imageVector = if (passwordVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                    contentDescription = if (passwordVisible) "إخفاء" else "إظهار"
-                                )
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("api_key_input_field"),
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                }
-
-                // 4. Model Selection & Custom Input
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "النموذج الأساسي (Primary Model)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    // Quick-pick chips
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        selectedProvider.popularModels.forEach { popularModel ->
-                            val isCurrent = modelInput == popularModel
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (isCurrent) BrandCyanPrimary else MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        modelInput = popularModel
-                                        onResetTestState()
-                                    }
-                            ) {
-                                Text(
-                                    text = popularModel,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isCurrent) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = modelInput,
-                        onValueChange = {
-                            modelInput = it
-                            onResetTestState()
-                        },
-                        placeholder = { Text(selectedProvider.defaultModel) },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("api_model_input_field"),
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                }
-
-                // 5. Fallback Model Input
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "النموذج البديل عند التوقف (Fallback Model on 429 / 404)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    OutlinedTextField(
-                        value = fallbackModelInput,
-                        onValueChange = {
-                            fallbackModelInput = it
-                            onResetTestState()
-                        },
-                        placeholder = { Text(selectedProvider.defaultFallbackModel) },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("api_fallback_model_input_field"),
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                    Text(
-                        text = "يتحول المساعد إليه تلقائياً وبسلاسة في حال تعذر توفر النموذج الأساسي (HTTP 404) أو تجاوز حد الطلبات (HTTP 429).",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                // 6. Test Connection Button & Status Card
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { onTestConnection(currentWorkingSettings) },
-                        enabled = apiKeyInput.isNotBlank() && modelInput.isNotBlank() && connectionTestState !is ConnectionTestState.Loading,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("btn_test_ai_connection")
-                    ) {
-                        if (connectionTestState is ConnectionTestState.Loading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = BrandCyanPrimary
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("جاري اختبار الاتصال بالخادم...", fontSize = 12.sp)
-                        } else {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("اختبار الاتصال بالخادم (Test Connection)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                    }
-
-                    when (connectionTestState) {
-                        is ConnectionTestState.Success -> {
-                            Card(
-                                shape = RoundedCornerShape(10.dp),
-                                colors = CardDefaults.cardColors(containerColor = SemanticIncomeGreen.copy(alpha = 0.12f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CheckCircle,
-                                        contentDescription = null,
-                                        tint = SemanticIncomeGreen,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = connectionTestState.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = SemanticIncomeGreen,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
-                        is ConnectionTestState.Error -> {
-                            Card(
-                                shape = RoundedCornerShape(10.dp),
-                                colors = CardDefaults.cardColors(containerColor = SemanticExpenseRed.copy(alpha = 0.12f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Warning,
-                                        contentDescription = null,
-                                        tint = SemanticExpenseRed,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = connectionTestState.errorMessage,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = SemanticExpenseRed,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
-                        else -> Unit
-                    }
-
-                    // 7. Reset to Defaults Action
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), modifier = Modifier.padding(top = 4.dp))
-                    OutlinedButton(
-                        onClick = {
-                            selectedProvider = AiProvider.GEMINI
-                            modelInput = AiProvider.GEMINI.defaultModel
-                            fallbackModelInput = AiProvider.GEMINI.defaultFallbackModel
-                            customBaseUrlInput = ""
-                            onResetTestState()
-                            onResetToDefaults()
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("btn_reset_ai_defaults")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "إعادة الإعدادات الافتراضية (Reset to Defaults)",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(currentWorkingSettings) },
-                colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.testTag("btn_save_ai_settings")
-            ) {
-                Text("حفظ الإعدادات", color = Color.White, fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.testTag("btn_cancel_ai_settings")
-            ) {
-                Text("إلغاء")
-            }
-        }
-    )
 }

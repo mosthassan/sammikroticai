@@ -743,7 +743,7 @@ fun DashboardScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "سام الذكي (SAM ERP AI)",
+                                text = "مساعد سام الذكي",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -755,7 +755,7 @@ fun DashboardScreen(
                                 border = androidx.compose.foundation.BorderStroke(1.dp, AiGeminiPurple.copy(alpha = 0.5f))
                             ) {
                                 Text(
-                                    text = "Gemini 3.8",
+                                    text = "RouterOS Copilot",
                                     fontSize = 10.sp,
                                     color = AiGeminiPurple,
                                     fontWeight = FontWeight.Bold,
@@ -765,7 +765,7 @@ fun DashboardScreen(
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "تحليلات مالية دقيقة للقوائم والأرباح، ومساعد تشغيل أجهزة الشبكة.",
+                            text = "أوامر الميكروتك الفورية بالعربية: إدارة الكروت، المواقع المجانية، وفحص الراوتر بدون مفاتيح.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 12.sp

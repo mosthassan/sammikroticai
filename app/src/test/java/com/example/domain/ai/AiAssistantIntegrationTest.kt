@@ -364,31 +364,17 @@ class AiAssistantIntegrationTest {
     }
 
     @Test
-    fun testViewModelResetToDefaultsRestoresSafeConfiguration() {
+    fun testViewModelWorksZeroConfigWithoutApiKey() {
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         val viewModel = com.example.ui.ai.AIAssistantViewModel(app)
 
-        // 1. Apply a non-default/custom configuration
-        val customConfig = AiSettings(
-            provider = AiProvider.OPENAI_COMPATIBLE,
-            apiKey = "test_custom_key_123",
-            model = "custom-unstable-model",
-            fallbackModel = "custom-fallback",
-            customBaseUrl = "https://custom.endpoint.com/v1"
-        )
-        viewModel.saveSettings(customConfig)
-        assertEquals(AiProvider.OPENAI_COMPATIBLE, viewModel.settings.value.provider)
-        assertEquals("custom-unstable-model", viewModel.settings.value.model)
+        assertTrue(viewModel.messages.value.isNotEmpty())
+        assertTrue(viewModel.messages.value.first().content.contains("بدون الحاجة لأي مفتاح API"))
 
-        // 2. Perform Reset to Defaults
-        viewModel.resetToDefaults()
-
-        // 3. Verify stable defaults restored while maintaining API key
-        val restored = viewModel.settings.value
-        assertEquals(AiProvider.GEMINI, restored.provider)
-        assertEquals("gemini-2.5-flash", restored.model)
-        assertEquals("gemini-1.5-flash", restored.fallbackModel)
-        assertEquals("", restored.customBaseUrl)
-        assertEquals("test_custom_key_123", restored.apiKey)
+        viewModel.sendMessage("فحص حالة الراوتر")
+        val lastMessage = viewModel.messages.value.last()
+        assertEquals(com.example.ui.ai.MessageRole.ASSISTANT, lastMessage.role)
+        assertNotNull(lastMessage.commandCard)
+        assertEquals(CopilotActionType.SYSTEM_RESOURCE_HEALTH, lastMessage.commandCard?.plan?.actionType)
     }
 }

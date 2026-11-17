@@ -1,17 +1,16 @@
 package com.example.ui.ai
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.local.AppDatabase
-import com.example.data.network.NetworkRepository
-import com.example.domain.ai.AiChatTurn
-import com.example.domain.ai.AiProvider
-import com.example.domain.ai.AiSettings
-import com.example.domain.ai.AiToolExecutor
-import com.example.domain.ai.GeminiApiClient
-import com.example.domain.usecase.StatementOfAccountUseCase
+import com.example.data.network.RouterConnectionProfile
+import com.example.data.network.RouterOSCopilotExecutor
+import com.example.data.network.RouterProfilesRepository
+import com.example.domain.ai.CentralCloudCopilotResolver
+import com.example.domain.ai.CopilotCommandPlan
+import com.example.domain.ai.CopilotParseOutcome
+import com.example.domain.ai.DisabledCentralCloudCopilotResolver
+import com.example.domain.ai.RouterOSCopilotEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,46 +26,38 @@ enum class MessageStatus {
     SENT, ERROR
 }
 
+enum class CommandExecutionStatus {
+    IDLE, EXECUTING, SUCCESS, ERROR
+}
+
+data class CopilotCommandCardState(
+    val plan: CopilotCommandPlan,
+    val executionStatus: CommandExecutionStatus = CommandExecutionStatus.IDLE,
+    val executionSummary: String? = null,
+    val executionResultMarkdown: String? = null,
+    val executionError: String? = null,
+    val executedRouterLabel: String? = null
+)
+
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: MessageRole,
     val content: String,
     val timestamp: Long = System.currentTimeMillis(),
     val status: MessageStatus = MessageStatus.SENT,
-    val toolExecutionNote: String? = null
+    val commandCard: CopilotCommandCardState? = null,
+    val suggestedPrompts: List<String> = emptyList()
 )
-
-sealed interface ConnectionTestState {
-    object Idle : ConnectionTestState
-    object Loading : ConnectionTestState
-    data class Success(val message: String) : ConnectionTestState
-    data class Error(val errorMessage: String) : ConnectionTestState
-}
 
 class AIAssistantViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val db = AppDatabase.getInstance(application)
-    private val networkRepository = NetworkRepository(application)
-    private val statementOfAccountUseCase = StatementOfAccountUseCase(db)
+    private val routerProfilesRepository = RouterProfilesRepository(application)
+    private val cloudFallbackResolver: CentralCloudCopilotResolver = DisabledCentralCloudCopilotResolver
 
-    private val toolExecutor = AiToolExecutor(
-        db = db,
-        networkRepository = networkRepository,
-        statementOfAccountUseCase = statementOfAccountUseCase
+    private val _activeRouterProfile = MutableStateFlow<RouterConnectionProfile?>(
+        resolveCurrentRouterProfile()
     )
-
-    private val geminiApiClient = GeminiApiClient(toolExecutor = toolExecutor)
-
-    private val prefs = application.getSharedPreferences("ai_assistant_prefs", Context.MODE_PRIVATE)
-
-    private val _settings = MutableStateFlow(loadSettings())
-    val settings: StateFlow<AiSettings> = _settings.asStateFlow()
-
-    private val _apiKey = MutableStateFlow(loadSettings().apiKey)
-    val apiKey: StateFlow<String> = _apiKey.asStateFlow()
-
-    private val _connectionTestState = MutableStateFlow<ConnectionTestState>(ConnectionTestState.Idle)
-    val connectionTestState: StateFlow<ConnectionTestState> = _connectionTestState.asStateFlow()
+    val activeRouterProfile: StateFlow<RouterConnectionProfile?> = _activeRouterProfile.asStateFlow()
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(getInitialWelcomeMessages())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
@@ -74,129 +65,22 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
-    private val _activeToolStatus = MutableStateFlow<String?>(null)
-    val activeToolStatus: StateFlow<String?> = _activeToolStatus.asStateFlow()
-
-    private val _errorMessage = MutableStateFlow<String?>(null)
-    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
-
     private var lastUserPrompt: String? = null
 
-    private fun loadApiKey(): String {
-        val saved = prefs.getString("custom_gemini_api_key", null)
-            ?: prefs.getString("ai_api_key", null)
-        if (!saved.isNullOrBlank()) return saved
-
-        return runCatching {
-            val field = com.example.BuildConfig::class.java.getField("GEMINI_API_KEY")
-            val key = (field.get(null) as? String).orEmpty()
-            if (key == "YOUR_GEMINI_API_KEY" || key.startsWith("MY_NEW_API_KEY")) "" else key
-        }.getOrDefault("")
+    private fun resolveCurrentRouterProfile(): RouterConnectionProfile? {
+        return routerProfilesRepository.activeProfile.value
+            ?: routerProfilesRepository.profiles.value.firstOrNull { it.isActive }
+            ?: routerProfilesRepository.profiles.value.firstOrNull { it.isDefault }
+            ?: routerProfilesRepository.profiles.value.firstOrNull()
     }
 
-    private fun loadSettings(): AiSettings {
-        val providerId = prefs.getString("ai_provider", AiProvider.GEMINI.id)
-        val provider = AiProvider.fromId(providerId)
-        val key = loadApiKey()
-        val rawModel = prefs.getString("ai_model", null)?.ifBlank { null }
-        val rawFallback = prefs.getString("ai_fallback_model", null)?.ifBlank { null }
-        var model = AiSettings.sanitizeModel(rawModel).ifBlank { provider.defaultModel }
-        var fallbackModel = AiSettings.sanitizeModel(rawFallback).ifBlank { provider.defaultFallbackModel }
-
-        // Sanitize broken/unsupported legacy identifiers if present
-        if (provider == AiProvider.GEMINI) {
-            if (model == "gemini-3.8-flash" || model == "gemini-2.0-flash") {
-                model = provider.defaultModel
-            }
-            if (fallbackModel == "gemini-3.8-flash" || fallbackModel == "gemini-2.0-flash") {
-                fallbackModel = provider.defaultFallbackModel
-            }
-        }
-
-        val customBaseUrl = prefs.getString("ai_custom_base_url", "") ?: ""
-
-        return AiSettings(
-            provider = provider,
-            apiKey = key.trim(),
-            model = model,
-            fallbackModel = fallbackModel,
-            customBaseUrl = customBaseUrl.trim()
-        )
-    }
-
-    fun saveSettings(newSettings: AiSettings) {
-        val cleanModel = newSettings.cleanModel
-        val cleanFallback = newSettings.cleanFallbackModel
-        val cleanKey = newSettings.cleanApiKey
-        val cleanBaseUrl = newSettings.customBaseUrl.trim()
-
-        val sanitized = newSettings.copy(
-            apiKey = cleanKey,
-            model = cleanModel,
-            fallbackModel = cleanFallback,
-            customBaseUrl = cleanBaseUrl
-        )
-
-        prefs.edit()
-            .putString("ai_provider", sanitized.provider.id)
-            .putString("custom_gemini_api_key", cleanKey)
-            .putString("ai_api_key", cleanKey)
-            .putString("ai_model", cleanModel)
-            .putString("ai_fallback_model", cleanFallback)
-            .putString("ai_custom_base_url", cleanBaseUrl)
-            .apply()
-
-        _settings.value = sanitized
-        _apiKey.value = cleanKey
-        _errorMessage.value = null
-    }
-
-    fun resetToDefaults() {
-        val currentKey = _settings.value.apiKey.ifBlank { loadApiKey() }
-        val defaultSettings = AiSettings(
-            provider = AiProvider.GEMINI,
-            apiKey = currentKey,
-            model = AiProvider.GEMINI.defaultModel,
-            fallbackModel = AiProvider.GEMINI.defaultFallbackModel,
-            customBaseUrl = ""
-        )
-
-        prefs.edit()
-            .remove("ai_provider")
-            .remove("ai_model")
-            .remove("ai_fallback_model")
-            .remove("ai_custom_base_url")
-            .apply()
-
-        _settings.value = defaultSettings
-        _errorMessage.value = null
-        _connectionTestState.value = ConnectionTestState.Idle
-    }
-
-    fun saveApiKey(newKey: String) {
-        saveSettings(_settings.value.copy(apiKey = newKey.trim()))
-    }
-
-    fun testConnection(settingsToTest: AiSettings) {
-        viewModelScope.launch {
-            _connectionTestState.value = ConnectionTestState.Loading
-            val res = geminiApiClient.testConnection(settingsToTest)
-            res.onSuccess { msg ->
-                _connectionTestState.value = ConnectionTestState.Success(msg)
-            }.onFailure { err ->
-                _connectionTestState.value = ConnectionTestState.Error(err.localizedMessage ?: "فشل الاتصال بالخادم")
-            }
-        }
-    }
-
-    fun resetConnectionTestState() {
-        _connectionTestState.value = ConnectionTestState.Idle
+    fun refreshActiveRouter() {
+        _activeRouterProfile.value = resolveCurrentRouterProfile()
     }
 
     fun clearChat() {
         _messages.value = getInitialWelcomeMessages()
-        _errorMessage.value = null
-        _activeToolStatus.value = null
+        _isLoading.value = false
         lastUserPrompt = null
     }
 
@@ -205,7 +89,7 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
         if (prompt.isBlank() || _isLoading.value) return
 
         lastUserPrompt = prompt
-        _errorMessage.value = null
+        refreshActiveRouter()
 
         val userMessage = ChatMessage(
             role = MessageRole.USER,
@@ -214,77 +98,102 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
         _messages.value = _messages.value + userMessage
         _isLoading.value = true
 
-        val currentSettings = _settings.value.let {
-            if (it.apiKey.isBlank()) it.copy(apiKey = loadApiKey()) else it
+        viewModelScope.launch {
+            try {
+                var outcome = RouterOSCopilotEngine.parse(prompt)
+                if (outcome is CopilotParseOutcome.ClarificationOrHelp) {
+                    val cloudOutcome = cloudFallbackResolver.tryResolveFallback(prompt)
+                    if (cloudOutcome != null) {
+                        outcome = cloudOutcome
+                    }
+                }
+
+                val assistantMessage = when (outcome) {
+                    is CopilotParseOutcome.CommandReady -> ChatMessage(
+                        role = MessageRole.ASSISTANT,
+                        content = outcome.assistantSummaryArabic,
+                        commandCard = CopilotCommandCardState(plan = outcome.plan)
+                    )
+                    is CopilotParseOutcome.ClarificationOrHelp -> ChatMessage(
+                        role = MessageRole.ASSISTANT,
+                        content = outcome.messageArabic,
+                        suggestedPrompts = outcome.suggestedPrompts
+                    )
+                }
+
+                _isLoading.value = false
+                _messages.value = _messages.value + assistantMessage
+            } catch (e: CancellationException) {
+                _isLoading.value = false
+                throw e
+            } catch (e: Exception) {
+                _isLoading.value = false
+                _messages.value = _messages.value + ChatMessage(
+                    role = MessageRole.ASSISTANT,
+                    content = "تعذر تحليل الطلب حالياً: ${e.localizedMessage ?: "خطأ غير متوقع"}",
+                    status = MessageStatus.ERROR
+                )
+            }
+        }
+    }
+
+    fun executeCommand(messageId: String) {
+        val targetMessage = _messages.value.firstOrNull { it.id == messageId } ?: return
+        val cardState = targetMessage.commandCard ?: return
+        if (cardState.executionStatus == CommandExecutionStatus.EXECUTING) return
+
+        refreshActiveRouter()
+        val profile = _activeRouterProfile.value
+        if (profile == null || profile.host.isBlank()) {
+            updateCommandCard(messageId) { card ->
+                card.copy(
+                    executionStatus = CommandExecutionStatus.ERROR,
+                    executionError = "لا يوجد ملف راوتر متصل مضبوط حالياً. يرجى تحديد الراوتر من بوابة الراوترات أولاً."
+                )
+            }
+            return
         }
 
-        if (currentSettings.apiKey.isBlank()) {
-            _isLoading.value = false
-            _messages.value = _messages.value + ChatMessage(
-                role = MessageRole.ASSISTANT,
-                content = "⚠️ **مفتاح API غير مضبوط.**\n\nيرجى إدخال مفتاحك عبر النقر على أيقونة الإعدادات (⚙️) في الأعلى، أو إضافته في لوحة الأسرار (Secrets Panel) تحت اسم `GEMINI_API_KEY`.",
-                status = MessageStatus.ERROR
+        updateCommandCard(messageId) { card ->
+            card.copy(
+                executionStatus = CommandExecutionStatus.EXECUTING,
+                executionError = null
             )
-            return
         }
 
         viewModelScope.launch {
             try {
-                // Prepare conversation history for the model
-                val history = _messages.value
-                    .filter { it.status == MessageStatus.SENT && it.id != userMessage.id }
-                    .map { msg ->
-                        when (msg.role) {
-                            MessageRole.USER -> AiChatTurn.User(msg.content)
-                            MessageRole.ASSISTANT -> AiChatTurn.Assistant(msg.content)
-                        }
+                val result = RouterOSCopilotExecutor.execute(profile, cardState.plan)
+                result.onSuccess { report ->
+                    updateCommandCard(messageId) { card ->
+                        card.copy(
+                            executionStatus = CommandExecutionStatus.SUCCESS,
+                            executionSummary = report.summaryArabic,
+                            executionResultMarkdown = report.detailsMarkdown,
+                            executionError = null,
+                            executedRouterLabel = report.routerLabel
+                        )
                     }
-
-                var executedToolName: String? = null
-
-                val result = geminiApiClient.sendChatMessage(
-                    apiKey = currentSettings.apiKey,
-                    history = history,
-                    latestUserMessage = prompt,
-                    settings = currentSettings,
-                    onToolExecuting = { toolName ->
-                        executedToolName = toolName
-                        _activeToolStatus.value = formatToolNameForUser(toolName)
-                    }
-                )
-
-                _isLoading.value = false
-                _activeToolStatus.value = null
-
-                result.onSuccess { responseText ->
-                    val assistantMessage = ChatMessage(
-                        role = MessageRole.ASSISTANT,
-                        content = responseText,
-                        toolExecutionNote = executedToolName?.let { formatToolExecutionNote(it) }
-                    )
-                    _messages.value = _messages.value + assistantMessage
                 }.onFailure { err ->
-                    _errorMessage.value = err.localizedMessage ?: "حدث خطأ غير متوقع"
-                    val assistantErrorMessage = ChatMessage(
-                        role = MessageRole.ASSISTANT,
-                        content = "❌ **عذراً، تعذر إكمال الطلب:**\n\n${err.localizedMessage ?: "حدث خطأ غير معروف"}",
-                        status = MessageStatus.ERROR
-                    )
-                    _messages.value = _messages.value + assistantErrorMessage
+                    updateCommandCard(messageId) { card ->
+                        card.copy(
+                            executionStatus = CommandExecutionStatus.ERROR,
+                            executionError = formatRouterExecutionError(err)
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
-                _isLoading.value = false
-                _activeToolStatus.value = null
+                updateCommandCard(messageId) { card ->
+                    card.copy(executionStatus = CommandExecutionStatus.IDLE)
+                }
                 throw e
             } catch (e: Exception) {
-                _isLoading.value = false
-                _activeToolStatus.value = null
-                _errorMessage.value = e.localizedMessage
-                _messages.value = _messages.value + ChatMessage(
-                    role = MessageRole.ASSISTANT,
-                    content = "❌ **حدث خطأ تقني:**\n\n${e.localizedMessage}",
-                    status = MessageStatus.ERROR
-                )
+                updateCommandCard(messageId) { card ->
+                    card.copy(
+                        executionStatus = CommandExecutionStatus.ERROR,
+                        executionError = formatRouterExecutionError(e)
+                    )
+                }
             }
         }
     }
@@ -300,25 +209,30 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
         sendMessage(prompt)
     }
 
-    private fun formatToolNameForUser(toolName: String): String {
-        return when (toolName) {
-            "get_monthly_profit_report" -> "جاري استخراج تقرير الأرباح والخسائر من دفتر الأستاذ..."
-            "get_cash_flow_statement" -> "جاري تحليل قائمة التدفقات النقدية للصندوق..."
-            "get_party_ledger" -> "جاري جرد كشوفات وأرصدة العملاء والموردين..."
-            "get_assets_summary" -> "جاري استعلام وحصر الأصول الثابتة والإهلاك..."
-            "get_network_devices_status" -> "جاري فحص حالة أجهزة وشبكة الميكروتك..."
-            else -> if (toolName.startsWith("التحويل")) toolName else "جاري استعلام البيانات بدقة..."
+    private fun updateCommandCard(
+        messageId: String,
+        transform: (CopilotCommandCardState) -> CopilotCommandCardState
+    ) {
+        _messages.value = _messages.value.map { msg ->
+            if (msg.id == messageId && msg.commandCard != null) {
+                msg.copy(commandCard = transform(msg.commandCard))
+            } else {
+                msg
+            }
         }
     }
 
-    private fun formatToolExecutionNote(toolName: String): String {
-        return when (toolName) {
-            "get_monthly_profit_report" -> "تم استخراج البيانات مباشرة من تقرير الأرباح والخسائر IFRS"
-            "get_cash_flow_statement" -> "تم استخراج البيانات مباشرة من قائمة التدفقات النقدية الفعلية"
-            "get_party_ledger" -> "تم جرد ومطابقة أرصدة الحسابات الآجلة من دفتر الأستاذ"
-            "get_assets_summary" -> "تم حصر الأصول الثابتة ومجمعات الإهلاك المحاسبية"
-            "get_network_devices_status" -> "تم فحص حالة أجهزة الميكروتك والمحطات اللاسلكية"
-            else -> "تم تنفيذ استعلام محاسبي دقيق"
+    private fun formatRouterExecutionError(err: Throwable): String {
+        val msg = err.localizedMessage?.trim().orEmpty()
+        return when {
+            msg.contains("timed out", ignoreCase = true) || msg.contains("timeout", ignoreCase = true) ->
+                "انتهت مهلة الاتصال بالراوتر. تأكد من الاتصال بالشبكة وتفعيل خدمة API على المنفذ الصحيح."
+            msg.contains("ECONNREFUSED", ignoreCase = true) || msg.contains("Connection refused", ignoreCase = true) ->
+                "رفض الراوتر الاتصال على منفذ API. تأكد من تفعيل `/ip service enable api` في الميكروتك."
+            msg.contains("login", ignoreCase = true) || msg.contains("user name or password", ignoreCase = true) ->
+                "فشل تسجيل الدخول للراوتر: اسم المستخدم أو كلمة المرور غير صحيحة."
+            msg.isNotBlank() -> msg
+            else -> "تعذر تنفيذ الأمر على الراوتر."
         }
     }
 
@@ -327,18 +241,15 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
             ChatMessage(
                 role = MessageRole.ASSISTANT,
                 content = """
-                    أهلاً بك! أنا **سام الذكي (SAM ERP AI)**.
+                    أهلاً بك في **مساعد سام الذكي (RouterOS Copilot)**!
                     
-                    أنا مهيأ للارتباط المباشر بالنظام المحاسبي وشبكة الميكروتك لتقديم تقارير دقيقة بصيغة جداول ونسب مالية رسمية.
+                    يعمل المساعد مباشرة **بدون الحاجة لأي مفتاح API** — فقط اكتب ما تريده بالعربية وسأجهز لك أمر الميكروتك للمعاينة قبل تنفيذه بأمان (متوافق مع v6 و v7):
+                    * **الكروت:** `أوقف الإنترنت عن الكرت 123456` أو `فعّل الكرت 123456` أو `كم باقي رصيد في الكرت 8899؟`
+                    * **المواقع المجانية:** `افتح موقع su.edu.ye مجاناً` أو `خلي موقع بنك الكريمي يفتح بدون كرت`
+                    * **الأداء والفحص:** `أكثر 5 سحباً للسرعة` أو `فحص حالة الراوتر` أو `مين متصل على الماك AA:BB:CC:DD:EE:FF`
+                    * **التحكم الحساس:** `احظر الماك ...` أو `أعد تشغيل الراوتر` (مع تحذير أمان واضح)
                     
-                    يمكنك سؤالي مباشرة عن:
-                    * **أرباح ومبيعات الشهر الحالي أو أي شهر سابق**
-                    * **موقف الصندوق والتدفقات النقدية الداخلة والخارجة**
-                    * **ديون العملاء والوكلاء ومستحقات الموردين الآجلة**
-                    * **قيمة الأصول الثابتة ومجمع إهلاكها**
-                    * **حالة أجهزة الميكروتك وأبراج البث المتصلة والمنفصلة**
-                    
-                    اختر أحد الاقتراحات السريعة أدناه أو اكتب استفسارك مباشرة!
+                    اختر أحد الأزرار السريعة بالأسفل أو اكتب طلبك مباشرة!
                 """.trimIndent()
             )
         )

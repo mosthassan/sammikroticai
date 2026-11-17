@@ -156,7 +156,7 @@ fun MikrotikOperationsScreen(
             onClick = onNavigateToWifiSpectrum
         ),
         ServiceGridItem(
-            title = "سام الذكي (AI)",
+            title = "مساعد سام الذكي",
             icon = Icons.Default.AutoAwesome,
             iconColor = AiGeminiPurple,
             iconBgColor = AiGeminiPurple.copy(alpha = 0.14f),
