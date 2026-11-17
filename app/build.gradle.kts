@@ -142,6 +142,8 @@ dependencies {
   implementation(libs.googleid)
   implementation(libs.play.services.auth)
   implementation(libs.androidx.security.crypto)
+  implementation(libs.androidx.biometric.ktx)
+  implementation(libs.androidx.lifecycle.process)
   implementation(libs.firebase.appcheck.recaptcha)
   implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)

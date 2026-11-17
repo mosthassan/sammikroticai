@@ -1,11 +1,12 @@
 package com.example
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -192,7 +193,7 @@ sealed class MainTab(val title: String, val icon: ImageVector, val tag: String) 
     }
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val appViewModel: AppViewModel by viewModels()
 
     @Deprecated("Deprecated in Java")
@@ -252,6 +253,22 @@ class MainActivity : ComponentActivity() {
                 var showCloudAccountMenuDialog by rememberSaveable { mutableStateOf(false) }
                 val syncSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+                val appLockManager = remember {
+                    com.example.util.AppLockManager.getInstance(this@MainActivity).also {
+                        it.registerLifecycleObserver()
+                    }
+                }
+                val isAppLockEnabled by appLockManager.isAppLockEnabled.collectAsState()
+                val isAppLocked by appLockManager.isLocked.collectAsState()
+
+                LaunchedEffect(isAppLockEnabled) {
+                    if (isAppLockEnabled) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+
                 val triggerAccountSwitchToSplash: () -> Unit = {
                     appViewModel.logoutAndReturnToRoleGateway {
                         showCloudAccountMenuDialog = false
@@ -295,7 +312,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (showSplashScreen) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (showSplashScreen) {
                     com.example.ui.screens.SplashScreen(
                         viewModel = appViewModel,
                         skipAnimation = skipSplashAnimation,
@@ -1191,6 +1209,12 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+                if (!showSplashScreen && isAppLocked) {
+                    com.example.ui.screens.AppLockScreen(
+                        appLockManager = appLockManager
+                    )
+                }
+            }
             }
         }
     }

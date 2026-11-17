@@ -638,6 +638,15 @@ private fun NetworkConfigTab(
             )
         }
         item {
+            val securityContext = LocalContext.current
+            val appLockManager = remember(securityContext) {
+                com.example.util.AppLockManager.getInstance(securityContext)
+            }
+            com.example.ui.components.BiometricSecuritySettingsCard(
+                appLockManager = appLockManager
+            )
+        }
+        item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
                 border = BorderStroke(1.dp, CyberBorder),

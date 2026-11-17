@@ -144,6 +144,7 @@ fun RouterLoginScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val appLockManager = remember(context) { com.example.util.AppLockManager.getInstance(context) }
     val scope = rememberCoroutineScope()
     val profiles by repository.profiles.collectAsState()
     val activeProfile by repository.activeProfile.collectAsState()
@@ -601,7 +602,25 @@ fun RouterLoginScreen(
                         passwordInput = passwordInput,
                         onPasswordChange = { passwordInput = it },
                         isPasswordVisible = isPasswordVisible,
-                        onTogglePasswordVisibility = { isPasswordVisible = !isPasswordVisible },
+                        onTogglePasswordVisibility = {
+                            if (isPasswordVisible) {
+                                isPasswordVisible = false
+                            } else if (passwordInput.isNotEmpty()) {
+                                appLockManager.runWithSensitiveActionAuth(
+                                    context = context,
+                                    title = "عرض كلمة مرور الراوتر",
+                                    subtitle = "تحقق بالبصمة أو رمز قفل الهاتف لإظهار كلمة المرور",
+                                    onError = { err ->
+                                        Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                    },
+                                    onAuthorized = {
+                                        isPasswordVisible = true
+                                    }
+                                )
+                            } else {
+                                isPasswordVisible = true
+                            }
+                        },
                         rememberPassword = rememberPassword,
                         onRememberPasswordChange = { rememberPassword = it },
                         syncDbOnLogin = syncDbOnLogin,

@@ -1446,14 +1446,27 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                         }
                     }
 
+                    val appLockManager = remember(context) { com.example.util.AppLockManager.getInstance(context) }
+
                     // One-Tap Share Compressed Local Backup File
                     Button(
                         onClick = {
-                            statusIsError = false
-                            viewModel.exportAndShareLocalBackup(context) { success, msg ->
-                                statusIsError = !success
-                                statusMessage = msg
-                            }
+                            appLockManager.runWithSensitiveActionAuth(
+                                context = context,
+                                title = "تصدير النسخة الاحتياطية",
+                                subtitle = "تحقق بالبصمة أو رمز قفل الهاتف لتصدير ومشاركة النسخة الاحتياطية",
+                                onError = { err ->
+                                    statusIsError = true
+                                    statusMessage = err
+                                },
+                                onAuthorized = {
+                                    statusIsError = false
+                                    viewModel.exportAndShareLocalBackup(context) { success, msg ->
+                                        statusIsError = !success
+                                        statusMessage = msg
+                                    }
+                                }
+                            )
                         },
                         enabled = !isBackupExporting,
                         colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan),
@@ -1476,16 +1489,27 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                     // Secondary Action: Safe Copy JSON Text
                     OutlinedButton(
                         onClick = {
-                            viewModel.exportBackupForClipboard(
-                                onCopySafe = { json ->
-                                    backupJson = json
-                                    clipboard.setText(AnnotatedString(json))
-                                    statusIsError = false
-                                    statusMessage = "تم إنشاء النسخة ونسخها إلى الحافظة بنجاح (${json.length} حرف)"
-                                },
-                                onTooLarge = { warnMsg ->
+                            appLockManager.runWithSensitiveActionAuth(
+                                context = context,
+                                title = "تصدير النسخة الاحتياطية",
+                                subtitle = "تحقق بالبصمة أو رمز قفل الهاتف لنسخ كود النسخة الاحتياطية",
+                                onError = { err ->
                                     statusIsError = true
-                                    statusMessage = warnMsg
+                                    statusMessage = err
+                                },
+                                onAuthorized = {
+                                    viewModel.exportBackupForClipboard(
+                                        onCopySafe = { json ->
+                                            backupJson = json
+                                            clipboard.setText(AnnotatedString(json))
+                                            statusIsError = false
+                                            statusMessage = "تم إنشاء النسخة ونسخها إلى الحافظة بنجاح (${json.length} حرف)"
+                                        },
+                                        onTooLarge = { warnMsg ->
+                                            statusIsError = true
+                                            statusMessage = warnMsg
+                                        }
+                                    )
                                 }
                             )
                         },
