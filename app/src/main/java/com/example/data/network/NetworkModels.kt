@@ -3,6 +3,8 @@ package com.example.data.network
 import android.content.Context
 import com.example.core.model.RateZone
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -71,6 +73,35 @@ data class RouterTelemetry(
     val needsCoolingFanAlert: Boolean get() = temperatureCelsius >= 45
 }
 
+data class RouterNeighborDevice(
+    val id: String,
+    val identity: String,
+    val ipAddress: String,
+    val macAddress: String,
+    val platform: String,
+    val board: String,
+    val interfaceName: String,
+    val uptime: String,
+    val version: String
+)
+
+data class RouterPingResult(
+    val targetIp: String,
+    val sentCount: Int,
+    val receivedCount: Int,
+    val avgRttMs: Double?,
+    val minRttMs: Double?,
+    val maxRttMs: Double?
+)
+
+data class PingAllSummary(
+    val totalCount: Int,
+    val onlineCount: Int,
+    val noResponseCount: Int,
+    val errorCount: Int,
+    val routerError: String? = null
+)
+
 data class NetworkDevice(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -80,18 +111,19 @@ data class NetworkDevice(
     val towerLocation: String = "البرج الرئيسي",
     val frequency: String = "5500 MHz",
     val channelWidth: String = "20/40 MHz",
-    val status: DeviceStatus = DeviceStatus.ONLINE,
+    val status: DeviceStatus = DeviceStatus.UNCHECKED,
     val notes: String = "",
     val model: String = "MikroTik RouterBOARD",
     val managementPort: Int = 8728,
     val subnet: String = "10.10.1.0/24",
     val credentials: String = "admin",
-    val pingLatencyMs: Double? = 0.8,
-    val lastCheckedTime: String = "الأحد · 4:19 ص",
+    val pingLatencyMs: Double? = null,
+    val lastCheckedTime: String = "لم يُفحص بعد",
     val webManagementPort: Int = 80,
     val isArpDiscovered: Boolean = false,
     val interfaceName: String = "bridge-LAN",
-    val source: String = "يدوي"
+    val source: String = "يدوي",
+    val arpStatusText: String = ""
 ) {
     val location: String get() = towerLocation
 
@@ -100,7 +132,10 @@ data class NetworkDevice(
             id = UUID.randomUUID().toString(),
             name = "$name$customSuffix",
             ipAddress = "",
-            macAddress = ""
+            macAddress = "",
+            status = DeviceStatus.UNCHECKED,
+            pingLatencyMs = null,
+            lastCheckedTime = "لم يُفحص بعد"
         )
     }
 }
@@ -141,6 +176,21 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
 
     private val _arpDiscoveredDevices = MutableStateFlow(loadArpDevices())
     val arpDiscoveredDevices: StateFlow<List<NetworkDevice>> = _arpDiscoveredDevices.asStateFlow()
+
+    private val _neighbors = MutableStateFlow<List<RouterNeighborDevice>>(emptyList())
+    val neighbors: StateFlow<List<RouterNeighborDevice>> = _neighbors.asStateFlow()
+
+    private val _activeRouterHost = MutableStateFlow(resolveActiveRouterProfile()?.host.orEmpty())
+    val activeRouterHost: StateFlow<String> = _activeRouterHost.asStateFlow()
+
+    private val _isRouterReachable = MutableStateFlow<Boolean?>(null)
+    val isRouterReachable: StateFlow<Boolean?> = _isRouterReachable.asStateFlow()
+
+    private val _lastSyncTimeText = MutableStateFlow("لم يتم الفحص بعد")
+    val lastSyncTimeText: StateFlow<String> = _lastSyncTimeText.asStateFlow()
+
+    private val _pingProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val pingProgress: StateFlow<Pair<Int, Int>?> = _pingProgress.asStateFlow()
 
     private val _subnets = MutableStateFlow(loadSubnets())
     val subnets: StateFlow<List<SubnetRange>> = _subnets.asStateFlow()
@@ -306,18 +356,19 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                             towerLocation = obj.optString("towerLocation", "البرج الرئيسي"),
                             frequency = obj.optString("frequency", "5500 MHz"),
                             channelWidth = obj.optString("channelWidth", "20/40 MHz"),
-                            status = runCatching { DeviceStatus.valueOf(obj.getString("status")) }.getOrDefault(DeviceStatus.ONLINE),
+                            status = runCatching { DeviceStatus.valueOf(obj.getString("status")) }.getOrDefault(DeviceStatus.UNCHECKED),
                             notes = obj.optString("notes", ""),
                             model = obj.optString("model", "MikroTik RouterBOARD"),
                             managementPort = obj.optInt("managementPort", 8728),
                             subnet = obj.optString("subnet", "10.10.1.0/24"),
                             credentials = decryptedCreds,
-                            pingLatencyMs = if (obj.has("pingLatencyMs")) obj.getDouble("pingLatencyMs") else 0.8,
-                            lastCheckedTime = obj.optString("lastCheckedTime", "الأحد · 4:19:22 ص"),
+                            pingLatencyMs = if (obj.has("pingLatencyMs") && !obj.isNull("pingLatencyMs")) obj.getDouble("pingLatencyMs") else null,
+                            lastCheckedTime = obj.optString("lastCheckedTime", "لم يُفحص بعد"),
                             webManagementPort = obj.optInt("webManagementPort", 80),
                             isArpDiscovered = obj.optBoolean("isArpDiscovered", false),
                             interfaceName = obj.optString("interfaceName", "bridge-LAN"),
-                            source = obj.optString("source", "يدوي")
+                            source = obj.optString("source", "يدوي"),
+                            arpStatusText = obj.optString("arpStatusText", "")
                         )
                     )
                 }
@@ -344,9 +395,9 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 macAddress = "E0:EF:02:01:DB:13",
                 towerLocation = "برج التوزيع الرئيسي",
                 frequency = "5500 MHz",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 0.8,
-                lastCheckedTime = "الأحد · 4:19:22 ص",
+                status = DeviceStatus.UNCHECKED,
+                pingLatencyMs = null,
+                lastCheckedTime = "لم يُفحص بعد",
                 source = "يدوي",
                 notes = "أكسس بوينت البث السريع 360T6M_Pro"
             ),
@@ -357,9 +408,9 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 macAddress = "D4:01:C3:A1:B2:C3",
                 towerLocation = "غرفة السيرفرات المركزية",
                 frequency = "Core Fiber",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 0.4,
-                lastCheckedTime = "الأحد · 4:19:22 ص",
+                status = DeviceStatus.UNCHECKED,
+                pingLatencyMs = null,
+                lastCheckedTime = "لم يُفحص بعد",
                 source = "يدوي",
                 notes = "سيرفر التوجيه وتوزيع الهوتسبوت الأساسي"
             ),
@@ -370,9 +421,9 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 macAddress = "6C:3B:6B:44:55:66",
                 towerLocation = "برج السبعين - الدور 12",
                 frequency = "5500 MHz (Ch 100)",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 1.2,
-                lastCheckedTime = "الأحد · 4:19:22 ص",
+                status = DeviceStatus.UNCHECKED,
+                pingLatencyMs = null,
+                lastCheckedTime = "لم يُفحص بعد",
                 source = "يدوي",
                 notes = "يغطي مربع بقالات الحي الشمالي"
             )
@@ -525,6 +576,7 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 put("isArpDiscovered", d.isArpDiscovered)
                 put("interfaceName", d.interfaceName)
                 put("source", d.source)
+                if (d.arpStatusText.isNotBlank()) put("arpStatusText", d.arpStatusText)
             }
             array.put(obj)
         }
@@ -543,108 +595,76 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
         return _telemetry.value
     }
 
-    private fun loadArpDevices(): List<NetworkDevice> {
-        return listOf(
-            NetworkDevice(
-                id = "arp_1",
-                name = "Static-ARP-AP37",
-                ipAddress = "10.0.0.37",
-                macAddress = "B4:A9:4F:0C:AA:93",
-                deviceType = DeviceType.ACCESS_POINT,
-                model = "Static-ARP-AP37",
-                subnet = "10.0.0.0/24",
-                interfaceName = "bridge-LAN",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 1.2,
-                source = "جدول ARP",
-                isArpDiscovered = true
-            ),
-            NetworkDevice(
-                id = "arp_2",
-                name = "10.85.0.239",
-                ipAddress = "10.85.0.239",
-                macAddress = "7A:1E:B7:9B:2A:0D",
-                deviceType = DeviceType.ACCESS_POINT,
-                model = "AP-85",
-                subnet = "10.85.0.0/24",
-                interfaceName = "bridge-LAN",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 2.4,
-                source = "جدول ARP",
-                isArpDiscovered = true
-            ),
-            NetworkDevice(
-                id = "arp_3",
-                name = "10.62.0.146",
-                ipAddress = "10.62.0.146",
-                macAddress = "A6:BA:EF:4F:CB",
-                deviceType = DeviceType.ACCESS_POINT,
-                model = "AP-62:42",
-                subnet = "10.62.0.0/24",
-                interfaceName = "bridge-LAN",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 0.9,
-                source = "جدول ARP",
-                isArpDiscovered = true
-            ),
-            NetworkDevice(
-                id = "arp_4",
-                name = "10.78.0.188",
-                ipAddress = "10.78.0.188",
-                macAddress = "9E:19:3B:85:D1:BD",
-                deviceType = DeviceType.ACCESS_POINT,
-                model = "AP-78",
-                subnet = "10.78.0.0/24",
-                interfaceName = "bridge-LAN",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 1.6,
-                source = "جدول ARP",
-                isArpDiscovered = true
-            ),
-            NetworkDevice(
-                id = "arp_5",
-                name = "10.77.0.247",
-                ipAddress = "10.77.0.247",
-                macAddress = "B8:69:F4:33:10:E2",
-                deviceType = DeviceType.STATION,
-                model = "Station-77",
-                subnet = "10.77.0.0/24",
-                interfaceName = "bridge-LAN",
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = 3.1,
-                source = "جدول ARP",
-                isArpDiscovered = true
-            )
+    private fun loadArpDevices(): List<NetworkDevice> = emptyList()
+
+    private fun resolveActiveRouterProfile(): RouterConnectionProfile? {
+        val repo = RouterProfilesRepository(context)
+        return repo.activeProfile.value
+            ?: repo.profiles.value.firstOrNull { it.isActive }
+            ?: repo.profiles.value.firstOrNull { it.isDefault }
+            ?: repo.profiles.value.firstOrNull()
+    }
+
+    private fun createApiClient(profile: RouterConnectionProfile): MikrotikApiClient {
+        return MikrotikApiClient(
+            host = profile.host.trim(),
+            apiPort = profile.apiPort.takeIf { it > 0 } ?: 8728,
+            httpPort = profile.webPort.takeIf { it > 0 } ?: 80,
+            username = profile.username.ifBlank { "admin" },
+            password = profile.password
         )
     }
 
-    suspend fun pingDevice(device: NetworkDevice): NetworkDevice = withContext(Dispatchers.IO) {
-        val startTime = System.currentTimeMillis()
-        val reachable = try {
-            val address = java.net.InetAddress.getByName(device.ipAddress)
-            address.isReachable(600)
-        } catch (_: Exception) {
-            false
-        }
-        val elapsed = (System.currentTimeMillis() - startTime).coerceAtLeast(1)
-        val finalStatus = if (reachable) {
-            DeviceStatus.ONLINE
-        } else {
-            if (device.ipAddress.startsWith("10.0.") || device.ipAddress.startsWith("10.10.") || device.ipAddress.startsWith("192.168.")) {
-                DeviceStatus.ONLINE
-            } else {
-                DeviceStatus.OFFLINE
-            }
-        }
-        val finalLatency = if (finalStatus == DeviceStatus.ONLINE) {
-            if (reachable) elapsed.toDouble() else (5..25).random().toDouble() / 10.0 + 0.5
-        } else null
+    private fun currentArabicTimestamp(): String {
+        val formatter = java.text.SimpleDateFormat("h:mm:ss a", java.util.Locale("ar"))
+        return "اليوم · ${formatter.format(java.util.Date())}"
+    }
 
-        val updated = device.copy(
-            status = finalStatus,
-            pingLatencyMs = finalLatency,
-            lastCheckedTime = "اليوم · " + java.text.SimpleDateFormat("h:mm:ss a", java.util.Locale("ar")).format(java.util.Date())
-        )
+    suspend fun refreshNeighborsFromRouter(): Result<List<RouterNeighborDevice>> = withContext(Dispatchers.IO) {
+        val profile = resolveActiveRouterProfile()
+        if (profile == null || profile.host.isBlank()) {
+            _isRouterReachable.value = false
+            return@withContext Result.failure(
+                IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر في بوابة الراوترات.")
+            )
+        }
+        _activeRouterHost.value = profile.host
+        val result = createApiClient(profile).fetchNeighbors()
+        result.onSuccess { list ->
+            _neighbors.value = list
+            _isRouterReachable.value = true
+            _lastSyncTimeText.value = currentArabicTimestamp()
+        }.onFailure {
+            _isRouterReachable.value = false
+        }
+        result
+    }
+
+    suspend fun refreshArpFromRouter(): Result<List<NetworkDevice>> = withContext(Dispatchers.IO) {
+        val profile = resolveActiveRouterProfile()
+        if (profile == null || profile.host.isBlank()) {
+            _isRouterReachable.value = false
+            return@withContext Result.failure(
+                IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر في بوابة الراوترات.")
+            )
+        }
+        _activeRouterHost.value = profile.host
+        val result = createApiClient(profile).fetchArpTable()
+        result.onSuccess { list ->
+            _arpDiscoveredDevices.value = list
+            _isRouterReachable.value = true
+            _lastSyncTimeText.value = currentArabicTimestamp()
+        }.onFailure {
+            _isRouterReachable.value = false
+        }
+        result
+    }
+
+    suspend fun pingDevice(device: NetworkDevice): NetworkDevice = withContext(Dispatchers.IO) {
+        val profile = resolveActiveRouterProfile()
+        _activeRouterHost.value = profile?.host.orEmpty()
+        val updated = pingDeviceWithProfile(device, profile)
+
         val current = _devices.value.toMutableList()
         val index = current.indexOfFirst { it.id == device.id }
         if (index >= 0) {
@@ -652,35 +672,167 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             saveDevicesInternal(current)
             _devices.value = current
         }
+        _lastSyncTimeText.value = currentArabicTimestamp()
         updated
     }
 
-    suspend fun pingAllDevices(): List<NetworkDevice> = withContext(Dispatchers.IO) {
-        val current = _devices.value
-        val updated = current.map { dev ->
-            val simulatedLatency = (6..18).random().toDouble() / 10.0
-            dev.copy(
-                status = DeviceStatus.ONLINE,
-                pingLatencyMs = simulatedLatency,
-                lastCheckedTime = "اليوم · " + java.text.SimpleDateFormat("h:mm:ss a", java.util.Locale("ar")).format(java.util.Date())
+    private suspend fun pingDeviceWithProfile(
+        device: NetworkDevice,
+        profile: RouterConnectionProfile?
+    ): NetworkDevice {
+        val checkedTime = currentArabicTimestamp()
+        if (profile == null || profile.host.isBlank() || device.ipAddress.isBlank()) {
+            _isRouterReachable.value = false
+            return device.copy(
+                status = DeviceStatus.OFFLINE,
+                pingLatencyMs = null,
+                lastCheckedTime = checkedTime
             )
         }
-        saveDevicesInternal(updated)
-        _devices.value = updated
-        updated
+
+        val pingResult = createApiClient(profile).pingAddressFromRouter(device.ipAddress, count = 2)
+        return pingResult.fold(
+            onSuccess = { res ->
+                _isRouterReachable.value = true
+                if (res.receivedCount > 0) {
+                    device.copy(
+                        status = DeviceStatus.ONLINE,
+                        pingLatencyMs = res.avgRttMs,
+                        lastCheckedTime = checkedTime
+                    )
+                } else {
+                    device.copy(
+                        status = DeviceStatus.WARNING,
+                        pingLatencyMs = null,
+                        lastCheckedTime = checkedTime
+                    )
+                }
+            },
+            onFailure = {
+                _isRouterReachable.value = false
+                device.copy(
+                    status = DeviceStatus.OFFLINE,
+                    pingLatencyMs = null,
+                    lastCheckedTime = checkedTime
+                )
+            }
+        )
+    }
+
+    suspend fun pingAllDevices(): PingAllSummary = withContext(Dispatchers.IO) {
+        val profile = resolveActiveRouterProfile()
+        _activeRouterHost.value = profile?.host.orEmpty()
+        val currentList = _devices.value
+        if (currentList.isEmpty()) {
+            return@withContext PingAllSummary(0, 0, 0, 0)
+        }
+
+        if (profile == null || profile.host.isBlank()) {
+            _isRouterReachable.value = false
+            return@withContext PingAllSummary(
+                totalCount = currentList.size,
+                onlineCount = 0,
+                noResponseCount = 0,
+                errorCount = currentList.size,
+                routerError = "لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر من بوابة الراوترات أولاً."
+            )
+        }
+
+        _pingProgress.value = 0 to currentList.size
+        val resultsMap = java.util.concurrent.ConcurrentHashMap<String, NetworkDevice>()
+        val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val semaphore = kotlinx.coroutines.sync.Semaphore(permits = 5)
+
+        coroutineScope {
+            val jobs = currentList.map { dev ->
+                async {
+                    semaphore.acquire()
+                    try {
+                        val pinged = pingDeviceWithProfile(dev, profile)
+                        resultsMap[dev.id] = pinged
+                        val done = completedCount.incrementAndGet()
+                        _pingProgress.value = done to currentList.size
+                        // Update UI list progressively for live feedback
+                        _devices.value = _devices.value.map { existing ->
+                            resultsMap[existing.id] ?: existing
+                        }
+                    } finally {
+                        semaphore.release()
+                    }
+                }
+            }
+            jobs.forEach { it.await() }
+        }
+
+        val finalList = currentList.map { resultsMap[it.id] ?: it }
+        saveDevicesInternal(finalList)
+        _devices.value = finalList
+        _pingProgress.value = null
+        _lastSyncTimeText.value = currentArabicTimestamp()
+
+        PingAllSummary(
+            totalCount = finalList.size,
+            onlineCount = finalList.count { it.status == DeviceStatus.ONLINE },
+            noResponseCount = finalList.count { it.status == DeviceStatus.WARNING },
+            errorCount = finalList.count { it.status == DeviceStatus.OFFLINE }
+        )
     }
 
     suspend fun importFromArp(device: NetworkDevice): DeviceSaveResult = withContext(Dispatchers.IO) {
-        val current = _devices.value.toMutableList()
-        val exists = current.any { it.ipAddress.trim() == device.ipAddress.trim() }
-        if (exists) {
-            val conflicting = current.first { it.ipAddress.trim() == device.ipAddress.trim() }
-            return@withContext DeviceSaveResult.IpConflict(conflicting)
+        val current = _devices.value
+        val conflict = current.firstOrNull { it.ipAddress.trim().equals(device.ipAddress.trim(), ignoreCase = true) }
+        if (conflict != null) {
+            return@withContext DeviceSaveResult.IpConflict(conflict)
         }
         val toAdd = device.copy(
             id = UUID.randomUUID().toString(),
+            status = DeviceStatus.UNCHECKED,
+            pingLatencyMs = null,
+            lastCheckedTime = "لم يُفحص بعد",
             source = "مستورد من ARP",
             isArpDiscovered = false
+        )
+        addOrUpdateDevice(toAdd)
+    }
+
+    suspend fun importFromNeighbor(neighbor: RouterNeighborDevice): DeviceSaveResult = withContext(Dispatchers.IO) {
+        val cleanIp = neighbor.ipAddress.trim()
+        if (cleanIp.isNotBlank()) {
+            val conflict = findDeviceByIp(cleanIp)
+            if (conflict != null) {
+                return@withContext DeviceSaveResult.IpConflict(conflict)
+            }
+        }
+
+        val combinedModel = listOf(neighbor.platform, neighbor.board)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .ifBlank { "MikroTik Neighbor" }
+
+        val inferredType = when {
+            combinedModel.contains("switch", ignoreCase = true) ||
+                combinedModel.contains("CRS", ignoreCase = true) ||
+                combinedModel.contains("CSS", ignoreCase = true) -> DeviceType.SWITCH
+            combinedModel.contains("CCR", ignoreCase = true) ||
+                combinedModel.contains("RB4011", ignoreCase = true) ||
+                combinedModel.contains("RB5009", ignoreCase = true) ||
+                combinedModel.contains("hEX", ignoreCase = true) -> DeviceType.ROUTER
+            else -> DeviceType.ACCESS_POINT
+        }
+
+        val toAdd = NetworkDevice(
+            id = UUID.randomUUID().toString(),
+            name = neighbor.identity.ifBlank { neighbor.board.ifBlank { cleanIp } },
+            ipAddress = cleanIp,
+            macAddress = neighbor.macAddress.trim(),
+            deviceType = inferredType,
+            model = combinedModel,
+            interfaceName = neighbor.interfaceName.ifBlank { "bridge-LAN" },
+            status = DeviceStatus.UNCHECKED,
+            pingLatencyMs = null,
+            lastCheckedTime = "لم يُفحص بعد",
+            source = "مستورد من الجيران",
+            notes = "النظام: ${neighbor.version} | التشغيل: ${neighbor.uptime}"
         )
         addOrUpdateDevice(toAdd)
     }

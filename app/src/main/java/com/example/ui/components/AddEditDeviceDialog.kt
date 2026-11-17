@@ -119,7 +119,11 @@ fun AddEditDeviceDialog(
     var macAddress by remember { mutableStateOf(if (isCloning) "" else device?.macAddress.orEmpty()) }
     var frequency by remember { mutableStateOf(device?.frequency ?: "5500 MHz") }
     var notes by remember { mutableStateOf(device?.notes.orEmpty()) }
-    var status by remember { mutableStateOf(device?.status ?: DeviceStatus.ONLINE) }
+    var status by remember {
+        mutableStateOf(
+            if (isCloning || device == null) DeviceStatus.UNCHECKED else device.status
+        )
+    }
 
     // Real-Time IP Conflict and Validation State
     var conflictingDevice by remember { mutableStateOf<NetworkDevice?>(null) }
@@ -563,6 +567,7 @@ fun AddEditDeviceDialog(
                         onClick = {
                             if (isFormValid) {
                                 val targetId = if (isCloning || device == null) UUID.randomUUID().toString() else device.id
+                                val isNewOrIpChanged = isCloning || device == null || !device.ipAddress.trim().equals(ip.trim(), ignoreCase = true)
                                 val savedDevice = NetworkDevice(
                                     id = targetId,
                                     name = name.trim(),
@@ -575,7 +580,10 @@ fun AddEditDeviceDialog(
                                     macAddress = macAddress.trim(),
                                     towerLocation = towerLocation.trim(),
                                     frequency = frequency.trim(),
-                                    status = status,
+                                    status = if (isNewOrIpChanged) DeviceStatus.UNCHECKED else status,
+                                    pingLatencyMs = if (isNewOrIpChanged) null else device?.pingLatencyMs,
+                                    lastCheckedTime = if (isNewOrIpChanged) "لم يُفحص بعد" else (device?.lastCheckedTime ?: "لم يُفحص بعد"),
+                                    source = device?.source ?: "يدوي",
                                     notes = notes.trim()
                                 )
                                 onSave(savedDevice)

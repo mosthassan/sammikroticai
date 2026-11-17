@@ -713,22 +713,7 @@ class MikrotikApiClient(
             val arpSentences = runCatching {
                 executeCommand(inStream, outStream, listOf("/ip/arp/print"))
             }.getOrDefault(emptyList())
-            val arpDevices = mutableListOf<NetworkDevice>()
-            for (arp in arpSentences) {
-                val ip = arp["address"] ?: continue
-                val mac = arp["mac-address"] ?: ""
-                val iface = arp["interface"] ?: "bridge-LAN"
-                val comment = arp["comment"] ?: "جهاز متصل (ARP)"
-                arpDevices.add(
-                    NetworkDevice(
-                        name = comment,
-                        ipAddress = ip,
-                        macAddress = mac,
-                        interfaceName = iface,
-                        isArpDiscovered = true
-                    )
-                )
-            }
+            val arpDevices = parseArpRows(arpSentences)
 
             val consumedMb = totalBytesConsumed / (1024L * 1024L)
             val totalQuotaMb = if (totalBytesLimitSum > 0) {
@@ -810,6 +795,282 @@ class MikrotikApiClient(
         } finally {
             runCatching { socket.close() }
         }
+    }
+
+    /**
+     * Fetches discovered MikroTik / network neighbors directly via RouterOS API (/ip/neighbor/print)
+     * with RouterOS v7 REST API fallback (/rest/ip/neighbor).
+     */
+    suspend fun fetchNeighbors(): Result<List<RouterNeighborDevice>> = withContext(Dispatchers.IO) {
+        val socketResult = runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 8_000) { inStream, outStream ->
+                val rows = executeCommand(inStream, outStream, listOf("/ip/neighbor/print"))
+                parseNeighborRows(rows)
+            }
+        }
+        if (socketResult.isSuccess) return@withContext socketResult
+
+        val restResult = runCatching {
+            val authHeader = basicAuthHeader()
+            val arr = httpGetJsonArray("/rest/ip/neighbor", authHeader)
+            val rows = mutableListOf<Map<String, String>>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val map = mutableMapOf<String, String>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    map[key] = obj.optString(key, "")
+                }
+                rows.add(map)
+            }
+            parseNeighborRows(rows)
+        }
+        if (restResult.isSuccess) return@withContext restResult
+
+        Result.failure(
+            Exception(
+                "تعذر جلب قائمة الجيران من الراوتر (/ip/neighbor/print): " +
+                    (socketResult.exceptionOrNull()?.message ?: restResult.exceptionOrNull()?.message ?: "فشل الاتصال بالراوتر")
+            )
+        )
+    }
+
+    /**
+     * Fetches real ARP table directly from MikroTik (/ip/arp/print) with REST fallback.
+     */
+    suspend fun fetchArpTable(): Result<List<NetworkDevice>> = withContext(Dispatchers.IO) {
+        val socketResult = runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 10_000) { inStream, outStream ->
+                val rows = executeCommand(inStream, outStream, listOf("/ip/arp/print"))
+                parseArpRows(rows)
+            }
+        }
+        if (socketResult.isSuccess) return@withContext socketResult
+
+        val restResult = runCatching {
+            val authHeader = basicAuthHeader()
+            val arr = httpGetJsonArray("/rest/ip/arp", authHeader)
+            val rows = mutableListOf<Map<String, String>>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val map = mutableMapOf<String, String>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    map[key] = obj.optString(key, "")
+                }
+                rows.add(map)
+            }
+            parseArpRows(rows)
+        }
+        if (restResult.isSuccess) return@withContext restResult
+
+        Result.failure(
+            Exception(
+                "تعذر جلب جدول ARP من الراوتر (/ip/arp/print): " +
+                    (socketResult.exceptionOrNull()?.message ?: restResult.exceptionOrNull()?.message ?: "فشل الاتصال بالراوتر")
+            )
+        )
+    }
+
+    /**
+     * Executes real ICMP Ping directly FROM the MikroTik router toward [targetIp]
+     * using /ping address=<IP> count=<count>.
+     */
+    suspend fun pingAddressFromRouter(
+        targetIp: String,
+        count: Int = 2
+    ): Result<RouterPingResult> = withContext(Dispatchers.IO) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("عنوان الـ IP غير صالح."))
+        }
+        val probeCount = count.coerceIn(1, 5)
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 9_000) { inStream, outStream ->
+                val rows = executeCommand(
+                    inStream,
+                    outStream,
+                    listOf("/ping", "=address=$cleanIp", "=count=$probeCount")
+                )
+                parsePingSentences(cleanIp, rows, probeCount)
+            }
+        }
+    }
+
+    internal fun parseNeighborRows(rows: List<Map<String, String>>): List<RouterNeighborDevice> {
+        return rows.mapIndexedNotNull { idx, row ->
+            val ip = row["address"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: row["address4"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: ""
+            val mac = row["mac-address"]?.trim().orEmpty()
+            val identity = row["identity"]?.trim().orEmpty()
+            if (ip.isBlank() && mac.isBlank() && identity.isBlank()) return@mapIndexedNotNull null
+
+            val platform = row["platform"]?.trim().orEmpty()
+            val board = row["board"]?.trim().orEmpty()
+                .ifBlank { row["system-description"]?.trim().orEmpty() }
+            val iface = row["interface"]?.trim().orEmpty().ifBlank { "bridge-LAN" }
+            val uptime = row["uptime"]?.trim().orEmpty().ifBlank { "-" }
+            val version = row["version"]?.trim().orEmpty().ifBlank { "-" }
+            val rawId = row[".id"]?.trim().orEmpty()
+                .ifBlank { "${ip}_${mac}_$idx" }
+
+            RouterNeighborDevice(
+                id = rawId,
+                identity = identity.ifBlank { board.ifBlank { ip.ifBlank { mac } } },
+                ipAddress = ip,
+                macAddress = mac,
+                platform = platform.ifBlank { "Network Device" },
+                board = board,
+                interfaceName = iface,
+                uptime = uptime,
+                version = version
+            )
+        }
+    }
+
+    internal fun parseArpRows(rows: List<Map<String, String>>): List<NetworkDevice> {
+        return rows.mapIndexedNotNull { idx, arp ->
+            val ip = arp["address"]?.trim()?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+            val mac = arp["mac-address"]?.trim().orEmpty()
+            val iface = arp["interface"]?.trim().orEmpty().ifBlank { "bridge-LAN" }
+            val comment = arp["comment"]?.trim().orEmpty()
+            val arpStatus = buildArpStatusLabel(arp)
+
+            NetworkDevice(
+                id = "arp_${arp[".id"].orEmpty().ifBlank { idx.toString() }}_$ip",
+                name = comment.ifBlank { ip },
+                ipAddress = ip,
+                macAddress = mac,
+                interfaceName = iface,
+                status = DeviceStatus.UNCHECKED,
+                pingLatencyMs = null,
+                lastCheckedTime = "لم يُفحص بعد",
+                isArpDiscovered = true,
+                source = "جدول ARP",
+                arpStatusText = arpStatus
+            )
+        }
+    }
+
+    private fun buildArpStatusLabel(arp: Map<String, String>): String {
+        val explicitStatus = arp["status"]?.trim().orEmpty()
+        val isComplete = arp["complete"]?.equals("true", ignoreCase = true) == true
+        val isDynamic = arp["dynamic"]?.equals("true", ignoreCase = true) == true
+        val isDisabled = arp["disabled"]?.equals("true", ignoreCase = true) == true
+        val isInvalid = arp["invalid"]?.equals("true", ignoreCase = true) == true
+        val isDhcp = arp["DHCP"]?.equals("true", ignoreCase = true) == true ||
+            arp["dhcp"]?.equals("true", ignoreCase = true) == true
+
+        val statePart = when {
+            isDisabled -> "معطل"
+            isInvalid -> "غير صالح"
+            explicitStatus.isNotBlank() -> when (explicitStatus.lowercase()) {
+                "reachable" -> "قابل للوصول (Reachable)"
+                "stale" -> "خامل (Stale)"
+                "delay" -> "انتظار (Delay)"
+                "probe" -> "فحص (Probe)"
+                "failed" -> "فشل (Failed)"
+                else -> explicitStatus
+            }
+            isComplete -> "مكتمل"
+            arp.containsKey("complete") -> "غير مكتمل"
+            else -> "مكتشف"
+        }
+
+        val originPart = when {
+            isDhcp -> "DHCP"
+            isDynamic -> "ديناميكي"
+            arp.containsKey("dynamic") -> "ثابت"
+            else -> ""
+        }
+
+        return if (originPart.isNotBlank()) "$statePart · $originPart" else statePart
+    }
+
+    internal fun parsePingSentences(
+        targetIp: String,
+        rows: List<Map<String, String>>,
+        defaultSent: Int
+    ): RouterPingResult {
+        if (rows.isEmpty()) {
+            return RouterPingResult(
+                targetIp = targetIp,
+                sentCount = defaultSent,
+                receivedCount = 0,
+                avgRttMs = null,
+                minRttMs = null,
+                maxRttMs = null
+            )
+        }
+
+        val sentCount = rows.mapNotNull { it["sent"]?.toIntOrNull() }.maxOrNull() ?: defaultSent
+        val explicitReceived = rows.mapNotNull { it["received"]?.toIntOrNull() }.maxOrNull()
+        val repliedPackets = rows.filter { row ->
+            val st = row["status"].orEmpty().lowercase()
+            st != "timeout" && !st.contains("unreachable") &&
+                (!row["time"].isNullOrBlank() || !row["ttl"].isNullOrBlank() || (row["received"]?.toIntOrNull() ?: 0) > 0)
+        }
+        val receivedCount = explicitReceived ?: repliedPackets.size
+
+        if (receivedCount <= 0) {
+            return RouterPingResult(
+                targetIp = targetIp,
+                sentCount = sentCount,
+                receivedCount = 0,
+                avgRttMs = null,
+                minRttMs = null,
+                maxRttMs = null
+            )
+        }
+
+        val avgFromSummary = rows.asReversed().firstNotNullOfOrNull { parseRouterOsRttMs(it["avg-rtt"]) }
+        val minFromSummary = rows.asReversed().firstNotNullOfOrNull { parseRouterOsRttMs(it["min-rtt"]) }
+        val maxFromSummary = rows.asReversed().firstNotNullOfOrNull { parseRouterOsRttMs(it["max-rtt"]) }
+
+        val packetRtts = repliedPackets.mapNotNull { parseRouterOsRttMs(it["time"]) }
+        val avgRtt = avgFromSummary ?: packetRtts.takeIf { it.isNotEmpty() }?.average()?.let {
+            kotlin.math.round(it * 10.0) / 10.0
+        }
+        val minRtt = minFromSummary ?: packetRtts.minOrNull()
+        val maxRtt = maxFromSummary ?: packetRtts.maxOrNull()
+
+        return RouterPingResult(
+            targetIp = targetIp,
+            sentCount = sentCount,
+            receivedCount = receivedCount,
+            avgRttMs = avgRtt,
+            minRttMs = minRtt,
+            maxRttMs = maxRtt
+        )
+    }
+
+    internal fun parseRouterOsRttMs(raw: String?): Double? {
+        val text = raw?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        // Supports: "2ms", "14ms", "840us", "2ms415us", "1s200ms", "1.45ms"
+        var totalMs = 0.0
+        var matchedAny = false
+
+        val regex = Regex("""(\d+(?:\.\d+)?)(us|ms|s)""")
+        for (match in regex.findAll(text)) {
+            val number = match.groupValues[1].toDoubleOrNull() ?: continue
+            val unit = match.groupValues[2]
+            matchedAny = true
+            totalMs += when (unit) {
+                "s" -> number * 1000.0
+                "ms" -> number
+                "us" -> number / 1000.0
+                else -> 0.0
+            }
+        }
+        if (!matchedAny) {
+            val plain = text.toDoubleOrNull() ?: return null
+            totalMs = plain
+        }
+        val rounded = kotlin.math.round(totalMs * 10.0) / 10.0
+        return if (totalMs > 0.0 && rounded == 0.0) 0.1 else rounded
     }
 
     /**
@@ -1034,21 +1295,17 @@ class MikrotikApiClient(
 
         // 6. ARP
         val arpArray = runCatching { httpGetJsonArray("/rest/ip/arp", authHeader) }.getOrDefault(JSONArray())
-        val arpDevices = mutableListOf<NetworkDevice>()
-        for (i in 0 until arpArray.length()) {
-            val arp = arpArray.getJSONObject(i)
-            val ip = arp.optString("address", "")
-            if (ip.isEmpty()) continue
-            arpDevices.add(
-                NetworkDevice(
-                    name = arp.optString("comment", "جهاز ARP"),
-                    ipAddress = ip,
-                    macAddress = arp.optString("mac-address", ""),
-                    interfaceName = arp.optString("interface", "bridge-LAN"),
-                    isArpDiscovered = true
-                )
-            )
+        val arpRows = (0 until arpArray.length()).mapNotNull { i ->
+            val arp = arpArray.optJSONObject(i) ?: return@mapNotNull null
+            buildMap<String, String> {
+                val keys = arp.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, arp.optString(k, ""))
+                }
+            }
         }
+        val arpDevices = parseArpRows(arpRows)
 
         val consumedMb = totalBytesConsumed / (1024L * 1024L)
         val telemetry = RouterTelemetry(
