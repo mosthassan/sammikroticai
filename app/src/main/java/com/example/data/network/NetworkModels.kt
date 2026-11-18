@@ -102,11 +102,43 @@ data class PingAllSummary(
     val routerError: String? = null
 )
 
+enum class DeviceVendorProtocol(val labelArabic: String, val defaultPort: Int) {
+    MIKROTIK_ROUTEROS("MikroTik RouterOS", 8728),
+    UBIQUITI_AIROS("Ubiquiti airOS", 22),
+    OPENWRT_KASDA("OpenWrt / Kasda", 22),
+    GENERIC_WEB("جهاز عام Web", 80)
+}
+
+fun detectVendorFromNeighbor(
+    platform: String,
+    version: String,
+    board: String = ""
+): DeviceVendorProtocol {
+    val combined = listOf(platform, version, board).joinToString(" ")
+    return when {
+        combined.contains("WA.", ignoreCase = true) ||
+            combined.contains("XW.", ignoreCase = true) ||
+            combined.contains("XM.", ignoreCase = true) ||
+            combined.contains("LiteBeam", ignoreCase = true) ||
+            combined.contains("Ubiquiti", ignoreCase = true) ||
+            combined.contains("airOS", ignoreCase = true) ||
+            combined.contains("NanoStation", ignoreCase = true) ||
+            combined.contains("PowerBeam", ignoreCase = true) ||
+            combined.contains("Rocket", ignoreCase = true) -> DeviceVendorProtocol.UBIQUITI_AIROS
+        combined.contains("RouterOS", ignoreCase = true) ||
+            combined.contains("MikroTik", ignoreCase = true) -> DeviceVendorProtocol.MIKROTIK_ROUTEROS
+        combined.contains("OpenWrt", ignoreCase = true) ||
+            combined.contains("Kasda", ignoreCase = true) -> DeviceVendorProtocol.OPENWRT_KASDA
+        else -> DeviceVendorProtocol.GENERIC_WEB
+    }
+}
+
 data class NetworkDevice(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val ipAddress: String,
     val deviceType: DeviceType = DeviceType.ACCESS_POINT,
+    val vendor: DeviceVendorProtocol = DeviceVendorProtocol.MIKROTIK_ROUTEROS,
     val macAddress: String = "",
     val towerLocation: String = "البرج الرئيسي",
     val frequency: String = "5500 MHz",
@@ -117,6 +149,7 @@ data class NetworkDevice(
     val managementPort: Int = 8728,
     val subnet: String = "10.10.1.0/24",
     val credentials: String = "admin",
+    val password: String = "",
     val pingLatencyMs: Double? = null,
     val lastCheckedTime: String = "لم يُفحص بعد",
     val webManagementPort: Int = 80,
@@ -346,12 +379,25 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                         needsMigration = true
                     }
                     val decryptedCreds = com.example.util.RouterCredentialsCryptoHelper.decrypt(rawCreds)
+                    val rawPassword = obj.optString("password", "")
+                    if (rawPassword.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawPassword)) {
+                        needsMigration = true
+                    }
+                    val decryptedPassword = if (rawPassword.isNotBlank()) {
+                        com.example.util.RouterCredentialsCryptoHelper.decrypt(rawPassword)
+                    } else ""
+                    val parsedVendor = runCatching {
+                        DeviceVendorProtocol.valueOf(
+                            obj.optString("vendor", DeviceVendorProtocol.MIKROTIK_ROUTEROS.name)
+                        )
+                    }.getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
                     list.add(
                         NetworkDevice(
                             id = obj.optString("id", UUID.randomUUID().toString()),
                             name = obj.getString("name"),
                             ipAddress = obj.getString("ipAddress"),
                             deviceType = runCatching { DeviceType.valueOf(obj.getString("deviceType")) }.getOrDefault(DeviceType.ACCESS_POINT),
+                            vendor = parsedVendor,
                             macAddress = obj.optString("macAddress", ""),
                             towerLocation = obj.optString("towerLocation", "البرج الرئيسي"),
                             frequency = obj.optString("frequency", "5500 MHz"),
@@ -359,9 +405,10 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                             status = runCatching { DeviceStatus.valueOf(obj.getString("status")) }.getOrDefault(DeviceStatus.UNCHECKED),
                             notes = obj.optString("notes", ""),
                             model = obj.optString("model", "MikroTik RouterBOARD"),
-                            managementPort = obj.optInt("managementPort", 8728),
+                            managementPort = obj.optInt("managementPort", parsedVendor.defaultPort),
                             subnet = obj.optString("subnet", "10.10.1.0/24"),
                             credentials = decryptedCreds,
+                            password = decryptedPassword,
                             pingLatencyMs = if (obj.has("pingLatencyMs") && !obj.isNull("pingLatencyMs")) obj.getDouble("pingLatencyMs") else null,
                             lastCheckedTime = obj.optString("lastCheckedTime", "لم يُفحص بعد"),
                             webManagementPort = obj.optInt("webManagementPort", 80),
@@ -534,6 +581,7 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 put("name", d.name)
                 put("ipAddress", d.ipAddress)
                 put("deviceType", d.deviceType.name)
+                put("vendor", d.vendor.name)
                 put("macAddress", d.macAddress)
                 put("towerLocation", d.towerLocation)
                 put("frequency", d.frequency)
@@ -544,6 +592,9 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 put("managementPort", d.managementPort)
                 put("subnet", d.subnet)
                 put("credentials", com.example.util.RouterCredentialsCryptoHelper.encrypt(d.credentials))
+                if (d.password.isNotBlank()) {
+                    put("password", com.example.util.RouterCredentialsCryptoHelper.encrypt(d.password))
+                }
                 if (d.pingLatencyMs != null) put("pingLatencyMs", d.pingLatencyMs)
                 put("lastCheckedTime", d.lastCheckedTime)
                 put("webManagementPort", d.webManagementPort)
@@ -794,12 +845,20 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             else -> DeviceType.ACCESS_POINT
         }
 
+        val detectedVendor = detectVendorFromNeighbor(
+            platform = neighbor.platform,
+            version = neighbor.version,
+            board = neighbor.board
+        )
+
         val toAdd = NetworkDevice(
             id = UUID.randomUUID().toString(),
             name = neighbor.identity.ifBlank { neighbor.board.ifBlank { cleanIp } },
             ipAddress = cleanIp,
             macAddress = neighbor.macAddress.trim(),
             deviceType = inferredType,
+            vendor = detectedVendor,
+            managementPort = detectedVendor.defaultPort,
             model = combinedModel,
             interfaceName = neighbor.interfaceName.ifBlank { "bridge-LAN" },
             status = DeviceStatus.UNCHECKED,
@@ -809,6 +868,16 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             notes = "النظام: ${neighbor.version} | التشغيل: ${neighbor.uptime}"
         )
         addOrUpdateDevice(toAdd)
+    }
+
+    suspend fun updateDeviceFrequency(deviceId: String, newFrequency: String) = withContext(Dispatchers.IO) {
+        val current = _devices.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == deviceId }
+        if (idx >= 0) {
+            current[idx] = current[idx].copy(frequency = newFrequency)
+            saveDevicesInternal(current)
+            _devices.value = current
+        }
     }
 
     private fun loadSubnets(): List<SubnetRange> {

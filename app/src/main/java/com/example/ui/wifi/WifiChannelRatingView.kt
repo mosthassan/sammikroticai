@@ -1,40 +1,51 @@
 package com.example.ui.wifi
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.StarHalf
-import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.wifi.ChannelRecommendation
@@ -43,17 +54,16 @@ import com.example.data.wifi.CurrentWifiConnection
 import com.example.data.wifi.WifiBand
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCardElevated
-import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 
 /**
- * Channel Rating View matching the industry-standard WiFi Analyzer interface.
- * Features:
- * - Current connection banner (SSID, BSSID, RSSI, Frequency, Channel, Link Speed, IP)
- * - Wi-Fi scan throttling warning banner
- * - Best recommended channels highlighted in green
- * - Table of channels: Access Point Count | Channel Number (20/40 MHz) | 10-Star Rating Bar
+ * Arabic-localized Channel Rating View with:
+ * - Current connection banner (no bottom text clipping)
+ * - Top 3 recommended channels in green capsules + 1-tap "تطبيق القناة على السيكتور ⚡" button
+ * - AI RF Advisor trigger button "تحليل الذكاء الاصطناعي للترددات 🤖"
+ * - 10-star rating table color-coded: Green (8-10), Gold (5-7), Red (1-4)
+ * - "شبكتك الحالية" badge highlighting the user's currently connected channel row
  */
 @Composable
 fun WifiChannelRatingView(
@@ -61,16 +71,19 @@ fun WifiChannelRatingView(
     currentConnection: CurrentWifiConnection,
     isScanThrottlingEnabled: Boolean,
     selectedBand: WifiBand,
+    onApplyChannelClick: (channel: Int, frequencyMhz: Int) -> Unit = { _, _ -> },
+    onAiAdvisorClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scores = recommendation?.allChannelScores ?: emptyList()
+    val top3 = remember(recommendation) {
+        val explicit = recommendation?.topRecommendedChannels.orEmpty()
+        if (explicit.isNotEmpty()) explicit.take(3)
+        else scores.sortedByDescending { it.starRating }.take(3)
+    }
 
-    // Determine Best Channels (top star rating)
-    val bestChannels = scores.filter { it.bestChannelRecommendation }.map { it.channel }
-    val bestChannelsText = if (bestChannels.isNotEmpty()) {
-        bestChannels.joinToString(separator = ",")
-    } else {
-        recommendation?.recommendedChannel?.toString() ?: "1,6,11"
+    var selectedChannelForApply by remember(top3) {
+        mutableStateOf(top3.firstOrNull())
     }
 
     Card(
@@ -79,82 +92,196 @@ fun WifiChannelRatingView(
             .testTag("wifi_channel_rating_view"),
         colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
         shape = RoundedCornerShape(14.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.25f))
+        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.25f))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp)
         ) {
-            // 1. Current Connection Header Banner (matching screenshot)
+            // 1. Current Connection Header Banner (Arabic, generous padding, zero clipping)
             if (currentConnection.isConnected) {
                 CurrentConnectionBanner(currentConnection = currentConnection)
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // 2. Wi-Fi Scan Throttling Notice
-            if (isScanThrottlingEnabled) {
+            // 2. Top 3 Recommended Channels Green Capsules + 1-Tap Apply & AI RF Advisor
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Wi-Fi scan throttling is enabled",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 12.sp
+                        text = "أفضل القنوات الموصى بها",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Throttling",
-                        tint = SemanticExpenseRed,
-                        modifier = Modifier.size(16.dp)
+                    Text(
+                        text = "${selectedBand.title} • 20 MHz",
+                        color = BrandCyanPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
 
-            // 3. Best Channels Summary Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = "Best Channels:",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.LightGray,
-                        fontSize = 12.sp
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = bestChannelsText,
-                            color = SemanticIncomeGreen,
-                            fontWeight = FontWeight.Black,
-                            fontSize = 14.sp
+                if (top3.isNotEmpty()) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("top_recommended_channels_row")
+                    ) {
+                        items(top3, key = { it.channel }) { score ->
+                            val isSelected = selectedChannelForApply?.channel == score.channel
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = if (isSelected) {
+                                    SemanticIncomeGreen.copy(alpha = 0.26f)
+                                } else {
+                                    SemanticIncomeGreen.copy(alpha = 0.12f)
+                                },
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) Color(0xFF00E676) else SemanticIncomeGreen.copy(alpha = 0.65f)
+                                ),
+                                modifier = Modifier
+                                    .clickable { selectedChannelForApply = score }
+                                    .testTag("pill_recommended_ch_${score.channel}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = Color(0xFF00E676),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "قناة ${score.channel} (${score.frequencyMhz}MHz)",
+                                        color = Color(0xFF00E676),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                    Text(
+                                        text = "${score.starRating}/10",
+                                        color = Color.White.copy(alpha = 0.85f),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Action Buttons: Apply Channel to Sector + AI RF Advisor
+                val targetToApply = selectedChannelForApply ?: top3.firstOrNull()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (targetToApply != null) {
+                                onApplyChannelClick(targetToApply.channel, targetToApply.frequencyMhz)
+                            }
+                        },
+                        enabled = targetToApply != null,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SemanticIncomeGreen,
+                            contentColor = Color.Black
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1.15f)
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_apply_channel_to_sector")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "20 MHz",
+                            text = "تطبيق القناة على السيكتور ⚡",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onAiAdvisorClick,
+                        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.75f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_ai_rf_advisor")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = BrandCyanPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "تحليل الذكاء الاصطناعي 🤖",
                             color = BrandCyanPrimary,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            // 3. Wi-Fi Scan Throttling Notice (Arabic, unobtrusive)
+            if (isScanThrottlingEnabled) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Info,
+                        contentDescription = null,
+                        tint = BrandCyanPrimary.copy(alpha = 0.8f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "تقييد المسح في أندرويد مفعّل — يتم الاحتفاظ بآخر قراءة مستقرة",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.LightGray.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
 
-            // 4. Rating Table Column Headers
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 4. Rating Table Column Headers (Fully Arabic)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -162,31 +289,33 @@ fun WifiChannelRatingView(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Access\nPoint\nCount",
+                    text = "عدد\nالشبكات",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.LightGray,
+                    fontWeight = FontWeight.Bold,
                     fontSize = 11.sp,
-                    lineHeight = 13.sp,
-                    modifier = Modifier.width(52.dp)
+                    lineHeight = 14.sp,
+                    modifier = Modifier.width(46.dp)
                 )
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
 
                 Text(
-                    text = "Channel\nNumber",
+                    text = "رقم القناة",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.LightGray,
+                    fontWeight = FontWeight.Bold,
                     fontSize = 11.sp,
-                    lineHeight = 13.sp,
-                    modifier = Modifier.width(76.dp)
+                    modifier = Modifier.width(96.dp)
                 )
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
 
                 Text(
-                    text = "Channel Rating",
+                    text = "تقييم القناة",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.LightGray,
+                    fontWeight = FontWeight.Bold,
                     fontSize = 11.sp,
                     modifier = Modifier.weight(1f)
                 )
@@ -199,9 +328,15 @@ fun WifiChannelRatingView(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            // 5. Channel Rating Rows (1 to 13 / 14 for 2.4 GHz, 36 to 165 for 5 GHz)
+            // 5. Channel Rating Rows
             scores.forEach { score ->
-                ChannelRatingRowItem(score = score)
+                val isCurrentNetworkChannel = currentConnection.isConnected &&
+                    currentConnection.channel == score.channel
+                ChannelRatingRowItem(
+                    score = score,
+                    isCurrentNetworkChannel = isCurrentNetworkChannel,
+                    onClick = { selectedChannelForApply = score }
+                )
             }
         }
     }
@@ -210,15 +345,18 @@ fun WifiChannelRatingView(
 @Composable
 private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = Color(0xFF1E2836).copy(alpha = 0.6f),
-        border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.4f)),
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xFF1E2836).copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("current_connection_banner")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -226,20 +364,20 @@ private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Current connection",
-                    fontSize = 11.sp,
+                    text = "الاتصال الحالي",
+                    fontSize = 12.sp,
                     color = BrandCyanPrimary,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "(${currentConnection.bssid})",
+                    text = currentConnection.bssid.ifBlank { "—" },
                     fontSize = 10.sp,
                     color = Color.LightGray,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-
-            Spacer(modifier = Modifier.height(2.dp))
 
             // Line 1: SSID + lock
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -247,40 +385,48 @@ private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
                     text = currentConnection.ssid,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
-                    color = Color.White
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Icon(
                     imageVector = Icons.Default.Lock,
                     contentDescription = null,
                     tint = Color(0xFFFFB300),
-                    modifier = Modifier.size(12.dp)
+                    modifier = Modifier.size(13.dp)
                 )
             }
 
-            // Line 2: Approx Distance ~Xm, Frequency MHz, Channel, RSSI dBm
+            // Line 2: Approx Distance, Frequency, Channel, RSSI
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val distFormatted = String.format(java.util.Locale.US, "%.1fm", currentConnection.distanceMetersApprox.coerceIn(0.5, 99.0))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val distFormatted = String.format(
+                        java.util.Locale.US,
+                        "%.1fm",
+                        currentConnection.distanceMetersApprox.coerceIn(0.5, 99.0)
+                    )
                     Text(
                         text = "~$distFormatted",
                         fontSize = 11.sp,
                         color = Color(0xFF80D8FF),
                         fontFamily = FontFamily.Monospace
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "${currentConnection.frequencyMhz}MHz",
+                        text = "${currentConnection.frequencyMhz} MHz",
                         fontSize = 11.sp,
                         color = BrandCyanPrimary
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "${currentConnection.channel} CH",
+                        text = "قناة ${currentConnection.channel}",
                         fontSize = 11.sp,
                         color = BrandCyanPrimary,
                         fontWeight = FontWeight.Bold
@@ -288,30 +434,36 @@ private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
                 }
 
                 Text(
-                    text = "${currentConnection.rssiDbm}dBm",
+                    text = "${currentConnection.rssiDbm} dBm",
                     fontSize = 11.sp,
                     color = if (currentConnection.rssiDbm >= -70) SemanticIncomeGreen else Color(0xFFFFB300),
                     fontWeight = FontWeight.Bold
                 )
             }
 
-            // Line 3: IP Address & Link Speed
+            // Line 3: IP Address & Link Speed (padded cleanly to prevent clipping)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = currentConnection.ipAddress.ifBlank { "192.168.88.1" },
+                    text = "IP: ${currentConnection.ipAddress.ifBlank { "غير متاح" }}",
                     fontSize = 11.sp,
+                    lineHeight = 16.sp,
                     color = BrandCyanPrimary,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 if (currentConnection.linkSpeedMbps > 0) {
                     Text(
-                        text = "${currentConnection.linkSpeedMbps}Mbps",
+                        text = "${currentConnection.linkSpeedMbps} Mbps",
                         fontSize = 11.sp,
-                        color = BrandCyanPrimary,
+                        lineHeight = 16.sp,
+                        color = SemanticIncomeGreen,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -321,18 +473,36 @@ private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
 }
 
 /**
- * Single Row for Channel Rating Table:
- * [AP Count (Cyan)] [20 MHz (White)] [Channel (Cyan)] [10-Star Rating Bar (Green if best, Yellow if moderate/poor)]
+ * Single Row for Channel Rating Table with 3-tier star color gradient:
+ * - 8..10 stars -> Green (#00E676)
+ * - 5..7 stars  -> Gold (#FFD700)
+ * - 1..4 stars  -> Red (SemanticExpenseRed)
  */
 @Composable
-private fun ChannelRatingRowItem(score: ChannelScore) {
-    val isBest = score.bestChannelRecommendation
-    val starColor = if (isBest) Color(0xFF00E676) else Color(0xFFFFD700)
+private fun ChannelRatingRowItem(
+    score: ChannelScore,
+    isCurrentNetworkChannel: Boolean,
+    onClick: () -> Unit
+) {
+    val starColor = when {
+        score.starRating >= 8 -> Color(0xFF00E676)
+        score.starRating >= 5 -> Color(0xFFFFD700)
+        else -> SemanticExpenseRed
+    }
+
+    val rowBackground = if (isCurrentNetworkChannel) {
+        BrandCyanPrimary.copy(alpha = 0.12f)
+    } else {
+        Color.Transparent
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .background(rowBackground, RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 4.dp, vertical = 6.dp)
+            .testTag("channel_row_${score.channel}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // 1. AP Count
@@ -341,34 +511,50 @@ private fun ChannelRatingRowItem(score: ChannelScore) {
             color = BrandCyanPrimary,
             fontWeight = FontWeight.Bold,
             fontSize = 13.sp,
-            modifier = Modifier.width(52.dp)
+            modifier = Modifier.width(42.dp)
         )
 
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(6.dp))
 
-        // 2. Channel Number with bandwidth (e.g. "20 MHz 1")
-        Row(
-            modifier = Modifier.width(76.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "${score.channelWidthMhz} MHz",
-                color = Color.White,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = score.channel.toString(),
-                color = BrandCyanPrimary,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp
-            )
+        // 2. Channel Number + optional "شبكتك الحالية" badge
+        Column(modifier = Modifier.width(96.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "${score.channelWidthMhz}MHz",
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "CH ${score.channel}",
+                    color = if (isCurrentNetworkChannel) Color(0xFF00E676) else BrandCyanPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
+            if (isCurrentNetworkChannel) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = BrandCyanPrimary.copy(alpha = 0.22f),
+                    border = BorderStroke(0.5.dp, BrandCyanPrimary),
+                    modifier = Modifier.testTag("badge_current_network_channel")
+                ) {
+                    Text(
+                        text = "شبكتك الحالية",
+                        color = BrandCyanPrimary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(6.dp))
 
-        // 3. 10-Star Rating Bar
+        // 3. 10-Star Rating Bar with color tiers
         TenStarRatingBar(
             stars = score.starRating,
             starColor = starColor,
@@ -377,11 +563,6 @@ private fun ChannelRatingRowItem(score: ChannelScore) {
     }
 }
 
-/**
- * 10-Star rating bar.
- * Active stars are filled with starColor (Green for best channels, Gold/Yellow for other channels).
- * Inactive stars (10 - stars) are greyed out.
- */
 @Composable
 private fun TenStarRatingBar(
     stars: Int,
@@ -402,7 +583,7 @@ private fun TenStarRatingBar(
                 contentDescription = null,
                 tint = if (filled) starColor else Color(0xFF37474F),
                 modifier = Modifier
-                    .size(15.dp)
+                    .size(14.dp)
                     .padding(horizontal = 0.5.dp)
             )
         }

@@ -259,4 +259,142 @@ class WifiSpectrumUnitTest {
         assertEquals(97, conn.linkSpeedMbps)
         assertEquals("10.50.7.251", conn.ipAddress)
     }
+
+    @Test
+    fun testConnectedBssidExcludedFromInterferenceCalculation() {
+        val ownBssid = "EC:31:4A:1A:44:F9"
+        val aps = listOf(
+            // User's own very strong AP (-30 dBm) on Channel 6
+            WifiAccessPoint(
+                bssid = ownBssid,
+                ssid = "My-Sector-AP",
+                frequencyMhz = 2437,
+                channel = 6,
+                channelWidthMhz = 20,
+                rssiDbm = -30,
+                securityType = WifiSecurityType.WPA2,
+                band = WifiBand.BAND_2_4_GHZ,
+                capabilities = "[WPA2-PSK-CCMP]"
+            )
+        )
+
+        // When excludedBssid matches own AP (case-insensitive), Channel 6 must stay clean (10 stars)
+        val recExcluded = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = aps,
+            band = WifiBand.BAND_2_4_GHZ,
+            excludedBssid = ownBssid.lowercase()
+        )
+        val ch6Excluded = recExcluded.allChannelScores.first { it.channel == 6 }
+        assertEquals("Own AP must be excluded from co-channel count", 0, ch6Excluded.coChannelCount)
+        assertEquals("Clean channel with own AP excluded must get 10 stars", 10, ch6Excluded.starRating)
+        assertEquals(3, recExcluded.topRecommendedChannels.size)
+    }
+
+    @Test
+    fun testRecalibratedScoringGives8To10StarsForCleanChannelsAndTaperedAdjacentPenalty() {
+        val aps = listOf(
+            WifiAccessPoint(
+                bssid = "AA:00:00:00:00:01",
+                ssid = "Neighbor-1",
+                frequencyMhz = 2412,
+                channel = 1,
+                channelWidthMhz = 20,
+                rssiDbm = -45,
+                securityType = WifiSecurityType.WPA2,
+                band = WifiBand.BAND_2_4_GHZ,
+                capabilities = ""
+            ),
+            WifiAccessPoint(
+                bssid = "AA:00:00:00:00:02",
+                ssid = "Neighbor-2",
+                frequencyMhz = 2412,
+                channel = 1,
+                channelWidthMhz = 20,
+                rssiDbm = -50,
+                securityType = WifiSecurityType.WPA2,
+                band = WifiBand.BAND_2_4_GHZ,
+                capabilities = ""
+            ),
+            WifiAccessPoint(
+                bssid = "AA:00:00:00:00:03",
+                ssid = "Neighbor-3",
+                frequencyMhz = 2412,
+                channel = 1,
+                channelWidthMhz = 20,
+                rssiDbm = -42,
+                securityType = WifiSecurityType.WPA2,
+                band = WifiBand.BAND_2_4_GHZ,
+                capabilities = ""
+            )
+        )
+
+        val rec = ChannelRecommendationEngine.evaluateBand(aps, WifiBand.BAND_2_4_GHZ)
+        val ch1 = rec.allChannelScores.first { it.channel == 1 }
+        val ch2 = rec.allChannelScores.first { it.channel == 2 }
+        val ch11 = rec.allChannelScores.first { it.channel == 11 }
+
+        assertTrue("Heavily congested CH 1 should score <= 4 stars", ch1.starRating <= 4)
+        assertTrue("Adjacent CH 2 should suffer less than co-channel CH 1", ch2.starRating > ch1.starRating)
+        assertTrue("Clean CH 11 must score between 8 and 10 stars", ch11.starRating in 8..10)
+    }
+
+    @Test
+    fun testStickyCacheRetainsLastScanWhenThrottledEmpty() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scanner = WifiScannerManager(context)
+        val sampleAp = WifiAccessPoint(
+            bssid = "11:22:33:44:55:66",
+            ssid = "Cached-Sector",
+            frequencyMhz = 2462,
+            channel = 11,
+            channelWidthMhz = 20,
+            rssiDbm = -62,
+            securityType = WifiSecurityType.WPA2,
+            band = WifiBand.BAND_2_4_GHZ,
+            capabilities = ""
+        )
+
+        val first = scanner.resolveWithStickyCache(listOf(sampleAp))
+        assertEquals(1, first.size)
+
+        // Android scan throttling returns an empty list -> Sticky Cache must preserve previous scan
+        val throttled = scanner.resolveWithStickyCache(emptyList())
+        assertEquals(1, throttled.size)
+        assertEquals("11:22:33:44:55:66", throttled.first().bssid)
+    }
+
+    @Test
+    fun testChannelApplierServiceCommandsAndFallback() = kotlinx.coroutines.runBlocking {
+        val openWrtCmd = com.example.data.network.ChannelApplierService.buildOpenWrtChannelCommand(11)
+        assertEquals(
+            "uci set wireless.radio0.channel='11' && uci commit wireless && wifi reload",
+            openWrtCmd
+        )
+
+        val ubntCmd = com.example.data.network.ChannelApplierService.buildUbiquitiAirOsFrequencyCommand(5500)
+        assertTrue(ubntCmd.contains("radio.1.freq=5500"))
+        assertTrue(ubntCmd.contains("/tmp/system.cfg"))
+        assertTrue(ubntCmd.contains("cfgmtd -w -p /etc/ && /usr/etc/rc.d/rc.softrestart save"))
+
+        // Missing SSH password must gracefully return RequiresWebFallback with URL and frequency
+        val ubntNoPass = com.example.data.network.NetworkDevice(
+            name = "LiteBeam-North",
+            ipAddress = "10.10.1.55",
+            vendor = com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS,
+            managementPort = 22,
+            credentials = "ubnt",
+            password = ""
+        )
+        val result = com.example.data.network.ChannelApplierService.applyChannel(
+            device = ubntNoPass,
+            channel = 11,
+            frequencyMhz = 2462,
+            mainRouterProfile = null
+        )
+        assertTrue("Missing SSH password should trigger web fallback", result is com.example.data.network.ChannelApplyResult.RequiresWebFallback)
+        val fallback = result as com.example.data.network.ChannelApplyResult.RequiresWebFallback
+        assertEquals("http://10.10.1.55", fallback.webUrl)
+        assertEquals("2462", fallback.frequencyCopyText)
+    }
 }
+
