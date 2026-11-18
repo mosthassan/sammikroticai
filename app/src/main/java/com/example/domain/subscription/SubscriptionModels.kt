@@ -561,3 +561,310 @@ data class LicenseTokenPayload(
         }
     }
 }
+
+// =========================================================================
+// App Reseller & Activation Vouchers System Models
+// =========================================================================
+
+enum class ResellerQuotaKey(
+    val key: String,
+    val tier: SubscriptionTier,
+    val cycle: BillingCycle,
+    val titleAr: String
+) {
+    PRO_3M("PRO_3M", SubscriptionTier.PRO, BillingCycle.QUARTERLY_3M, "Pro — 3 شهور"),
+    PRO_6M("PRO_6M", SubscriptionTier.PRO, BillingCycle.SEMESTER_6M, "Pro — 6 شهور"),
+    PRO_1Y("PRO_1Y", SubscriptionTier.PRO, BillingCycle.ANNUAL_12M, "Pro — سنة كاملة"),
+    ENTERPRISE_1Y("ENTERPRISE_1Y", SubscriptionTier.ENTERPRISE, BillingCycle.ANNUAL_12M, "Enterprise — سنة كاملة");
+
+    val durationMonths: Int get() = cycle.months
+
+    companion object {
+        fun fromKey(raw: String?): ResellerQuotaKey? {
+            if (raw.isNullOrBlank()) return null
+            return entries.firstOrNull { it.key.equals(raw.trim(), ignoreCase = true) }
+        }
+    }
+}
+
+enum class ActivationVoucherStatus(val labelAr: String) {
+    UNUSED("غير مستخدم"),
+    USED("مستخدم"),
+    REVOKED("ملغي");
+
+    companion object {
+        fun fromRaw(raw: String?): ActivationVoucherStatus {
+            return entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: UNUSED
+        }
+    }
+}
+
+data class ResellerSaleFinancials(
+    val grossAmountSar: Long,
+    val commissionEarnedSar: Long,
+    val netDueToAdminSar: Long
+)
+
+object ResellerCommissionCalculator {
+    /**
+     * Pure integer financial math (zero Double/Float money arithmetic).
+     * [commissionPercentBps]: basis points where 2500 = 25.00%, clamped to [0, 9000].
+     */
+    fun calculateSaleBreakdown(
+        saleAmountSar: Long,
+        commissionPercentBps: Int
+    ): ResellerSaleFinancials {
+        val safeAmount = saleAmountSar.coerceAtLeast(0L)
+        val safeBps = commissionPercentBps.coerceIn(0, 9000).toLong()
+        val commission = ((safeAmount * safeBps) + 5_000L) / 10_000L
+        val netDue = (safeAmount - commission).coerceAtLeast(0L)
+        return ResellerSaleFinancials(
+            grossAmountSar = safeAmount,
+            commissionEarnedSar = commission,
+            netDueToAdminSar = netDue
+        )
+    }
+
+    fun percentToBps(percentText: String): Int {
+        val cleaned = percentText.trim()
+        if (cleaned.isBlank()) return 2500
+        val parts = cleaned.split(".")
+        val whole = parts.getOrNull(0)?.filter { it.isDigit() }?.toIntOrNull() ?: 0
+        val fracStr = parts.getOrNull(1)?.filter { it.isDigit() }?.padEnd(2, '0')?.take(2) ?: "00"
+        val frac = fracStr.toIntOrNull() ?: 0
+        return ((whole * 100) + frac).coerceIn(0, 9000)
+    }
+
+    fun bpsToDisplayPercent(bps: Int): String {
+        val whole = bps / 100
+        val frac = bps % 100
+        return if (frac == 0) "$whole%" else "$whole.${frac.toString().padStart(2, '0').trimEnd('0')}%"
+    }
+}
+
+object ActivationVoucherCodeGenerator {
+    // Unambiguous uppercase alphanumeric alphabet (excludes 0/O, 1/I/L)
+    private const val ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+    private const val CODE_LENGTH = 12
+
+    fun generate12CharCode(random: java.security.SecureRandom = java.security.SecureRandom()): String {
+        val sb = StringBuilder(CODE_LENGTH)
+        repeat(CODE_LENGTH) {
+            sb.append(ALPHABET[random.nextInt(ALPHABET.length)])
+        }
+        return sb.toString()
+    }
+
+    fun normalizeCode(raw: String?): String {
+        return raw.orEmpty()
+            .uppercase(java.util.Locale.US)
+            .filter { it in 'A'..'Z' || it in '0'..'9' }
+    }
+
+    fun formatDisplayCode(raw: String): String {
+        val norm = normalizeCode(raw)
+        return if (norm.length == CODE_LENGTH) {
+            norm.chunked(4).joinToString("-")
+        } else {
+            norm
+        }
+    }
+}
+
+/**
+ * Approved App Reseller profile stored in Firestore `app_resellers/{resellerUid}`.
+ */
+data class AppResellerProfile(
+    val resellerUid: String = "",
+    val email: String = "",
+    val name: String = "",
+    val phone: String = "",
+    val region: String = "",
+    val isActive: Boolean = true,
+    val commissionPercentBps: Int = 2500, // 25.00%
+    val quotas: Map<String, Int> = defaultZeroQuotas(),
+    val totalSoldCount: Int = 0,
+    val totalSoldAmount: Long = 0L,
+    val totalCommissionEarned: Long = 0L,
+    val unsettledBalanceDue: Long = 0L,
+    val lastSettledAtEpochMs: Long = 0L,
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val updatedAtEpochMs: Long = System.currentTimeMillis()
+) {
+    val commissionPercentDisplay: String
+        get() = ResellerCommissionCalculator.bpsToDisplayPercent(commissionPercentBps)
+
+    fun quotaFor(quotaKey: ResellerQuotaKey): Int = (quotas[quotaKey.key] ?: 0).coerceAtLeast(0)
+
+    fun totalRemainingQuotas(): Int = ResellerQuotaKey.entries.sumOf { quotaFor(it) }
+
+    fun toFirestoreMap(): Map<String, Any> = mapOf(
+        "resellerUid" to resellerUid,
+        "email" to email,
+        "name" to name,
+        "phone" to phone,
+        "region" to region,
+        "isActive" to isActive,
+        "commissionPercentBps" to commissionPercentBps,
+        "commissionPercent" to (commissionPercentBps / 100.0),
+        "quotas" to ResellerQuotaKey.entries.associate { it.key to quotaFor(it) },
+        "totalSoldCount" to totalSoldCount,
+        "totalSoldAmount" to totalSoldAmount,
+        "totalCommissionEarned" to totalCommissionEarned,
+        "unsettledBalanceDue" to unsettledBalanceDue,
+        "lastSettledAtEpochMs" to lastSettledAtEpochMs,
+        "createdAtEpochMs" to createdAtEpochMs,
+        "updatedAtEpochMs" to updatedAtEpochMs
+    )
+
+    companion object {
+        fun defaultZeroQuotas(): Map<String, Int> =
+            ResellerQuotaKey.entries.associate { it.key to 0 }
+
+        fun fromMap(docId: String, map: Map<String, Any?>): AppResellerProfile {
+            val rawQuotas = (map["quotas"] as? Map<*, *>).orEmpty()
+            val parsedQuotas = ResellerQuotaKey.entries.associate { qk ->
+                qk.key to ((rawQuotas[qk.key] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0)
+            }
+            val bps = (map["commissionPercentBps"] as? Number)?.toInt()
+                ?: ((map["commissionPercent"] as? Number)?.toDouble()?.let { kotlin.math.round(it * 100.0).toInt() })
+                ?: 2500
+            return AppResellerProfile(
+                resellerUid = map["resellerUid"]?.toString()?.takeIf { it.isNotBlank() } ?: docId,
+                email = map["email"]?.toString().orEmpty(),
+                name = map["name"]?.toString().orEmpty(),
+                phone = map["phone"]?.toString().orEmpty(),
+                region = map["region"]?.toString().orEmpty(),
+                isActive = (map["isActive"] as? Boolean) ?: true,
+                commissionPercentBps = bps.coerceIn(0, 9000),
+                quotas = parsedQuotas,
+                totalSoldCount = (map["totalSoldCount"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0,
+                totalSoldAmount = (map["totalSoldAmount"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                totalCommissionEarned = (map["totalCommissionEarned"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                unsettledBalanceDue = (map["unsettledBalanceDue"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                lastSettledAtEpochMs = (map["lastSettledAtEpochMs"] as? Number)?.toLong() ?: 0L,
+                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: 0L,
+                updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: 0L
+            )
+        }
+    }
+}
+
+/**
+ * Single-use Activation Voucher issued by an approved reseller in `activation_vouchers/{voucherCode}`.
+ */
+data class ActivationVoucher(
+    val voucherCode: String = "",
+    val quotaKey: String = ResellerQuotaKey.PRO_1Y.key,
+    val tier: SubscriptionTier = SubscriptionTier.PRO,
+    val durationMonths: Int = 12,
+    val issuedByResellerUid: String = "",
+    val issuedByResellerName: String = "",
+    val status: ActivationVoucherStatus = ActivationVoucherStatus.UNUSED,
+    val usedByUid: String = "",
+    val usedByDeviceId: String = "",
+    val usedAtEpochMs: Long? = null,
+    val salePriceSar: Long = 0L,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+) {
+    fun toFirestoreMap(): Map<String, Any> = mapOf(
+        "voucherCode" to voucherCode,
+        "quotaKey" to quotaKey,
+        "tier" to tier.name,
+        "durationMonths" to durationMonths,
+        "issuedByResellerUid" to issuedByResellerUid,
+        "issuedByResellerName" to issuedByResellerName,
+        "status" to status.name,
+        "usedByUid" to usedByUid,
+        "usedByDeviceId" to usedByDeviceId,
+        "usedAtEpochMs" to (usedAtEpochMs ?: 0L),
+        "salePriceSar" to salePriceSar,
+        "createdAtEpochMs" to createdAtEpochMs
+    )
+
+    companion object {
+        fun fromMap(docId: String, map: Map<String, Any?>): ActivationVoucher {
+            val tierStr = map["tier"]?.toString() ?: SubscriptionTier.PRO.name
+            val resolvedTier = runCatching { SubscriptionTier.valueOf(tierStr) }.getOrDefault(SubscriptionTier.PRO)
+            val usedAtRaw = (map["usedAtEpochMs"] as? Number)?.toLong() ?: 0L
+            return ActivationVoucher(
+                voucherCode = map["voucherCode"]?.toString()?.takeIf { it.isNotBlank() } ?: docId,
+                quotaKey = map["quotaKey"]?.toString()?.ifBlank { ResellerQuotaKey.PRO_1Y.key } ?: ResellerQuotaKey.PRO_1Y.key,
+                tier = resolvedTier,
+                durationMonths = (map["durationMonths"] as? Number)?.toInt()?.coerceAtLeast(1) ?: 12,
+                issuedByResellerUid = map["issuedByResellerUid"]?.toString().orEmpty(),
+                issuedByResellerName = map["issuedByResellerName"]?.toString().orEmpty(),
+                status = ActivationVoucherStatus.fromRaw(map["status"]?.toString()),
+                usedByUid = map["usedByUid"]?.toString().orEmpty(),
+                usedByDeviceId = map["usedByDeviceId"]?.toString().orEmpty(),
+                usedAtEpochMs = if (usedAtRaw > 0L) usedAtRaw else null,
+                salePriceSar = (map["salePriceSar"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: 0L
+            )
+        }
+    }
+}
+
+/**
+ * Immutable financial ledger record stored in `reseller_sales_ledger/{entryId}` inside the same Firestore Transaction.
+ */
+data class ResellerSaleLedgerEntry(
+    val id: String = "",
+    val resellerUid: String = "",
+    val resellerName: String = "",
+    val voucherCode: String = "",
+    val quotaKey: String = ResellerQuotaKey.PRO_1Y.key,
+    val tier: SubscriptionTier = SubscriptionTier.PRO,
+    val durationMonths: Int = 12,
+    val saleAmountSar: Long = 0L,
+    val commissionPercentBps: Int = 2500,
+    val commissionEarnedSar: Long = 0L,
+    val netDueToAdminSar: Long = 0L,
+    val activationMode: String = MODE_VOUCHER_CODE,
+    val targetDeviceId: String = "",
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+) {
+    fun toFirestoreMap(): Map<String, Any> = mapOf(
+        "id" to id,
+        "resellerUid" to resellerUid,
+        "resellerName" to resellerName,
+        "voucherCode" to voucherCode,
+        "quotaKey" to quotaKey,
+        "tier" to tier.name,
+        "durationMonths" to durationMonths,
+        "saleAmountSar" to saleAmountSar,
+        "commissionPercentBps" to commissionPercentBps,
+        "commissionEarnedSar" to commissionEarnedSar,
+        "netDueToAdminSar" to netDueToAdminSar,
+        "activationMode" to activationMode,
+        "targetDeviceId" to targetDeviceId,
+        "createdAtEpochMs" to createdAtEpochMs
+    )
+
+    companion object {
+        const val MODE_VOUCHER_CODE = "VOUCHER_CODE"
+        const val MODE_DIRECT_DEVICE = "DIRECT_DEVICE"
+
+        fun fromMap(docId: String, map: Map<String, Any?>): ResellerSaleLedgerEntry {
+            val tierStr = map["tier"]?.toString() ?: SubscriptionTier.PRO.name
+            val resolvedTier = runCatching { SubscriptionTier.valueOf(tierStr) }.getOrDefault(SubscriptionTier.PRO)
+            return ResellerSaleLedgerEntry(
+                id = map["id"]?.toString()?.takeIf { it.isNotBlank() } ?: docId,
+                resellerUid = map["resellerUid"]?.toString().orEmpty(),
+                resellerName = map["resellerName"]?.toString().orEmpty(),
+                voucherCode = map["voucherCode"]?.toString().orEmpty(),
+                quotaKey = map["quotaKey"]?.toString().orEmpty(),
+                tier = resolvedTier,
+                durationMonths = (map["durationMonths"] as? Number)?.toInt()?.coerceAtLeast(1) ?: 12,
+                saleAmountSar = (map["saleAmountSar"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                commissionPercentBps = (map["commissionPercentBps"] as? Number)?.toInt()?.coerceIn(0, 9000) ?: 2500,
+                commissionEarnedSar = (map["commissionEarnedSar"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                netDueToAdminSar = (map["netDueToAdminSar"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                activationMode = map["activationMode"]?.toString()?.ifBlank { MODE_VOUCHER_CODE } ?: MODE_VOUCHER_CODE,
+                targetDeviceId = map["targetDeviceId"]?.toString().orEmpty(),
+                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: 0L
+            )
+        }
+    }
+}
+

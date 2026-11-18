@@ -141,6 +141,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val invariants = repository.invariants
     val networkRepository = NetworkRepository(application)
     val notificationRepository = com.example.data.notifications.NotificationRepository(application)
+    val appResellerRepository = com.example.data.reseller.AppResellerRepository(application)
     val notifications: StateFlow<List<com.example.data.notifications.AppNotification>> = notificationRepository.notifications
     val unreadNotificationsCount: StateFlow<Int> = notificationRepository.unreadCount
     val themePreferencesRepository = com.example.ui.theme.ThemePreferencesRepository(application)
@@ -389,6 +390,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _platformUserStats = MutableStateFlow(com.example.data.analytics.PlatformUserStats())
     val platformUserStats: StateFlow<com.example.data.analytics.PlatformUserStats> = _platformUserStats.asStateFlow()
 
+    private val _currentResellerProfile = MutableStateFlow<com.example.domain.subscription.AppResellerProfile?>(null)
+    val currentResellerProfile: StateFlow<com.example.domain.subscription.AppResellerProfile?> = _currentResellerProfile.asStateFlow()
+
+    private val _adminResellersList = MutableStateFlow<List<com.example.domain.subscription.AppResellerProfile>>(emptyList())
+    val adminResellersList: StateFlow<List<com.example.domain.subscription.AppResellerProfile>> = _adminResellersList.asStateFlow()
+
+    private val _isLoadingResellers = MutableStateFlow(false)
+    val isLoadingResellers: StateFlow<Boolean> = _isLoadingResellers.asStateFlow()
+
+    private val _resellerVouchers = MutableStateFlow<List<com.example.domain.subscription.ActivationVoucher>>(emptyList())
+    val resellerVouchers: StateFlow<List<com.example.domain.subscription.ActivationVoucher>> = _resellerVouchers.asStateFlow()
+
     init {
         viewModelScope.launch {
             currentUser.collect { session ->
@@ -397,10 +410,170 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     notificationRepository.startRealtimeListener(uid)
                     launch { notificationRepository.syncCurrentFcmToken(uid) }
                     launch { recordActiveUserHeartbeat(uid) }
+                    launch { refreshCurrentResellerProfile(uid) }
                 } else {
                     notificationRepository.stopRealtimeListener()
+                    _currentResellerProfile.value = null
+                    _resellerVouchers.value = emptyList()
                 }
             }
+        }
+    }
+
+    fun refreshCurrentResellerProfile(uidOverride: String? = null) {
+        val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: currentUser.value?.uid?.trim().orEmpty()
+        if (uid.isBlank()) {
+            _currentResellerProfile.value = null
+            return
+        }
+        viewModelScope.launch {
+            _currentResellerProfile.value = appResellerRepository.fetchResellerProfile(uid)
+        }
+    }
+
+    fun refreshCurrentResellerPortal() {
+        val uid = currentUser.value?.uid?.trim().orEmpty()
+        if (uid.isBlank()) return
+        viewModelScope.launch {
+            val profile = appResellerRepository.fetchResellerProfile(uid)
+            _currentResellerProfile.value = profile
+            if (profile != null) {
+                _resellerVouchers.value = appResellerRepository.fetchResellerVouchers(uid)
+            }
+        }
+    }
+
+    fun loadAdminResellers() {
+        if (!com.example.domain.subscription.AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) return
+        viewModelScope.launch {
+            _isLoadingResellers.value = true
+            appResellerRepository.fetchAllResellers().onSuccess { list ->
+                _adminResellersList.value = list
+            }
+            _isLoadingResellers.value = false
+        }
+    }
+
+    fun upsertAppReseller(
+        emailOrUid: String,
+        name: String,
+        phone: String,
+        region: String,
+        commissionPercentText: String,
+        initialQuotas: Map<String, Int>,
+        onResult: (Result<com.example.domain.subscription.AppResellerProfile>) -> Unit
+    ) {
+        if (!com.example.domain.subscription.AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية إدارة الوكلاء محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        viewModelScope.launch {
+            val bps = com.example.domain.subscription.ResellerCommissionCalculator.percentToBps(commissionPercentText)
+            val res = appResellerRepository.upsertResellerByEmailOrUid(
+                emailOrUid = emailOrUid,
+                name = name,
+                phone = phone,
+                region = region,
+                commissionPercentBps = bps,
+                initialQuotas = initialQuotas,
+                isActive = true
+            )
+            if (res.isSuccess) {
+                loadAdminResellers()
+            }
+            onResult(res)
+        }
+    }
+
+    fun rechargeAppResellerQuotas(
+        resellerUid: String,
+        quotaDeltas: Map<String, Int>,
+        onResult: (Result<com.example.domain.subscription.AppResellerProfile>) -> Unit
+    ) {
+        if (!com.example.domain.subscription.AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية شحن الحصص محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        viewModelScope.launch {
+            val res = appResellerRepository.rechargeResellerQuotas(resellerUid, quotaDeltas)
+            if (res.isSuccess) {
+                loadAdminResellers()
+            }
+            onResult(res)
+        }
+    }
+
+    fun settleAppResellerAccount(
+        resellerUid: String,
+        onResult: (Result<com.example.domain.subscription.AppResellerProfile>) -> Unit
+    ) {
+        if (!com.example.domain.subscription.AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية تسوية المستحقات محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        viewModelScope.launch {
+            val res = appResellerRepository.settleResellerAccount(resellerUid)
+            if (res.isSuccess) {
+                loadAdminResellers()
+            }
+            onResult(res)
+        }
+    }
+
+    fun issueResellerVoucher(
+        quotaKey: com.example.domain.subscription.ResellerQuotaKey,
+        directDeviceId: String?,
+        onResult: (Result<com.example.data.reseller.ResellerIssuanceOutcome>) -> Unit
+    ) {
+        val uid = currentUser.value?.uid?.trim().orEmpty()
+        if (uid.isBlank()) {
+            onResult(Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب الوكيل أولاً.")))
+            return
+        }
+        viewModelScope.launch {
+            val salePriceSar = subscriptionSettings.value.priceInSar(quotaKey.tier, quotaKey.cycle)
+            val res = appResellerRepository.issueVoucherOrDirectActivate(
+                resellerUid = uid,
+                quotaKey = quotaKey,
+                salePriceSar = salePriceSar,
+                directDeviceId = directDeviceId
+            )
+            res.onSuccess { outcome ->
+                _currentResellerProfile.value = outcome.updatedProfile
+                _resellerVouchers.value = listOf(outcome.voucher) + _resellerVouchers.value.filterNot { it.voucherCode == outcome.voucher.voucherCode }
+            }
+            onResult(res)
+        }
+    }
+
+    fun redeemResellerActivationVoucher(
+        rawCode: String,
+        onResult: (Result<com.example.domain.subscription.SubscriptionStatus>) -> Unit
+    ) {
+        val uid = currentUser.value?.uid?.trim().orEmpty()
+        if (uid.isBlank()) {
+            onResult(Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب Google أولاً لتفعيل كود الوكيل.")))
+            return
+        }
+        viewModelScope.launch {
+            val deviceId = licenseManager.hardwareDeviceId
+            val redeemRes = appResellerRepository.redeemActivationVoucher(
+                rawCode = rawCode,
+                userUid = uid,
+                hardwareDeviceId = deviceId
+            )
+            val finalResult = redeemRes.fold(
+                onSuccess = { redeemedVoucher ->
+                    val localRes = licenseManager.activateFromResellerVoucher(redeemedVoucher)
+                    if (localRes.isSuccess) {
+                        recordActiveUserHeartbeat(uid)
+                    }
+                    localRes
+                },
+                onFailure = { err -> Result.failure(err) }
+            )
+            onResult(finalResult)
         }
     }
 

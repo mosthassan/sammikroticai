@@ -171,6 +171,10 @@ fun SubscriptionScreen(
     }
 
     var activationKeyInput by remember { mutableStateOf("") }
+    var resellerVoucherInput by remember { mutableStateOf("") }
+    var isRedeemingVoucher by remember { mutableStateOf(false) }
+    var voucherFeedback by remember { mutableStateOf<String?>(null) }
+    var isVoucherError by remember { mutableStateOf(false) }
     var isCheckingCloud by remember { mutableStateOf(false) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
@@ -756,6 +760,114 @@ fun SubscriptionScreen(
                                 Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.Black)
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("نسخ", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7b. Approved Reseller 12-Char Activation Voucher Redemption
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("card_reseller_voucher_redemption"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+                    border = BorderStroke(1.2.dp, Color(0xFFFFD700).copy(alpha = 0.55f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = "لديك كود تفعيل من وكيل معتمد؟",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFFFFD700)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "أدخل كود التفعيل المكوّن من 12 خانة الصادر من أحد وكلاء SamMikrotik المعتمدين لتفعيل باقتك فوراً.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.72f)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = resellerVoucherInput,
+                            onValueChange = { resellerVoucherInput = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("reseller_voucher_input"),
+                            label = { Text("كود تفعيل الوكيل (XXXX-XXXX-XXXX)") },
+                            singleLine = true,
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        val clip = clipboard.primaryClip
+                                        if (clip != null && clip.itemCount > 0) {
+                                            resellerVoucherInput = clip.getItemAt(0).text?.toString() ?: ""
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.ContentPaste, contentDescription = "لصق الكود", tint = Color(0xFFFFD700))
+                                }
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Color(0xFFFFD700),
+                                unfocusedBorderColor = Color.Gray,
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White
+                            )
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = {
+                                isRedeemingVoucher = true
+                                voucherFeedback = null
+                                viewModel.redeemResellerActivationVoucher(resellerVoucherInput) { res ->
+                                    isRedeemingVoucher = false
+                                    res.fold(
+                                        onSuccess = { status ->
+                                            isVoucherError = false
+                                            voucherFeedback = "تم تفعيل باقة (${status.tier.titleAr}) بنجاح وربطها بجهازك!"
+                                            resellerVoucherInput = ""
+                                        },
+                                        onFailure = { err ->
+                                            isVoucherError = true
+                                            voucherFeedback = err.message ?: "تعذر التحقق من كود التفعيل"
+                                        }
+                                    )
+                                }
+                            },
+                            enabled = !isRedeemingVoucher && resellerVoucherInput.isNotBlank(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("btn_redeem_reseller_voucher"),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD700)),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            if (isRedeemingVoucher) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.Black)
+                            } else {
+                                Icon(Icons.Default.Verified, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("تفعيل كود الوكيل الآن", color = Color.Black, fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+
+                        voucherFeedback?.let { msg ->
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                color = if (isVoucherError) SemanticExpenseRed.copy(alpha = 0.2f) else SemanticIncomeGreen.copy(alpha = 0.2f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (isVoucherError) SemanticExpenseRed else SemanticIncomeGreen)
+                            ) {
+                                Text(
+                                    text = msg,
+                                    color = if (isVoucherError) SemanticExpenseRed else SemanticIncomeGreen,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(10.dp)
+                                )
                             }
                         }
                     }

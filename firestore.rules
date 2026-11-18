@@ -402,6 +402,95 @@ service cloud.firestore {
       allow update, delete: if isSystemAdmin();
     }
 
+    // 10. App Distribution Resellers (`app_resellers/{resellerUid}`)
+    // - Read: Reseller owner or System Admin.
+    // - Create / Delete / Edit quotas, commissionPercent, isActive, or settlement: System Admin ONLY.
+    // - Self-update by active reseller: strictly allowed ONLY during atomic voucher sale transaction
+    //   (cannot modify commissionPercent, commissionPercentBps, isActive, resellerUid; cannot decrease unsettledBalanceDue).
+    function isActiveAppReseller(uid) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/app_resellers/$(uid))
+        && get(/databases/$(database)/documents/app_resellers/$(uid)).data.get('isActive', false) == true;
+    }
+
+    match /app_resellers/{resellerUid} {
+      allow get: if signedIn() && (request.auth.uid == resellerUid || isSystemAdmin());
+      allow list: if isSystemAdmin();
+      allow create, delete: if isSystemAdmin();
+      allow update: if isSystemAdmin()
+        || (
+          signedIn()
+          && request.auth.uid == resellerUid
+          && resource.data.get('isActive', false) == true
+          && request.resource.data.get('resellerUid', '') == resource.data.get('resellerUid', '')
+          && request.resource.data.get('isActive', false) == resource.data.get('isActive', false)
+          && request.resource.data.get('commissionPercentBps', 0) == resource.data.get('commissionPercentBps', 0)
+          && request.resource.data.get('commissionPercent', 0) == resource.data.get('commissionPercent', 0)
+          && request.resource.data.get('totalSoldCount', 0) == resource.data.get('totalSoldCount', 0) + 1
+          && request.resource.data.get('totalSoldAmount', 0) >= resource.data.get('totalSoldAmount', 0)
+          && request.resource.data.get('unsettledBalanceDue', 0) >= resource.data.get('unsettledBalanceDue', 0)
+          && request.resource.data.get('quotas', {}).get('PRO_3M', 0) <= resource.data.get('quotas', {}).get('PRO_3M', 0)
+          && request.resource.data.get('quotas', {}).get('PRO_6M', 0) <= resource.data.get('quotas', {}).get('PRO_6M', 0)
+          && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) <= resource.data.get('quotas', {}).get('PRO_1Y', 0)
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) <= resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0)
+          && request.resource.data.get('quotas', {}).get('PRO_3M', 0) >= 0
+          && request.resource.data.get('quotas', {}).get('PRO_6M', 0) >= 0
+          && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) >= 0
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) >= 0
+        );
+    }
+
+    // 11. Reseller Activation Vouchers (`activation_vouchers/{voucherCode}`)
+    // - Get: Signed-in users (to verify voucher code during activation).
+    // - List: System Admin or issuing reseller.
+    // - Create: Active reseller with sufficient quota >= 1 for the requested quotaKey, or System Admin.
+    // - Update: Single-use transition strictly from UNUSED -> USED without modifying tier, durationMonths, quotaKey, or issuer.
+    match /activation_vouchers/{voucherCode} {
+      allow get: if signedIn();
+      allow list: if signedIn() && (
+        isSystemAdmin()
+        || resource.data.get('issuedByResellerUid', '') == request.auth.uid
+      );
+      allow create: if isSystemAdmin()
+        || (
+          isActiveAppReseller(request.auth.uid)
+          && request.resource.data.get('issuedByResellerUid', '') == request.auth.uid
+          && request.resource.data.get('voucherCode', '') == voucherCode
+          && request.resource.data.get('quotaKey', '') in ['PRO_3M', 'PRO_6M', 'PRO_1Y', 'ENTERPRISE_1Y']
+          && request.resource.data.get('status', '') in ['UNUSED', 'USED']
+          && get(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('quotas', {}).get(request.resource.data.get('quotaKey', ''), 0) >= 1
+        );
+      allow update: if isSystemAdmin()
+        || (
+          signedIn()
+          && resource.data.get('status', '') == 'UNUSED'
+          && request.resource.data.get('status', '') == 'USED'
+          && request.resource.data.get('voucherCode', '') == resource.data.get('voucherCode', '')
+          && request.resource.data.get('quotaKey', '') == resource.data.get('quotaKey', '')
+          && request.resource.data.get('tier', '') == resource.data.get('tier', '')
+          && request.resource.data.get('durationMonths', 0) == resource.data.get('durationMonths', 0)
+          && request.resource.data.get('issuedByResellerUid', '') == resource.data.get('issuedByResellerUid', '')
+          && request.resource.data.get('usedByUid', '') == request.auth.uid
+          && request.resource.data.get('usedByDeviceId', '') is string
+          && request.resource.data.get('usedByDeviceId', '').size() > 0
+        );
+      allow delete: if isSystemAdmin();
+    }
+
+    // 12. Reseller Sales & Commission Ledger (`reseller_sales_ledger/{entryId}`)
+    match /reseller_sales_ledger/{entryId} {
+      allow get, list: if signedIn() && (
+        isSystemAdmin()
+        || resource.data.get('resellerUid', '') == request.auth.uid
+      );
+      allow create: if isSystemAdmin()
+        || (
+          isActiveAppReseller(request.auth.uid)
+          && request.resource.data.get('resellerUid', '') == request.auth.uid
+        );
+      allow update, delete: if isSystemAdmin();
+    }
+
     // Default deny for everything else
     match /{document=**} { allow read, write: if false; }
   }

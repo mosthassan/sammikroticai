@@ -21,4 +21,16 @@ object AdminAuthPolicy {
         val clean = email.trim().lowercase()
         return ADMIN_EMAILS.contains(clean)
     }
+
+    /**
+     * Only authorized System Administrators can create/edit resellers, recharge quotas, or settle balances.
+     */
+    fun canManageAppResellers(email: String?): Boolean = isAdmin(email)
+
+    /**
+     * Checks if a user has an active approved App Reseller profile.
+     */
+    fun isActiveReseller(profile: AppResellerProfile?): Boolean {
+        return profile != null && profile.isActive && profile.resellerUid.isNotBlank()
+    }
 }

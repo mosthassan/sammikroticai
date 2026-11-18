@@ -133,6 +133,7 @@ fun DashboardScreen(
     onOpenPosInbox: (Int) -> Unit = {},
     onNavigateToSubscription: () -> Unit = {},
     onOpenNotifications: () -> Unit = {},
+    onOpenResellerPortal: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val summary by viewModel.dashboardSummary.collectAsState()
@@ -142,6 +143,7 @@ fun DashboardScreen(
     val syncState by viewModel.syncState.collectAsState()
     val pendingPosInboxCount by viewModel.pendingPosInboxCount.collectAsState()
     val unreadNotificationsCount by viewModel.unreadNotificationsCount.collectAsState()
+    val currentResellerProfile by viewModel.currentResellerProfile.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
     val monthlyInvoicesCount by viewModel.monthlyActiveInvoicesCount.collectAsState()
     val networkDevices by viewModel.networkRepository.devices.collectAsState()
@@ -239,6 +241,49 @@ fun DashboardScreen(
                 devicesCount = networkDevices.size,
                 onUpgradeClick = onNavigateToSubscription
             )
+        }
+        if (com.example.domain.subscription.AdminAuthPolicy.isActiveReseller(currentResellerProfile)) {
+            item {
+                val reseller = currentResellerProfile
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onOpenResellerPortal() }
+                        .testTag("card_dashboard_reseller_portal"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                    border = androidx.compose.foundation.BorderStroke(1.2.dp, Color(0xFFFFD700).copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "بوابة وكيل التوزيع المعتمد",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFFFFD700)
+                            )
+                            Text(
+                                text = "الحصص المتبقية: ${reseller?.totalRemainingQuotas() ?: 0} اشتراك • أرباحك: ${reseller?.totalCommissionEarned ?: 0L} ر.س",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
+                            contentDescription = "فتح بوابة وكيل التوزيع",
+                            tint = Color(0xFFFFD700),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
         }
         // Executive Station & Financial Overview Card
         item {

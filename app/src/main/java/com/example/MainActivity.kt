@@ -266,6 +266,7 @@ class MainActivity : FragmentActivity() {
                 var showPosInboxScreen by rememberSaveable { mutableStateOf(false) }
                 var posInboxInitialTab by rememberSaveable { mutableIntStateOf(0) }
                 var showNotificationCenter by rememberSaveable { mutableStateOf(false) }
+                var showResellerPortal by rememberSaveable { mutableStateOf(false) }
                 var showCardStudio by rememberSaveable { mutableStateOf(false) }
                 var showQuickCardGeneratorScreen by rememberSaveable { mutableStateOf(false) }
                 var showDeviceMonitorScreen by rememberSaveable { mutableStateOf(false) }
@@ -435,6 +436,11 @@ class MainActivity : FragmentActivity() {
                         viewModel = appViewModel,
                         onBack = { showNotificationCenter = false },
                         onDeepLink = handleNotificationDeepLink
+                    )
+                } else if (showResellerPortal) {
+                    com.example.ui.screens.ResellerPortalScreen(
+                        viewModel = appViewModel,
+                        onBack = { showResellerPortal = false }
                     )
                 } else if (showPosInboxScreen && (activeRole == AppUserRole.NETWORK_OWNER || activeRole == AppUserRole.DISTRIBUTOR_AGENT)) {
                     com.example.ui.screens.PosInboxScreen(
@@ -913,6 +919,7 @@ class MainActivity : FragmentActivity() {
                             },
                             onNavigateToSubscription = { showSubscriptionScreen = true },
                             onOpenNotifications = { showNotificationCenter = true },
+                            onOpenResellerPortal = { showResellerPortal = true },
                             modifier = modifier
                         )
                         2 -> SalesScreen(

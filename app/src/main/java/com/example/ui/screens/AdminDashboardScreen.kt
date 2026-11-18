@@ -294,6 +294,19 @@ fun AdminDashboardScreen(
                     modifier = Modifier.testTag("admin_tab_payment_methods")
                 )
                 FilterChip(
+                    selected = selectedTab == 6,
+                    onClick = {
+                        selectedTab = 6
+                        viewModel.loadAdminResellers()
+                    },
+                    label = { Text("وكلاء توزيع التطبيق", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color(0xFFFFD700),
+                        selectedLabelColor = Color.Black
+                    ),
+                    modifier = Modifier.testTag("admin_tab_resellers")
+                )
+                FilterChip(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     label = { Text("تفعيل سحابي مباشر", fontSize = 12.sp) },
@@ -343,6 +356,11 @@ fun AdminDashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 when (selectedTab) {
+                    6 -> {
+                        item {
+                            AdminResellersTabSection(viewModel = viewModel)
+                        }
+                    }
                     // =============================================================
                     // TAB 4: INCOMING MANUAL TRANSFER REQUESTS
                     // =============================================================

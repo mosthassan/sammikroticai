@@ -489,6 +489,38 @@ class LicenseManager(private val context: Context) {
     }
 
     /**
+     * Activates the subscription immediately from a verified single-use reseller ActivationVoucher.
+     */
+    @Synchronized
+    fun activateFromResellerVoucher(
+        voucher: com.example.domain.subscription.ActivationVoucher
+    ): Result<SubscriptionStatus> {
+        return runCatching {
+            val (now, clockTampered) = recordVerifiedTimestamp()
+            if (clockTampered) {
+                throw SecurityException("تم رصد تعديل في تاريخ الجهاز. يرجى ضبط الوقت التلقائي ثم إعادة المحاولة.")
+            }
+            if (!voucher.tier.isPaidTier) {
+                throw IllegalArgumentException("باقة كود التفعيل غير صالحة.")
+            }
+            val months = voucher.durationMonths.coerceAtLeast(1)
+            val expiryMs = now + (months.toLong() * 30L * DAY_MS)
+            prefs.edit()
+                .putString(KEY_ACTIVATION_KEY, "VOUCHER:${voucher.voucherCode}")
+                .putString(KEY_TIER, voucher.tier.name)
+                .putLong(KEY_EXPIRY_MS, expiryMs)
+                .putLong(KEY_ISSUED_AT, now)
+                .putString(
+                    KEY_CUSTOMER_NAME,
+                    voucher.issuedByResellerName.takeIf { it.isNotBlank() }?.let { "وكيل: $it" } ?: "كود وكيل معتمد"
+                )
+                .apply()
+            refreshStatus()
+            _subscriptionStatus.value
+        }
+    }
+
+    /**
      * Starts a 7-day Pro Trial once per device hardware fingerprint.
      */
     @Synchronized
