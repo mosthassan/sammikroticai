@@ -232,4 +232,97 @@ class NetworkDeviceManagementTest {
         assertEquals(baseDevice.model, cloneInDb?.model)
         assertEquals(baseDevice.towerLocation, cloneInDb?.towerLocation)
     }
+
+    @Test
+    fun testVendorProtocolDefaultsAndNeighborAutoDetection() = runBlocking {
+        assertEquals(8728, com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS.defaultPort)
+        assertEquals(22, com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS.defaultPort)
+        assertEquals(22, com.example.data.network.DeviceVendorProtocol.OPENWRT_KASDA.defaultPort)
+        assertEquals(80, com.example.data.network.DeviceVendorProtocol.GENERIC_WEB.defaultPort)
+
+        assertEquals(
+            com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS,
+            com.example.data.network.detectVendorFromNeighbor("Ubiquiti", "WA.v8.7.1", "LiteBeam 5AC")
+        )
+        assertEquals(
+            com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS,
+            com.example.data.network.detectVendorFromNeighbor("Linux", "XW.v6.3.6", "NanoBeam M5")
+        )
+        assertEquals(
+            com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS,
+            com.example.data.network.detectVendorFromNeighbor("Linux", "XM.v6.3.2", "Rocket M2")
+        )
+        assertEquals(
+            com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS,
+            com.example.data.network.detectVendorFromNeighbor("MikroTik", "RouterOS 7.15.2", "RB921UAGS-5SHPacD")
+        )
+
+        val ubntNeighbor = com.example.data.network.RouterNeighborDevice(
+            id = "nbr-ubnt-1",
+            identity = "Sector-LiteBeam-East",
+            ipAddress = "10.10.44.20",
+            macAddress = "78:8A:20:AA:BB:CC",
+            interfaceName = "ether2",
+            platform = "Ubiquiti",
+            version = "WA.v8.7.1",
+            board = "LiteBeam 5AC Gen2",
+            uptime = "12d4h"
+        )
+        val ubntResult = repository.importFromNeighbor(ubntNeighbor)
+        assertTrue(ubntResult is DeviceSaveResult.Success)
+        val importedUbnt = (ubntResult as DeviceSaveResult.Success).device
+        assertEquals(com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS, importedUbnt.vendor)
+        assertEquals(22, importedUbnt.managementPort)
+
+        val mtNeighbor = com.example.data.network.RouterNeighborDevice(
+            id = "nbr-mt-1",
+            identity = "Sector-BaseBox-West",
+            ipAddress = "10.10.44.21",
+            macAddress = "6C:3B:6B:11:22:33",
+            interfaceName = "ether3",
+            platform = "MikroTik",
+            version = "RouterOS 7.14",
+            board = "RB912UAG-5HPnD",
+            uptime = "20d1h"
+        )
+        val mtResult = repository.importFromNeighbor(mtNeighbor)
+        assertTrue(mtResult is DeviceSaveResult.Success)
+        val importedMt = (mtResult as DeviceSaveResult.Success).device
+        assertEquals(com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS, importedMt.vendor)
+        assertEquals(8728, importedMt.managementPort)
+    }
+
+    @Test
+    fun testEncryptedPasswordStorageAndFrequencyUpdatePersistence() = runBlocking {
+        val secretPass = "Ubnt@2026!Secret"
+        val device = NetworkDevice(
+            id = "sec-pass-dev-1",
+            name = "سيكتور محمي بالتشفير",
+            ipAddress = "10.10.55.10",
+            deviceType = DeviceType.ACCESS_POINT,
+            vendor = com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS,
+            managementPort = 22,
+            credentials = "ubnt",
+            password = secretPass,
+            frequency = "5500 MHz"
+        )
+
+        val saveResult = repository.addOrUpdateDevice(device)
+        assertTrue(saveResult is DeviceSaveResult.Success)
+
+        // Verify raw JSON on disk does NOT contain plaintext password
+        val devicesFile = java.io.File(context.filesDir, "network_devices.json")
+        val rawJson = devicesFile.readText()
+        assertTrue("Plaintext password must never appear in network_devices.json", !rawJson.contains(secretPass))
+
+        // Update frequency and reload via fresh repository instance
+        repository.updateDeviceFrequency(device.id, "5745 MHz (CH 149)")
+        val reloadedRepo = NetworkRepository(context)
+        val reloaded = reloadedRepo.getAllDevices().firstOrNull { it.id == device.id }
+        assertNotNull(reloaded)
+        assertEquals(secretPass, reloaded?.password)
+        assertEquals(com.example.data.network.DeviceVendorProtocol.UBIQUITI_AIROS, reloaded?.vendor)
+        assertEquals("5745 MHz (CH 149)", reloaded?.frequency)
+    }
 }
+

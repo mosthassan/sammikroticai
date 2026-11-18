@@ -89,7 +89,8 @@ data class ChannelRecommendation(
     val rating: ChannelRating,
     val congestionScore: Int, // 0 to 100% (lower is cleaner)
     val rationale: String,
-    val allChannelScores: List<ChannelScore>
+    val allChannelScores: List<ChannelScore>,
+    val topRecommendedChannels: List<ChannelScore> = emptyList()
 )
 
 /**

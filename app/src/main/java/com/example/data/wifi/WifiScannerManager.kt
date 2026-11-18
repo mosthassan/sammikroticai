@@ -19,6 +19,30 @@ class WifiScannerManager(private val context: Context) {
     private val wifiManager: WifiManager? =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    @Volatile
+    private var lastSuccessfulScan: List<WifiAccessPoint> = emptyList()
+
+    @Volatile
+    private var lastSuccessfulScanTimeMs: Long = 0L
+
+    fun getLastCachedScan(): List<WifiAccessPoint> = lastSuccessfulScan
+
+    fun getLastCachedScanTimestamp(): Long = lastSuccessfulScanTimeMs
+
+    /**
+     * Resolves fresh scan results against the in-memory Sticky Cache so Android Wi-Fi scan
+     * throttling never blanks out the star ratings once a valid scan has been obtained.
+     */
+    fun resolveWithStickyCache(freshResults: List<WifiAccessPoint>): List<WifiAccessPoint> {
+        return if (freshResults.isNotEmpty()) {
+            lastSuccessfulScan = freshResults
+            lastSuccessfulScanTimeMs = System.currentTimeMillis()
+            freshResults
+        } else {
+            lastSuccessfulScan
+        }
+    }
+
     /**
      * Checks whether mandatory runtime location/nearby permissions are granted
      */
@@ -64,16 +88,17 @@ class WifiScannerManager(private val context: Context) {
 
         return try {
             val rawResults: List<ScanResult> = wm.scanResults ?: emptyList()
-            if (rawResults.isEmpty()) {
-                ScanState.Empty
-            } else {
-                val mapped = mapScanResults(rawResults)
-                if (mapped.isEmpty()) ScanState.Empty else ScanState.Ready(mapped)
-            }
+            val mapped = if (rawResults.isEmpty()) emptyList() else mapScanResults(rawResults)
+            val resolved = resolveWithStickyCache(mapped)
+            if (resolved.isEmpty()) ScanState.Empty else ScanState.Ready(resolved)
         } catch (e: SecurityException) {
             ScanState.NoPermission
         } catch (e: Exception) {
-            ScanState.Error(e.message ?: "فشل فحص الترددات اللاسلكية")
+            if (lastSuccessfulScan.isNotEmpty()) {
+                ScanState.Ready(lastSuccessfulScan)
+            } else {
+                ScanState.Error(e.message ?: "فشل فحص الترددات اللاسلكية")
+            }
         }
     }
 

@@ -33,12 +33,17 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lan
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -64,12 +69,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.network.DeviceStatus
 import com.example.data.network.DeviceType
+import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.NetworkDevice
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCardElevated
@@ -112,9 +120,13 @@ fun AddEditDeviceDialog(
     var ip by remember { mutableStateOf(initialIp) }
     var model by remember { mutableStateOf(device?.model ?: "MikroTik RouterBOARD") }
     var deviceType by remember { mutableStateOf(device?.deviceType ?: DeviceType.ACCESS_POINT) }
-    var managementPortText by remember { mutableStateOf(device?.managementPort?.toString() ?: "8728") }
+    var vendor by remember { mutableStateOf(device?.vendor ?: DeviceVendorProtocol.MIKROTIK_ROUTEROS) }
+    var managementPortText by remember { mutableStateOf(device?.managementPort?.toString() ?: vendor.defaultPort.toString()) }
     var subnet by remember { mutableStateOf(device?.subnet ?: "10.10.1.0/24") }
     var credentials by remember { mutableStateOf(device?.credentials ?: "admin") }
+    var password by remember { mutableStateOf(device?.password.orEmpty()) }
+    var isPasswordVisible by remember { mutableStateOf(false) }
+    var showPasswordRevealConfirm by remember { mutableStateOf(false) }
     var towerLocation by remember { mutableStateOf(device?.towerLocation ?: "البرج الرئيسي") }
     var macAddress by remember { mutableStateOf(if (isCloning) "" else device?.macAddress.orEmpty()) }
     var frequency by remember { mutableStateOf(device?.frequency ?: "5500 MHz") }
@@ -400,6 +412,43 @@ fun AddEditDeviceDialog(
                         )
                     }
 
+                    // 3.5. Vendor / Protocol Selector (auto-adjusts default port)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "نوع النظام / البروتوكول (Vendor / Protocol):",
+                            color = TextSecondaryDark,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(DeviceVendorProtocol.entries) { protocol ->
+                                val isSelected = protocol == vendor
+                                Surface(
+                                    color = if (isSelected) MikroTikCyan.copy(alpha = 0.22f) else CyberDarkCardElevated,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, if (isSelected) MikroTikCyan else CyberBorder),
+                                    modifier = Modifier
+                                        .clickable {
+                                            vendor = protocol
+                                            managementPortText = protocol.defaultPort.toString()
+                                        }
+                                        .testTag("vendor_chip_${protocol.name.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = "${protocol.labelArabic} (${protocol.defaultPort})",
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isSelected) MikroTikCyan else TextSecondaryDark,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // 4. Subnet & Credentials
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -427,7 +476,7 @@ fun AddEditDeviceDialog(
                         OutlinedTextField(
                             value = credentials,
                             onValueChange = { credentials = it },
-                            label = { Text("المستخدم (Credentials)") },
+                            label = { Text("المستخدم (Username)") },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -443,6 +492,50 @@ fun AddEditDeviceDialog(
                             singleLine = true
                         )
                     }
+
+                    // 4.5. Encrypted Password Field (masked by default; verified before reveal)
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("كلمة المرور المشفرة (Password - SSH / API)") },
+                        placeholder = { Text("تُحفظ مشفرة بـ AES-256 عبر Keystore", color = TextMutedDark, fontSize = 11.sp) },
+                        leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = {
+                                    if (isPasswordVisible) {
+                                        isPasswordVisible = false
+                                    } else if (password.isNotBlank()) {
+                                        showPasswordRevealConfirm = true
+                                    } else {
+                                        isPasswordVisible = true
+                                    }
+                                },
+                                modifier = Modifier.testTag("btn_toggle_password_visibility")
+                            ) {
+                                Icon(
+                                    imageVector = if (isPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (isPasswordVisible) "إخفاء كلمة المرور" else "عرض كلمة المرور",
+                                    tint = MikroTikCyan
+                                )
+                            }
+                        },
+                        visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_device_password"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MikroTikCyan,
+                            unfocusedBorderColor = CyberBorder,
+                            focusedTextColor = TextPrimaryDark,
+                            unfocusedTextColor = TextPrimaryDark,
+                            focusedContainerColor = CyberDarkCardElevated,
+                            unfocusedContainerColor = CyberDarkCardElevated
+                        ),
+                        singleLine = true
+                    )
 
                     // 5. Device Type Selector
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -573,13 +666,17 @@ fun AddEditDeviceDialog(
                                     name = name.trim(),
                                     ipAddress = ip.trim(),
                                     deviceType = deviceType,
+                                    vendor = vendor,
                                     model = model.trim(),
-                                    managementPort = managementPortText.toIntOrNull() ?: 8728,
+                                    managementPort = managementPortText.toIntOrNull() ?: vendor.defaultPort,
                                     subnet = subnet.trim(),
                                     credentials = credentials.trim(),
+                                    password = password,
                                     macAddress = macAddress.trim(),
                                     towerLocation = towerLocation.trim(),
                                     frequency = frequency.trim(),
+                                    channelWidth = device?.channelWidth ?: "20/40 MHz",
+                                    webManagementPort = device?.webManagementPort ?: 80,
                                     status = if (isNewOrIpChanged) DeviceStatus.UNCHECKED else status,
                                     pingLatencyMs = if (isNewOrIpChanged) null else device?.pingLatencyMs,
                                     lastCheckedTime = if (isNewOrIpChanged) "لم يُفحص بعد" else (device?.lastCheckedTime ?: "لم يُفحص بعد"),
@@ -616,5 +713,43 @@ fun AddEditDeviceDialog(
                 }
             }
         }
+    }
+
+    if (showPasswordRevealConfirm) {
+        AlertDialog(
+            onDismissRequest = { showPasswordRevealConfirm = false },
+            containerColor = CyberDarkSurface,
+            title = {
+                Text(
+                    text = "تأكيد عرض كلمة المرور",
+                    color = TextPrimaryDark,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "كلمة المرور محفوظة بشكل مشفر. هل تريد عرضها كنص صريح مؤقتاً للتحقق منها؟",
+                    color = TextSecondaryDark,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isPasswordVisible = true
+                        showPasswordRevealConfirm = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan)
+                ) {
+                    Text("تأكيد العرض", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasswordRevealConfirm = false }) {
+                    Text("إلغاء", color = TextSecondaryDark)
+                }
+            }
+        )
     }
 }

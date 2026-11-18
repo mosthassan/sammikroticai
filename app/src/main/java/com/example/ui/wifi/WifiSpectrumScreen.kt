@@ -1,10 +1,14 @@
 package com.example.ui.wifi
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,20 +20,27 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Speed
@@ -39,7 +50,9 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiFind
+import com.example.data.network.NetworkDevice
 import com.example.data.wifi.ScanState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -57,6 +70,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -95,12 +109,16 @@ fun WifiSpectrumScreen(
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
     val licenseManager = remember { com.example.util.LicenseManager.getInstance(context) }
     val subscriptionStatus by licenseManager.subscriptionStatus.collectAsState()
     val isPro = subscriptionStatus.isPro && !subscriptionStatus.isExpired
 
     val uiState by viewModel.uiState.collectAsState()
     var showIntervalMenu by remember { mutableStateOf(false) }
+    var pendingApplyChannel by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var showSectorPickerDialog by remember { mutableStateOf(false) }
+    var selectedSectorForConfirm by remember { mutableStateOf<NetworkDevice?>(null) }
 
     val remainingFreeScans = if (isPro) Int.MAX_VALUE else licenseManager.remainingFreeSpectrumScans()
     val isBlurLocked = !isPro && remainingFreeScans <= 0 && !uiState.isScanning
@@ -479,14 +497,22 @@ fun WifiSpectrumScreen(
             }
         }
 
-        // View 1: Channel Rating View (Matching WiFi Analyzer screenshot)
+        // View 1: Channel Rating View (Arabic localized + 1-Tap Apply + AI RF Advisor)
         if (uiState.selectedViewTab == WifiSpectrumViewTab.CHANNEL_RATING) {
             item {
                 WifiChannelRatingView(
                     recommendation = uiState.recommendation,
                     currentConnection = uiState.currentConnection,
                     isScanThrottlingEnabled = uiState.isScanThrottlingEnabled,
-                    selectedBand = uiState.selectedBand
+                    selectedBand = uiState.selectedBand,
+                    onApplyChannelClick = { ch, freqMhz ->
+                        pendingApplyChannel = ch to freqMhz
+                        viewModel.refreshSectors()
+                        showSectorPickerDialog = true
+                    },
+                    onAiAdvisorClick = {
+                        viewModel.analyzeSpectrumWithAi()
+                    }
                 )
             }
         }
@@ -901,6 +927,435 @@ fun WifiSpectrumScreen(
                     }
                 }
             }
+        }
+    }
+
+    // 1. Sector Picker Dialog (lists registered AP/Sector devices)
+    val applyTarget = pendingApplyChannel
+    if (showSectorPickerDialog && applyTarget != null) {
+        val (targetCh, targetFreq) = applyTarget
+        AlertDialog(
+            onDismissRequest = { showSectorPickerDialog = false },
+            containerColor = CyberDarkSurface,
+            title = {
+                Column {
+                    Text(
+                        text = "اختر السيكتور لتطبيق القناة $targetCh",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "التردد الجديد: $targetFreq MHz • الأجهزة المسجلة بدور (سيكتور بث AP)",
+                        color = BrandCyanPrimary,
+                        fontSize = 11.sp
+                    )
+                }
+            },
+            text = {
+                if (uiState.availableSectors.isEmpty()) {
+                    Text(
+                        text = "لا توجد أجهزة مسجلة بدور (سيكتور بث AP) حالياً. أضف سيكتورك من شاشة إدارة الأجهزة أولاً.",
+                        color = Color.LightGray,
+                        fontSize = 13.sp
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        uiState.availableSectors.forEach { sector ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = CyberDarkCardElevated,
+                                border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedSectorForConfirm = sector
+                                        showSectorPickerDialog = false
+                                    }
+                                    .testTag("sector_option_${sector.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Router,
+                                            contentDescription = null,
+                                            tint = BrandCyanPrimary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column {
+                                            Text(
+                                                text = sector.name,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${sector.ipAddress} • ${sector.vendor.labelArabic} (Port ${sector.managementPort})",
+                                                color = Color.LightGray,
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                            Text(
+                                                text = "التردد الحالي: ${sector.frequency}",
+                                                color = BrandCyanPrimary,
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.Bolt,
+                                        contentDescription = null,
+                                        tint = SemanticIncomeGreen,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSectorPickerDialog = false }) {
+                    Text("إغلاق", color = Color.LightGray)
+                }
+            }
+        )
+    }
+
+    // 2. Confirmation Warning Dialog ("سيتم إعادة تشغيل الوايرلس لـ 5 ثوانٍ")
+    val confirmSector = selectedSectorForConfirm
+    if (confirmSector != null && applyTarget != null) {
+        val (targetCh, targetFreq) = applyTarget
+        AlertDialog(
+            onDismissRequest = { selectedSectorForConfirm = null },
+            containerColor = CyberDarkSurface,
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = Color(0xFFFFB300),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "تأكيد تغيير تردد السيكتور",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "سيتم إعادة تشغيل الوايرلس لـ 5 ثوانٍ عند تطبيق التردد الجديد على (${confirmSector.name}).",
+                        color = Color(0xFFFFB300),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = "الجهاز: ${confirmSector.ipAddress}\nالنظام: ${confirmSector.vendor.labelArabic}\nالقناة الجديدة: CH $targetCh ($targetFreq MHz)",
+                        color = Color.LightGray,
+                        fontSize = 12.sp
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val sectorToApply = confirmSector
+                        selectedSectorForConfirm = null
+                        viewModel.applyChannelToSector(sectorToApply, targetCh, targetFreq)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
+                    modifier = Modifier.testTag("btn_confirm_apply_channel")
+                ) {
+                    Text("تأكيد التطبيق الآن", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedSectorForConfirm = null }) {
+                    Text("إلغاء", color = Color.LightGray)
+                }
+            }
+        )
+    }
+
+    // 3. Channel Apply Execution / Success / Web + Clipboard Fallback Dialog
+    when (val applyState = uiState.channelApplyState) {
+        ChannelApplyUiState.Idle -> Unit
+        is ChannelApplyUiState.Applying -> {
+            AlertDialog(
+                onDismissRequest = {},
+                containerColor = CyberDarkSurface,
+                title = {
+                    Text(
+                        text = "جاري تطبيق التردد عن بُعد...",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                },
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = BrandCyanPrimary,
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp
+                        )
+                        Text(
+                            text = "إرسال القناة ${applyState.channel} (${applyState.frequencyMhz} MHz) إلى ${applyState.deviceName}...",
+                            color = Color.LightGray,
+                            fontSize = 12.sp
+                        )
+                    }
+                },
+                confirmButton = {}
+            )
+        }
+        is ChannelApplyUiState.Success -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissChannelApplyState() },
+                containerColor = CyberDarkSurface,
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = SemanticIncomeGreen,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "تم تحديث القناة بنجاح",
+                            color = SemanticIncomeGreen,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                    }
+                },
+                text = {
+                    Text(
+                        text = applyState.messageArabic,
+                        color = Color.White,
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.dismissChannelApplyState() },
+                        colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen)
+                    ) {
+                        Text("ممتاز", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+            )
+        }
+        is ChannelApplyUiState.WebFallback -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissChannelApplyState() },
+                containerColor = CyberDarkSurface,
+                title = {
+                    Text(
+                        text = "تطبيق عبر المتصفح (وضع احتياطي)",
+                        color = Color(0xFFFFB300),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                },
+                text = {
+                    Text(
+                        text = applyState.reasonArabic,
+                        color = Color.LightGray,
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(applyState.frequencyCopyText))
+                            Toast.makeText(
+                                context,
+                                "تم نسخ التردد (${applyState.frequencyCopyText} MHz) إلى الحافظة",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(applyState.webUrl)))
+                            }.onFailure {
+                                Toast.makeText(context, "تعذر فتح المتصفح: ${applyState.webUrl}", Toast.LENGTH_SHORT).show()
+                            }
+                            viewModel.dismissChannelApplyState()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                        modifier = Modifier.testTag("btn_open_web_fallback")
+                    ) {
+                        Icon(Icons.Default.Language, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("فتح المتصفح ونسخ التردد", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissChannelApplyState() }) {
+                        Text("إغلاق", color = Color.LightGray)
+                    }
+                }
+            )
+        }
+        is ChannelApplyUiState.Error -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissChannelApplyState() },
+                containerColor = CyberDarkSurface,
+                title = {
+                    Text(
+                        text = "تعذر التطبيق التلقائي",
+                        color = SemanticExpenseRed,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                },
+                text = {
+                    Text(
+                        text = applyState.messageArabic,
+                        color = Color.LightGray,
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(applyState.frequencyCopyText))
+                            Toast.makeText(
+                                context,
+                                "تم نسخ التردد (${applyState.frequencyCopyText} MHz) إلى الحافظة",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(applyState.webUrl)))
+                            }
+                            viewModel.dismissChannelApplyState()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary)
+                    ) {
+                        Text("فتح المتصفح ونسخ التردد", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissChannelApplyState() }) {
+                        Text("إغلاق", color = Color.LightGray)
+                    }
+                }
+            )
+        }
+    }
+
+    // 4. AI RF Advisor Dialog
+    when (val aiState = uiState.aiRfAdvisorState) {
+        AiRfAdvisorUiState.Idle -> Unit
+        AiRfAdvisorUiState.Loading -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissAiRfAdvisor() },
+                containerColor = CyberDarkSurface,
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("مستشار الترددات بالذكاء الاصطناعي", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                },
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(color = BrandCyanPrimary, modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                        Text("جاري تحليل طيف الترددات وحساب التداخلات...", color = Color.LightGray, fontSize = 12.sp)
+                    }
+                },
+                confirmButton = {}
+            )
+        }
+        is AiRfAdvisorUiState.Success -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissAiRfAdvisor() },
+                containerColor = CyberDarkSurface,
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("توصية مستشار الذكاء الاصطناعي 🤖", color = BrandCyanPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = aiState.adviceArabic,
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.dismissAiRfAdvisor() },
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary)
+                    ) {
+                        Text("حسناً", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+            )
+        }
+        is AiRfAdvisorUiState.Error -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissAiRfAdvisor() },
+                containerColor = CyberDarkSurface,
+                title = {
+                    Text("تعذر التحليل بالذكاء الاصطناعي", color = SemanticExpenseRed, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                },
+                text = {
+                    Text(aiState.messageArabic, color = Color.LightGray, fontSize = 13.sp)
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.analyzeSpectrumWithAi() },
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary)
+                    ) {
+                        Text("إعادة المحاولة", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissAiRfAdvisor() }) {
+                        Text("إغلاق", color = Color.LightGray)
+                    }
+                }
+            )
         }
     }
     }

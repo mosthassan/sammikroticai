@@ -1463,5 +1463,112 @@ class MikrotikApiClient(
     ): List<Map<String, String>> = executeCommand(inStream, outStream, words)
 
     internal fun routerHostLabel(): String = host
+
+    /**
+     * Updates the wireless frequency (in MHz) on a MikroTik RouterOS AP/Sector.
+     * Supports both legacy `/interface/wireless` (RouterOS v6/v7) and `/interface/wifi` (RouterOS v7 wifiwave2).
+     */
+    suspend fun setWirelessFrequency(
+        frequencyMhz: Int,
+        preferredInterface: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 10_000) { input, output ->
+                val legacyInterfaces = runCatching {
+                    runApiCommand(input, output, listOf("/interface/wireless/print"))
+                }.getOrDefault(emptyList())
+
+                if (legacyInterfaces.isNotEmpty()) {
+                    val target = legacyInterfaces.firstOrNull { iface ->
+                        !preferredInterface.isNullOrBlank() &&
+                            iface["name"].equals(preferredInterface.trim(), ignoreCase = true)
+                    } ?: legacyInterfaces.first()
+
+                    val targetId = target[".id"].orEmpty()
+                    val targetName = target["name"].orEmpty().ifBlank { "wlan1" }
+                    require(targetId.isNotBlank()) { "تعذر تحديد معرف واجهة الوايرلس على جهاز MikroTik." }
+
+                    runApiCommand(
+                        input,
+                        output,
+                        listOf(
+                            "/interface/wireless/set",
+                            "=.id=$targetId",
+                            "=frequency=$frequencyMhz"
+                        )
+                    )
+                    return@withAuthenticatedApiSocket "تم تحديث تردد واجهة ($targetName) إلى $frequencyMhz MHz بنجاح."
+                }
+
+                // Fallback to RouterOS v7 /interface/wifi (wifiwave2)
+                val wifiInterfaces = runCatching {
+                    runApiCommand(input, output, listOf("/interface/wifi/print"))
+                }.getOrDefault(emptyList())
+
+                if (wifiInterfaces.isNotEmpty()) {
+                    val target = wifiInterfaces.firstOrNull { iface ->
+                        !preferredInterface.isNullOrBlank() &&
+                            iface["name"].equals(preferredInterface.trim(), ignoreCase = true)
+                    } ?: wifiInterfaces.first()
+
+                    val targetId = target[".id"].orEmpty()
+                    val targetName = target["name"].orEmpty().ifBlank { "wifi1" }
+                    require(targetId.isNotBlank()) { "تعذر تحديد معرف واجهة WiFi على جهاز MikroTik." }
+
+                    runApiCommand(
+                        input,
+                        output,
+                        listOf(
+                            "/interface/wifi/set",
+                            "=.id=$targetId",
+                            "=channel.frequency=$frequencyMhz"
+                        )
+                    )
+                    return@withAuthenticatedApiSocket "تم تحديث تردد واجهة ($targetName) إلى $frequencyMhz MHz عبر RouterOS v7 بنجاح."
+                }
+
+                error("لم يتم العثور على أي واجهة وايرلس فعالة على جهاز MikroTik ($host).")
+            }
+        }
+    }
+
+    /**
+     * Executes a remote SSH command through the main MikroTik router using `/system/ssh-exec`.
+     * Enables reaching APs (Ubiquiti airOS / OpenWrt) located on isolated management subnets.
+     */
+    suspend fun executeSshExecOnRouter(
+        targetHost: String,
+        targetPort: Int = 22,
+        targetUser: String,
+        targetPassword: String,
+        command: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(targetHost.isNotBlank()) { "عنوان IP للجهاز المستهدف فارغ." }
+            require(targetUser.isNotBlank()) { "اسم مستخدم SSH غير محدد." }
+            require(command.isNotBlank()) { "الأمر البرمجي المراد تنفيذه فارغ." }
+
+            withAuthenticatedApiSocket(readTimeoutMs = 15_000) { input, output ->
+                val words = buildList {
+                    add("/system/ssh-exec")
+                    add("=address=${targetHost.trim()}")
+                    if (targetPort in 1..65535 && targetPort != 22) {
+                        add("=port=$targetPort")
+                    }
+                    add("=user=${targetUser.trim()}")
+                    add("=password=$targetPassword")
+                    add("=command=$command")
+                }
+                val rows = runApiCommand(input, output, words)
+                val exitCode = rows.firstOrNull()?.get("exit-code")?.toIntOrNull() ?: 0
+                val stdOut = rows.mapNotNull { it["output"] }.joinToString("\n").trim()
+                if (exitCode != 0) {
+                    error("فشل تنفيذ أمر SSH (رمز الخروج $exitCode): ${stdOut.ifBlank { "تحقق من بيانات الدخول أو تفعيل SSH على الجهاز" }}")
+                }
+                stdOut.ifBlank { "تم تنفيذ الأمر عن بُعد بنجاح (exit-code=0)." }
+            }
+        }
+    }
 }
+
 
