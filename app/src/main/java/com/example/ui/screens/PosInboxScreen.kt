@@ -20,7 +20,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.auth.AppUserRole
 import com.example.data.auth.PosRestockOrder
 import com.example.data.auth.PosSupportTicket
 import com.example.data.auth.RestockOrderStatus
@@ -52,16 +55,62 @@ fun PosInboxScreen(
 ) {
     BackHandler { onBack() }
 
-    val orders by viewModel.posRestockOrders.collectAsStateWithLifecycle()
-    val tickets by viewModel.posSupportTickets.collectAsStateWithLifecycle()
+    val rawOrders by viewModel.posRestockOrders.collectAsStateWithLifecycle()
+    val rawTickets by viewModel.posSupportTickets.collectAsStateWithLifecycle()
     val parties by viewModel.allParties.collectAsStateWithLifecycle()
     val packages by viewModel.allPackages.collectAsStateWithLifecycle()
     val treasuries by viewModel.allTreasuries.collectAsStateWithLifecycle()
     val stockMovements by viewModel.allStockMovements.collectAsStateWithLifecycle()
     val activeRole by viewModel.activeRole.collectAsStateWithLifecycle()
+    val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val accessCodes by viewModel.accessCodes.collectAsStateWithLifecycle()
     val agentPermissions by viewModel.activeAgentPermissions.collectAsStateWithLifecycle()
 
     val canCreateInvoices = RoleAccessPolicy.canCreateSalesInvoices(activeRole, agentPermissions)
+
+    // Double-protection UI role scoping
+    val roleScopedOrders = remember(rawOrders, activeRole, currentUser) {
+        val agentIds = setOfNotNull(
+            currentUser?.agentId?.takeIf { it.isNotBlank() },
+            currentUser?.accessCode?.takeIf { it.isNotBlank() }
+        )
+        rawOrders.filter { it.isVisibleToRole(activeRole, agentIds, currentUser?.uid, currentUser?.boundPartyId) }
+    }
+    val roleScopedTickets = remember(rawTickets, activeRole, currentUser) {
+        val agentIds = setOfNotNull(
+            currentUser?.agentId?.takeIf { it.isNotBlank() },
+            currentUser?.accessCode?.takeIf { it.isNotBlank() }
+        )
+        rawTickets.filter { it.isVisibleToRole(activeRole, agentIds, currentUser?.uid, currentUser?.boundPartyId) }
+    }
+
+    // Optional Agent filter for Network Owner
+    var selectedOwnerAgentFilter by remember { mutableStateOf<String?>(null) }
+    val availableAgentFilterIds = remember(roleScopedOrders, roleScopedTickets, activeRole) {
+        if (activeRole != AppUserRole.NETWORK_OWNER) emptyList()
+        else (roleScopedOrders.mapNotNull { it.assignedAgentId?.takeIf { id -> id.isNotBlank() } } +
+            roleScopedTickets.mapNotNull { it.assignedAgentId?.takeIf { id -> id.isNotBlank() } })
+            .distinct()
+    }
+    val agentDisplayNameById = remember(accessCodes) {
+        accessCodes
+            .filter { it.role == AppUserRole.DISTRIBUTOR_AGENT }
+            .associate { code ->
+                val id = code.agentId?.takeIf { it.isNotBlank() } ?: code.code
+                id to code.agentName.ifBlank { code.code }
+            }
+    }
+
+    val orders = remember(roleScopedOrders, selectedOwnerAgentFilter, activeRole) {
+        val filter = selectedOwnerAgentFilter
+        if (activeRole != AppUserRole.NETWORK_OWNER || filter.isNullOrBlank()) roleScopedOrders
+        else roleScopedOrders.filter { it.assignedAgentId == filter }
+    }
+    val tickets = remember(roleScopedTickets, selectedOwnerAgentFilter, activeRole) {
+        val filter = selectedOwnerAgentFilter
+        if (activeRole != AppUserRole.NETWORK_OWNER || filter.isNullOrBlank()) roleScopedTickets
+        else roleScopedTickets.filter { it.assignedAgentId == filter }
+    }
 
     var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
     var orderForInvoiceSheet by remember { mutableStateOf<PosRestockOrder?>(null) }
@@ -180,6 +229,36 @@ fun PosInboxScreen(
                         )
                     }
                 )
+            }
+
+            // Optional Agent filter bar for Network Owner when orders/tickets are tagged with assigned agents
+            if (activeRole == AppUserRole.NETWORK_OWNER && availableAgentFilterIds.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = selectedOwnerAgentFilter == null,
+                        onClick = { selectedOwnerAgentFilter = null },
+                        label = { Text("الكل (${roleScopedOrders.size + roleScopedTickets.size})") },
+                        modifier = Modifier.testTag("pos_inbox_filter_all")
+                    )
+                    availableAgentFilterIds.forEach { agentId ->
+                        val label = agentDisplayNameById[agentId] ?: agentId
+                        FilterChip(
+                            selected = selectedOwnerAgentFilter == agentId,
+                            onClick = {
+                                selectedOwnerAgentFilter = if (selectedOwnerAgentFilter == agentId) null else agentId
+                            },
+                            label = { Text("الوكيل: $label") },
+                            modifier = Modifier.testTag("pos_inbox_filter_agent_$agentId")
+                        )
+                    }
+                }
             }
 
             when (selectedTab) {

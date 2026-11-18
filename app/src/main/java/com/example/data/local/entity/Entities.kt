@@ -44,7 +44,8 @@ data class PartyEntity(
     val equityPercentageBasisPoints: Int = 0, // e.g. 5000 = 50.00%
     val creditLimitMinor: Long = 0L,
     val isActive: Boolean = true,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val assignedAgentId: String? = null
 )
 
 @Entity(tableName = "treasury_accounts")

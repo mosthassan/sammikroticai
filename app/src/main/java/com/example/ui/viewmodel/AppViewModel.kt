@@ -513,8 +513,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun insertParty(party: PartyEntity, onSuccess: () -> Unit) = accountingViewModel.insertParty(party, onSuccess)
     fun updateParty(party: PartyEntity, onSuccess: () -> Unit) = accountingViewModel.updateParty(party, onSuccess)
     fun setPartyActive(partyId: String, isActive: Boolean) = accountingViewModel.setPartyActive(partyId, isActive)
-    fun insertPackage(pkg: CardPackageEntity, onSuccess: () -> Unit) = accountingViewModel.insertPackage(pkg, onSuccess)
-    fun updatePackage(pkg: CardPackageEntity, onSuccess: () -> Unit) = accountingViewModel.updatePackage(pkg, onSuccess)
+    fun insertPackage(pkg: CardPackageEntity, onSuccess: () -> Unit) {
+        accountingViewModel.insertPackage(pkg) {
+            posWalletViewModel.syncNetworkPackagesForActiveRole()
+            onSuccess()
+        }
+    }
+    fun updatePackage(pkg: CardPackageEntity, onSuccess: () -> Unit) {
+        accountingViewModel.updatePackage(pkg) {
+            posWalletViewModel.syncNetworkPackagesForActiveRole()
+            onSuccess()
+        }
+    }
+    fun syncNetworkPackagesForActiveRole() = posWalletViewModel.syncNetworkPackagesForActiveRole()
     fun setPackageActive(packageId: String, isActive: Boolean) = accountingViewModel.setPackageActive(packageId, isActive)
     fun insertTreasury(treasury: TreasuryAccountEntity, onSuccess: () -> Unit) = accountingViewModel.insertTreasury(treasury, onSuccess)
     fun importInvoicesBatch(jsonString: String, onReport: (ImportBatchReport) -> Unit) = accountingViewModel.importInvoicesBatch(jsonString, onReport)

@@ -38,6 +38,23 @@ class NotificationRepository(private val context: Context) {
         private const val KEY_PENDING_FCM_TOKEN = "pending_fcm_token"
         private const val KEY_LOW_STOCK_SENT_PREFIX = "low_stock_alert_"
         const val DEFAULT_LOW_STOCK_THRESHOLD = 15
+
+        /**
+         * Strictly resolves the exclusive recipient UID for POS orders and complaints:
+         * - If the POS merchant is assigned to a specific field agent (`assignedAgentUid` / `assignedAgentId`),
+         *   routes exclusively to that agent.
+         * - Otherwise routes exclusively to the Network Owner (`networkOwnerUid`).
+         * Never broadcasts to all network members.
+         */
+        fun resolvePosNotificationRecipient(
+            assignedAgentUid: String?,
+            assignedAgentId: String?,
+            networkOwnerUid: String
+        ): String {
+            return assignedAgentUid?.trim()?.takeIf { it.isNotBlank() }
+                ?: assignedAgentId?.trim()?.takeIf { it.isNotBlank() }
+                ?: networkOwnerUid.trim()
+        }
     }
 
     private val appContext = context.applicationContext
@@ -257,8 +274,10 @@ class NotificationRepository(private val context: Context) {
             createdAtEpochMs = if (notification.createdAtEpochMs > 0L) notification.createdAtEpochMs else System.currentTimeMillis()
         )
 
-        val isSelfOrOffline = cleanTarget.isBlank() || activeListeningUid == null || cleanTarget == activeListeningUid
-        if (isSelfOrOffline) {
+        val isSelfOrLocalOnly = cleanTarget.isBlank() ||
+            (activeListeningUid != null && cleanTarget == activeListeningUid) ||
+            (activeListeningUid == null && dispatchLocallyIfSelf && (normalized.senderUid.isBlank() || normalized.senderUid == cleanTarget))
+        if (isSelfOrLocalOnly) {
             val updated = listOf(normalized) + _notifications.value.filterNot { it.id == normalized.id }
             saveCachedNotifications(updated)
             if (dispatchLocallyIfSelf) {

@@ -36,6 +36,14 @@ service cloud.firestore {
       return isAuthorizedAgentOfNetwork(netId)
         && get(/databases/$(database)/documents/global_role_directory/$(email)).data.get('permissions', {}).get('canGeneratePosCodes', false) == true;
     }
+    // Resolve the signed-in Distributor Agent's canonical agentId (fallback to access code) for strict row-level isolation.
+    function callerAgentId(netId) {
+      let email = tokenEmailLower();
+      let dir = get(/databases/$(database)/documents/global_role_directory/$(email)).data;
+      return isAuthorizedAgentOfNetwork(netId)
+        ? (dir.get('agentId', '') != '' ? dir.get('agentId', '') : dir.get('code', ''))
+        : '';
+    }
     // Is the signed-in user a POS merchant linked to (networkId, partyId) via users/{uid}/linked_pos_networks/{networkId}?
     function isLinkedPosForParty(netId, partyId) {
       return signedIn()
@@ -81,13 +89,16 @@ service cloud.firestore {
       allow read, write: if signedIn() && request.auth.uid == userId;
     }
 
-    // 1c. User In-App & Push Notifications Center
-    // - Owner can read & delete own notifications, and ONLY update the `isRead` boolean field.
+    // 1c. User In-App & Push Notifications Center (Strict Recipient Isolation)
+    // - Owner can read & delete ONLY own notifications where recipientUid == auth.uid, and ONLY update `isRead`.
     // - Connected network peers (POS merchants, authorized Agents, Network Owner, or System Admin)
-    //   can create new unread notifications for orders, complaints, approvals, and alerts.
+    //   can create new unread notifications strictly addressed to `userId` (`recipientUid == userId`).
     match /users/{userId}/notifications/{notificationId} {
-      allow read: if signedIn() && request.auth.uid == userId;
+      allow read: if signedIn()
+        && request.auth.uid == userId
+        && resource.data.get('recipientUid', userId) == request.auth.uid;
       allow create: if signedIn()
+        && request.resource.data.get('recipientUid', userId) == userId
         && request.resource.data.get('title', '') is string
         && request.resource.data.get('title', '').size() > 0
         && request.resource.data.get('body', '') is string
@@ -99,10 +110,12 @@ service cloud.firestore {
           || isLinkedPosOfNetwork(userId)
           || (request.resource.data.get('networkId', '') != ''
               && (request.auth.uid == request.resource.data.get('networkId', '')
-                  || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))))
+                  || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
+                  || isLinkedPosOfNetwork(request.resource.data.get('networkId', ''))))
         );
       allow update: if signedIn()
         && request.auth.uid == userId
+        && resource.data.get('recipientUid', userId) == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
         && request.resource.data.get('isRead', false) is bool;
       allow delete: if signedIn() && request.auth.uid == userId;
@@ -310,26 +323,96 @@ service cloud.firestore {
             || isLinkedPosForParty(networkId, partyId));
     }
 
+    // Approved Network Card Packages (Owner writes; Owner, Authorized Agents, and Linked POS read)
+    match /networks/{networkId}/packages/{packageId} {
+      allow read: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosOfNetwork(networkId));
+      allow write: if signedIn()
+        && !isCallerSubordinateRole()
+        && request.auth.uid == networkId;
+    }
+
+    // POS Restock Orders (Strict Agent Scoping: Agents read/update ONLY orders assigned to them)
     match /networks/{networkId}/pos_orders/{orderId} {
       allow read: if signedIn()
         && (request.auth.uid == networkId
-            || isAuthorizedAgentOfNetwork(networkId)
-            || isLinkedPosOfNetwork(networkId));
-      allow write: if signedIn()
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid))
+            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+      allow create: if signedIn()
         && (request.auth.uid == networkId
             || isAuthorizedAgentOfNetwork(networkId)
-            || isLinkedPosOfNetwork(networkId));
+            || isLinkedPosForParty(networkId, request.resource.data.get('partyId', '')));
+      allow update: if signedIn()
+        && (request.auth.uid == networkId
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid))
+            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+      allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
     }
 
+    // POS Support Tickets (Strict Agent Scoping: Agents read/update ONLY tickets assigned to them)
     match /networks/{networkId}/pos_tickets/{ticketId} {
       allow read: if signedIn()
         && (request.auth.uid == networkId
-            || isAuthorizedAgentOfNetwork(networkId)
-            || isLinkedPosOfNetwork(networkId));
-      allow write: if signedIn()
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid))
+            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+      allow create: if signedIn()
         && (request.auth.uid == networkId
             || isAuthorizedAgentOfNetwork(networkId)
-            || isLinkedPosOfNetwork(networkId));
+            || isLinkedPosForParty(networkId, request.resource.data.get('partyId', '')));
+      allow update: if signedIn()
+        && (request.auth.uid == networkId
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid))
+            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+      allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
+    }
+
+    // POS Complaints alias collection (Strict Agent Scoping)
+    match /networks/{networkId}/pos_complaints/{complaintId} {
+      allow read: if signedIn()
+        && (request.auth.uid == networkId
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid))
+            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+      allow create: if signedIn()
+        && (request.auth.uid == networkId
+            || isAuthorizedAgentOfNetwork(networkId)
+            || isLinkedPosForParty(networkId, request.resource.data.get('partyId', '')));
+      allow update: if signedIn()
+        && (request.auth.uid == networkId
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid)));
+      allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
+    }
+
+    // Network-scoped POS Transfers (Strict Agent Scoping)
+    match /networks/{networkId}/pos_transfers/{transferId} {
+      allow get, list: if signedIn() && (
+        request.auth.uid == networkId
+        || (isAuthorizedAgentOfNetwork(networkId)
+            && (resource.data.get('fromHolderId', '') == callerAgentId(networkId)
+                || resource.data.get('toHolderId', '') == callerAgentId(networkId)
+                || resource.data.get('issuedByUid', '') == request.auth.uid))
+        || isLinkedPosForParty(networkId, resource.data.get('partyId', ''))
+      );
+      allow create: if signedIn() && (
+        (!isCallerSubordinateRole() && request.auth.uid == networkId)
+        || (isAuthorizedAgentOfNetwork(networkId)
+            && (request.resource.data.get('fromHolderId', '') == callerAgentId(networkId)
+                || request.resource.data.get('issuedByUid', '') == request.auth.uid))
+      );
+      allow update, delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
     }
 
     // 7. Smart Hierarchical Voucher Wallet & Transfers (Strict Network & Role Scoped)
@@ -360,21 +443,31 @@ service cloud.firestore {
     match /voucher_transfers/{transferId} {
       allow get: if signedIn() && (
         request.auth.uid == resource.data.get('networkId', '')
-        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || (isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+            && (resource.data.get('fromHolderId', '') == callerAgentId(resource.data.get('networkId', ''))
+                || resource.data.get('toHolderId', '') == callerAgentId(resource.data.get('networkId', ''))
+                || resource.data.get('issuedByUid', '') == request.auth.uid))
         || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
       );
       allow list: if signedIn() && (
         request.auth.uid == resource.data.get('networkId', '')
-        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || (isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+            && (resource.data.get('fromHolderId', '') == callerAgentId(resource.data.get('networkId', ''))
+                || resource.data.get('toHolderId', '') == callerAgentId(resource.data.get('networkId', ''))
+                || resource.data.get('issuedByUid', '') == request.auth.uid))
         || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
       );
       allow create: if signedIn() && (
         (!isCallerSubordinateRole() && (request.resource.data.get('networkId', '') == request.auth.uid || request.resource.data.get('fromHolderId', '') == 'ADMIN'))
-        || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
+        || (isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
+            && (request.resource.data.get('fromHolderId', '') == callerAgentId(request.resource.data.get('networkId', ''))
+                || request.resource.data.get('issuedByUid', '') == request.auth.uid))
       );
       allow update: if signedIn() && (
         request.auth.uid == resource.data.get('networkId', '')
-        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+        || (isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
+            && (resource.data.get('fromHolderId', '') == callerAgentId(resource.data.get('networkId', ''))
+                || resource.data.get('issuedByUid', '') == request.auth.uid))
       );
       allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == resource.data.get('networkId', '');
     }

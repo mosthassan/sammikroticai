@@ -194,7 +194,9 @@ data class AccessCodeEntry(
     val permissions: AgentPermissions = AgentPermissions(),
     val isActive: Boolean = true,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
-    val ownerUid: String = ""
+    val ownerUid: String = "",
+    val assignedAgentId: String? = null,
+    val assignedAgentUid: String? = null
 ) {
     val effectivePinHash: String
         get() = agentPinHash.ifBlank { computePinHash(code, agentPin) }
@@ -231,7 +233,9 @@ data class AccessCodeEntry(
         "permissions" to permissions.toMap(),
         "isActive" to isActive,
         "createdAtEpochMs" to createdAtEpochMs,
-        "ownerUid" to ownerUid
+        "ownerUid" to ownerUid,
+        "assignedAgentId" to (assignedAgentId ?: ""),
+        "assignedAgentUid" to (assignedAgentUid ?: "")
     )
 
     fun toPublicCloudMap(): Map<String, Any?> = mapOf(
@@ -250,7 +254,9 @@ data class AccessCodeEntry(
         "permissions" to permissions.toMap(),
         "isActive" to isActive,
         "createdAtEpochMs" to createdAtEpochMs,
-        "ownerUid" to ownerUid
+        "ownerUid" to ownerUid,
+        "assignedAgentId" to (assignedAgentId ?: ""),
+        "assignedAgentUid" to (assignedAgentUid ?: "")
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -270,6 +276,8 @@ data class AccessCodeEntry(
         put("isActive", isActive)
         put("createdAtEpochMs", createdAtEpochMs)
         put("ownerUid", ownerUid)
+        put("assignedAgentId", assignedAgentId ?: "")
+        put("assignedAgentUid", assignedAgentUid ?: "")
     }
 
     companion object {
@@ -446,7 +454,9 @@ data class AccessCodeEntry(
                 permissions = AgentPermissions.fromMap(permsMap),
                 isActive = (map["isActive"] as? Boolean) ?: true,
                 createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis(),
-                ownerUid = map["ownerUid"]?.toString().orEmpty()
+                ownerUid = map["ownerUid"]?.toString().orEmpty(),
+                assignedAgentId = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                assignedAgentUid = map["assignedAgentUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
             )
         }
 
@@ -476,7 +486,9 @@ data class AccessCodeEntry(
                 permissions = AgentPermissions.fromJson(json.optJSONObject("permissions")),
                 isActive = json.optBoolean("isActive", true),
                 createdAtEpochMs = json.optLong("createdAtEpochMs", System.currentTimeMillis()),
-                ownerUid = json.optString("ownerUid", "")
+                ownerUid = json.optString("ownerUid", ""),
+                assignedAgentId = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() },
+                assignedAgentUid = json.optString("assignedAgentUid", "").trim().takeIf { it.isNotBlank() }
             )
         }
     }
@@ -497,7 +509,9 @@ data class UserSession(
     val networkId: String = "DEFAULT_ORG",
     val networkName: String = "",
     val accessCode: String? = null,
-    val agentPermissions: AgentPermissions = AgentPermissions.FULL_OWNER
+    val agentPermissions: AgentPermissions = AgentPermissions.FULL_OWNER,
+    val assignedAgentId: String? = null,
+    val assignedAgentUid: String? = null
 )
 
 /**
@@ -686,13 +700,41 @@ data class PosRestockOrder(
     val note: String? = null,
     val status: RestockOrderStatus = RestockOrderStatus.PENDING,
     val handledBy: String? = null,
-    val updatedAtEpochMs: Long = createdAtEpochMs
+    val updatedAtEpochMs: Long = createdAtEpochMs,
+    val assignedAgentId: String? = null,
+    val targetRecipientUid: String? = null
 ) {
     val estimatedTotal: Long
         get() = items.sumOf { it.lineTotal }
 
     val totalRequestedCards: Int
         get() = items.sumOf { it.requestedQuantity }
+
+    fun isVisibleToRole(
+        role: AppUserRole,
+        currentAgentIds: Set<String> = emptySet(),
+        currentUid: String? = null,
+        boundPartyId: String? = null,
+        assignedPartyIds: Set<String> = emptySet()
+    ): Boolean {
+        return when (role) {
+            AppUserRole.NETWORK_OWNER -> true
+            AppUserRole.DISTRIBUTOR_AGENT -> {
+                val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                val cleanUid = currentUid?.trim().orEmpty()
+                val orderAgent = assignedAgentId?.trim().orEmpty()
+                val orderTargetUid = targetRecipientUid?.trim().orEmpty()
+                val matchesAgent = orderAgent.isNotBlank() && normalizedIds.any { it.equals(orderAgent, ignoreCase = true) }
+                val matchesTargetUid = cleanUid.isNotBlank() && orderTargetUid.equals(cleanUid, ignoreCase = true)
+                val matchesAssignedParty = partyId.isNotBlank() && assignedPartyIds.contains(partyId)
+                matchesAgent || matchesTargetUid || matchesAssignedParty
+            }
+            AppUserRole.POS_MERCHANT -> {
+                val cleanParty = boundPartyId?.trim().orEmpty()
+                cleanParty.isNotBlank() && partyId.trim() == cleanParty
+            }
+        }
+    }
 
     fun buildWhatsAppReminderMessage(networkName: String = ""): String {
         val itemsSummary = items.joinToString(" + ") { "${it.requestedQuantity} × ${it.packageName}" }
@@ -714,7 +756,9 @@ data class PosRestockOrder(
         "note" to (note ?: ""),
         "status" to status.name,
         "handledBy" to (handledBy ?: ""),
-        "updatedAtEpochMs" to updatedAtEpochMs
+        "updatedAtEpochMs" to updatedAtEpochMs,
+        "assignedAgentId" to (assignedAgentId ?: ""),
+        "targetRecipientUid" to (targetRecipientUid ?: "")
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -730,6 +774,8 @@ data class PosRestockOrder(
         put("status", status.name)
         put("handledBy", handledBy ?: "")
         put("updatedAtEpochMs", updatedAtEpochMs)
+        put("assignedAgentId", assignedAgentId ?: "")
+        put("targetRecipientUid", targetRecipientUid ?: "")
     }
 
     companion object {
@@ -751,7 +797,9 @@ data class PosRestockOrder(
                 note = map["note"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
                 status = RestockOrderStatus.fromNameOrDefault(map["status"]?.toString()),
                 handledBy = map["handledBy"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
-                updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: created
+                updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: created,
+                assignedAgentId = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                targetRecipientUid = map["targetRecipientUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
             )
         }
 
@@ -777,7 +825,9 @@ data class PosRestockOrder(
                 note = json.optString("note", "").trim().takeIf { it.isNotBlank() },
                 status = RestockOrderStatus.fromNameOrDefault(json.optString("status")),
                 handledBy = json.optString("handledBy", "").trim().takeIf { it.isNotBlank() },
-                updatedAtEpochMs = json.optLong("updatedAtEpochMs", created)
+                updatedAtEpochMs = json.optLong("updatedAtEpochMs", created),
+                assignedAgentId = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() },
+                targetRecipientUid = json.optString("targetRecipientUid", "").trim().takeIf { it.isNotBlank() }
             )
         }
     }
@@ -834,8 +884,36 @@ data class PosSupportTicket(
     val status: TicketStatus = TicketStatus.OPEN,
     val adminReply: String? = null,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
-    val resolvedAtEpochMs: Long? = null
+    val resolvedAtEpochMs: Long? = null,
+    val assignedAgentId: String? = null,
+    val targetRecipientUid: String? = null
 ) {
+    fun isVisibleToRole(
+        role: AppUserRole,
+        currentAgentIds: Set<String> = emptySet(),
+        currentUid: String? = null,
+        boundPartyId: String? = null,
+        assignedPartyIds: Set<String> = emptySet()
+    ): Boolean {
+        return when (role) {
+            AppUserRole.NETWORK_OWNER -> true
+            AppUserRole.DISTRIBUTOR_AGENT -> {
+                val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                val cleanUid = currentUid?.trim().orEmpty()
+                val ticketAgent = assignedAgentId?.trim().orEmpty()
+                val ticketTargetUid = targetRecipientUid?.trim().orEmpty()
+                val matchesAgent = ticketAgent.isNotBlank() && normalizedIds.any { it.equals(ticketAgent, ignoreCase = true) }
+                val matchesTargetUid = cleanUid.isNotBlank() && ticketTargetUid.equals(cleanUid, ignoreCase = true)
+                val matchesAssignedParty = partyId.isNotBlank() && assignedPartyIds.contains(partyId)
+                matchesAgent || matchesTargetUid || matchesAssignedParty
+            }
+            AppUserRole.POS_MERCHANT -> {
+                val cleanParty = boundPartyId?.trim().orEmpty()
+                cleanParty.isNotBlank() && partyId.trim() == cleanParty
+            }
+        }
+    }
+
     fun toMap(): Map<String, Any?> = mapOf(
         "ticketId" to ticketId,
         "networkId" to networkId,
@@ -847,7 +925,9 @@ data class PosSupportTicket(
         "status" to status.name,
         "adminReply" to (adminReply ?: ""),
         "createdAtEpochMs" to createdAtEpochMs,
-        "resolvedAtEpochMs" to (resolvedAtEpochMs ?: -1L)
+        "resolvedAtEpochMs" to (resolvedAtEpochMs ?: -1L),
+        "assignedAgentId" to (assignedAgentId ?: ""),
+        "targetRecipientUid" to (targetRecipientUid ?: "")
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -862,6 +942,8 @@ data class PosSupportTicket(
         put("adminReply", adminReply ?: "")
         put("createdAtEpochMs", createdAtEpochMs)
         put("resolvedAtEpochMs", resolvedAtEpochMs ?: -1L)
+        put("assignedAgentId", assignedAgentId ?: "")
+        put("targetRecipientUid", targetRecipientUid ?: "")
     }
 
     companion object {
@@ -881,7 +963,9 @@ data class PosSupportTicket(
                 status = TicketStatus.fromNameOrDefault(map["status"]?.toString()),
                 adminReply = map["adminReply"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
                 createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis(),
-                resolvedAtEpochMs = resolvedRaw.takeIf { it > 0L }
+                resolvedAtEpochMs = resolvedRaw.takeIf { it > 0L },
+                assignedAgentId = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                targetRecipientUid = map["targetRecipientUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
             )
         }
 
@@ -901,7 +985,9 @@ data class PosSupportTicket(
                 status = TicketStatus.fromNameOrDefault(json.optString("status")),
                 adminReply = json.optString("adminReply", "").trim().takeIf { it.isNotBlank() },
                 createdAtEpochMs = json.optLong("createdAtEpochMs", System.currentTimeMillis()),
-                resolvedAtEpochMs = resolvedRaw.takeIf { it > 0L }
+                resolvedAtEpochMs = resolvedRaw.takeIf { it > 0L },
+                assignedAgentId = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() },
+                targetRecipientUid = json.optString("targetRecipientUid", "").trim().takeIf { it.isNotBlank() }
             )
         }
     }
@@ -1082,7 +1168,9 @@ data class LinkedPosNetwork(
     val accessCode: String,
     val boundAtEpochMs: Long = System.currentTimeMillis(),
     val isActive: Boolean = true,
-    val ownerUid: String = ""
+    val ownerUid: String = "",
+    val assignedAgentId: String? = null,
+    val assignedAgentUid: String? = null
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "networkId" to networkId,
@@ -1092,7 +1180,9 @@ data class LinkedPosNetwork(
         "accessCode" to accessCode,
         "boundAtEpochMs" to boundAtEpochMs,
         "isActive" to isActive,
-        "ownerUid" to ownerUid
+        "ownerUid" to ownerUid,
+        "assignedAgentId" to (assignedAgentId ?: ""),
+        "assignedAgentUid" to (assignedAgentUid ?: "")
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -1104,6 +1194,8 @@ data class LinkedPosNetwork(
         put("boundAtEpochMs", boundAtEpochMs)
         put("isActive", isActive)
         put("ownerUid", ownerUid)
+        put("assignedAgentId", assignedAgentId ?: "")
+        put("assignedAgentUid", assignedAgentUid ?: "")
     }
 
     companion object {
@@ -1121,7 +1213,9 @@ data class LinkedPosNetwork(
                 accessCode = accessCode,
                 boundAtEpochMs = (map["boundAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis(),
                 isActive = (map["isActive"] as? Boolean) ?: true,
-                ownerUid = map["ownerUid"]?.toString()?.trim().orEmpty()
+                ownerUid = map["ownerUid"]?.toString()?.trim().orEmpty(),
+                assignedAgentId = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                assignedAgentUid = map["assignedAgentUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
             )
         }
 
@@ -1139,7 +1233,9 @@ data class LinkedPosNetwork(
                 accessCode = accessCode,
                 boundAtEpochMs = json.optLong("boundAtEpochMs", System.currentTimeMillis()),
                 isActive = json.optBoolean("isActive", true),
-                ownerUid = json.optString("ownerUid", "").trim()
+                ownerUid = json.optString("ownerUid", "").trim(),
+                assignedAgentId = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() },
+                assignedAgentUid = json.optString("assignedAgentUid", "").trim().takeIf { it.isNotBlank() }
             )
         }
     }

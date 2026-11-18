@@ -163,6 +163,33 @@ class NotificationSystemUnitTest {
     }
 
     @Test
+    fun resolvePosNotificationRecipient_routesExclusivelyToAssignedAgentOrOwnerFallback() {
+        // 1. Assigned Agent UID takes top priority (exclusive to that agent)
+        val toAgentUid = NotificationRepository.resolvePosNotificationRecipient(
+            assignedAgentUid = "UID_AGENT_ANIR",
+            assignedAgentId = "AGENT_ANIR",
+            networkOwnerUid = "UID_OWNER_MAIN"
+        )
+        assertEquals("UID_AGENT_ANIR", toAgentUid)
+
+        // 2. When UID is unavailable, falls back to assignedAgentId (still exclusive, never broadcast)
+        val toAgentId = NotificationRepository.resolvePosNotificationRecipient(
+            assignedAgentUid = null,
+            assignedAgentId = "AGENT_ANIR",
+            networkOwnerUid = "UID_OWNER_MAIN"
+        )
+        assertEquals("AGENT_ANIR", toAgentId)
+
+        // 3. When POS is not assigned to any agent, routes exclusively to Network Owner
+        val toOwner = NotificationRepository.resolvePosNotificationRecipient(
+            assignedAgentUid = null,
+            assignedAgentId = null,
+            networkOwnerUid = "UID_OWNER_MAIN"
+        )
+        assertEquals("UID_OWNER_MAIN", toOwner)
+    }
+
+    @Test
     fun firestoreRules_containsNotificationAndFcmTokenRules() {
         val candidates = listOf(File("firestore.rules"), File("../firestore.rules"))
         val rulesFile = candidates.firstOrNull { it.exists() }
@@ -170,6 +197,9 @@ class NotificationSystemUnitTest {
         val text = rulesFile?.readText().orEmpty()
         assertTrue(text.contains("match /users/{userId}/fcmTokens/{tokenId}"))
         assertTrue(text.contains("match /users/{userId}/notifications/{notificationId}"))
+        assertTrue(text.contains("resource.data.get('recipientUid', userId) == request.auth.uid"))
+        assertTrue(text.contains("request.resource.data.get('recipientUid', userId) == userId"))
         assertTrue(text.contains("affectedKeys().hasOnly(['isRead'])"))
     }
 }
+

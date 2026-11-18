@@ -236,7 +236,8 @@ class FirestoreSyncManager(
     private val deviceDao: DeviceDao? = null,
     private val firestoreAdapter: FirestoreAdapter? = null,
     var activeRoleProvider: (() -> com.example.data.auth.AppUserRole)? = null,
-    var authUidProvider: (() -> String?)? = null
+    var authUidProvider: (() -> String?)? = null,
+    var activeAgentIdProvider: (() -> String?)? = null
 ) {
     var lastCloudBindWarning: String? = null
         private set
@@ -2033,20 +2034,58 @@ class FirestoreSyncManager(
      */
     suspend fun pullPosRestockOrders(
         networkId: String,
-        partyId: String? = null
+        partyId: String? = null,
+        role: com.example.data.auth.AppUserRole? = activeRoleProvider?.invoke(),
+        agentIds: Set<String> = activeAgentIdProvider?.invoke()?.let { setOf(it) } ?: emptySet(),
+        currentUid: String? = authUidProvider?.invoke()
     ): List<com.example.data.auth.PosRestockOrder> = withContext(Dispatchers.IO) {
         val safeNetId = sanitizeNetworkId(networkId)
+        val effectiveRole = role ?: com.example.data.auth.AppUserRole.NETWORK_OWNER
+        val cleanAgentIds = agentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val primaryAgentId = cleanAgentIds.firstOrNull().orEmpty()
+        val cleanUid = currentUid?.trim().orEmpty()
+
         val mergedById = getAllLocalOrdersFallback(partyId)
+            .filter { order ->
+                order.isVisibleToRole(
+                    role = effectiveRole,
+                    currentAgentIds = cleanAgentIds,
+                    currentUid = cleanUid,
+                    boundPartyId = partyId
+                )
+            }
             .associateBy { it.orderId }
             .toMutableMap()
 
         val adapter = effectiveAdapter
         if (adapter.isAvailable()) {
             try {
-                val docs = adapter.listCollection("networks/$safeNetId/pos_orders")
-                docs.forEach { (_, map) ->
+                val remoteMaps: List<Map<String, Any?>> = when {
+                    effectiveRole == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank() -> {
+                        val byAgent = adapter.queryCollection("networks/$safeNetId/pos_orders", "assignedAgentId", primaryAgentId)
+                        val byTargetUid = if (cleanUid.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_orders", "targetRecipientUid", cleanUid)
+                        } else emptyList()
+                        byAgent + byTargetUid
+                    }
+                    !partyId.isNullOrBlank() -> {
+                        adapter.queryCollection("networks/$safeNetId/pos_orders", "partyId", partyId.trim())
+                    }
+                    else -> {
+                        adapter.listCollection("networks/$safeNetId/pos_orders").map { it.second }
+                    }
+                }
+                remoteMaps.forEach { map ->
                     val remote = com.example.data.auth.PosRestockOrder.fromMap(map)
-                    if (remote != null && (partyId.isNullOrBlank() || remote.partyId == partyId)) {
+                    if (remote != null &&
+                        (partyId.isNullOrBlank() || remote.partyId == partyId) &&
+                        remote.isVisibleToRole(
+                            role = effectiveRole,
+                            currentAgentIds = cleanAgentIds,
+                            currentUid = cleanUid,
+                            boundPartyId = partyId
+                        )
+                    ) {
                         val existing = mergedById[remote.orderId]
                         if (existing == null || remote.updatedAtEpochMs >= existing.updatedAtEpochMs) {
                             mergedById[remote.orderId] = remote
@@ -2128,20 +2167,58 @@ class FirestoreSyncManager(
      */
     suspend fun pullPosSupportTickets(
         networkId: String,
-        partyId: String? = null
+        partyId: String? = null,
+        role: com.example.data.auth.AppUserRole? = activeRoleProvider?.invoke(),
+        agentIds: Set<String> = activeAgentIdProvider?.invoke()?.let { setOf(it) } ?: emptySet(),
+        currentUid: String? = authUidProvider?.invoke()
     ): List<com.example.data.auth.PosSupportTicket> = withContext(Dispatchers.IO) {
         val safeNetId = sanitizeNetworkId(networkId)
+        val effectiveRole = role ?: com.example.data.auth.AppUserRole.NETWORK_OWNER
+        val cleanAgentIds = agentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val primaryAgentId = cleanAgentIds.firstOrNull().orEmpty()
+        val cleanUid = currentUid?.trim().orEmpty()
+
         val mergedById = getAllLocalTicketsFallback(partyId)
+            .filter { ticket ->
+                ticket.isVisibleToRole(
+                    role = effectiveRole,
+                    currentAgentIds = cleanAgentIds,
+                    currentUid = cleanUid,
+                    boundPartyId = partyId
+                )
+            }
             .associateBy { it.ticketId }
             .toMutableMap()
 
         val adapter = effectiveAdapter
         if (adapter.isAvailable()) {
             try {
-                val docs = adapter.listCollection("networks/$safeNetId/pos_tickets")
-                docs.forEach { (_, map) ->
+                val remoteMaps: List<Map<String, Any?>> = when {
+                    effectiveRole == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank() -> {
+                        val byAgent = adapter.queryCollection("networks/$safeNetId/pos_tickets", "assignedAgentId", primaryAgentId)
+                        val byTargetUid = if (cleanUid.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_tickets", "targetRecipientUid", cleanUid)
+                        } else emptyList()
+                        byAgent + byTargetUid
+                    }
+                    !partyId.isNullOrBlank() -> {
+                        adapter.queryCollection("networks/$safeNetId/pos_tickets", "partyId", partyId.trim())
+                    }
+                    else -> {
+                        adapter.listCollection("networks/$safeNetId/pos_tickets").map { it.second }
+                    }
+                }
+                remoteMaps.forEach { map ->
                     val remote = com.example.data.auth.PosSupportTicket.fromMap(map)
-                    if (remote != null && (partyId.isNullOrBlank() || remote.partyId == partyId)) {
+                    if (remote != null &&
+                        (partyId.isNullOrBlank() || remote.partyId == partyId) &&
+                        remote.isVisibleToRole(
+                            role = effectiveRole,
+                            currentAgentIds = cleanAgentIds,
+                            currentUid = cleanUid,
+                            boundPartyId = partyId
+                        )
+                    ) {
                         val existing = mergedById[remote.ticketId]
                         val remoteTs = remote.resolvedAtEpochMs ?: remote.createdAtEpochMs
                         val existingTs = existing?.let { it.resolvedAtEpochMs ?: it.createdAtEpochMs } ?: 0L
@@ -2391,26 +2468,139 @@ class FirestoreSyncManager(
     private val _voucherTransfersFlow = MutableStateFlow<List<com.example.data.wallet.VoucherTransferRecord>>(emptyList())
     val voucherTransfersFlow: StateFlow<List<com.example.data.wallet.VoucherTransferRecord>> = _voucherTransfersFlow.asStateFlow()
 
+    private val _networkPackagesFlow = MutableStateFlow<List<com.example.data.local.entity.CardPackageEntity>>(emptyList())
+    val networkPackagesFlow: StateFlow<List<com.example.data.local.entity.CardPackageEntity>> = _networkPackagesFlow.asStateFlow()
+
+    /**
+     * Syncs a single [CardPackageEntity] definition to `networks/{networkId}/packages/{packageId}`
+     * so Field Agents & POS Merchants automatically see the network's approved packages.
+     */
+    suspend fun syncCardPackageToCloud(
+        networkId: String,
+        pkg: com.example.data.local.entity.CardPackageEntity
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        val safePkgId = sanitizePathSegment(pkg.id, "")
+        if (safePkgId.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرف الباقة غير صالح"))
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext Result.success(Unit)
+        return@withContext try {
+            val payload = mapOf(
+                "id" to safePkgId,
+                "networkId" to safeNetId,
+                "name" to pkg.name,
+                "durationOrQuota" to pkg.durationOrQuota,
+                "wholesalePriceMinor" to pkg.wholesalePriceMinor,
+                "retailPriceMinor" to pkg.retailPriceMinor,
+                "isActive" to pkg.isActive,
+                "updatedAtEpochMs" to System.currentTimeMillis()
+            )
+            adapter.set("networks/$safeNetId/packages/$safePkgId", payload, true)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "syncCardPackageToCloud warning: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Syncs all local [CardPackageEntity] definitions for the Network Owner to `networks/{networkId}/packages`.
+     */
+    suspend fun syncAllCardPackagesToCloud(
+        networkId: String,
+        packages: List<com.example.data.local.entity.CardPackageEntity>
+    ) = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        packages.forEach { pkg ->
+            syncCardPackageToCloud(safeNetId, pkg)
+        }
+    }
+
+    /**
+     * Pulls the approved card package definitions from `networks/{networkId}/packages`
+     * for Field Agents and POS Merchants, caches them in [networkPackagesFlow],
+     * and upserts them into local Room `card_packages` (definitions only, never Owner vault stock).
+     */
+    suspend fun pullNetworkCardPackages(
+        networkId: String
+    ): List<com.example.data.local.entity.CardPackageEntity> = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext _networkPackagesFlow.value
+        return@withContext try {
+            val docs = adapter.listCollection("networks/$safeNetId/packages")
+            val parsed = docs.mapNotNull { (docId, map) ->
+                val name = map["name"]?.toString()?.trim().orEmpty()
+                if (name.isBlank()) return@mapNotNull null
+                val id = map["id"]?.toString()?.trim().orEmpty().ifBlank { docId }
+                val wholesaleMinor = (map["wholesalePriceMinor"] as? Number)?.toLong() ?: 0L
+                val retailMinor = (map["retailPriceMinor"] as? Number)?.toLong() ?: wholesaleMinor
+                com.example.data.local.entity.CardPackageEntity(
+                    id = id,
+                    name = name,
+                    durationOrQuota = map["durationOrQuota"]?.toString()?.trim().orEmpty(),
+                    wholesalePriceMinor = wholesaleMinor,
+                    retailPriceMinor = retailMinor,
+                    isActive = (map["isActive"] as? Boolean) ?: true
+                )
+            }
+            if (parsed.isNotEmpty()) {
+                _networkPackagesFlow.value = parsed
+                parsed.forEach { pkg ->
+                    runCatching { db.cardPackageDao().insertPackage(pkg) }
+                }
+            }
+            parsed
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "pullNetworkCardPackages error: ${e.message}")
+            _networkPackagesFlow.value
+        }
+    }
+
     private var vouchersListenerRegistration: com.google.firebase.firestore.ListenerRegistration? = null
     private var transfersListenerRegistration: com.google.firebase.firestore.ListenerRegistration? = null
-    private var listeningWalletNetworkId: String? = null
+    private var transfersFromListenerRegistration: com.google.firebase.firestore.ListenerRegistration? = null
+    private var transfersIssuedListenerRegistration: com.google.firebase.firestore.ListenerRegistration? = null
+    private var listeningWalletScopeKey: String? = null
+    private val agentTransfersToCache = java.util.concurrent.ConcurrentHashMap<String, com.example.data.wallet.VoucherTransferRecord>()
+    private val agentTransfersFromCache = java.util.concurrent.ConcurrentHashMap<String, com.example.data.wallet.VoucherTransferRecord>()
+    private val agentTransfersIssuedCache = java.util.concurrent.ConcurrentHashMap<String, com.example.data.wallet.VoucherTransferRecord>()
 
     /**
      * Attaches real-time Firestore `SnapshotListener`s on `wallet_vouchers` and `voucher_transfers`
-     * scoped to [networkId] so Admin, Agent, and POS wallets update instantaneously.
+     * strictly scoped to [networkId] and the active user role (`NETWORK_OWNER`, `DISTRIBUTOR_AGENT`, or `POS_MERCHANT`).
      */
-    fun attachWalletRealtimeListeners(networkId: String) {
+    fun attachWalletRealtimeListeners(
+        networkId: String,
+        role: com.example.data.auth.AppUserRole = activeRoleProvider?.invoke() ?: com.example.data.auth.AppUserRole.NETWORK_OWNER,
+        agentIds: Set<String> = activeAgentIdProvider?.invoke()?.let { setOf(it) } ?: emptySet(),
+        currentUid: String? = authUidProvider?.invoke()
+    ) {
         val safeNetId = sanitizeNetworkId(networkId)
+        val cleanAgentIds = agentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val primaryAgentId = cleanAgentIds.firstOrNull().orEmpty()
+        val cleanUid = currentUid?.trim().orEmpty()
+        val scopeKey = "$safeNetId|${role.name}|$primaryAgentId|$cleanUid"
+
         if (firestoreAdapter != null) {
             // In test/adapter mode, no real Firebase ListenerRegistration is needed
             return
         }
         val fs = firestore ?: return
-        if (listeningWalletNetworkId == safeNetId && vouchersListenerRegistration != null) {
+        if (listeningWalletScopeKey == scopeKey && vouchersListenerRegistration != null) {
             return
         }
         detachWalletRealtimeListeners()
-        listeningWalletNetworkId = safeNetId
+        listeningWalletScopeKey = scopeKey
+
+        fun publishMergedAgentTransfers() {
+            val combined = (agentTransfersToCache.values + agentTransfersFromCache.values + agentTransfersIssuedCache.values)
+                .filter { it.networkId == safeNetId }
+                .filter { it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
+                .distinctBy { it.transferId }
+                .sortedByDescending { it.createdAt }
+            _voucherTransfersFlow.value = combined
+        }
 
         try {
             vouchersListenerRegistration = fs.collection("wallet_vouchers")
@@ -2428,20 +2618,72 @@ class FirestoreSyncManager(
                     }
                 }
 
-            transfersListenerRegistration = fs.collection("voucher_transfers")
-                .whereEqualTo("networkId", safeNetId)
-                .addSnapshotListener { snapshot, error ->
-                    if (error != null) {
-                        Log.w("FirestoreSyncManager", "voucher_transfers SnapshotListener error: ${error.message}")
-                        return@addSnapshotListener
+            if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank()) {
+                // Scoped Firestore queries for Agent: ONLY transfers TO this agent, FROM this agent, or ISSUED BY this agent UID
+                transfersListenerRegistration = fs.collection("voucher_transfers")
+                    .whereEqualTo("toHolderId", primaryAgentId)
+                    .addSnapshotListener { snapshot, error ->
+                        if (error != null) {
+                            Log.w("FirestoreSyncManager", "voucher_transfers (toHolderId) listener error: ${error.message}")
+                            return@addSnapshotListener
+                        }
+                        if (snapshot != null) {
+                            agentTransfersToCache.clear()
+                            snapshot.documents.mapNotNull { com.example.data.wallet.VoucherTransferRecord.fromMap(it.data) }
+                                .forEach { agentTransfersToCache[it.transferId] = it }
+                            publishMergedAgentTransfers()
+                        }
                     }
-                    if (snapshot != null) {
-                        val list = snapshot.documents.mapNotNull { doc ->
-                            com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
-                        }.sortedByDescending { it.createdAt }
-                        _voucherTransfersFlow.value = list
+
+                transfersFromListenerRegistration = fs.collection("voucher_transfers")
+                    .whereEqualTo("fromHolderId", primaryAgentId)
+                    .addSnapshotListener { snapshot, error ->
+                        if (error != null) {
+                            Log.w("FirestoreSyncManager", "voucher_transfers (fromHolderId) listener error: ${error.message}")
+                            return@addSnapshotListener
+                        }
+                        if (snapshot != null) {
+                            agentTransfersFromCache.clear()
+                            snapshot.documents.mapNotNull { com.example.data.wallet.VoucherTransferRecord.fromMap(it.data) }
+                                .forEach { agentTransfersFromCache[it.transferId] = it }
+                            publishMergedAgentTransfers()
+                        }
                     }
+
+                if (cleanUid.isNotBlank()) {
+                    transfersIssuedListenerRegistration = fs.collection("voucher_transfers")
+                        .whereEqualTo("issuedByUid", cleanUid)
+                        .addSnapshotListener { snapshot, error ->
+                            if (error != null) {
+                                Log.w("FirestoreSyncManager", "voucher_transfers (issuedByUid) listener error: ${error.message}")
+                                return@addSnapshotListener
+                            }
+                            if (snapshot != null) {
+                                agentTransfersIssuedCache.clear()
+                                snapshot.documents.mapNotNull { com.example.data.wallet.VoucherTransferRecord.fromMap(it.data) }
+                                    .forEach { agentTransfersIssuedCache[it.transferId] = it }
+                                publishMergedAgentTransfers()
+                            }
+                        }
                 }
+            } else {
+                transfersListenerRegistration = fs.collection("voucher_transfers")
+                    .whereEqualTo("networkId", safeNetId)
+                    .addSnapshotListener { snapshot, error ->
+                        if (error != null) {
+                            Log.w("FirestoreSyncManager", "voucher_transfers SnapshotListener error: ${error.message}")
+                            return@addSnapshotListener
+                        }
+                        if (snapshot != null) {
+                            val list = snapshot.documents.mapNotNull { doc ->
+                                com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
+                            }
+                                .filter { it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
+                                .sortedByDescending { it.createdAt }
+                            _voucherTransfersFlow.value = list
+                        }
+                    }
+            }
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "attachWalletRealtimeListeners failed: ${e.message}")
         }
@@ -2450,9 +2692,16 @@ class FirestoreSyncManager(
     fun detachWalletRealtimeListeners() {
         runCatching { vouchersListenerRegistration?.remove() }
         runCatching { transfersListenerRegistration?.remove() }
+        runCatching { transfersFromListenerRegistration?.remove() }
+        runCatching { transfersIssuedListenerRegistration?.remove() }
         vouchersListenerRegistration = null
         transfersListenerRegistration = null
-        listeningWalletNetworkId = null
+        transfersFromListenerRegistration = null
+        transfersIssuedListenerRegistration = null
+        listeningWalletScopeKey = null
+        agentTransfersToCache.clear()
+        agentTransfersFromCache.clear()
+        agentTransfersIssuedCache.clear()
     }
 
     var lastWalletSaveQueuedOffline: Boolean = false
@@ -2598,15 +2847,24 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Force-fetches all `wallet_vouchers` and `voucher_transfers` for [networkId] directly from the server.
+     * Force-fetches all `wallet_vouchers` and role-scoped `voucher_transfers` for [networkId] directly from the server.
      */
-    suspend fun refreshWalletVouchersFromCloud(networkId: String): Result<List<com.example.data.wallet.WalletVoucher>> = withContext(Dispatchers.IO) {
+    suspend fun refreshWalletVouchersFromCloud(
+        networkId: String,
+        role: com.example.data.auth.AppUserRole = activeRoleProvider?.invoke() ?: com.example.data.auth.AppUserRole.NETWORK_OWNER,
+        agentIds: Set<String> = activeAgentIdProvider?.invoke()?.let { setOf(it) } ?: emptySet(),
+        currentUid: String? = authUidProvider?.invoke()
+    ): Result<List<com.example.data.wallet.WalletVoucher>> = withContext(Dispatchers.IO) {
         val safeNetId = sanitizeNetworkId(networkId)
+        val cleanAgentIds = agentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val primaryAgentId = cleanAgentIds.firstOrNull().orEmpty()
+        val cleanUid = currentUid?.trim().orEmpty()
         try {
             // Attempt to flush any locally queued offline vouchers first
             flushPendingWalletVouchersQueue()
             val pendingLocalVouchers = readPendingQueuedVouchers().filter { it.networkId == safeNetId }
-            val pendingLocalTransfers = readPendingQueuedTransfers().filter { it.networkId == safeNetId }
+            val pendingLocalTransfers = readPendingQueuedTransfers()
+                .filter { it.networkId == safeNetId && it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
 
             if (firestoreAdapter != null) {
                 if (!firestoreAdapter.isAvailable() && pendingLocalVouchers.isNotEmpty()) {
@@ -2616,6 +2874,7 @@ class FirestoreSyncManager(
                     _walletVouchersFlow.value = mergedOffline
                     if (pendingLocalTransfers.isNotEmpty()) {
                         _voucherTransfersFlow.value = (pendingLocalTransfers + _voucherTransfersFlow.value)
+                            .filter { it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
                             .distinctBy { it.transferId }
                             .sortedByDescending { it.createdAt }
                     }
@@ -2627,10 +2886,21 @@ class FirestoreSyncManager(
                 }.filter { it.networkId == safeNetId }).distinctBy { it.id }.sortedByDescending { it.createdAt }
                 _walletVouchersFlow.value = vouchers
 
-                val rawTransfers = firestoreAdapter.listCollection("voucher_transfers")
-                val transfers = (pendingLocalTransfers + rawTransfers.mapNotNull { (_, map) ->
+                val rawTransferMaps: List<Map<String, Any?>> = if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank()) {
+                    val toMaps = firestoreAdapter.queryCollection("voucher_transfers", "toHolderId", primaryAgentId)
+                    val fromMaps = firestoreAdapter.queryCollection("voucher_transfers", "fromHolderId", primaryAgentId)
+                    val issuedMaps = if (cleanUid.isNotBlank()) {
+                        firestoreAdapter.queryCollection("voucher_transfers", "issuedByUid", cleanUid)
+                    } else emptyList()
+                    toMaps + fromMaps + issuedMaps
+                } else {
+                    firestoreAdapter.listCollection("voucher_transfers").map { it.second }
+                }
+                val transfers = (pendingLocalTransfers + rawTransferMaps.mapNotNull { map ->
                     com.example.data.wallet.VoucherTransferRecord.fromMap(map)
-                }.filter { it.networkId == safeNetId }).distinctBy { it.transferId }.sortedByDescending { it.createdAt }
+                }.filter { it.networkId == safeNetId && it.isVisibleToRole(role, cleanAgentIds, cleanUid) })
+                    .distinctBy { it.transferId }
+                    .sortedByDescending { it.createdAt }
                 _voucherTransfersFlow.value = transfers
                 return@withContext Result.success(vouchers)
             }
@@ -2658,20 +2928,47 @@ class FirestoreSyncManager(
             }).distinctBy { it.id }.sortedByDescending { it.createdAt }
             _walletVouchersFlow.value = vouchers
 
-            val transfersSnap = runCatching {
-                fs.collection("voucher_transfers")
-                    .whereEqualTo("networkId", safeNetId)
-                    .get(com.google.firebase.firestore.Source.SERVER)
-                    .await()
-            }.getOrNull()
-            if (transfersSnap != null || pendingLocalTransfers.isNotEmpty()) {
-                val cloudTransfers = transfersSnap?.documents?.mapNotNull { doc ->
-                    com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
-                }.orEmpty()
-                _voucherTransfersFlow.value = (pendingLocalTransfers + cloudTransfers)
-                    .distinctBy { it.transferId }
-                    .sortedByDescending { it.createdAt }
-            }
+            val cloudTransfers: List<com.example.data.wallet.VoucherTransferRecord> =
+                if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank()) {
+                    val toSnap = runCatching {
+                        fs.collection("voucher_transfers")
+                            .whereEqualTo("toHolderId", primaryAgentId)
+                            .get(com.google.firebase.firestore.Source.SERVER)
+                            .await()
+                    }.getOrNull()
+                    val fromSnap = runCatching {
+                        fs.collection("voucher_transfers")
+                            .whereEqualTo("fromHolderId", primaryAgentId)
+                            .get(com.google.firebase.firestore.Source.SERVER)
+                            .await()
+                    }.getOrNull()
+                    val issuedSnap = if (cleanUid.isNotBlank()) {
+                        runCatching {
+                            fs.collection("voucher_transfers")
+                                .whereEqualTo("issuedByUid", cleanUid)
+                                .get(com.google.firebase.firestore.Source.SERVER)
+                                .await()
+                        }.getOrNull()
+                    } else null
+                    val combinedDocs = (toSnap?.documents.orEmpty() + fromSnap?.documents.orEmpty() + issuedSnap?.documents.orEmpty())
+                    combinedDocs.mapNotNull { doc ->
+                        com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
+                    }.filter { it.networkId == safeNetId && it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
+                } else {
+                    val transfersSnap = runCatching {
+                        fs.collection("voucher_transfers")
+                            .whereEqualTo("networkId", safeNetId)
+                            .get(com.google.firebase.firestore.Source.SERVER)
+                            .await()
+                    }.getOrNull()
+                    transfersSnap?.documents?.mapNotNull { doc ->
+                        com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
+                    }.orEmpty().filter { it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
+                }
+
+            _voucherTransfersFlow.value = (pendingLocalTransfers + cloudTransfers)
+                .distinctBy { it.transferId }
+                .sortedByDescending { it.createdAt }
 
             Result.success(vouchers)
         } catch (e: Exception) {
@@ -2912,7 +3209,9 @@ class FirestoreSyncManager(
                 quantity = quantity,
                 totalAmountMinor = unitPrice * 100L * quantity,
                 paymentMode = paymentMode,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                issuedByUid = authUidProvider?.invoke()?.trim().orEmpty()
+                    .ifBlank { effectiveAdapter.currentAuthUid()?.trim().orEmpty() }
             )
 
             if (firestoreAdapter != null) {

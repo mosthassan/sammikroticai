@@ -202,8 +202,44 @@ data class VoucherTransferRecord(
     val quantity: Int,
     val totalAmountMinor: Long = unitPriceMinor * quantity,
     val paymentMode: VoucherTransferPaymentMode = VoucherTransferPaymentMode.CREDIT,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val issuedByUid: String = ""
 ) {
+    /**
+     * Strict Data Isolation policy for transfer history:
+     * - NETWORK_OWNER: sees all network transfers.
+     * - DISTRIBUTOR_AGENT: sees ONLY transfers received by this agent (`toHolderId`)
+     *   or executed by this agent (`fromHolderId` or `issuedByUid`).
+     *   Never sees Owner->OtherPOS or OtherAgent transfers.
+     * - POS_MERCHANT: sees only transfers directed to their own party.
+     */
+    fun isVisibleToRole(
+        role: com.example.data.auth.AppUserRole,
+        currentAgentIds: Set<String> = emptySet(),
+        currentUid: String? = null,
+        boundPartyId: String? = null
+    ): Boolean {
+        return when (role) {
+            com.example.data.auth.AppUserRole.NETWORK_OWNER -> true
+            com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT -> {
+                val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                val cleanUid = currentUid?.trim().orEmpty()
+                if (normalizedIds.isEmpty() && cleanUid.isBlank()) return false
+                val matchesTo = normalizedIds.any { it.equals(toHolderId.trim(), ignoreCase = true) }
+                val matchesFrom = normalizedIds.any { it.equals(fromHolderId.trim(), ignoreCase = true) }
+                val matchesIssuer = cleanUid.isNotBlank() && issuedByUid.trim().equals(cleanUid, ignoreCase = true)
+                matchesTo || matchesFrom || matchesIssuer
+            }
+            com.example.data.auth.AppUserRole.POS_MERCHANT -> {
+                val cleanParty = boundPartyId?.trim().orEmpty()
+                cleanParty.isNotBlank() && (
+                    toHolderId.trim().equals(cleanParty, ignoreCase = true) ||
+                        partyId?.trim()?.equals(cleanParty, ignoreCase = true) == true
+                    )
+            }
+        }
+    }
+
     fun toMap(): Map<String, Any?> = mapOf(
         "transferId" to transferId,
         "networkId" to networkId,
@@ -221,7 +257,8 @@ data class VoucherTransferRecord(
         "quantity" to quantity,
         "totalAmountMinor" to totalAmountMinor,
         "paymentMode" to paymentMode.code,
-        "createdAt" to createdAt
+        "createdAt" to createdAt,
+        "issuedByUid" to issuedByUid
     )
 
     companion object {
@@ -249,7 +286,8 @@ data class VoucherTransferRecord(
                 quantity = qty,
                 totalAmountMinor = (map["totalAmountMinor"] as? Number)?.toLong() ?: (unitPriceMinor * qty),
                 paymentMode = VoucherTransferPaymentMode.fromCode(map["paymentMode"] as? String),
-                createdAt = (map["createdAt"] as? Number)?.toLong() ?: 0L
+                createdAt = (map["createdAt"] as? Number)?.toLong() ?: 0L,
+                issuedByUid = (map["issuedByUid"] as? String)?.trim().orEmpty()
             )
         }
     }

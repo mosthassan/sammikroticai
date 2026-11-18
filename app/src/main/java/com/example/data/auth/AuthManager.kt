@@ -311,7 +311,9 @@ class AuthManager(private val context: Context) {
             networkId = link.networkId,
             networkName = link.networkName,
             accessCode = link.accessCode,
-            agentPermissions = AgentPermissions.READ_ONLY_NONE
+            agentPermissions = AgentPermissions.READ_ONLY_NONE,
+            assignedAgentId = link.assignedAgentId,
+            assignedAgentUid = link.assignedAgentUid
         )
         saveSession(updated)
         _currentUser.value = updated
@@ -796,8 +798,20 @@ class AuthManager(private val context: Context) {
         partyEmail: String = "",
         networkId: String = resolveActiveNetworkId(),
         networkName: String = "الشبكة الرئيسية",
-        forceNew: Boolean = false
+        forceNew: Boolean = false,
+        assignedAgentId: String? = null,
+        assignedAgentUid: String? = null
     ): AccessCodeEntry {
+        val callerSession = _currentUser.value
+        val effectiveAssignedAgentId = assignedAgentId?.trim()?.takeIf { it.isNotBlank() }
+            ?: if (callerSession?.role == AppUserRole.DISTRIBUTOR_AGENT) {
+                callerSession.agentId?.takeIf { it.isNotBlank() } ?: callerSession.accessCode?.takeIf { it.isNotBlank() }
+            } else null
+        val effectiveAssignedAgentUid = assignedAgentUid?.trim()?.takeIf { it.isNotBlank() }
+            ?: if (callerSession?.role == AppUserRole.DISTRIBUTOR_AGENT) {
+                callerSession.uid.takeIf { it.isNotBlank() }
+            } else null
+
         val currentList = _accessCodes.value.toMutableList()
         if (!forceNew) {
             val existingForParty = currentList.firstOrNull {
@@ -810,7 +824,9 @@ class AuthManager(private val context: Context) {
                     partyName = partyName.ifBlank { existingForParty.partyName },
                     partyPhone = partyPhone.ifBlank { existingForParty.partyPhone },
                     email = partyEmail.trim().lowercase().ifBlank { existingForParty.email },
-                    networkName = networkName.ifBlank { existingForParty.networkName }
+                    networkName = networkName.ifBlank { existingForParty.networkName },
+                    assignedAgentId = effectiveAssignedAgentId ?: existingForParty.assignedAgentId,
+                    assignedAgentUid = effectiveAssignedAgentUid ?: existingForParty.assignedAgentUid
                 )
                 val idx = currentList.indexOfFirst { it.code == existingForParty.code }
                 if (idx >= 0) {
@@ -844,7 +860,9 @@ class AuthManager(private val context: Context) {
             partyPhone = partyPhone.trim(),
             permissions = AgentPermissions.READ_ONLY_NONE,
             isActive = true,
-            createdAtEpochMs = System.currentTimeMillis()
+            createdAtEpochMs = System.currentTimeMillis(),
+            assignedAgentId = effectiveAssignedAgentId,
+            assignedAgentUid = effectiveAssignedAgentUid
         )
         currentList.add(0, entry)
         saveAccessCodesToPrefs(currentList)
@@ -1129,7 +1147,9 @@ class AuthManager(private val context: Context) {
             networkId = entry.networkId.ifBlank { resolveActiveNetworkId() },
             networkName = entry.networkName,
             accessCode = entry.code,
-            agentPermissions = effectivePermissions
+            agentPermissions = effectivePermissions,
+            assignedAgentId = entry.assignedAgentId,
+            assignedAgentUid = entry.assignedAgentUid
         )
         saveSession(session)
         _currentUser.value = session
@@ -1594,7 +1614,9 @@ class AuthManager(private val context: Context) {
         note: String? = null,
         networkId: String = resolveActiveNetworkId(),
         orderId: String? = null,
-        createdAtEpochMs: Long = System.currentTimeMillis()
+        createdAtEpochMs: Long = System.currentTimeMillis(),
+        assignedAgentId: String? = null,
+        targetRecipientUid: String? = null
     ): PosRestockOrder {
         val validItems = items.filter { it.requestedQuantity > 0 && it.packageName.isNotBlank() }
         require(validItems.isNotEmpty()) { "يرجى تحديد باقة واحدة على الأقل بكمية أكبر من صفر" }
@@ -1611,7 +1633,9 @@ class AuthManager(private val context: Context) {
             note = note?.trim()?.takeIf { it.isNotBlank() },
             status = RestockOrderStatus.PENDING,
             handledBy = null,
-            updatedAtEpochMs = createdAtEpochMs
+            updatedAtEpochMs = createdAtEpochMs,
+            assignedAgentId = assignedAgentId?.trim()?.takeIf { it.isNotBlank() },
+            targetRecipientUid = targetRecipientUid?.trim()?.takeIf { it.isNotBlank() }
         )
         val currentList = _posRestockOrders.value.toMutableList()
         val existingIdx = currentList.indexOfFirst { it.orderId == cleanOrderId }
@@ -1674,7 +1698,9 @@ class AuthManager(private val context: Context) {
         voucherCode: String? = null,
         networkId: String = resolveActiveNetworkId(),
         ticketId: String? = null,
-        createdAtEpochMs: Long = System.currentTimeMillis()
+        createdAtEpochMs: Long = System.currentTimeMillis(),
+        assignedAgentId: String? = null,
+        targetRecipientUid: String? = null
     ): PosSupportTicket {
         val cleanMsg = message.trim()
         require(cleanMsg.isNotBlank()) { "يرجى كتابة تفاصيل البلاغ أو المشكلة" }
@@ -1692,7 +1718,9 @@ class AuthManager(private val context: Context) {
             status = TicketStatus.OPEN,
             adminReply = null,
             createdAtEpochMs = createdAtEpochMs,
-            resolvedAtEpochMs = null
+            resolvedAtEpochMs = null,
+            assignedAgentId = assignedAgentId?.trim()?.takeIf { it.isNotBlank() },
+            targetRecipientUid = targetRecipientUid?.trim()?.takeIf { it.isNotBlank() }
         )
         val currentList = _posSupportTickets.value.toMutableList()
         val existingIdx = currentList.indexOfFirst { it.ticketId == cleanTicketId }

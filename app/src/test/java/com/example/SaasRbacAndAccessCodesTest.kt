@@ -972,8 +972,233 @@ class SaasRbacAndAccessCodesTest {
         ).getOrThrow()
         assertTrue(unknownAgentResolution is com.example.data.auth.EmailIdentityResolution.RequiresRoleCode)
     }
+
+    @Test
+    fun `Data Isolation - VoucherTransferRecord strictly isolates Distributor Agents from Owner-to-OtherPOS and other Agents transfers`() {
+        val tOwnerToOtherPos = com.example.data.wallet.VoucherTransferRecord(
+            transferId = "TRF_1",
+            networkId = "NET_1",
+            fromHolderId = "ADMIN",
+            fromHolderName = "خزينة المالك",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+            toHolderId = "PARTY_OSAMA",
+            toHolderName = "اسامة",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            issuedByUid = "OWNER_UID",
+            profileName = "200",
+            quantity = 10,
+            unitPrice = 200L,
+            unitPriceMinor = 20000L,
+            totalAmountMinor = 200000L
+        )
+        val tOtherAgentToPos = com.example.data.wallet.VoucherTransferRecord(
+            transferId = "TRF_2",
+            networkId = "NET_1",
+            fromHolderId = "AGENT_MOHAMMED",
+            fromHolderName = "محمد المرادي",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            toHolderId = "CASH_CUSTOMER",
+            toHolderName = "عميل نقدي",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            issuedByUid = "UID_MOHAMMED",
+            profileName = "200",
+            quantity = 1,
+            unitPrice = 200L,
+            unitPriceMinor = 20000L,
+            totalAmountMinor = 20000L
+        )
+        val tOwnerToAgentAnir = com.example.data.wallet.VoucherTransferRecord(
+            transferId = "TRF_3",
+            networkId = "NET_1",
+            fromHolderId = "ADMIN",
+            fromHolderName = "خزينة المالك",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+            toHolderId = "AGENT_ANIR",
+            toHolderName = "انير",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            issuedByUid = "OWNER_UID",
+            profileName = "200",
+            quantity = 50,
+            unitPrice = 160L,
+            unitPriceMinor = 16000L,
+            totalAmountMinor = 800000L
+        )
+        val tAgentAnirToPos = com.example.data.wallet.VoucherTransferRecord(
+            transferId = "TRF_4",
+            networkId = "NET_1",
+            fromHolderId = "AGENT_ANIR",
+            fromHolderName = "انير",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.AGENT,
+            toHolderId = "PARTY_ANIR_POS",
+            toHolderName = "بقالة الوكيل انير",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            issuedByUid = "UID_ANIR",
+            profileName = "200",
+            quantity = 5,
+            unitPrice = 180L,
+            unitPriceMinor = 18000L,
+            totalAmountMinor = 90000L
+        )
+
+        val allTransfers = listOf(tOwnerToOtherPos, tOtherAgentToPos, tOwnerToAgentAnir, tAgentAnirToPos)
+
+        // 1. Network Owner sees ALL 4 transfers
+        val ownerVisible = allTransfers.filter {
+            it.isVisibleToRole(AppUserRole.NETWORK_OWNER, emptySet(), "OWNER_UID", null)
+        }
+        assertEquals(4, ownerVisible.size)
+
+        // 2. Agent "انير" sees ONLY transfers received from Owner (TRF_3) or executed by himself (TRF_4)
+        val anirVisible = allTransfers.filter {
+            it.isVisibleToRole(
+                role = AppUserRole.DISTRIBUTOR_AGENT,
+                currentAgentIds = setOf("AGENT_ANIR"),
+                currentUid = "UID_ANIR",
+                boundPartyId = null
+            )
+        }
+        assertEquals(listOf("TRF_3", "TRF_4"), anirVisible.map { it.transferId })
+        assertFalse(anirVisible.any { it.transferId == "TRF_1" || it.transferId == "TRF_2" })
+
+        // 3. POS "اسامة" sees ONLY transfers addressed to PARTY_OSAMA (TRF_1)
+        val osamaVisible = allTransfers.filter {
+            it.isVisibleToRole(AppUserRole.POS_MERCHANT, emptySet(), "UID_OSAMA", "PARTY_OSAMA")
+        }
+        assertEquals(listOf("TRF_1"), osamaVisible.map { it.transferId })
+    }
+
+    @Test
+    fun `Data Isolation - PosRestockOrder and PosSupportTicket scoping isolates Agents and syncs network packages`() = runBlocking {
+        val adapter = InMemoryFirestoreAdapter()
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = adapter,
+            activeRoleProvider = { AppUserRole.DISTRIBUTOR_AGENT },
+            activeAgentIdProvider = { "AGENT_ANIR" }
+        )
+
+        val ownerOrder = com.example.data.auth.PosRestockOrder(
+            orderId = "ORD_OSAMA_1",
+            networkId = "NET_1",
+            partyId = "PARTY_OSAMA",
+            partyName = "اسامة",
+            assignedAgentId = null,
+            targetRecipientUid = "OWNER_UID",
+            items = listOf(com.example.data.auth.PosRestockOrderItem("PKG_200", "كرت 200", 200L, 50))
+        )
+        val otherAgentOrder = com.example.data.auth.PosRestockOrder(
+            orderId = "ORD_OTHER_2",
+            networkId = "NET_1",
+            partyId = "PARTY_MOHAMMED_POS",
+            partyName = "بقالة تابعة لمحمد",
+            assignedAgentId = "AGENT_MOHAMMED",
+            targetRecipientUid = "UID_MOHAMMED",
+            items = listOf(com.example.data.auth.PosRestockOrderItem("PKG_200", "كرت 200", 200L, 20))
+        )
+        val anirOrder = com.example.data.auth.PosRestockOrder(
+            orderId = "ORD_ANIR_3",
+            networkId = "NET_1",
+            partyId = "PARTY_ANIR_POS",
+            partyName = "بقالة تابعة لانير",
+            assignedAgentId = "AGENT_ANIR",
+            targetRecipientUid = "UID_ANIR",
+            items = listOf(com.example.data.auth.PosRestockOrderItem("PKG_500", "كرت 500", 500L, 10))
+        )
+
+        syncManager.syncPosRestockOrderToCloud("NET_1", ownerOrder)
+        syncManager.syncPosRestockOrderToCloud("NET_1", otherAgentOrder)
+        syncManager.syncPosRestockOrderToCloud("NET_1", anirOrder)
+
+        // Agent "انير" pulls ONLY his assigned order (ORD_ANIR_3), NEVER Osama's or Mohammed's
+        val agentPulledOrders = syncManager.pullPosRestockOrders(
+            networkId = "NET_1",
+            role = AppUserRole.DISTRIBUTOR_AGENT,
+            agentIds = setOf("AGENT_ANIR"),
+            currentUid = "UID_ANIR"
+        )
+        assertEquals(listOf("ORD_ANIR_3"), agentPulledOrders.map { it.orderId })
+
+        // Network Owner pulls ALL 3 orders
+        val ownerPulledOrders = syncManager.pullPosRestockOrders(
+            networkId = "NET_1",
+            role = AppUserRole.NETWORK_OWNER
+        )
+        assertEquals(3, ownerPulledOrders.size)
+
+        // Same isolation for Support Tickets
+        val ownerTicket = com.example.data.auth.PosSupportTicket(
+            ticketId = "TCK_OWNER_1",
+            networkId = "NET_1",
+            partyId = "PARTY_OSAMA",
+            partyName = "اسامة",
+            assignedAgentId = null,
+            targetRecipientUid = "OWNER_UID",
+            message = "بلاغ خاص بالمالك"
+        )
+        val anirTicket = com.example.data.auth.PosSupportTicket(
+            ticketId = "TCK_ANIR_2",
+            networkId = "NET_1",
+            partyId = "PARTY_ANIR_POS",
+            partyName = "بقالة انير",
+            assignedAgentId = "AGENT_ANIR",
+            targetRecipientUid = "UID_ANIR",
+            message = "بلاغ خاص بالوكيل انير"
+        )
+        syncManager.syncPosSupportTicketToCloud("NET_1", ownerTicket)
+        syncManager.syncPosSupportTicketToCloud("NET_1", anirTicket)
+
+        val agentPulledTickets = syncManager.pullPosSupportTickets(
+            networkId = "NET_1",
+            role = AppUserRole.DISTRIBUTOR_AGENT,
+            agentIds = setOf("AGENT_ANIR"),
+            currentUid = "UID_ANIR"
+        )
+        assertEquals(listOf("TCK_ANIR_2"), agentPulledTickets.map { it.ticketId })
+
+        // Network Card Packages Auto-Sync (`networks/{networkId}/packages`)
+        val pkg200 = com.example.data.local.entity.CardPackageEntity(
+            id = "PKG_200",
+            name = "كرت 200 ريال",
+            durationOrQuota = "1GB / 24h",
+            retailPriceMinor = 20000L,
+            wholesalePriceMinor = 16000L,
+            isActive = true
+        )
+        val pkg500 = com.example.data.local.entity.CardPackageEntity(
+            id = "PKG_500",
+            name = "كرت 500 ريال",
+            durationOrQuota = "3GB / 72h",
+            retailPriceMinor = 50000L,
+            wholesalePriceMinor = 42000L,
+            isActive = true
+        )
+        assertTrue(syncManager.syncCardPackageToCloud("NET_1", pkg200).isSuccess)
+        assertTrue(syncManager.syncCardPackageToCloud("NET_1", pkg500).isSuccess)
+        assertNotNull(adapter.docs["networks/NET_1/packages/PKG_200"])
+        assertNotNull(adapter.docs["networks/NET_1/packages/PKG_500"])
+
+        val pulledPackages = syncManager.pullNetworkCardPackages("NET_1")
+        assertEquals(2, pulledPackages.size)
+        val roomPackages = db.cardPackageDao().getAllPackagesSync()
+        assertEquals(2, roomPackages.size)
+        assertTrue(roomPackages.any { it.id == "PKG_200" && it.wholesalePriceMinor == 16000L })
+    }
+
+    @Test
+    fun `firestore rules enforce strict agent row-level isolation and network packages read access`() {
+        val candidates = listOf(java.io.File("firestore.rules"), java.io.File("../firestore.rules"))
+        val rulesFile = candidates.firstOrNull { it.exists() }
+        assertNotNull("firestore.rules must exist", rulesFile)
+        val text = rulesFile?.readText().orEmpty()
+
+        assertTrue(text.contains("function callerAgentId(netId)"))
+        assertTrue(text.contains("match /networks/{networkId}/packages/{packageId}"))
+        assertTrue(text.contains("match /networks/{networkId}/pos_transfers/{transferId}"))
+        assertTrue(text.contains("match /networks/{networkId}/pos_complaints/{complaintId}"))
+        assertTrue(text.contains("resource.data.get('assignedAgentId', '') == callerAgentId(networkId)"))
+        assertTrue(text.contains("resource.data.get('fromHolderId', '') == callerAgentId("))
+        assertTrue(text.contains("resource.data.get('toHolderId', '') == callerAgentId("))
+    }
 }
-
-
-
-

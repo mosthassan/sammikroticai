@@ -129,6 +129,23 @@ fun DistributeVouchersScreen(
         viewModel.resolveCurrentWalletHolderName()
     }
 
+    // Double-protection UI filter: ensure Distributor Agents NEVER see other agents' or owner->other-POS transfers
+    val scopedVoucherTransfers = remember(voucherTransfers, activeRole, currentUser, senderHolderId) {
+        val agentIds = setOfNotNull(
+            senderHolderId.takeIf { it.isNotBlank() && it != "ADMIN" },
+            currentUser?.agentId?.takeIf { it.isNotBlank() },
+            currentUser?.accessCode?.takeIf { it.isNotBlank() }
+        )
+        voucherTransfers.filter { record ->
+            record.isVisibleToRole(
+                role = activeRole,
+                currentAgentIds = agentIds,
+                currentUid = currentUser?.uid,
+                boundPartyId = currentUser?.boundPartyId
+            )
+        }
+    }
+
     LaunchedEffect(currentUser?.networkId, senderHolderId) {
         viewModel.startSmartWalletRealtimeSync()
     }
@@ -763,7 +780,7 @@ fun DistributeVouchersScreen(
                 ) {
                     Icon(Icons.Default.History, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(18.dp))
                     Text(
-                        text = "سجل التحويلات السحابية (${voucherTransfers.size})",
+                        text = "سجل التحويلات السحابية (${scopedVoucherTransfers.size})",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.ExtraBold,
                         color = TextPrimaryDark
@@ -771,7 +788,7 @@ fun DistributeVouchersScreen(
                 }
             }
 
-            if (voucherTransfers.isEmpty()) {
+            if (scopedVoucherTransfers.isEmpty()) {
                 item {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -780,7 +797,7 @@ fun DistributeVouchersScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "لا توجد عمليات تحويل مسجلة بعد.",
+                            text = "لا توجد عمليات تحويل مسجلة لك بعد.",
                             color = TextSecondaryDark,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(16.dp)
@@ -789,7 +806,7 @@ fun DistributeVouchersScreen(
                 }
             } else {
                 items(
-                    items = voucherTransfers.take(25),
+                    items = scopedVoucherTransfers.take(25),
                     key = { it.transferId }
                 ) { transfer ->
                     VoucherTransferHistoryCard(transfer = transfer)

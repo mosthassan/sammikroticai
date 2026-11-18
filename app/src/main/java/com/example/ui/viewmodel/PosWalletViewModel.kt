@@ -37,6 +37,7 @@ import com.example.data.ledger.InvoiceAllocationSpec
 import com.example.data.ledger.LedgerWriter
 import com.example.data.ledger.SalesItemSpec
 import com.example.data.local.AppDatabase
+import com.example.data.local.entity.CardPackageEntity
 import com.example.data.local.entity.OrganizationEntity
 import com.example.data.local.entity.PartyEntity
 import com.example.data.network.NetworkRepository
@@ -109,8 +110,57 @@ class PosWalletViewModel(
     val accessCodes: StateFlow<List<AccessCodeEntry>> = authManager.accessCodes
     val linkedPosNetworks: StateFlow<List<LinkedPosNetwork>> = authManager.linkedPosNetworks
     val documentVerifications: StateFlow<Map<String, DocumentVerificationRecord>> = authManager.documentVerifications
-    val posRestockOrders: StateFlow<List<PosRestockOrder>> = authManager.posRestockOrders
-    val posSupportTickets: StateFlow<List<PosSupportTicket>> = authManager.posSupportTickets
+
+    private val allPartiesFlow: StateFlow<List<PartyEntity>> = db.partyDao().getAllPartiesFlow()
+        .stateIn(workScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val posRestockOrders: StateFlow<List<PosRestockOrder>> = combine(
+        authManager.posRestockOrders,
+        activeRole,
+        currentUser,
+        allPartiesFlow
+    ) { orders, role, session, parties ->
+        val agentIds = resolveAgentIdsForSession(role, session)
+        val assignedPartyIds = if (role == AppUserRole.DISTRIBUTOR_AGENT && agentIds.isNotEmpty()) {
+            parties.filter { p ->
+                val assigned = p.assignedAgentId?.trim().orEmpty()
+                assigned.isNotBlank() && agentIds.any { it.equals(assigned, ignoreCase = true) }
+            }.map { it.id }.toSet()
+        } else emptySet()
+        orders.filter { order ->
+            order.isVisibleToRole(
+                role = role,
+                currentAgentIds = agentIds,
+                currentUid = session?.uid,
+                boundPartyId = session?.boundPartyId,
+                assignedPartyIds = assignedPartyIds
+            )
+        }
+    }.stateIn(workScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val posSupportTickets: StateFlow<List<PosSupportTicket>> = combine(
+        authManager.posSupportTickets,
+        activeRole,
+        currentUser,
+        allPartiesFlow
+    ) { tickets, role, session, parties ->
+        val agentIds = resolveAgentIdsForSession(role, session)
+        val assignedPartyIds = if (role == AppUserRole.DISTRIBUTOR_AGENT && agentIds.isNotEmpty()) {
+            parties.filter { p ->
+                val assigned = p.assignedAgentId?.trim().orEmpty()
+                assigned.isNotBlank() && agentIds.any { it.equals(assigned, ignoreCase = true) }
+            }.map { it.id }.toSet()
+        } else emptySet()
+        tickets.filter { ticket ->
+            ticket.isVisibleToRole(
+                role = role,
+                currentAgentIds = agentIds,
+                currentUid = session?.uid,
+                boundPartyId = session?.boundPartyId,
+                assignedPartyIds = assignedPartyIds
+            )
+        }
+    }.stateIn(workScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val pendingPosInboxCount: StateFlow<Int> = combine(posRestockOrders, posSupportTickets) { orders, tickets ->
         val pendingOrders = orders.count {
@@ -132,13 +182,47 @@ class PosWalletViewModel(
     val posCloudSyncStatusByCode: StateFlow<Map<String, String>> = _posCloudSyncStatusByCode.asStateFlow()
 
     val walletVouchers: StateFlow<List<WalletVoucher>> = syncManager.walletVouchersFlow
-    val voucherTransfers: StateFlow<List<VoucherTransferRecord>> = syncManager.voucherTransfersFlow
+
+    val voucherTransfers: StateFlow<List<VoucherTransferRecord>> = combine(
+        syncManager.voucherTransfersFlow,
+        activeRole,
+        currentUser
+    ) { transfers, role, session ->
+        val agentIds = resolveAgentIdsForSession(role, session)
+        transfers.filter { transfer ->
+            transfer.isVisibleToRole(
+                role = role,
+                currentAgentIds = agentIds,
+                currentUid = session?.uid,
+                boundPartyId = session?.boundPartyId
+            )
+        }
+    }.stateIn(workScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val networkCloudPackages: StateFlow<List<CardPackageEntity>> = syncManager.networkPackagesFlow
 
     private val _isWalletSyncing = MutableStateFlow(false)
     val isWalletSyncing: StateFlow<Boolean> = _isWalletSyncing.asStateFlow()
 
     private val _walletSyncError = MutableStateFlow<String?>(null)
     val walletSyncError: StateFlow<String?> = _walletSyncError.asStateFlow()
+
+    init {
+        syncManager.activeAgentIdProvider = {
+            resolveAgentIdsForSession(activeRole.value, currentUser.value).firstOrNull()
+        }
+    }
+
+    fun resolveAgentIdsForSession(
+        role: AppUserRole = activeRole.value,
+        session: UserSession? = currentUser.value
+    ): Set<String> {
+        if (role != AppUserRole.DISTRIBUTOR_AGENT || session == null) return emptySet()
+        return buildSet {
+            session.agentId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            session.accessCode?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+    }
 
     fun resolveCurrentNetworkId(): String {
         val orgId = organization.value?.id?.takeIf { it.isNotBlank() }
@@ -606,28 +690,46 @@ class PosWalletViewModel(
         onSubmitted: (PosRestockOrder) -> Unit = {}
     ) {
         val netId = resolveCurrentNetworkId()
-        val effectivePartyId = partyId.ifBlank { currentUser.value?.boundPartyId.orEmpty() }
+        val session = currentUser.value
+        val effectivePartyId = partyId.ifBlank { session?.boundPartyId.orEmpty() }
         val effectivePartyName = partyName.ifBlank {
-            currentUser.value?.boundPartyName ?: currentUser.value?.displayName ?: "نقطة بيع"
+            session?.boundPartyName ?: session?.displayName ?: "نقطة بيع"
         }
+        val matchedAccessCode = accessCodes.value.firstOrNull {
+            it.role == AppUserRole.POS_MERCHANT && it.partyId == effectivePartyId && it.isActive
+        }
+        val matchedParty = allPartiesFlow.value.firstOrNull { it.id == effectivePartyId }
+        val assignedAgentId = session?.assignedAgentId?.takeIf { it.isNotBlank() }
+            ?: matchedParty?.assignedAgentId?.takeIf { it.isNotBlank() }
+            ?: matchedAccessCode?.assignedAgentId?.takeIf { it.isNotBlank() }
+        val assignedAgentUid = session?.assignedAgentUid?.takeIf { it.isNotBlank() }
+            ?: matchedAccessCode?.assignedAgentUid?.takeIf { it.isNotBlank() }
+        val targetRecipientUid = NotificationRepository.resolvePosNotificationRecipient(
+            assignedAgentUid = assignedAgentUid,
+            assignedAgentId = assignedAgentId,
+            networkOwnerUid = netId
+        )
+
         try {
             val order = authManager.createPosRestockOrder(
                 partyId = effectivePartyId,
                 partyName = effectivePartyName,
                 items = items,
                 note = note,
-                networkId = netId
+                networkId = netId,
+                assignedAgentId = assignedAgentId,
+                targetRecipientUid = targetRecipientUid
             )
             onSubmitted(order)
             workScope.launch {
                 syncManager.syncPosRestockOrderToCloud(netId, order)
                 val totalQty = items.sumOf { it.requestedQuantity }
-                val senderUid = currentUser.value?.uid?.trim().orEmpty()
-                if (netId.isNotBlank()) {
+                val senderUid = session?.uid?.trim().orEmpty()
+                if (targetRecipientUid.isNotBlank()) {
                     notificationRepository.sendNotification(
-                        targetUid = netId,
+                        targetUid = targetRecipientUid,
                         notification = AppNotification(
-                            recipientUid = netId,
+                            recipientUid = targetRecipientUid,
                             senderUid = senderUid,
                             networkId = netId,
                             title = "طلب كروت جديد من $effectivePartyName",
@@ -636,10 +738,10 @@ class PosWalletViewModel(
                             deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
                             referenceId = order.orderId
                         ),
-                        dispatchLocallyIfSelf = true
+                        dispatchLocallyIfSelf = (targetRecipientUid == senderUid)
                     )
                 }
-                sharedUserMessage.emit("📦 تم إرسال طلب دفعة الكروت (#${order.orderId}) إلى إدارة الشبكة بنجاح")
+                sharedUserMessage.emit("📦 تم إرسال طلب دفعة الكروت (#${order.orderId}) بنجاح")
             }
         } catch (e: Exception) {
             workScope.launch {
@@ -703,10 +805,26 @@ class PosWalletViewModel(
         onSubmitted: (PosSupportTicket) -> Unit = {}
     ) {
         val netId = resolveCurrentNetworkId()
-        val effectivePartyId = partyId.ifBlank { currentUser.value?.boundPartyId.orEmpty() }
+        val session = currentUser.value
+        val effectivePartyId = partyId.ifBlank { session?.boundPartyId.orEmpty() }
         val effectivePartyName = partyName.ifBlank {
-            currentUser.value?.boundPartyName ?: currentUser.value?.displayName ?: "نقطة بيع"
+            session?.boundPartyName ?: session?.displayName ?: "نقطة بيع"
         }
+        val matchedAccessCode = accessCodes.value.firstOrNull {
+            it.role == AppUserRole.POS_MERCHANT && it.partyId == effectivePartyId && it.isActive
+        }
+        val matchedParty = allPartiesFlow.value.firstOrNull { it.id == effectivePartyId }
+        val assignedAgentId = session?.assignedAgentId?.takeIf { it.isNotBlank() }
+            ?: matchedParty?.assignedAgentId?.takeIf { it.isNotBlank() }
+            ?: matchedAccessCode?.assignedAgentId?.takeIf { it.isNotBlank() }
+        val assignedAgentUid = session?.assignedAgentUid?.takeIf { it.isNotBlank() }
+            ?: matchedAccessCode?.assignedAgentUid?.takeIf { it.isNotBlank() }
+        val targetRecipientUid = NotificationRepository.resolvePosNotificationRecipient(
+            assignedAgentUid = assignedAgentUid,
+            assignedAgentId = assignedAgentId,
+            networkOwnerUid = netId
+        )
+
         try {
             val ticket = authManager.createPosSupportTicket(
                 partyId = effectivePartyId,
@@ -714,17 +832,19 @@ class PosWalletViewModel(
                 category = category,
                 message = message,
                 voucherCode = voucherCode,
-                networkId = netId
+                networkId = netId,
+                assignedAgentId = assignedAgentId,
+                targetRecipientUid = targetRecipientUid
             )
             onSubmitted(ticket)
             workScope.launch {
                 syncManager.syncPosSupportTicketToCloud(netId, ticket)
-                val senderUid = currentUser.value?.uid?.trim().orEmpty()
-                if (netId.isNotBlank()) {
+                val senderUid = session?.uid?.trim().orEmpty()
+                if (targetRecipientUid.isNotBlank()) {
                     notificationRepository.sendNotification(
-                        targetUid = netId,
+                        targetUid = targetRecipientUid,
                         notification = AppNotification(
-                            recipientUid = netId,
+                            recipientUid = targetRecipientUid,
                             senderUid = senderUid,
                             networkId = netId,
                             title = "بلاغ وشكوى جديدة من $effectivePartyName",
@@ -733,10 +853,10 @@ class PosWalletViewModel(
                             deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_TICKETS,
                             referenceId = ticket.ticketId
                         ),
-                        dispatchLocallyIfSelf = true
+                        dispatchLocallyIfSelf = (targetRecipientUid == senderUid)
                     )
                 }
-                sharedUserMessage.emit("💬 تم إرسال البلاغ (#${ticket.ticketId}) إلى إدارة الشبكة بنجاح")
+                sharedUserMessage.emit("💬 تم إرسال البلاغ (#${ticket.ticketId}) بنجاح")
             }
         } catch (e: Exception) {
             workScope.launch {
@@ -766,8 +886,18 @@ class PosWalletViewModel(
 
     fun syncPosOrdersAndTicketsWithCloud(partyId: String? = null) {
         val netId = resolveCurrentNetworkId()
+        val role = activeRole.value
+        val session = currentUser.value
+        val agentIds = resolveAgentIdsForSession(role, session)
+        val currentUid = session?.uid
         workScope.launch {
-            val remoteOrders = syncManager.pullPosRestockOrders(netId, partyId)
+            val remoteOrders = syncManager.pullPosRestockOrders(
+                networkId = netId,
+                partyId = partyId,
+                role = role,
+                agentIds = agentIds,
+                currentUid = currentUid
+            )
             if (remoteOrders.isNotEmpty()) {
                 authManager.mergeRemotePosRestockOrders(remoteOrders)
             }
@@ -777,7 +907,13 @@ class PosWalletViewModel(
                     syncManager.syncPosRestockOrderToCloud(netId, localOrder)
                 }
 
-            val remoteTickets = syncManager.pullPosSupportTickets(netId, partyId)
+            val remoteTickets = syncManager.pullPosSupportTickets(
+                networkId = netId,
+                partyId = partyId,
+                role = role,
+                agentIds = agentIds,
+                currentUid = currentUid
+            )
             if (remoteTickets.isNotEmpty()) {
                 authManager.mergeRemotePosSupportTickets(remoteTickets)
             }
@@ -825,21 +961,51 @@ class PosWalletViewModel(
         }
     }
 
+    fun syncNetworkPackagesForActiveRole() {
+        val netId = resolveCurrentNetworkId()
+        if (netId.isBlank() || netId == "DEFAULT_ORG") return
+        val role = activeRole.value
+        workScope.launch {
+            if (role == AppUserRole.NETWORK_OWNER) {
+                val localPackages = runCatching { db.cardPackageDao().getAllPackagesSync() }.getOrDefault(emptyList())
+                if (localPackages.isNotEmpty()) {
+                    syncManager.syncAllCardPackagesToCloud(netId, localPackages)
+                }
+            } else {
+                syncManager.pullNetworkCardPackages(netId)
+            }
+        }
+    }
+
     fun startSmartWalletRealtimeSync() {
         val session = currentUser.value
-        if (activeRole.value == AppUserRole.POS_MERCHANT && session?.boundPartyId.isNullOrBlank()) {
+        val role = activeRole.value
+        if (role == AppUserRole.POS_MERCHANT && session?.boundPartyId.isNullOrBlank()) {
             _walletSyncError.value = null
             return
         }
         val netId = resolveCurrentNetworkId()
-        if (netId.isBlank() || (activeRole.value == AppUserRole.POS_MERCHANT && netId == "DEFAULT_ORG")) {
+        if (netId.isBlank() || (role == AppUserRole.POS_MERCHANT && netId == "DEFAULT_ORG")) {
             return
         }
-        syncManager.attachWalletRealtimeListeners(netId)
+        val agentIds = resolveAgentIdsForSession(role, session)
+        val currentUid = session?.uid
+        syncManager.attachWalletRealtimeListeners(
+            networkId = netId,
+            role = role,
+            agentIds = agentIds,
+            currentUid = currentUid
+        )
+        syncNetworkPackagesForActiveRole()
         workScope.launch {
             _isWalletSyncing.value = true
             _walletSyncError.value = null
-            val res = syncManager.refreshWalletVouchersFromCloud(netId)
+            val res = syncManager.refreshWalletVouchersFromCloud(
+                networkId = netId,
+                role = role,
+                agentIds = agentIds,
+                currentUid = currentUid
+            )
             _isWalletSyncing.value = false
             if (res.isFailure) {
                 _walletSyncError.value = res.exceptionOrNull()?.message ?: "تعذر تحديث المحفظة السحابية"

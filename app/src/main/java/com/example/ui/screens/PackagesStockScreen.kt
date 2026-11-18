@@ -89,7 +89,9 @@ import androidx.compose.ui.unit.sp
 import com.example.core.model.CurrencyCode
 import com.example.core.model.Money
 import com.example.core.model.UuidUtils
+import com.example.data.auth.AppUserRole
 import com.example.data.local.entity.CardPackageEntity
+import com.example.data.wallet.WalletVoucherStatus
 import com.example.ui.components.AddManualCardsCountDialog
 import com.example.ui.components.FintechTabItem
 import com.example.ui.components.ModernFintechSegmentedTabs
@@ -121,7 +123,50 @@ fun PackagesStockScreen(
     val movements by viewModel.allStockMovements.collectAsState()
     val assets by viewModel.allAssets.collectAsState()
     val activeRole by viewModel.activeRole.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
+    val walletVouchers by viewModel.walletVouchers.collectAsState()
     val isOwner = com.example.data.auth.RoleAccessPolicy.canAccessPurchasesAndAssets(activeRole)
+    val isDistributorAgent = activeRole == AppUserRole.DISTRIBUTOR_AGENT
+
+    // Auto-pull approved network packages from Firestore (`networks/{networkId}/packages`) and wallet stock
+    LaunchedEffect(activeRole, currentUser?.networkId) {
+        viewModel.syncNetworkPackagesForActiveRole()
+        if (isDistributorAgent) {
+            viewModel.startSmartWalletRealtimeSync()
+        }
+    }
+
+    val agentHolderIds = remember(activeRole, currentUser) {
+        if (!isDistributorAgent) emptySet()
+        else setOfNotNull(
+            viewModel.resolveCurrentWalletHolderId().takeIf { it.isNotBlank() && it != "ADMIN" },
+            currentUser?.agentId?.takeIf { it.isNotBlank() },
+            currentUser?.accessCode?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    // For Distributor Agents: use synced network packages, or synthesize read-only rows from their wallet categories while syncing
+    val displayPackages: List<CardPackageEntity> = remember(packages, walletVouchers, isDistributorAgent, agentHolderIds) {
+        if (!isDistributorAgent || packages.isNotEmpty()) {
+            packages
+        } else {
+            walletVouchers
+                .filter { it.holderId in agentHolderIds }
+                .groupBy { it.packageId.ifBlank { it.profileName } }
+                .map { (key, list) ->
+                    val sample = list.first()
+                    CardPackageEntity(
+                        id = sample.packageId.ifBlank { "wallet_$key" },
+                        name = sample.profileName.ifBlank { "باقة ${sample.price}" },
+                        durationOrQuota = sample.profileName.ifBlank { "باقة شبكة" },
+                        retailPriceMinor = sample.priceMinor,
+                        wholesalePriceMinor = sample.priceMinor,
+                        isActive = true
+                    )
+                }
+                .sortedBy { it.retailPriceMinor }
+        }
+    }
 
     // 0: كروت وباقات الشبكة, 1: أجهزة ومعدات الشبكة, 2: مستلزمات واستهلاكية, 3: سجل الحركات
     var selectedCategoryTab by rememberSaveable { mutableIntStateOf(0) }
@@ -132,37 +177,56 @@ fun PackagesStockScreen(
     var packageForPriceEdit by remember { mutableStateOf<CardPackageEntity?>(null) }
     var selectedPackageForHistory by remember { mutableStateOf<CardPackageEntity?>(null) }
 
-    val packageMap = remember(packages) { packages.associateBy { it.id } }
+    val packageMap = remember(displayPackages) { displayPackages.associateBy { it.id } }
 
     // Map of packageId to current stock balance
+    // CRITICAL DATA ISOLATION:
+    // - OWNER: reads main vault balance from Room `stock_movements`.
+    // - DISTRIBUTOR_AGENT: computes balance STRICTLY from the agent's own `walletVouchers` (AVAILABLE),
+    //   never exposing the Owner's main vault inventory.
     val stockBalanceMap = remember { mutableStateMapOf<String, Int>() }
-    LaunchedEffect(packages, movements) {
-        packages.forEach { pkg ->
-            stockBalanceMap[pkg.id] = viewModel.db.cardPackageDao().getStockBalance(pkg.id)
+    LaunchedEffect(displayPackages, movements, walletVouchers, isDistributorAgent, agentHolderIds) {
+        stockBalanceMap.clear()
+        if (isDistributorAgent) {
+            val agentAvailable = walletVouchers.filter {
+                it.holderId in agentHolderIds && it.status == WalletVoucherStatus.AVAILABLE
+            }
+            displayPackages.forEach { pkg ->
+                val count = agentAvailable.count { v ->
+                    (v.packageId.isNotBlank() && v.packageId == pkg.id) ||
+                        v.profileName.equals(pkg.name, ignoreCase = true) ||
+                        v.profileName.equals(pkg.profileName, ignoreCase = true)
+                }
+                stockBalanceMap[pkg.id] = count
+            }
+        } else {
+            displayPackages.forEach { pkg ->
+                stockBalanceMap[pkg.id] = viewModel.db.cardPackageDao().getStockBalance(pkg.id)
+            }
         }
     }
 
     // Executive KPI Dashboard Computations
-    val totalInventoryValueYer = remember(packages, stockBalanceMap) {
-        packages.sumOf { pkg ->
+    val totalInventoryValueYer = remember(displayPackages, stockBalanceMap.toMap()) {
+        displayPackages.sumOf { pkg ->
             val bal = stockBalanceMap[pkg.id] ?: 0
             bal * pkg.wholesalePriceMinor
         }
     }
 
-    val totalActiveVoucherBatches = remember(packages, stockBalanceMap) {
-        packages.count { (stockBalanceMap[it.id] ?: 0) > 0 }
+    val totalActiveVoucherBatches = remember(displayPackages, stockBalanceMap.toMap()) {
+        displayPackages.count { (stockBalanceMap[it.id] ?: 0) > 0 }
     }
 
-    val lowStockPackagesCount = remember(packages, stockBalanceMap) {
-        packages.count {
+    val lowStockPackagesCount = remember(displayPackages, stockBalanceMap.toMap()) {
+        displayPackages.count {
             val bal = stockBalanceMap[it.id] ?: 0
             bal in 1..10
         }
     }
 
-    val exhaustedStockPackagesCount = remember(packages, stockBalanceMap) {
-        packages.count { (stockBalanceMap[it.id] ?: 0) <= 0 }
+    val exhaustedStockPackagesCount = remember(displayPackages, stockBalanceMap.toMap()) {
+        displayPackages.count { (stockBalanceMap[it.id] ?: 0) <= 0 }
     }
 
     Scaffold(
@@ -222,7 +286,12 @@ fun PackagesStockScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.Inventory, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("قيمة المخزون (YER)", fontSize = 10.sp, color = TextSecondaryDark, maxLines = 1)
+                            Text(
+                                if (isDistributorAgent) "قيمة محفظتك (YER)" else "قيمة المخزون (YER)",
+                                fontSize = 10.sp,
+                                color = TextSecondaryDark,
+                                maxLines = 1
+                            )
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -235,7 +304,7 @@ fun PackagesStockScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "بسعر الجملة للبقالات",
+                            text = if (isDistributorAgent) "رصيد محفظتك المتاح للتوزيع" else "بسعر الجملة للبقالات",
                             fontSize = 9.sp,
                             color = TextMutedDark
                         )
@@ -259,14 +328,14 @@ fun PackagesStockScreen(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "$totalActiveVoucherBatches / ${packages.size}",
+                            text = "$totalActiveVoucherBatches / ${displayPackages.size}",
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
                             color = TextPrimaryDark,
                             fontFamily = FontFamily.Monospace
                         )
                         Text(
-                            text = "باقة متوفرة للبيع",
+                            text = if (isDistributorAgent) "متوفرة في محفظتك" else "باقة متوفرة للبيع",
                             fontSize = 9.sp,
                             color = TextMutedDark
                         )
@@ -354,7 +423,7 @@ fun PackagesStockScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        if (packages.isEmpty()) {
+                        if (displayPackages.isEmpty()) {
                             item {
                                 Surface(
                                     color = CyberDarkSurface,
@@ -368,19 +437,41 @@ fun PackagesStockScreen(
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Icon(Icons.Default.Inventory, contentDescription = null, tint = TextMutedDark, modifier = Modifier.size(48.dp))
-                                        Text("لا توجد باقات كروت مضافة في المستودع", fontWeight = FontWeight.Bold, color = TextPrimaryDark)
-                                        Text("أضف باقات جديدة وحدد سعر الجملة والتجزئة لبدء التوليد والتوزيع.", fontSize = 12.sp, color = TextSecondaryDark)
+                                        Text(
+                                            if (isDistributorAgent) "لا توجد باقات متزامنة من الشبكة بعد" else "لا توجد باقات كروت مضافة في المستودع",
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextPrimaryDark
+                                        )
+                                        Text(
+                                            if (isDistributorAgent) {
+                                                "ستظهر هنا الباقات المعتمدة من مالك الشبكة مع رصيدك المتوفر في محفظتك تلقائياً."
+                                            } else {
+                                                "أضف باقات جديدة وحدد سعر الجملة والتجزئة لبدء التوليد والتوزيع."
+                                            },
+                                            fontSize = 12.sp,
+                                            color = TextSecondaryDark
+                                        )
                                     }
                                 }
                             }
                         }
 
-                        items(packages) { pkg ->
+                        items(displayPackages) { pkg ->
                             val stockBalance = stockBalanceMap[pkg.id] ?: 0
 
-                            // Sold count from movements
-                            val soldCount = remember(movements, pkg.id) {
-                                movements.filter { it.packageId == pkg.id && it.type == "SELL" }.sumOf { it.quantity }
+                            // Sold count: Agent sees only their own sold wallet vouchers; Owner sees Room movements
+                            val soldCount = remember(movements, walletVouchers, pkg.id, isDistributorAgent, agentHolderIds) {
+                                if (isDistributorAgent) {
+                                    walletVouchers.count { v ->
+                                        v.holderId in agentHolderIds &&
+                                            v.status == WalletVoucherStatus.SOLD &&
+                                            ((v.packageId.isNotBlank() && v.packageId == pkg.id) ||
+                                                v.profileName.equals(pkg.name, ignoreCase = true) ||
+                                                v.profileName.equals(pkg.profileName, ignoreCase = true))
+                                    }
+                                } else {
+                                    movements.filter { it.packageId == pkg.id && it.type == "SELL" }.sumOf { it.quantity }
+                                }
                             }
 
                             // Stock status: optimal (>25), low (1..25), exhausted (<=0)
@@ -561,67 +652,69 @@ fun PackagesStockScreen(
                                         )
                                     }
 
-                                    // Row 5: Action Buttons
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        // Button 1: توليد كروت (يربط الباقة مباشرة باستوديو وتوليد الكروت)
-                                        Button(
-                                            onClick = { onNavigateToCardStudioWithPackage?.invoke(pkg) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan, contentColor = CyberDarkCanvas),
-                                            shape = RoundedCornerShape(10.dp),
-                                            modifier = Modifier.weight(1.2f).height(38.dp)
+                                    // Row 5: Action Buttons (Owner ONLY — Distributor Agent is strictly Read-Only)
+                                    if (isOwner) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Icon(Icons.Default.Style, contentDescription = null, modifier = Modifier.size(13.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("توليد كروت 🎨", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
+                                            // Button 1: توليد كروت (يربط الباقة مباشرة باستوديو وتوليد الكروت)
+                                            Button(
+                                                onClick = { onNavigateToCardStudioWithPackage?.invoke(pkg) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan, contentColor = CyberDarkCanvas),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.weight(1.2f).height(38.dp)
+                                            ) {
+                                                Icon(Icons.Default.Style, contentDescription = null, modifier = Modifier.size(13.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("توليد كروت 🎨", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
 
-                                        // Button 2: تعديل الباقة
-                                        OutlinedButton(
-                                            onClick = { packageForPriceEdit = pkg },
-                                            shape = RoundedCornerShape(10.dp),
-                                            border = BorderStroke(1.dp, CyberBorderGlow),
-                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimaryDark),
-                                            modifier = Modifier.weight(1f).height(38.dp)
-                                        ) {
-                                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(13.dp), tint = MikroTikCyan)
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("تعديل", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
+                                            // Button 2: تعديل الباقة
+                                            OutlinedButton(
+                                                onClick = { packageForPriceEdit = pkg },
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, CyberBorderGlow),
+                                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimaryDark),
+                                                modifier = Modifier.weight(1f).height(38.dp)
+                                            ) {
+                                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(13.dp), tint = MikroTikCyan)
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("تعديل", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
 
-                                        // Button 3: استلام / توريد كروت
-                                        OutlinedButton(
-                                            onClick = { showReceiveStockSheet = true },
-                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimaryDark),
-                                            border = BorderStroke(1.dp, CyberBorder),
-                                            shape = RoundedCornerShape(10.dp),
-                                            modifier = Modifier.weight(1f).height(38.dp)
-                                        ) {
-                                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(13.dp), tint = MikroTikPrimary)
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("استلام", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
+                                            // Button 3: استلام / توريد كروت
+                                            OutlinedButton(
+                                                onClick = { showReceiveStockSheet = true },
+                                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimaryDark),
+                                                border = BorderStroke(1.dp, CyberBorder),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.weight(1f).height(38.dp)
+                                            ) {
+                                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(13.dp), tint = MikroTikPrimary)
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("استلام", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
 
-                                        // Button 4: كشف حركة الصنف
-                                        IconButton(
-                                            onClick = { selectedPackageForHistory = pkg },
-                                            modifier = Modifier.size(38.dp).border(1.dp, CyberBorder, RoundedCornerShape(10.dp))
-                                        ) {
-                                            Icon(Icons.Default.History, contentDescription = "كشف الحركة", tint = TextSecondaryDark, modifier = Modifier.size(16.dp))
-                                        }
+                                            // Button 4: كشف حركة الصنف
+                                            IconButton(
+                                                onClick = { selectedPackageForHistory = pkg },
+                                                modifier = Modifier.size(38.dp).border(1.dp, CyberBorder, RoundedCornerShape(10.dp))
+                                            ) {
+                                                Icon(Icons.Default.History, contentDescription = "كشف الحركة", tint = TextSecondaryDark, modifier = Modifier.size(16.dp))
+                                            }
 
-                                        // Button 5: تسوية جرد
-                                        IconButton(
-                                            onClick = {
-                                                packageForAdjust = pkg
-                                                showAdjustStockSheet = true
-                                            },
-                                            modifier = Modifier.size(38.dp).border(1.dp, CyberBorder, RoundedCornerShape(10.dp))
-                                        ) {
-                                            Icon(Icons.Default.Tune, contentDescription = "تسوية جرد", tint = TextMutedDark, modifier = Modifier.size(16.dp))
+                                            // Button 5: تسوية جرد
+                                            IconButton(
+                                                onClick = {
+                                                    packageForAdjust = pkg
+                                                    showAdjustStockSheet = true
+                                                },
+                                                modifier = Modifier.size(38.dp).border(1.dp, CyberBorder, RoundedCornerShape(10.dp))
+                                            ) {
+                                                Icon(Icons.Default.Tune, contentDescription = "تسوية جرد", tint = TextMutedDark, modifier = Modifier.size(16.dp))
+                                            }
                                         }
                                     }
                                 }
