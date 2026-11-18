@@ -140,6 +140,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val writer = repository.ledgerWriter
     val invariants = repository.invariants
     val networkRepository = NetworkRepository(application)
+    val notificationRepository = com.example.data.notifications.NotificationRepository(application)
+    val notifications: StateFlow<List<com.example.data.notifications.AppNotification>> = notificationRepository.notifications
+    val unreadNotificationsCount: StateFlow<Int> = notificationRepository.unreadCount
     val themePreferencesRepository = com.example.ui.theme.ThemePreferencesRepository(application)
     private val _themeMode = MutableStateFlow(themePreferencesRepository.getInitialThemeMode())
     val themeMode: StateFlow<com.example.ui.theme.AppThemeMode> = _themeMode.asStateFlow()
@@ -378,6 +381,54 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val currentUser: StateFlow<UserSession?> = authManager.currentUser
     val activeRole: StateFlow<AppUserRole> = authManager.activeRole
+
+    init {
+        viewModelScope.launch {
+            currentUser.collect { session ->
+                val uid = session?.uid?.trim().orEmpty()
+                if (uid.isNotBlank()) {
+                    notificationRepository.startRealtimeListener(uid)
+                    launch { notificationRepository.syncCurrentFcmToken(uid) }
+                } else {
+                    notificationRepository.stopRealtimeListener()
+                }
+            }
+        }
+    }
+
+    fun markNotificationRead(notificationId: String) {
+        val uid = currentUser.value?.uid?.trim().orEmpty()
+        viewModelScope.launch {
+            notificationRepository.markAsRead(uid, notificationId)
+        }
+    }
+
+    fun markAllNotificationsRead() {
+        val uid = currentUser.value?.uid?.trim().orEmpty()
+        viewModelScope.launch {
+            notificationRepository.markAllAsRead(uid)
+        }
+    }
+
+    fun checkLowStockNotifications() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val ownerUid = currentUser.value?.uid?.trim().orEmpty()
+                    .ifBlank { resolveCurrentNetworkId() }
+                val netId = resolveCurrentNetworkId()
+                val packages = db.cardPackageDao().getAllPackagesSync()
+                val stockPairs = packages.map { pkg ->
+                    pkg.name to db.cardPackageDao().getStockBalance(pkg.id)
+                }
+                notificationRepository.checkLowStockAndNotify(
+                    ownerUid = ownerUid,
+                    networkId = netId,
+                    packagesWithStock = stockPairs,
+                    threshold = com.example.data.notifications.NotificationRepository.DEFAULT_LOW_STOCK_THRESHOLD
+                )
+            }
+        }
+    }
     val activeAgentPermissions: StateFlow<AgentPermissions> = authManager.activeAgentPermissions
     val isOnboardingComplete: StateFlow<Boolean> = authManager.isOnboardingComplete
     val accessCodes: StateFlow<List<AccessCodeEntry>> = authManager.accessCodes
@@ -855,6 +906,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _userMessage.emit("تم ترحيل فاتورة المبيعات بنجاح")
                 refreshDashboard()
+                checkLowStockNotifications()
                 publishPosPortalSnapshotForParty(partyId)
                 onSuccess()
             } catch (e: Exception) {
@@ -916,6 +968,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _userMessage.emit("تم إصدار الفاتورة وخصم المخزن بنجاح")
                 refreshDashboard()
+                checkLowStockNotifications()
                 publishPosPortalSnapshotForParty(partyId)
                 onSuccess()
             } catch (e: Exception) {
@@ -3661,6 +3714,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             onSubmitted(order)
             viewModelScope.launch {
                 syncManager.syncPosRestockOrderToCloud(netId, order)
+                val totalQty = items.sumOf { it.requestedQuantity }
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                if (netId.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = netId,
+                        notification = com.example.data.notifications.AppNotification(
+                            recipientUid = netId,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "طلب كروت جديد من $effectivePartyName",
+                            body = "طلب رقم #${order.orderId} بإجمالي $totalQty كرت.${if (!note.isNullOrBlank()) " ملاحظة: $note" else ""}",
+                            type = com.example.data.notifications.NotificationType.POS_ORDER.name,
+                            deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                            referenceId = order.orderId
+                        ),
+                        dispatchLocallyIfSelf = true
+                    )
+                }
                 _userMessage.emit("📦 تم إرسال طلب دفعة الكروت (#${order.orderId}) إلى إدارة الشبكة بنجاح")
             }
         } catch (e: Exception) {
@@ -3689,6 +3760,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         onUpdated(updated)
         viewModelScope.launch {
             syncManager.syncPosRestockOrderToCloud(netId, updated)
+            if (newStatus == RestockOrderStatus.FULFILLED || newStatus == RestockOrderStatus.PREPARING) {
+                val targetUid = updated.partyId.trim().ifBlank { netId }
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                val statusTitle = if (newStatus == RestockOrderStatus.FULFILLED) {
+                    "تم اعتماد وتسليم طلب الكروت #${updated.orderId}"
+                } else {
+                    "جاري تجهيز طلب الكروت #${updated.orderId}"
+                }
+                notificationRepository.sendNotification(
+                    targetUid = targetUid,
+                    notification = com.example.data.notifications.AppNotification(
+                        recipientUid = targetUid,
+                        senderUid = senderUid,
+                        networkId = netId,
+                        title = statusTitle,
+                        body = "تم تحديث حالة طلب (${updated.partyName}) بواسطة $actorName إلى: ${newStatus.labelAr}.",
+                        type = com.example.data.notifications.NotificationType.VOUCHER_APPROVED.name,
+                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                        referenceId = updated.orderId
+                    ),
+                    dispatchLocallyIfSelf = true
+                )
+            }
             _userMessage.emit("تم تحديث حالة الطلب (#${updated.orderId}) إلى: ${newStatus.badgeAr}")
         }
     }
@@ -3718,6 +3812,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             onSubmitted(ticket)
             viewModelScope.launch {
                 syncManager.syncPosSupportTicketToCloud(netId, ticket)
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                if (netId.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = netId,
+                        notification = com.example.data.notifications.AppNotification(
+                            recipientUid = netId,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "بلاغ وشكوى جديدة من $effectivePartyName",
+                            body = "${category.labelAr}: ${message.take(140)}",
+                            type = com.example.data.notifications.NotificationType.COMPLAINT.name,
+                            deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_TICKETS,
+                            referenceId = ticket.ticketId
+                        ),
+                        dispatchLocallyIfSelf = true
+                    )
+                }
                 _userMessage.emit("💬 تم إرسال البلاغ (#${ticket.ticketId}) إلى إدارة الشبكة بنجاح")
             }
         } catch (e: Exception) {
@@ -4027,6 +4138,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         android.util.Log.w("AppViewModel", "Ledger link on voucher transfer warning: ${ledgerErr.message}")
                     }
                 }
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                val recipientUid = toHolderId.trim().ifBlank { partyId?.trim().orEmpty() }.ifBlank { netId }
+                if (recipientUid.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = recipientUid,
+                        notification = com.example.data.notifications.AppNotification(
+                            recipientUid = recipientUid,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "تم إيداع $quantity كرت في محفظتك",
+                            body = "تم اعتماد وتحويل $quantity كرت من باقة ($profileName) إلى محفظة ($toHolderName) بنجاح.",
+                            type = com.example.data.notifications.NotificationType.VOUCHER_APPROVED.name,
+                            deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                            referenceId = record.transferId
+                        ),
+                        dispatchLocallyIfSelf = true
+                    )
+                }
+                checkLowStockNotifications()
                 _userMessage.emit("🔄 تم تحويل $quantity كرت ($profileName) إلى محفظة ($toHolderName) بنجاح")
                 onSuccess(record)
             } else {
@@ -4605,6 +4735,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             errorMessage = null
         )
     }
+
+    override fun onCleared() {
+        notificationRepository.stopRealtimeListener()
+        super.onCleared()
+    }
 }
+
 
 

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -195,6 +196,25 @@ sealed class MainTab(val title: String, val icon: ImageVector, val tag: String) 
 
 class MainActivity : FragmentActivity() {
     private val appViewModel: AppViewModel by viewModels()
+    private val pendingDeepLinkTarget = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    private val pendingNotificationId = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+
+    private fun extractNotificationDeepLink(intent: android.content.Intent?) {
+        val target = intent?.getStringExtra(com.example.data.notifications.NotificationChannels.EXTRA_DEEP_LINK_TARGET)
+        val notifId = intent?.getStringExtra(com.example.data.notifications.NotificationChannels.EXTRA_NOTIFICATION_ID)
+        if (!notifId.isNullOrBlank()) {
+            pendingNotificationId.value = notifId
+        }
+        if (!target.isNullOrBlank()) {
+            pendingDeepLinkTarget.value = target
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractNotificationDeepLink(intent)
+    }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
@@ -209,6 +229,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         com.example.core.firebase.FirebaseInitializer.ensureInitialized(this)
+        com.example.data.notifications.LocalNotificationDispatcher.ensureNotificationChannels(this)
+        extractNotificationDeepLink(intent)
         enableEdgeToEdge()
         setContent {
             val currentThemeMode by this@MainActivity.appViewModel.themeMode.collectAsState()
@@ -226,6 +248,9 @@ class MainActivity : FragmentActivity() {
                 val activeRole by appViewModel.activeRole.collectAsState()
                 val activeAgentPermissions by appViewModel.activeAgentPermissions.collectAsState()
                 val pendingPosInboxCount by appViewModel.pendingPosInboxCount.collectAsState()
+                val unreadNotificationsCount by appViewModel.unreadNotificationsCount.collectAsState()
+                val deepLinkTarget by this@MainActivity.pendingDeepLinkTarget.collectAsState()
+                val deepLinkNotificationId by this@MainActivity.pendingNotificationId.collectAsState()
 
                 val visibleTabs = remember(activeRole, activeAgentPermissions) {
                     MainTab.visibleTabsForRole(activeRole, activeAgentPermissions)
@@ -239,6 +264,7 @@ class MainActivity : FragmentActivity() {
                 var teamAccessCodesInitialTab by rememberSaveable { mutableIntStateOf(0) }
                 var showPosInboxScreen by rememberSaveable { mutableStateOf(false) }
                 var posInboxInitialTab by rememberSaveable { mutableIntStateOf(0) }
+                var showNotificationCenter by rememberSaveable { mutableStateOf(false) }
                 var showCardStudio by rememberSaveable { mutableStateOf(false) }
                 var showQuickCardGeneratorScreen by rememberSaveable { mutableStateOf(false) }
                 var showDeviceMonitorScreen by rememberSaveable { mutableStateOf(false) }
@@ -249,6 +275,43 @@ class MainActivity : FragmentActivity() {
                     mutableStateOf(appViewModel.isOnboardingComplete.value && appViewModel.currentUser.value != null)
                 }
                 var showSplashScreen by rememberSaveable { mutableStateOf(true) }
+
+                val handleNotificationDeepLink: (String) -> Unit = { target ->
+                    showNotificationCenter = false
+                    when (target) {
+                        com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS -> {
+                            posInboxInitialTab = 0
+                            showPosInboxScreen = true
+                        }
+                        com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_TICKETS -> {
+                            posInboxInitialTab = 1
+                            showPosInboxScreen = true
+                        }
+                        com.example.data.notifications.NotificationChannels.DEEP_LINK_CARDS_STOCK -> {
+                            selectedTabIndex = 6
+                        }
+                        com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION -> {
+                            showSubscriptionScreen = true
+                        }
+                        else -> {
+                            showNotificationCenter = true
+                        }
+                    }
+                }
+
+                LaunchedEffect(deepLinkTarget, deepLinkNotificationId) {
+                    val notifId = deepLinkNotificationId
+                    if (!notifId.isNullOrBlank()) {
+                        appViewModel.markNotificationRead(notifId)
+                        this@MainActivity.pendingNotificationId.value = null
+                    }
+                    val target = deepLinkTarget
+                    if (!target.isNullOrBlank()) {
+                        showSplashScreen = false
+                        handleNotificationDeepLink(target)
+                        this@MainActivity.pendingDeepLinkTarget.value = null
+                    }
+                }
                 var skipSplashAnimation by rememberSaveable { mutableStateOf(false) }
                 var showCloudAccountMenuDialog by rememberSaveable { mutableStateOf(false) }
                 val syncSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -366,6 +429,12 @@ class MainActivity : FragmentActivity() {
                         viewModel = appViewModel,
                         onSwitchOrLogoutRole = triggerAccountSwitchToSplash
                     )
+                } else if (showNotificationCenter) {
+                    com.example.ui.screens.NotificationCenterScreen(
+                        viewModel = appViewModel,
+                        onBack = { showNotificationCenter = false },
+                        onDeepLink = handleNotificationDeepLink
+                    )
                 } else if (showPosInboxScreen && (activeRole == AppUserRole.NETWORK_OWNER || activeRole == AppUserRole.DISTRIBUTOR_AGENT)) {
                     com.example.ui.screens.PosInboxScreen(
                         viewModel = appViewModel,
@@ -471,6 +540,42 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 actions = {
+                                    // Notification Center Bell Badge
+                                    Surface(
+                                        color = if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.16f) else CyberDarkCardElevated,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.65f) else CyberBorder
+                                        ),
+                                        modifier = Modifier
+                                            .padding(end = 4.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { showNotificationCenter = true }
+                                            .testTag("top_bar_notifications_btn")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Notifications,
+                                                contentDescription = "مركز الإشعارات",
+                                                tint = if (unreadNotificationsCount > 0) BrandCyanPrimary else TextPrimaryDark,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            if (unreadNotificationsCount > 0) {
+                                                Text(
+                                                    text = if (unreadNotificationsCount > 99) "99+" else "$unreadNotificationsCount",
+                                                    color = SemanticExpenseRed,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                        }
+                                    }
+
                                     // POS Orders & Support Inbox Notification Badge (Owner & Distributor)
                                     Surface(
                                         color = if (pendingPosInboxCount > 0) SemanticIncomeGreen.copy(alpha = 0.16f) else CyberDarkCardElevated,
@@ -806,6 +911,7 @@ class MainActivity : FragmentActivity() {
                                 showPosInboxScreen = true
                             },
                             onNavigateToSubscription = { showSubscriptionScreen = true },
+                            onOpenNotifications = { showNotificationCenter = true },
                             modifier = modifier
                         )
                         2 -> SalesScreen(

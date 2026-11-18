@@ -497,6 +497,19 @@ class FirestoreSyncManager(
                 createdAtEpochMs = System.currentTimeMillis()
             )
             adapter.set("subscription_requests/${normalized.id}", normalized.toMap(), false)
+            runCatching {
+                val notif = com.example.data.notifications.AppNotification(
+                    recipientUid = fbAuthUid,
+                    senderUid = fbAuthUid,
+                    networkId = fbAuthUid,
+                    title = "تم استلام طلب الاشتراك #${normalized.id.take(8)}",
+                    body = "تم إرسال طلب تفعيل باقة (${normalized.requestedTier}) بنجاح وسيتم مراجعته واعتماده قريباً.",
+                    type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
+                    deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
+                    referenceId = normalized.id
+                )
+                adapter.set("users/$fbAuthUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
+            }
             Result.success(normalized.id)
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "submitSubscriptionRequest error: ${e.message}")
@@ -580,6 +593,22 @@ class FirestoreSyncManager(
                 "rejectionReason" to ""
             )
             adapter.set("subscription_requests/${request.id}", updates, true)
+            if (request.userId.isNotBlank()) {
+                runCatching {
+                    val senderUid = adapter.currentAuthUid().orEmpty()
+                    val notif = com.example.data.notifications.AppNotification(
+                        recipientUid = request.userId,
+                        senderUid = senderUid,
+                        networkId = request.userId,
+                        title = "تم اعتماد وتفعيل اشتراكك بنجاح",
+                        body = "مبارك! تم تفعيل باقة (${approvedTier.name}) لمدة ${if (durationMonths > 0) "$durationMonths شهر" else "دائم"} لحسابك.",
+                        type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
+                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
+                        referenceId = request.id
+                    )
+                    adapter.set("users/${request.userId}/notifications/${notif.id}", notif.toFirestoreMap(), false)
+                }
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "approveSubscriptionRequest error: ${e.message}")
@@ -593,7 +622,8 @@ class FirestoreSyncManager(
     suspend fun rejectSubscriptionRequest(
         requestId: String,
         reason: String,
-        adminEmail: String
+        adminEmail: String,
+        targetUserId: String = ""
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) {
@@ -607,6 +637,22 @@ class FirestoreSyncManager(
                 "reviewedBy" to adminEmail
             )
             adapter.set("subscription_requests/$requestId", updates, true)
+            if (targetUserId.isNotBlank()) {
+                runCatching {
+                    val senderUid = adapter.currentAuthUid().orEmpty()
+                    val notif = com.example.data.notifications.AppNotification(
+                        recipientUid = targetUserId,
+                        senderUid = senderUid,
+                        networkId = targetUserId,
+                        title = "تحديث حول طلب الاشتراك",
+                        body = "تعذر اعتماد طلب الاشتراك. السبب: ${reason.trim().ifBlank { "يرجى مراجعة بيانات الحوالة" }}",
+                        type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
+                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
+                        referenceId = requestId
+                    )
+                    adapter.set("users/$targetUserId/notifications/${notif.id}", notif.toFirestoreMap(), false)
+                }
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "rejectSubscriptionRequest error: ${e.message}")
