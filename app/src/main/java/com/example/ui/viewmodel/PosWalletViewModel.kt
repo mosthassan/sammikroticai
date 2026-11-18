@@ -1,0 +1,1437 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.core.ledger.AccountConstants
+import com.example.core.model.CurrencyCode
+import com.example.core.model.ExchangeRate
+import com.example.core.model.UuidUtils
+import com.example.core.time.AppClock
+import com.example.data.analytics.AnalyticsTracker
+import com.example.data.auth.AccessCodeEntry
+import com.example.data.auth.AgentPermissions
+import com.example.data.auth.AppUserRole
+import com.example.data.auth.AuthManager
+import com.example.data.auth.DocumentVerificationRecord
+import com.example.data.auth.DocumentVerificationStatus
+import com.example.data.auth.LinkedPosNetwork
+import com.example.data.auth.PosPortalDocumentDto
+import com.example.data.auth.PosPortalPackageDto
+import com.example.data.auth.PosPortalSnapshot
+import com.example.data.auth.PosPortalStatementLineDto
+import com.example.data.auth.PosRestockOrder
+import com.example.data.auth.PosRestockOrderItem
+import com.example.data.auth.PosSupportTicket
+import com.example.data.auth.RestockOrderStatus
+import com.example.data.auth.RoleAccessPolicy
+import com.example.data.auth.TicketCategory
+import com.example.data.auth.TicketStatus
+import com.example.data.auth.UserSession
+import com.example.data.card.CardBatch
+import com.example.data.ledger.InvoiceAllocationSpec
+import com.example.data.ledger.LedgerWriter
+import com.example.data.ledger.SalesItemSpec
+import com.example.data.local.AppDatabase
+import com.example.data.local.entity.OrganizationEntity
+import com.example.data.local.entity.PartyEntity
+import com.example.data.network.NetworkRepository
+import com.example.data.notifications.AppNotification
+import com.example.data.notifications.NotificationChannels
+import com.example.data.notifications.NotificationRepository
+import com.example.data.notifications.NotificationType
+import com.example.data.sync.CloudResult
+import com.example.data.sync.FirestoreSyncManager
+import com.example.data.wallet.DigitalWalletGenerationSummary
+import com.example.data.wallet.ParsedVoucherCandidate
+import com.example.data.wallet.SmartVoucherParser
+import com.example.data.wallet.VoucherInspectionReport
+import com.example.data.wallet.VoucherTransferPaymentMode
+import com.example.data.wallet.VoucherTransferRecord
+import com.example.data.wallet.WalletHolderRole
+import com.example.data.wallet.WalletVoucher
+import com.example.domain.subscription.SubscriptionLimits
+import com.example.domain.usecase.StatementOfAccountUseCase
+import com.example.util.LicenseManager
+import com.example.util.WhatsAppDispatcher
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+/**
+ * Specialized ViewModel responsible for:
+ * - Hierarchical Digital Voucher Wallet (vault ingestion, agent/POS distribution, atomic 1-tap WhatsApp sale)
+ * - POS Portal snapshots, multi-network linking, and mutual document verification (digital handshake)
+ * - POS Restock Orders & Support Tickets inbox and cloud synchronization
+ * - Agent Invite Codes & POS Transparency Codes management
+ */
+class PosWalletViewModel(
+    application: Application,
+    private val db: AppDatabase = AppDatabase.getInstance(application),
+    private val writer: LedgerWriter,
+    private val networkRepository: NetworkRepository,
+    private val notificationRepository: NotificationRepository,
+    private val authManager: AuthManager,
+    private val syncManager: FirestoreSyncManager,
+    private val licenseManager: LicenseManager,
+    private val statementOfAccountUseCase: StatementOfAccountUseCase = StatementOfAccountUseCase(db),
+    private val organization: StateFlow<OrganizationEntity?> = MutableStateFlow(null),
+    private val showSubscriptionLimitDialog: MutableStateFlow<Boolean> = MutableStateFlow(false),
+    private val subscriptionLimitReason: MutableStateFlow<String> = MutableStateFlow("INVOICE"),
+    private val onRefreshDashboard: () -> Unit = {},
+    private val onCheckLowStockNotifications: () -> Unit = {},
+    private val onLoadStatementOfAccount: (String, String, Long?, Long?) -> Unit = { _, _, _, _ -> },
+    private val onClearCurrentPartyStatement: () -> Unit = {},
+    private val sharedUserMessage: MutableSharedFlow<String> = MutableSharedFlow(extraBufferCapacity = 16),
+    private val externalScope: CoroutineScope? = null
+) : AndroidViewModel(application) {
+
+    private val workScope: CoroutineScope
+        get() = externalScope ?: viewModelScope
+
+    val currentUser: StateFlow<UserSession?> = authManager.currentUser
+    val activeRole: StateFlow<AppUserRole> = authManager.activeRole
+    val activeAgentPermissions: StateFlow<AgentPermissions> = authManager.activeAgentPermissions
+    val isOnboardingComplete: StateFlow<Boolean> = authManager.isOnboardingComplete
+    val accessCodes: StateFlow<List<AccessCodeEntry>> = authManager.accessCodes
+    val linkedPosNetworks: StateFlow<List<LinkedPosNetwork>> = authManager.linkedPosNetworks
+    val documentVerifications: StateFlow<Map<String, DocumentVerificationRecord>> = authManager.documentVerifications
+    val posRestockOrders: StateFlow<List<PosRestockOrder>> = authManager.posRestockOrders
+    val posSupportTickets: StateFlow<List<PosSupportTicket>> = authManager.posSupportTickets
+
+    val pendingPosInboxCount: StateFlow<Int> = combine(posRestockOrders, posSupportTickets) { orders, tickets ->
+        val pendingOrders = orders.count {
+            it.status == RestockOrderStatus.PENDING || it.status == RestockOrderStatus.PREPARING
+        }
+        val openTickets = tickets.count {
+            it.status == TicketStatus.OPEN || it.status == TicketStatus.IN_PROGRESS
+        }
+        pendingOrders + openTickets
+    }.stateIn(workScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    internal val _cloudPortalSnapshot = MutableStateFlow<PosPortalSnapshot?>(null)
+    val cloudPortalSnapshot: StateFlow<PosPortalSnapshot?> = _cloudPortalSnapshot.asStateFlow()
+
+    private val _isLinkingPosNetwork = MutableStateFlow(false)
+    val isLinkingPosNetwork: StateFlow<Boolean> = _isLinkingPosNetwork.asStateFlow()
+
+    private val _posCloudSyncStatusByCode = MutableStateFlow<Map<String, String>>(emptyMap())
+    val posCloudSyncStatusByCode: StateFlow<Map<String, String>> = _posCloudSyncStatusByCode.asStateFlow()
+
+    val walletVouchers: StateFlow<List<WalletVoucher>> = syncManager.walletVouchersFlow
+    val voucherTransfers: StateFlow<List<VoucherTransferRecord>> = syncManager.voucherTransfersFlow
+
+    private val _isWalletSyncing = MutableStateFlow(false)
+    val isWalletSyncing: StateFlow<Boolean> = _isWalletSyncing.asStateFlow()
+
+    private val _walletSyncError = MutableStateFlow<String?>(null)
+    val walletSyncError: StateFlow<String?> = _walletSyncError.asStateFlow()
+
+    fun resolveCurrentNetworkId(): String {
+        val orgId = organization.value?.id?.takeIf { it.isNotBlank() }
+        return authManager.resolveActiveNetworkId().takeIf { it != "DEFAULT_ORG" }
+            ?: orgId
+            ?: "DEFAULT_ORG"
+    }
+
+    fun resolveCurrentNetworkName(): String {
+        val netName = networkRepository.config.value.networkName.trim()
+        val orgName = organization.value?.name?.trim().orEmpty()
+        return netName.ifBlank { orgName.ifBlank { "الشبكة الرئيسية" } }
+    }
+
+    fun createOrUpdateAgentInviteCode(
+        agentName: String,
+        agentEmail: String = "",
+        agentPin: String = "",
+        agentPhone: String = "",
+        permissions: AgentPermissions = AgentPermissions(),
+        existingCode: String? = null,
+        onCreated: (AccessCodeEntry) -> Unit = {}
+    ) {
+        if (!RoleAccessPolicy.canAccessTeamAndCodesManager(activeRole.value)) {
+            workScope.launch {
+                sharedUserMessage.emit("عذراً، إدارة الوكلاء متاحة لمالك الشبكة فقط.")
+            }
+            return
+        }
+        if (existingCode == null) {
+            val currentAgents = authManager.accessCodes.value.count {
+                it.role == AppUserRole.DISTRIBUTOR_AGENT && it.isActive
+            }
+            if (!licenseManager.canCreateAgent(currentAgents)) {
+                subscriptionLimitReason.value = "AGENT"
+                showSubscriptionLimitDialog.value = true
+                workScope.launch {
+                    sharedUserMessage.emit(SubscriptionLimits.AGENT_LIMIT_EXCEEDED_MESSAGE_AR)
+                }
+                return
+            }
+        }
+        val netId = resolveCurrentNetworkId()
+        val netName = resolveCurrentNetworkName()
+        val oldEntry = existingCode?.let { code ->
+            authManager.accessCodes.value.firstOrNull { it.code.equals(code, ignoreCase = true) }
+        }
+        val oldEmail = oldEntry?.email?.trim()?.lowercase()
+        val newEmail = agentEmail.trim().lowercase()
+
+        val entry = authManager.createOrUpdateAgentInviteCode(
+            agentName = agentName,
+            agentEmail = agentEmail,
+            agentPin = agentPin,
+            agentPhone = agentPhone,
+            permissions = permissions,
+            networkId = netId,
+            networkName = netName,
+            existingCode = existingCode
+        )
+        onCreated(entry)
+        workScope.launch {
+            if (!oldEmail.isNullOrBlank() && oldEmail != newEmail) {
+                syncManager.revokeAccessCodeInCloud(netId, entry.code, oldEmail)
+            }
+            val res = syncManager.syncAccessCodeToCloud(netId, entry)
+            if (res.isSuccess) {
+                if (agentEmail.isNotBlank()) {
+                    sharedUserMessage.emit("☁️ تم تفعيل صلاحيات البريد ($agentEmail) سحابياً بنجاح")
+                } else {
+                    sharedUserMessage.emit("تم حفظ ملف الوكيل (${entry.agentName}) وإصدار الكود: ${entry.code}")
+                }
+            } else {
+                val reason = res.exceptionOrNull()?.message ?: "تعذر حفظ بيانات الوكيل سحابياً"
+                sharedUserMessage.emit("❌ خطأ في تفعيل السحابة: $reason")
+            }
+        }
+    }
+
+    fun updateAgentPermissions(code: String, permissions: AgentPermissions) {
+        if (!RoleAccessPolicy.canAccessTeamAndCodesManager(activeRole.value)) {
+            workScope.launch {
+                sharedUserMessage.emit("عذراً، تعديل صلاحيات الوكلاء متاح لمالك الشبكة فقط.")
+            }
+            return
+        }
+        val updated = authManager.updateAgentPermissions(code, permissions) ?: return
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val res = syncManager.syncAccessCodeToCloud(netId, updated)
+            if (res.isSuccess) {
+                sharedUserMessage.emit("تم تحديث صلاحيات الوكيل (${updated.agentName}) بنجاح")
+            } else {
+                val reason = res.exceptionOrNull()?.message ?: "تعذر تحديث الصلاحيات سحابياً"
+                sharedUserMessage.emit("❌ خطأ في تفعيل السحابة: $reason")
+            }
+        }
+    }
+
+    fun generateOrGetPosTransparencyCode(
+        partyId: String,
+        partyName: String,
+        partyPhone: String = "",
+        partyEmail: String = "",
+        forceNew: Boolean = false,
+        onGenerated: (AccessCodeEntry) -> Unit = {},
+        onCloudSyncResult: ((Result<Unit>) -> Unit)? = null
+    ): AccessCodeEntry? {
+        if (!RoleAccessPolicy.canGeneratePosCodes(activeRole.value, activeAgentPermissions.value)) {
+            workScope.launch {
+                sharedUserMessage.emit("عذراً، ليس لديك صلاحية إصدار أكواد الشفافية لنقاط البيع.")
+            }
+            return null
+        }
+        val netId = resolveCurrentNetworkId()
+        val netName = resolveCurrentNetworkName()
+        val entry = authManager.generateOrGetPosCode(
+            partyId = partyId,
+            partyName = partyName,
+            partyPhone = partyPhone,
+            partyEmail = partyEmail,
+            networkId = netId,
+            networkName = netName,
+            forceNew = forceNew
+        )
+        _posCloudSyncStatusByCode.value = _posCloudSyncStatusByCode.value + (entry.code to "SYNCING")
+        onGenerated(entry)
+        workScope.launch {
+            val res = syncManager.syncAccessCodeToCloud(netId, entry)
+            if (res.isSuccess) {
+                _posCloudSyncStatusByCode.value = _posCloudSyncStatusByCode.value + (entry.code to "SYNCED")
+                publishPosPortalSnapshotForParty(partyId)
+                if (partyEmail.isNotBlank()) {
+                    sharedUserMessage.emit("☁️ تم تفعيل صلاحيات البريد ($partyEmail) سحابياً بنجاح")
+                } else {
+                    sharedUserMessage.emit("☁️ تم تفعيل كود الشفافية (${entry.code}) سحابياً لنقطة البيع (${entry.partyName})")
+                }
+            } else {
+                val reason = res.exceptionOrNull()?.message ?: "تعذر حفظ كود نقطة البيع سحابياً"
+                _posCloudSyncStatusByCode.value = _posCloudSyncStatusByCode.value + (entry.code to "FAILED:$reason")
+                sharedUserMessage.emit("❌ خطأ في تفعيل السحابة: $reason")
+            }
+            onCloudSyncResult?.invoke(res)
+        }
+        return entry
+    }
+
+    fun setAccessCodeActive(code: String, isActive: Boolean) {
+        if (!RoleAccessPolicy.canAccessTeamAndCodesManager(activeRole.value)) return
+        val updated = authManager.setAccessCodeActive(code, isActive) ?: return
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            if (isActive) {
+                syncManager.syncAccessCodeToCloud(netId, updated)
+                sharedUserMessage.emit("تم تفعيل الكود ${updated.code}")
+            } else {
+                syncManager.revokeAccessCodeInCloud(netId, updated.code, updated.email)
+                sharedUserMessage.emit("تم إيقاف الكود ${updated.code}")
+            }
+        }
+    }
+
+    fun deleteAccessCode(code: String) {
+        if (!RoleAccessPolicy.canAccessTeamAndCodesManager(activeRole.value)) return
+        val deleted = authManager.deleteAccessCode(code) ?: return
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            syncManager.revokeAccessCodeInCloud(netId, deleted.code, deleted.email)
+            sharedUserMessage.emit("تم حذف الكود ${deleted.code} نهائياً وإلغاء صلاحياته السحابية")
+        }
+    }
+
+    fun syncAccessCodesWithCloud() {
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val remote = syncManager.pullAllAccessCodes(netId)
+            if (remote.isNotEmpty()) {
+                authManager.mergeRemoteAccessCodes(remote)
+            }
+            accessCodes.value.forEach { localEntry ->
+                syncManager.syncAccessCodeToCloud(netId, localEntry)
+            }
+        }
+    }
+
+    fun loginWithAgentInviteCode(
+        codeInput: String,
+        nameOrPinInput: String,
+        emailInput: String = "",
+        onSuccess: (UserSession) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val res = authManager.loginWithAgentInviteCode(
+                codeInput = codeInput,
+                nameOrPinInput = nameOrPinInput,
+                emailInput = emailInput,
+                cloudLookup = { cleanCode -> syncManager.fetchAccessCodeFromCloud(netId, cleanCode) },
+                cloudResultLookup = { cleanCode -> syncManager.fetchAccessCodeResultFromCloud(netId, cleanCode) }
+            )
+            if (res.isSuccess) {
+                val session = res.getOrThrow()
+                authManager.buildCloudBindingForSession(session)?.let { binding ->
+                    syncManager.bindUserEmailIdentityToCloud(binding)
+                }
+                syncPosOrdersAndTicketsWithCloud()
+                sharedUserMessage.emit("تم الدخول بوضع الوكيل الميداني: ${session.agentName ?: session.displayName}")
+                onSuccess(session)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر الدخول بكود الوكيل"
+                sharedUserMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun loginWithPosTransparencyCode(
+        codeInput: String,
+        emailInput: String = "",
+        onSuccess: (UserSession) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val res = authManager.loginWithPosTransparencyCode(
+                codeInput = codeInput,
+                emailInput = emailInput,
+                cloudLookup = { cleanCode -> syncManager.fetchAccessCodeFromCloud(netId, cleanCode) },
+                cloudResultLookup = { cleanCode -> syncManager.fetchAccessCodeResultFromCloud(netId, cleanCode) }
+            )
+            if (res.isSuccess) {
+                val session = res.getOrThrow()
+                authManager.buildCloudBindingForSession(session)?.let { binding ->
+                    syncManager.bindUserEmailIdentityToCloud(binding)
+                }
+                val pid = session.boundPartyId
+                if (!pid.isNullOrBlank()) {
+                    onLoadStatementOfAccount(pid, AccountConstants.ACCOUNTS_RECEIVABLE, null, null)
+                    syncPartyVerificationsWithCloud(pid)
+                    syncPosOrdersAndTicketsWithCloud(pid)
+                }
+                sharedUserMessage.emit("مرحباً بك في بوابة الشفافية الرقمية: ${session.boundPartyName ?: session.displayName}")
+                onSuccess(session)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر الدخول بكود نقطة البيع"
+                sharedUserMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun linkNewPosNetworkByCode(
+        codeInput: String,
+        onSuccess: (LinkedPosNetwork) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        workScope.launch {
+            _isLinkingPosNetwork.value = true
+            try {
+                val firebaseUid = runCatching {
+                    if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                        FirebaseAuth.getInstance().currentUser?.uid
+                    } else null
+                }.getOrNull()?.trim().orEmpty()
+                val effectiveUid = firebaseUid.ifBlank { currentUser.value?.uid.orEmpty() }
+
+                when (val res = syncManager.linkPosNetworkByCode(effectiveUid, codeInput)) {
+                    is CloudResult.Found -> {
+                        val link = res.value
+                        authManager.upsertLinkedPosNetworkAndSwitch(link)
+                        refreshActivePosNetworkData()
+                        sharedUserMessage.emit("✅ تم ربط شبكة (${link.networkName}) بنجاح")
+                        onSuccess(link)
+                    }
+                    is CloudResult.NotFound -> {
+                        onError("كود الشفافية غير موجود على الخادم. تأكد من كتابته أو اطلب من المالك/الوكيل إعادة المزامنة.")
+                    }
+                    is CloudResult.PermissionDenied -> {
+                        onError("تعذر التحقق من الكود بسبب صلاحيات السحابة. تأكد من اتصالك وأبلغ مالك الشبكة.")
+                    }
+                    is CloudResult.Offline -> {
+                        onError("لا يوجد اتصال بالإنترنت حالياً للتحقق من الكود على الخادم.")
+                    }
+                    is CloudResult.Failure -> {
+                        onError(res.message)
+                    }
+                }
+            } finally {
+                _isLinkingPosNetwork.value = false
+            }
+        }
+    }
+
+    fun switchPosNetwork(link: LinkedPosNetwork) {
+        authManager.switchActivePosNetwork(link)
+        _cloudPortalSnapshot.value = null
+        onClearCurrentPartyStatement()
+        refreshActivePosNetworkData()
+    }
+
+    fun refreshActivePosNetworkData() {
+        workScope.launch {
+            val session = currentUser.value ?: return@launch
+            if (session.role != AppUserRole.POS_MERCHANT) return@launch
+            val firebaseUid = runCatching {
+                if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                    FirebaseAuth.getInstance().currentUser?.uid
+                } else null
+            }.getOrNull()?.trim().orEmpty().ifBlank { session.uid }
+            if (firebaseUid.isNotBlank()) {
+                val remoteLinks = syncManager.fetchLinkedPosNetworks(firebaseUid)
+                if (remoteLinks.isNotEmpty()) {
+                    authManager.setLinkedPosNetworks(remoteLinks, preferredNetworkId = session.networkId)
+                }
+            }
+            val updated = currentUser.value ?: return@launch
+            val pid = updated.boundPartyId.orEmpty()
+            if (pid.isNotBlank()) {
+                onLoadStatementOfAccount(pid, AccountConstants.ACCOUNTS_RECEIVABLE, null, null)
+                syncPartyVerificationsWithCloud(pid)
+                syncPosOrdersAndTicketsWithCloud(pid)
+                startSmartWalletRealtimeSync()
+            }
+        }
+    }
+
+    fun publishPosPortalSnapshotForParty(partyId: String) {
+        if (partyId.isBlank()) return
+        val role = activeRole.value
+        if (role != AppUserRole.NETWORK_OWNER && role != AppUserRole.DISTRIBUTOR_AGENT) return
+        val netId = resolveCurrentNetworkId()
+        val netName = resolveCurrentNetworkName()
+        workScope.launch(Dispatchers.IO) {
+            runCatching {
+                val party = db.partyDao().getPartyById(partyId) ?: return@runCatching
+                val statement = statementOfAccountUseCase.generateStatement(
+                    partyId = partyId,
+                    controlAccountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
+                    startDateEpochDay = null,
+                    endDateEpochDay = null
+                )
+                val docs = db.documentDao().getDocumentsByPartySync(partyId)
+                val pkgs = db.cardPackageDao().getAllPackagesSync().filter { it.isActive }
+                val snapshot = PosPortalSnapshot(
+                    networkId = netId,
+                    networkName = netName,
+                    partyId = party.id,
+                    partyName = party.name,
+                    closingBalanceMinor = statement.closingBalanceMinor,
+                    totalDebitMinor = statement.totalDebitMinor,
+                    totalCreditMinor = statement.totalCreditMinor,
+                    statementLines = statement.items.takeLast(80).map { item ->
+                        PosPortalStatementLineDto(
+                            entryId = item.entryId,
+                            docId = item.docId,
+                            entryDateEpochDay = item.entryDateEpochDay,
+                            docType = item.docType,
+                            docNumber = item.docNumber,
+                            memo = item.memo,
+                            baseDebitMinor = item.baseDebitMinor,
+                            baseCreditMinor = item.baseCreditMinor,
+                            origMinor = item.origMinor,
+                            currency = item.currency,
+                            runningBalanceMinor = item.runningBalanceMinor
+                        )
+                    },
+                    documents = docs.sortedByDescending { it.createdAt }.take(60).map { doc ->
+                        PosPortalDocumentDto(
+                            docId = doc.id,
+                            docType = doc.type,
+                            docNumber = doc.docNumber,
+                            docDateEpochDay = doc.dateEpochDay,
+                            currency = doc.currency,
+                            totalOrigMinor = doc.totalMinor,
+                            totalBaseMinor = doc.totalBaseMinor,
+                            status = doc.status,
+                            memo = doc.notes
+                        )
+                    },
+                    packages = pkgs.map { pkg ->
+                        PosPortalPackageDto(
+                            id = pkg.id,
+                            name = pkg.name,
+                            priceMinor = pkg.wholesalePriceMinor.takeIf { it > 0L } ?: pkg.retailPriceMinor,
+                            currencyCode = CurrencyCode.FUNCTIONAL.name
+                        )
+                    },
+                    updatedAtEpochMs = System.currentTimeMillis()
+                )
+                syncManager.publishPartyPortalSnapshot(netId, snapshot)
+            }
+        }
+    }
+
+    fun getDocumentVerificationStatus(documentId: String, partyId: String = ""): DocumentVerificationRecord {
+        return authManager.getDocumentVerification(
+            documentId = documentId,
+            partyId = partyId,
+            networkId = resolveCurrentNetworkId()
+        )
+    }
+
+    fun confirmDocumentReceiptByPos(
+        documentId: String,
+        partyId: String,
+        onConfirmed: (DocumentVerificationRecord) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val effectivePartyId = partyId.ifBlank { currentUser.value?.boundPartyId.orEmpty() }
+        val record = authManager.confirmDocumentByPos(
+            documentId = documentId,
+            partyId = effectivePartyId,
+            networkId = netId
+        )
+        onConfirmed(record)
+        workScope.launch {
+            syncManager.syncDocumentVerificationToCloud(netId, effectivePartyId, record)
+            sharedUserMessage.emit("✅ تم تأكيد الاستلام والمطابقة الرقمية للمستند بنجاح")
+        }
+    }
+
+    fun disputeDocumentByPos(
+        documentId: String,
+        partyId: String,
+        disputeNote: String,
+        onDisputed: (DocumentVerificationRecord) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val effectivePartyId = partyId.ifBlank { currentUser.value?.boundPartyId.orEmpty() }
+        val record = authManager.disputeDocumentByPos(
+            documentId = documentId,
+            partyId = effectivePartyId,
+            disputeNote = disputeNote,
+            networkId = netId
+        )
+        onDisputed(record)
+        workScope.launch {
+            syncManager.syncDocumentVerificationToCloud(netId, effectivePartyId, record)
+            sharedUserMessage.emit("⚠️ تم تسجيل الملاحظة / الاعتراض وإشعار إدارة الشبكة")
+        }
+    }
+
+    fun syncPartyVerificationsWithCloud(partyId: String) {
+        if (partyId.isBlank()) return
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val remote = syncManager.pullPartyDocumentVerifications(netId, partyId)
+            if (remote.isNotEmpty()) {
+                authManager.mergeRemoteDocumentVerifications(remote)
+            }
+            documentVerifications.value.values
+                .filter { it.partyId == partyId && it.status != DocumentVerificationStatus.PENDING_POS_CONFIRMATION }
+                .forEach { localRec ->
+                    syncManager.syncDocumentVerificationToCloud(netId, partyId, localRec)
+                }
+        }
+    }
+
+    fun submitPosRestockOrder(
+        partyId: String,
+        partyName: String,
+        items: List<PosRestockOrderItem>,
+        note: String? = null,
+        onSubmitted: (PosRestockOrder) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val effectivePartyId = partyId.ifBlank { currentUser.value?.boundPartyId.orEmpty() }
+        val effectivePartyName = partyName.ifBlank {
+            currentUser.value?.boundPartyName ?: currentUser.value?.displayName ?: "نقطة بيع"
+        }
+        try {
+            val order = authManager.createPosRestockOrder(
+                partyId = effectivePartyId,
+                partyName = effectivePartyName,
+                items = items,
+                note = note,
+                networkId = netId
+            )
+            onSubmitted(order)
+            workScope.launch {
+                syncManager.syncPosRestockOrderToCloud(netId, order)
+                val totalQty = items.sumOf { it.requestedQuantity }
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                if (netId.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = netId,
+                        notification = AppNotification(
+                            recipientUid = netId,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "طلب كروت جديد من $effectivePartyName",
+                            body = "طلب رقم #${order.orderId} بإجمالي $totalQty كرت.${if (!note.isNullOrBlank()) " ملاحظة: $note" else ""}",
+                            type = NotificationType.POS_ORDER.name,
+                            deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                            referenceId = order.orderId
+                        ),
+                        dispatchLocallyIfSelf = true
+                    )
+                }
+                sharedUserMessage.emit("📦 تم إرسال طلب دفعة الكروت (#${order.orderId}) إلى إدارة الشبكة بنجاح")
+            }
+        } catch (e: Exception) {
+            workScope.launch {
+                sharedUserMessage.emit("تعذر إرسال الطلب: ${e.message}")
+            }
+        }
+    }
+
+    fun updatePosRestockOrderStatus(
+        orderId: String,
+        newStatus: RestockOrderStatus,
+        handledBy: String? = null,
+        onUpdated: (PosRestockOrder) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val actorName = handledBy?.takeIf { it.isNotBlank() }
+            ?: currentUser.value?.agentName?.takeIf { it.isNotBlank() }
+            ?: currentUser.value?.displayName?.takeIf { it.isNotBlank() }
+            ?: activeRole.value.titleAr
+        val updated = authManager.updatePosRestockOrderStatus(
+            orderId = orderId,
+            newStatus = newStatus,
+            handledBy = actorName
+        ) ?: return
+        onUpdated(updated)
+        workScope.launch {
+            syncManager.syncPosRestockOrderToCloud(netId, updated)
+            if (newStatus == RestockOrderStatus.FULFILLED || newStatus == RestockOrderStatus.PREPARING) {
+                val targetUid = updated.partyId.trim().ifBlank { netId }
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                val statusTitle = if (newStatus == RestockOrderStatus.FULFILLED) {
+                    "تم اعتماد وتسليم طلب الكروت #${updated.orderId}"
+                } else {
+                    "جاري تجهيز طلب الكروت #${updated.orderId}"
+                }
+                notificationRepository.sendNotification(
+                    targetUid = targetUid,
+                    notification = AppNotification(
+                        recipientUid = targetUid,
+                        senderUid = senderUid,
+                        networkId = netId,
+                        title = statusTitle,
+                        body = "تم تحديث حالة طلب (${updated.partyName}) بواسطة $actorName إلى: ${newStatus.labelAr}.",
+                        type = NotificationType.VOUCHER_APPROVED.name,
+                        deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                        referenceId = updated.orderId
+                    ),
+                    dispatchLocallyIfSelf = true
+                )
+            }
+            sharedUserMessage.emit("تم تحديث حالة الطلب (#${updated.orderId}) إلى: ${newStatus.badgeAr}")
+        }
+    }
+
+    fun submitPosSupportTicket(
+        partyId: String,
+        partyName: String,
+        category: TicketCategory,
+        message: String,
+        voucherCode: String? = null,
+        onSubmitted: (PosSupportTicket) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val effectivePartyId = partyId.ifBlank { currentUser.value?.boundPartyId.orEmpty() }
+        val effectivePartyName = partyName.ifBlank {
+            currentUser.value?.boundPartyName ?: currentUser.value?.displayName ?: "نقطة بيع"
+        }
+        try {
+            val ticket = authManager.createPosSupportTicket(
+                partyId = effectivePartyId,
+                partyName = effectivePartyName,
+                category = category,
+                message = message,
+                voucherCode = voucherCode,
+                networkId = netId
+            )
+            onSubmitted(ticket)
+            workScope.launch {
+                syncManager.syncPosSupportTicketToCloud(netId, ticket)
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                if (netId.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = netId,
+                        notification = AppNotification(
+                            recipientUid = netId,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "بلاغ وشكوى جديدة من $effectivePartyName",
+                            body = "${category.labelAr}: ${message.take(140)}",
+                            type = NotificationType.COMPLAINT.name,
+                            deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_TICKETS,
+                            referenceId = ticket.ticketId
+                        ),
+                        dispatchLocallyIfSelf = true
+                    )
+                }
+                sharedUserMessage.emit("💬 تم إرسال البلاغ (#${ticket.ticketId}) إلى إدارة الشبكة بنجاح")
+            }
+        } catch (e: Exception) {
+            workScope.launch {
+                sharedUserMessage.emit("تعذر إرسال البلاغ: ${e.message}")
+            }
+        }
+    }
+
+    fun updatePosSupportTicketStatus(
+        ticketId: String,
+        newStatus: TicketStatus,
+        adminReply: String? = null,
+        onUpdated: (PosSupportTicket) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val updated = authManager.updatePosSupportTicketStatus(
+            ticketId = ticketId,
+            newStatus = newStatus,
+            adminReply = adminReply
+        ) ?: return
+        onUpdated(updated)
+        workScope.launch {
+            syncManager.syncPosSupportTicketToCloud(netId, updated)
+            sharedUserMessage.emit("تم تحديث حالة البلاغ (#${updated.ticketId}) إلى: ${newStatus.badgeAr}")
+        }
+    }
+
+    fun syncPosOrdersAndTicketsWithCloud(partyId: String? = null) {
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val remoteOrders = syncManager.pullPosRestockOrders(netId, partyId)
+            if (remoteOrders.isNotEmpty()) {
+                authManager.mergeRemotePosRestockOrders(remoteOrders)
+            }
+            posRestockOrders.value
+                .filter { partyId.isNullOrBlank() || it.partyId == partyId }
+                .forEach { localOrder ->
+                    syncManager.syncPosRestockOrderToCloud(netId, localOrder)
+                }
+
+            val remoteTickets = syncManager.pullPosSupportTickets(netId, partyId)
+            if (remoteTickets.isNotEmpty()) {
+                authManager.mergeRemotePosSupportTickets(remoteTickets)
+            }
+            posSupportTickets.value
+                .filter { partyId.isNullOrBlank() || it.partyId == partyId }
+                .forEach { localTicket ->
+                    syncManager.syncPosSupportTicketToCloud(netId, localTicket)
+                }
+        }
+    }
+
+    fun resolveCurrentWalletHolderId(): String {
+        val session = currentUser.value
+        return when (activeRole.value) {
+            AppUserRole.NETWORK_OWNER -> "ADMIN"
+            AppUserRole.DISTRIBUTOR_AGENT -> {
+                session?.agentId?.takeIf { it.isNotBlank() }
+                    ?: session?.accessCode?.takeIf { it.isNotBlank() }
+                    ?: "AGENT"
+            }
+            AppUserRole.POS_MERCHANT -> {
+                session?.boundPartyId?.takeIf { it.isNotBlank() }.orEmpty()
+            }
+        }
+    }
+
+    fun resolveCurrentWalletHolderRole(): WalletHolderRole {
+        return when (activeRole.value) {
+            AppUserRole.NETWORK_OWNER -> WalletHolderRole.ADMIN
+            AppUserRole.DISTRIBUTOR_AGENT -> WalletHolderRole.AGENT
+            AppUserRole.POS_MERCHANT -> WalletHolderRole.POS
+        }
+    }
+
+    fun resolveCurrentWalletHolderName(): String {
+        val session = currentUser.value
+        return when (activeRole.value) {
+            AppUserRole.NETWORK_OWNER -> "خزينة المالك (${resolveCurrentNetworkName()})"
+            AppUserRole.DISTRIBUTOR_AGENT -> session?.agentName?.takeIf { it.isNotBlank() }
+                ?: session?.displayName?.takeIf { it.isNotBlank() }
+                ?: "محفظة الوكيل"
+            AppUserRole.POS_MERCHANT -> session?.boundPartyName?.takeIf { it.isNotBlank() }
+                ?: session?.displayName?.takeIf { it.isNotBlank() }
+                ?: "محفظة نقطة البيع"
+        }
+    }
+
+    fun startSmartWalletRealtimeSync() {
+        val session = currentUser.value
+        if (activeRole.value == AppUserRole.POS_MERCHANT && session?.boundPartyId.isNullOrBlank()) {
+            _walletSyncError.value = null
+            return
+        }
+        val netId = resolveCurrentNetworkId()
+        if (netId.isBlank() || (activeRole.value == AppUserRole.POS_MERCHANT && netId == "DEFAULT_ORG")) {
+            return
+        }
+        syncManager.attachWalletRealtimeListeners(netId)
+        workScope.launch {
+            _isWalletSyncing.value = true
+            _walletSyncError.value = null
+            val res = syncManager.refreshWalletVouchersFromCloud(netId)
+            _isWalletSyncing.value = false
+            if (res.isFailure) {
+                _walletSyncError.value = res.exceptionOrNull()?.message ?: "تعذر تحديث المحفظة السحابية"
+            }
+        }
+    }
+
+    fun inspectVoucherCandidates(
+        rawText: String,
+        profileName: String,
+        packageId: String,
+        unitPrice: Long,
+        onResult: (VoucherInspectionReport) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val res = syncManager.inspectVoucherCandidatesInCloud(
+                networkId = netId,
+                rawText = rawText,
+                profileName = profileName,
+                packageId = packageId,
+                unitPrice = unitPrice
+            )
+            if (res.isSuccess) {
+                onResult(res.getOrThrow())
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر فحص الكروت سحابياً"
+                sharedUserMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun saveVouchersBatchToVault(
+        candidates: List<ParsedVoucherCandidate>,
+        profileName: String,
+        packageId: String,
+        unitPrice: Long,
+        onSuccess: (Int) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            val res = syncManager.saveWalletVouchersBatchToCloud(
+                networkId = netId,
+                candidates = candidates,
+                profileName = profileName,
+                packageId = packageId,
+                unitPrice = unitPrice
+            )
+            if (res.isSuccess) {
+                val savedCount = res.getOrThrow()
+                if (packageId.isNotBlank()) {
+                    runCatching {
+                        val today = AppClock.todayLocalDate().toEpochDay()
+                        writer.receiveCardStock(
+                            packageId = packageId,
+                            quantity = savedCount,
+                            dateEpochDay = today,
+                            notes = "تغذية خزينة الكروت السحابية ($profileName)"
+                        )
+                    }
+                }
+                sharedUserMessage.emit("✅ تم حفظ $savedCount كرت ($profileName) في الخزينة السحابية بنجاح")
+                onSuccess(savedCount)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "فشل حفظ الكروت في الخزينة السحابية"
+                sharedUserMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun distributeVouchersToHolder(
+        toHolderId: String,
+        toHolderName: String,
+        toHolderRole: WalletHolderRole,
+        partyId: String?,
+        packageId: String,
+        profileName: String,
+        unitPrice: Long,
+        quantity: Int,
+        paymentMode: VoucherTransferPaymentMode,
+        treasuryId: String = "TR_MAIN_YER",
+        onSuccess: (VoucherTransferRecord) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val fromHolderId = resolveCurrentWalletHolderId()
+        val fromHolderName = resolveCurrentWalletHolderName()
+        val fromHolderRole = resolveCurrentWalletHolderRole()
+
+        workScope.launch {
+            val matchedPkg = runCatching {
+                val allPkgs = db.cardPackageDao().getAllPackagesSync()
+                allPkgs.firstOrNull { packageId.isNotBlank() && it.id == packageId }
+                    ?: allPkgs.firstOrNull { it.name.equals(profileName.trim(), ignoreCase = true) }
+            }.getOrNull()
+            val effectiveAccountingUnitPriceMinor = matchedPkg?.wholesalePriceMinor?.takeIf { it > 0L }
+                ?: matchedPkg?.retailPriceMinor?.takeIf { it > 0L }
+                ?: (unitPrice * 100L)
+            val effectiveTransferUnitPrice = (effectiveAccountingUnitPriceMinor / 100L).takeIf { it > 0L } ?: unitPrice
+
+            val res = syncManager.distributeWalletVouchersInCloud(
+                networkId = netId,
+                fromHolderId = fromHolderId,
+                fromHolderName = fromHolderName,
+                fromHolderRole = fromHolderRole,
+                toHolderId = toHolderId,
+                toHolderName = toHolderName,
+                toHolderRole = toHolderRole,
+                partyId = partyId,
+                packageId = matchedPkg?.id ?: packageId,
+                profileName = profileName,
+                unitPrice = effectiveTransferUnitPrice,
+                quantity = quantity,
+                paymentMode = paymentMode
+            )
+            if (res.isSuccess) {
+                val record = res.getOrThrow()
+                if (effectiveAccountingUnitPriceMinor > 0L) {
+                    runCatching {
+                        val now = AppClock.todayLocalDate()
+                        val fiscalYear = now.year
+                        val today = now.toEpochDay()
+
+                        val allLocalParties = db.partyDao().getAllPartiesSync()
+                        var targetParty = allLocalParties.firstOrNull { p ->
+                            (!partyId.isNullOrBlank() && p.id == partyId) ||
+                                p.id == toHolderId ||
+                                p.name.trim().equals(toHolderName.trim(), ignoreCase = true)
+                        }
+                        if (targetParty == null) {
+                            val newParty = PartyEntity(
+                                id = partyId?.takeIf { it.isNotBlank() } ?: UuidUtils.newTimeOrderedId(),
+                                name = toHolderName.trim().ifBlank { "مستلم محفظة كروت" },
+                                isCustomer = true,
+                                createdAt = System.currentTimeMillis()
+                            )
+                            db.partyDao().insertParty(newParty)
+                            targetParty = newParty
+                        }
+
+                        val resolvedPkgId = matchedPkg?.id ?: packageId
+                        val unitPriceMinor = effectiveAccountingUnitPriceMinor
+                        val totalMinor = Math.multiplyExact(unitPriceMinor, quantity.toLong())
+                        val hasLocalPackageStock = if (resolvedPkgId.isNotBlank()) {
+                            db.cardPackageDao().getStockBalance(resolvedPkgId) >= quantity
+                        } else false
+
+                        val itemSpec = SalesItemSpec(
+                            description = "تغذية محفظة كروت ($profileName) - $toHolderName",
+                            quantity = quantity,
+                            unitPriceMinor = unitPriceMinor,
+                            packageId = if (hasLocalPackageStock) resolvedPkgId else null
+                        )
+
+                        val doc = writer.postSalesInvoice(
+                            partyId = targetParty.id,
+                            fiscalYear = fiscalYear,
+                            dateEpochDay = today,
+                            currency = CurrencyCode.YER,
+                            exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                            cardItems = if (hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                            serviceItems = if (!hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                            notes = "تحويل محفظة كروت رقم #${record.transferId} (${paymentMode.labelAr})",
+                            idempotencyKey = "wallet_transfer_${record.transferId}_inv"
+                        )
+
+                        if (paymentMode == VoucherTransferPaymentMode.CASH) {
+                            writer.postCustomerReceipt(
+                                partyId = targetParty.id,
+                                treasuryId = treasuryId,
+                                fiscalYear = fiscalYear,
+                                dateEpochDay = today,
+                                amountOrigMinor = totalMinor,
+                                currency = CurrencyCode.YER,
+                                exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                                allocations = listOf(InvoiceAllocationSpec(doc.id, totalMinor)),
+                                notes = "سداد نقدي لتغذية محفظة الكروت #${record.transferId}",
+                                idempotencyKey = "wallet_transfer_${record.transferId}_rcv"
+                            )
+                        }
+                        onRefreshDashboard()
+                        publishPosPortalSnapshotForParty(targetParty.id)
+                    }.onFailure { ledgerErr ->
+                        Log.w("PosWalletViewModel", "Ledger link on voucher transfer warning: ${ledgerErr.message}")
+                    }
+                }
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                val recipientUid = toHolderId.trim().ifBlank { partyId?.trim().orEmpty() }.ifBlank { netId }
+                if (recipientUid.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = recipientUid,
+                        notification = AppNotification(
+                            recipientUid = recipientUid,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "تم إيداع $quantity كرت في محفظتك",
+                            body = "تم اعتماد وتحويل $quantity كرت من باقة ($profileName) إلى محفظة ($toHolderName) بنجاح.",
+                            type = NotificationType.VOUCHER_APPROVED.name,
+                            deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                            referenceId = record.transferId
+                        ),
+                        dispatchLocallyIfSelf = true
+                    )
+                }
+                onCheckLowStockNotifications()
+                AnalyticsTracker.logPosVoucherTransferred(
+                    context = getApplication(),
+                    quantity = quantity
+                )
+                sharedUserMessage.emit("🔄 تم تحويل $quantity كرت ($profileName) إلى محفظة ($toHolderName) بنجاح")
+                onSuccess(record)
+            } else {
+                val err = res.exceptionOrNull()?.message ?: "تعذر تحويل الكروت إلى المحفظة"
+                sharedUserMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun completeInjectedBatchToDigitalWallet(
+        batch: CardBatch,
+        stockPackageId: String,
+        recipientHolderId: String,
+        recipientHolderName: String,
+        recipientHolderRole: WalletHolderRole,
+        recipientPartyId: String? = null,
+        recipientPhone: String = "",
+        paymentMode: VoucherTransferPaymentMode = VoucherTransferPaymentMode.CREDIT,
+        treasuryId: String = "TR_MAIN_YER",
+        onSuccess: (DigitalWalletGenerationSummary) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        workScope.launch {
+            try {
+                val allPkgs = db.cardPackageDao().getAllPackagesSync()
+                val targetPackageName = batch.templateSnapshot.targetPackageName
+                    .ifBlank { batch.templateSnapshot.name.ifBlank { batch.profileName } }
+                val matchedPkg = allPkgs.firstOrNull { stockPackageId.isNotBlank() && it.id == stockPackageId }
+                    ?: allPkgs.firstOrNull { !batch.inventoryPackageId.isNullOrBlank() && it.id == batch.inventoryPackageId }
+                    ?: allPkgs.firstOrNull { it.name.equals(targetPackageName, ignoreCase = true) }
+                    ?: allPkgs.firstOrNull { it.durationOrQuota.contains(batch.profileName, ignoreCase = true) }
+
+                val resolvedPackageId = matchedPkg?.id ?: stockPackageId.ifBlank { batch.inventoryPackageId.orEmpty() }
+                val resolvedPackageName = matchedPkg?.name ?: targetPackageName
+
+                val plan = batch.getEffectivePlan()
+                val parsedTemplatePriceMinor = batch.templateSnapshot.priceText
+                    .filter { it in '0'..'9' }
+                    .toLongOrNull()
+                    ?.times(100L) ?: 0L
+
+                val retailPriceMinor = matchedPkg?.retailPriceMinor?.takeIf { it > 0L }
+                    ?: plan.retailPriceMinor.takeIf { it > 0L }
+                    ?: parsedTemplatePriceMinor
+                val retailUnitPriceMajor = retailPriceMinor / 100L
+
+                val wholesalePriceMinor = matchedPkg?.wholesalePriceMinor?.takeIf { it > 0L }
+                    ?: plan.wholesalePriceMinor.takeIf { it > 0L }
+                    ?: retailPriceMinor
+                val wholesaleUnitPriceMajor = wholesalePriceMinor / 100L
+
+                val injectedCards = if (batch.injectedCardIds.isNotEmpty()) {
+                    val injectedSet = batch.injectedCardIds.toSet()
+                    batch.cards.filter { it.id in injectedSet }.ifEmpty { batch.cards }
+                } else {
+                    batch.cards
+                }
+                if (injectedCards.isNotEmpty()) {
+                    AnalyticsTracker.logVouchersGenerated(
+                        context = getApplication(),
+                        quantity = injectedCards.size
+                    )
+                }
+
+                val candidates = injectedCards.mapIndexed { idx, card ->
+                    ParsedVoucherCandidate(
+                        code = card.username.trim(),
+                        password = if (card.password.trim() == card.username.trim()) "" else card.password.trim(),
+                        lineIndex = idx + 1
+                    )
+                }
+
+                if (candidates.isEmpty()) {
+                    val err = "لا توجد كروت مولّدة في الدفعة لحفظها في المحفظة"
+                    sharedUserMessage.emit(err)
+                    onError(err)
+                    return@launch
+                }
+
+                val isOwnerVault = recipientHolderRole == WalletHolderRole.ADMIN
+                val isPosRecipient = recipientHolderRole == WalletHolderRole.POS
+                val resolvedPosPartyId = recipientPartyId?.trim()?.takeIf { it.isNotBlank() }
+                    ?: recipientHolderId.trim().takeIf { it.isNotBlank() && !it.startsWith("POS-", ignoreCase = true) && !it.equals("POS", ignoreCase = true) }
+                val cleanRecipientId = when {
+                    isOwnerVault -> "ADMIN"
+                    isPosRecipient -> resolvedPosPartyId.orEmpty()
+                    else -> recipientHolderId.trim().ifBlank { resolvedPosPartyId.orEmpty() }.ifBlank { "AGENT" }
+                }
+                if (isPosRecipient && cleanRecipientId.isBlank()) {
+                    val err = "يرجى اختيار نقطة بيع مرتبطة بطرف مالي صالح قبل التوليد للمحفظة"
+                    sharedUserMessage.emit(err)
+                    onError(err)
+                    return@launch
+                }
+                val cleanRecipientName = if (isOwnerVault) {
+                    "خزينة المالك الرئيسية"
+                } else {
+                    recipientHolderName.trim().ifBlank { "محفظة مستلم" }
+                }
+
+                val quantity = candidates.size
+                val totalWholesaleMinor = Math.multiplyExact(wholesalePriceMinor, quantity.toLong())
+
+                val transferRecord = if (!isOwnerVault) {
+                    VoucherTransferRecord(
+                        networkId = netId,
+                        fromHolderId = "ADMIN",
+                        fromHolderName = resolveCurrentWalletHolderName(),
+                        fromHolderRole = WalletHolderRole.ADMIN,
+                        toHolderId = cleanRecipientId,
+                        toHolderName = cleanRecipientName,
+                        toHolderRole = recipientHolderRole,
+                        partyId = if (isPosRecipient) cleanRecipientId else recipientPartyId,
+                        packageId = resolvedPackageId,
+                        profileName = batch.profileName,
+                        unitPrice = wholesaleUnitPriceMajor,
+                        unitPriceMinor = wholesalePriceMinor,
+                        quantity = quantity,
+                        totalAmountMinor = totalWholesaleMinor,
+                        paymentMode = paymentMode,
+                        createdAt = System.currentTimeMillis()
+                    )
+                } else null
+
+                val saveRes = syncManager.saveWalletVouchersBatchToCloud(
+                    networkId = netId,
+                    candidates = candidates,
+                    profileName = batch.profileName,
+                    packageId = resolvedPackageId,
+                    unitPrice = retailUnitPriceMajor,
+                    holderId = cleanRecipientId,
+                    holderName = cleanRecipientName,
+                    holderRole = recipientHolderRole,
+                    partyId = if (isPosRecipient) cleanRecipientId else recipientPartyId,
+                    transferRecord = transferRecord,
+                    enqueueOnOfflineFailure = true
+                )
+
+                if (saveRes.isFailure) {
+                    val err = saveRes.exceptionOrNull()?.message ?: "تعذر حفظ الكروت في المحفظة الرقمية"
+                    sharedUserMessage.emit(err)
+                    onError(err)
+                    return@launch
+                }
+
+                val queuedOffline = syncManager.lastWalletSaveQueuedOffline
+
+                if (!batch.isStockAdded && resolvedPackageId.isNotBlank()) {
+                    runCatching {
+                        val stockDocId = "CARD_BATCH_INJECTION:${batch.id}"
+                        val existingMovement = db.cardPackageDao().getStockMovementByDocId(stockDocId)
+                        if (existingMovement == null) {
+                            val today = AppClock.todayLocalDate().toEpochDay()
+                            writer.receiveCardStock(
+                                packageId = resolvedPackageId,
+                                quantity = quantity,
+                                dateEpochDay = today,
+                                notes = "توليد وحقن دفعة كروت رقمية #${batch.batchNumber} (${batch.profileName})"
+                            )
+                        }
+                    }
+                }
+
+                var postedDocNumber: Long? = null
+
+                if (!isOwnerVault && wholesalePriceMinor > 0L) {
+                    val now = AppClock.todayLocalDate()
+                    val fiscalYear = now.year
+                    val today = now.toEpochDay()
+
+                    val allLocalParties = db.partyDao().getAllPartiesSync()
+                    var targetParty = allLocalParties.firstOrNull { p ->
+                        (!recipientPartyId.isNullOrBlank() && p.id == recipientPartyId) ||
+                            p.id == cleanRecipientId ||
+                            p.name.trim().equals(cleanRecipientName, ignoreCase = true)
+                    }
+                    if (targetParty == null) {
+                        val newParty = PartyEntity(
+                            id = recipientPartyId?.takeIf { it.isNotBlank() } ?: UuidUtils.newTimeOrderedId(),
+                            name = cleanRecipientName,
+                            phone = recipientPhone.trim(),
+                            isCustomer = true,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        db.partyDao().insertParty(newParty)
+                        targetParty = newParty
+                    }
+
+                    val hasLocalPackageStock = if (resolvedPackageId.isNotBlank()) {
+                        db.cardPackageDao().getStockBalance(resolvedPackageId) >= quantity
+                    } else false
+
+                    val itemSpec = SalesItemSpec(
+                        description = "توليد وتغذية محفظة رقمية ($resolvedPackageName / ${batch.profileName}) - $cleanRecipientName",
+                        quantity = quantity,
+                        unitPriceMinor = wholesalePriceMinor,
+                        packageId = if (hasLocalPackageStock) resolvedPackageId else null
+                    )
+
+                    val doc = writer.postSalesInvoice(
+                        partyId = targetParty.id,
+                        fiscalYear = fiscalYear,
+                        dateEpochDay = today,
+                        currency = CurrencyCode.YER,
+                        exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                        cardItems = if (hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                        serviceItems = if (!hasLocalPackageStock) listOf(itemSpec) else emptyList(),
+                        notes = "توليد كروت رقمية للمحفظة دفعة #${batch.batchNumber} بسعر الجملة (${paymentMode.labelAr})",
+                        idempotencyKey = "wallet_batch_${batch.id}_inv"
+                    )
+                    postedDocNumber = doc.docNumber
+
+                    if (paymentMode == VoucherTransferPaymentMode.CASH && totalWholesaleMinor > 0L) {
+                        writer.postCustomerReceipt(
+                            partyId = targetParty.id,
+                            treasuryId = treasuryId,
+                            fiscalYear = fiscalYear,
+                            dateEpochDay = today,
+                            amountOrigMinor = totalWholesaleMinor,
+                            currency = CurrencyCode.YER,
+                            exchangeRate = ExchangeRate.parity(CurrencyCode.YER),
+                            allocations = listOf(InvoiceAllocationSpec(doc.id, totalWholesaleMinor)),
+                            notes = "تحصيل نقدي فوري لتغذية المحفظة الرقمية دفعة #${batch.batchNumber}",
+                            idempotencyKey = "wallet_batch_${batch.id}_rcv"
+                        )
+                    }
+                }
+
+                onRefreshDashboard()
+                if (!isOwnerVault) {
+                    publishPosPortalSnapshotForParty(recipientPartyId?.takeIf { it.isNotBlank() } ?: cleanRecipientId)
+                }
+
+                val summary = DigitalWalletGenerationSummary(
+                    batchId = batch.id,
+                    quantity = quantity,
+                    packageId = resolvedPackageId,
+                    packageName = resolvedPackageName,
+                    profileName = batch.profileName,
+                    recipientId = cleanRecipientId,
+                    recipientName = cleanRecipientName,
+                    recipientRole = recipientHolderRole,
+                    recipientPhone = recipientPhone.trim(),
+                    retailUnitPriceMinor = retailPriceMinor,
+                    wholesaleUnitPriceMinor = wholesalePriceMinor,
+                    totalWholesaleAmountMinor = if (isOwnerVault) 0L else totalWholesaleMinor,
+                    paymentMode = paymentMode,
+                    isQueuedOffline = queuedOffline,
+                    accountingDocNumber = postedDocNumber
+                )
+
+                sharedUserMessage.emit(
+                    if (queuedOffline) {
+                        "✅ تم حقن $quantity كرت في الميكروتك وحفظها في طابور المزامنة المحلي لمحفظة ($cleanRecipientName)"
+                    } else {
+                        "✅ تم حقن $quantity كرت في الميكروتك وإيداعها في محفظة ($cleanRecipientName) بنجاح"
+                    }
+                )
+                onSuccess(summary)
+            } catch (e: Exception) {
+                val err = "تعذر إتمام إيداع الدفعة في المحفظة الرقمية أو القيد المحاسبي: ${e.message}"
+                sharedUserMessage.emit(err)
+                onError(err)
+            }
+        }
+    }
+
+    fun sellAndDispatchVoucherViaWhatsApp(
+        context: Context,
+        profileName: String,
+        packageId: String = "",
+        customerPhone: String = "",
+        onSold: (WalletVoucher, String) -> Unit = { _, _ -> },
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val sellerId = resolveCurrentWalletHolderId()
+        val sellerName = resolveCurrentWalletHolderName()
+        if (sellerId.isBlank()) {
+            val err = "يرجى ربط حساب نقطة البيع بالشبكة عبر كود الشفافية أولاً لتفعيل المحفظة"
+            workScope.launch { sharedUserMessage.emit(err) }
+            onError(err)
+            return
+        }
+
+        workScope.launch {
+            val res = syncManager.popAndSellVoucherAtomically(
+                networkId = netId,
+                sellerHolderId = sellerId,
+                sellerName = sellerName,
+                profileName = profileName,
+                packageId = packageId,
+                customerPhone = customerPhone
+            )
+            handleVoucherSaleResult(
+                context = context,
+                res = res,
+                customerPhone = customerPhone,
+                onSold = onSold,
+                onError = onError
+            )
+        }
+    }
+
+    fun sellSpecificVoucherViaWhatsApp(
+        context: Context,
+        voucherId: String,
+        customerPhone: String = "",
+        onSold: (WalletVoucher, String) -> Unit = { _, _ -> },
+        onError: (String) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val sellerId = resolveCurrentWalletHolderId()
+        val sellerName = resolveCurrentWalletHolderName()
+        if (sellerId.isBlank()) {
+            val err = "يرجى ربط حساب نقطة البيع بالشبكة عبر كود الشفافية أولاً لتفعيل المحفظة"
+            workScope.launch { sharedUserMessage.emit(err) }
+            onError(err)
+            return
+        }
+
+        workScope.launch {
+            val res = syncManager.popAndSellSpecificVoucherAtomically(
+                networkId = netId,
+                voucherId = voucherId,
+                sellerHolderId = sellerId,
+                sellerName = sellerName,
+                customerPhone = customerPhone
+            )
+            handleVoucherSaleResult(
+                context = context,
+                res = res,
+                customerPhone = customerPhone,
+                onSold = onSold,
+                onError = onError
+            )
+        }
+    }
+
+    private suspend fun handleVoucherSaleResult(
+        context: Context,
+        res: Result<WalletVoucher>,
+        customerPhone: String,
+        onSold: (WalletVoucher, String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val netConfig = networkRepository.config.value
+        val netName = resolveCurrentNetworkName()
+        if (res.isSuccess) {
+            val soldVoucher = res.getOrThrow()
+            runCatching {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = ClipData.newPlainText("Voucher Code", soldVoucher.code)
+                clipboard?.setPrimaryClip(clip)
+            }
+
+            val message = SmartVoucherParser.buildWhatsAppVoucherMessage(
+                voucher = soldVoucher,
+                networkName = netName,
+                hotspotDomain = netConfig.hotspotDomain,
+                supportPhone = netConfig.supportPhone
+            )
+
+            runCatching {
+                WhatsAppDispatcher.sendTextMessage(
+                    context = context,
+                    phoneNumber = customerPhone,
+                    message = message
+                )
+            }
+
+            sharedUserMessage.emit("✅ تم بيع الكرت (${soldVoucher.code}) ونسخه للحافظة وفتح واتساب")
+            onSold(soldVoucher, message)
+        } else {
+            val err = res.exceptionOrNull()?.message ?: "فشل سحب الكرت من المحفظة السحابية"
+            sharedUserMessage.emit(err)
+            onError(err)
+        }
+    }
+}

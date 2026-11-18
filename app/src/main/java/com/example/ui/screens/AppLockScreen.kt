@@ -31,8 +31,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
@@ -167,16 +169,17 @@ fun AppLockScreen(
                 onClick = {}
             )
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 24.dp, vertical = 28.dp)
+            .padding(horizontal = 20.dp, vertical = 12.dp)
             .testTag("app_lock_screen"),
         contentAlignment = Alignment.Center
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 460.dp),
+                .widthIn(max = 460.dp)
+                .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(22.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Security status pill
             Surface(
@@ -207,11 +210,11 @@ fun AppLockScreen(
             // Brand emblem + pulsing security ring
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier.size(132.dp)
+                modifier = Modifier.size(96.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(124.dp)
+                        .size(90.dp)
                         .scale(pulseScale)
                         .clip(CircleShape)
                         .background(
@@ -226,13 +229,13 @@ fun AppLockScreen(
                 )
                 Box(
                     modifier = Modifier
-                        .size(96.dp)
-                        .clip(RoundedCornerShape(26.dp))
+                        .size(72.dp)
+                        .clip(RoundedCornerShape(20.dp))
                         .background(MaterialTheme.colorScheme.surface)
                         .border(
                             width = 1.5.dp,
                             color = BrandCyanPrimary.copy(alpha = 0.6f),
-                            shape = RoundedCornerShape(26.dp)
+                            shape = RoundedCornerShape(20.dp)
                         ),
                     contentAlignment = Alignment.Center
                 ) {
@@ -240,8 +243,8 @@ fun AppLockScreen(
                         painter = painterResource(id = R.drawable.app_logo),
                         contentDescription = AppBrand.NAME,
                         modifier = Modifier
-                            .size(72.dp)
-                            .clip(RoundedCornerShape(18.dp))
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(14.dp))
                     )
                 }
                 Surface(
@@ -250,15 +253,15 @@ fun AppLockScreen(
                     shadowElevation = 6.dp,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .size(34.dp)
+                        .padding(4.dp)
+                        .size(28.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Default.Lock,
                             contentDescription = "التطبيق مقفل",
                             tint = Color(0xFF041428),
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
@@ -267,11 +270,11 @@ fun AppLockScreen(
             // Brand header & lock message
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = AppBrand.NAME,
-                    style = MaterialTheme.typography.headlineMedium.copy(
+                    style = MaterialTheme.typography.headlineSmall.copy(
                         fontFamily = InterFontFamily,
                         fontWeight = FontWeight.ExtraBold
                     ),
@@ -279,11 +282,10 @@ fun AppLockScreen(
                 )
                 Text(
                     text = AppBrand.NAME_AR,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = BrandCyanPrimary
                 )
-                Spacer(modifier = Modifier.height(4.dp))
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(
@@ -300,9 +302,9 @@ fun AppLockScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = "التطبيق مقفل لحماية بيانات شبكتك وحساباتك",
@@ -369,7 +371,7 @@ fun AppLockScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp)
+                    .height(50.dp)
                     .minimumInteractiveComponentSize()
                     .testTag("btn_unlock_biometric")
             ) {
