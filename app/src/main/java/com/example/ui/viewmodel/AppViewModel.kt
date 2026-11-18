@@ -222,8 +222,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val isRouterLiveConnected: StateFlow<Boolean> = liveTrafficManager.isLiveConnected
     val routerConnectionStatusText: StateFlow<String> = liveTrafficManager.connectionStatusMessage
 
+    private val trafficLifecycleObserver = object : androidx.lifecycle.DefaultLifecycleObserver {
+        override fun onStart(owner: androidx.lifecycle.LifecycleOwner) {
+            liveTrafficManager.setAppForeground(true)
+        }
+
+        override fun onStop(owner: androidx.lifecycle.LifecycleOwner) {
+            liveTrafficManager.setAppForeground(false)
+        }
+    }
+
+    init {
+        runCatching {
+            androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(trafficLifecycleObserver)
+        }
+    }
+
     fun selectTrafficInterface(interfaceId: String) {
         liveTrafficManager.selectInterface(interfaceId)
+    }
+
+    fun setRouterTrafficMonitoringActive(active: Boolean) {
+        liveTrafficManager.setMonitoringActive(active)
     }
 
     suspend fun verifyAndConnectRouter(profile: com.example.data.network.RouterConnectionProfile): Result<com.example.data.network.MikrotikApiClient.QuickVerifyResult> = kotlinx.coroutines.withContext(Dispatchers.IO) {
@@ -719,8 +739,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _isLoadingSubscriptionRequests = MutableStateFlow(false)
     val isLoadingSubscriptionRequests: StateFlow<Boolean> = _isLoadingSubscriptionRequests.asStateFlow()
 
-    // Admin Authority & Signer
-    val adminLicenseSigner = com.example.util.AdminLicenseSigner(application)
+    // Admin Authority
     val isAdmin: StateFlow<Boolean> = currentUser.map { user ->
         com.example.domain.subscription.AdminAuthPolicy.isAdmin(user?.email)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
@@ -3030,13 +3049,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun generateAdminLicenseToken(
-        deviceId: String,
-        durationMonths: Int,
-        customerName: String
-    ): Result<com.example.util.GeneratedLicenseResult> {
-        return adminLicenseSigner.generateLicenseToken(deviceId, durationMonths, customerName)
-    }
 
     fun setCloudSubscriptionForUser(
         targetUid: String,
@@ -4961,6 +4973,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        liveTrafficManager.setMonitoringActive(false)
+        runCatching {
+            androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.removeObserver(trafficLifecycleObserver)
+        }
         notificationRepository.stopRealtimeListener()
         super.onCleared()
     }

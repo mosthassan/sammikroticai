@@ -628,6 +628,9 @@ class LicenseManager(private val context: Context) {
      * active 24h Temp Receipt, or 7-day Offline Grace Period).
      */
     fun isPro(): Boolean {
+        if (AppIntegrityGuard.isCompromised()) {
+            return false
+        }
         if (AdminAuthPolicy.isAdmin(currentUserEmail)) {
             return true
         }
@@ -636,6 +639,9 @@ class LicenseManager(private val context: Context) {
     }
 
     fun isEnterprise(): Boolean {
+        if (AppIntegrityGuard.isCompromised()) {
+            return false
+        }
         if (AdminAuthPolicy.isAdmin(currentUserEmail)) return true
         val current = _subscriptionStatus.value
         return current.isPro && !current.isExpired && current.tier == SubscriptionTier.ENTERPRISE

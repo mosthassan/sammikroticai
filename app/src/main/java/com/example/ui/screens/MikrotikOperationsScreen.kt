@@ -50,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -125,6 +126,13 @@ fun MikrotikOperationsScreen(
     val cardQuota by viewModel.cardQuotaTelemetry.collectAsState()
     val isLiveConnected by viewModel.isRouterLiveConnected.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
+
+    DisposableEffect(Unit) {
+        viewModel.setRouterTrafficMonitoringActive(true)
+        onDispose {
+            viewModel.setRouterTrafficMonitoringActive(false)
+        }
+    }
 
     val services = listOf(
         ServiceGridItem(

@@ -30,6 +30,11 @@ class SamMikrotikApp : Application() {
             Log.e("SamMikrotikApp", "Error during early Firebase initialization: ${e.message}", e)
         }
         try {
+            com.example.util.AppIntegrityGuard.verify(this)
+        } catch (e: Exception) {
+            Log.w("SamMikrotikApp", "AppIntegrityGuard check encountered an error: ${e.message}")
+        }
+        try {
             com.example.util.AppLockManager.getInstance(this).registerLifecycleObserver()
         } catch (e: Exception) {
             Log.w("SamMikrotikApp", "Could not register AppLockManager lifecycle observer: ${e.message}")

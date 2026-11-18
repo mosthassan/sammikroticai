@@ -324,14 +324,54 @@ class LiveTrafficManager(private val scope: CoroutineScope) {
 
     private var trafficPollJob: Job? = null
     private var activeApiClient: MikrotikApiClient? = null
+    private var lastPolledInterfaceName: String? = null
+    @Volatile
+    private var isMonitoringScreenActive: Boolean = false
+    @Volatile
+    private var isAppInForeground: Boolean = true
+
+    val isPollingActive: Boolean
+        get() = trafficPollJob?.isActive == true
 
     fun selectInterface(interfaceId: String) {
         val found = _interfaces.value.find { it.id == interfaceId } ?: return
         _selectedInterface.value = found
+        lastPolledInterfaceName = found.name
         val client = activeApiClient
         if (_isLiveConnected.value && client != null) {
             startRealInterfacePolling(client, found.name)
         }
+    }
+
+    fun setMonitoringActive(active: Boolean) {
+        isMonitoringScreenActive = active
+        if (active) {
+            resumeInterfacePolling()
+        } else {
+            pauseInterfacePolling()
+        }
+    }
+
+    fun setAppForeground(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        if (inForeground) {
+            resumeInterfacePolling()
+        } else {
+            pauseInterfacePolling()
+        }
+    }
+
+    fun pauseInterfacePolling() {
+        trafficPollJob?.cancel()
+        trafficPollJob = null
+    }
+
+    fun resumeInterfacePolling() {
+        val client = activeApiClient ?: return
+        val ifaceName = lastPolledInterfaceName ?: _selectedInterface.value.name
+        if (!_isLiveConnected.value || !isMonitoringScreenActive || !isAppInForeground) return
+        if (trafficPollJob?.isActive == true) return
+        launchPollingJob(client, ifaceName)
     }
 
     fun setConnectingState(msg: String) {
@@ -351,7 +391,7 @@ class LiveTrafficManager(private val scope: CoroutineScope) {
     fun setOfflineState(msg: String) {
         _isLiveConnected.value = false
         _connectionStatusMessage.value = msg
-        trafficPollJob?.cancel()
+        pauseInterfacePolling()
     }
 
     fun updateRealData(
@@ -375,12 +415,22 @@ class LiveTrafficManager(private val scope: CoroutineScope) {
 
     fun startRealInterfacePolling(client: MikrotikApiClient, interfaceName: String) {
         activeApiClient = client
+        lastPolledInterfaceName = interfaceName
+        pauseInterfacePolling()
+        // Only run continuous router polling while the monitoring screen is visible and app is foregrounded.
+        if (!isMonitoringScreenActive || !isAppInForeground) return
+        launchPollingJob(client, interfaceName)
+    }
+
+    private fun launchPollingJob(client: MikrotikApiClient, interfaceName: String) {
         trafficPollJob?.cancel()
         trafficPollJob = scope.launch(Dispatchers.IO) {
             client.pollInterfaceTraffic(
                 interfaceName = interfaceName,
                 onSample = { (rx, tx) ->
-                    if (!_isLiveConnected.value) return@pollInterfaceTraffic
+                    if (!_isLiveConnected.value || !isMonitoringScreenActive || !isAppInForeground) {
+                        return@pollInterfaceTraffic
+                    }
                     val current = _selectedInterface.value
                     val newRxHistory = (current.rxHistory.drop(1) + rx.toFloat()).takeLast(10)
                     val newTxHistory = (current.txHistory.drop(1) + tx.toFloat()).takeLast(10)

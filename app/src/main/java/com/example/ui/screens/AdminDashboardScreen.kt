@@ -99,7 +99,6 @@ import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.viewmodel.AppViewModel
-import com.example.util.AdminIssuedLicense
 import com.example.util.ReceiptImageCodec
 import com.example.util.TransactionDateUtils
 import com.example.core.model.UuidUtils
@@ -115,7 +114,6 @@ fun AdminDashboardScreen(
 ) {
     val context = LocalContext.current
     val currentUser by viewModel.currentUser.collectAsState()
-    val adminSigner = viewModel.adminLicenseSigner
     val adminRequests by viewModel.adminSubscriptionRequests.collectAsState()
     val isLoadingRequests by viewModel.isLoadingSubscriptionRequests.collectAsState()
     val subscriptionSettings by viewModel.subscriptionSettings.collectAsState()
@@ -136,9 +134,6 @@ fun AdminDashboardScreen(
     var isSubmittingCloud by remember { mutableStateOf(false) }
     var cloudActionMessage by remember { mutableStateOf<String?>(null) }
     var isCloudError by remember { mutableStateOf(false) }
-
-    // Tab 2: History state
-    var issuedHistory by remember { mutableStateOf(adminSigner.getIssuedLicenses()) }
 
     // Tab 3: Inspector inputs
     var inspectKeyInput by remember { mutableStateOf("") }
@@ -328,11 +323,8 @@ fun AdminDashboardScreen(
                 )
                 FilterChip(
                     selected = selectedTab == 2,
-                    onClick = {
-                        issuedHistory = adminSigner.getIssuedLicenses()
-                        selectedTab = 2
-                    },
-                    label = { Text("السجل (${issuedHistory.size})", fontSize = 12.sp) },
+                    onClick = { selectedTab = 2 },
+                    label = { Text("سياسة التوقيع", fontSize = 12.sp) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = BrandCyanPrimary,
                         selectedLabelColor = Color.Black
@@ -760,38 +752,32 @@ fun AdminDashboardScreen(
                     }
 
                     // =============================================================
-                    // TAB 2: ISSUED LICENSES HISTORY
+                    // TAB 2: CLIENT SIGNER DECOUPLED SECURITY NOTICE
                     // =============================================================
                     2 -> {
-                        if (issuedHistory.isEmpty()) {
-                            item {
-                                Card(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    colors = CardDefaults.cardColors(containerColor = CyberDarkSurface)
+                        item {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+                                border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.4f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(18.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "لا توجد مفاتيح صادرة مسجلة في هذا الجهاز حتى الآن.",
+                                        text = "تم تحصين التراخيص بالكامل (Verify-Only APK)",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SemanticIncomeGreen
+                                    )
+                                    Text(
+                                        text = "تم حذف أداة التوقيع المحلي نهائياً من تطبيق الأندرويد لحماية المفاتيح الخاصة من الهندسة العكسية. لإصدار التراخيص اعتمد على التفعيل السحابي المباشر أو نظام أكواد الوكلاء المعتمدين أو أداة لوحة الإدارة المستقلة (admin-panel).",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.Gray,
-                                        modifier = Modifier.padding(24.dp)
+                                        color = Color(0xFFCBD5E1)
                                     )
                                 }
-                            }
-                        } else {
-                            items(issuedHistory) { item ->
-                                IssuedLicenseCard(
-                                    license = item,
-                                    onCopy = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        val clip = ClipData.newPlainText("License Key", item.token)
-                                        clipboard.setPrimaryClip(clip)
-                                        Toast.makeText(context, "تم نسخ المفتاح للعميل [${item.customerName}]", Toast.LENGTH_SHORT).show()
-                                    },
-                                    onDelete = {
-                                        adminSigner.deleteIssuedLicense(item.id)
-                                        issuedHistory = adminSigner.getIssuedLicenses()
-                                    }
-                                )
                             }
                         }
                     }
@@ -1385,69 +1371,6 @@ private fun parsePlainToMicros(text: String): Long? {
     }.getOrNull()
 }
 
-@Composable
-private fun IssuedLicenseCard(
-    license: AdminIssuedLicense,
-    onCopy: () -> Unit,
-    onDelete: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
-        border = BorderStroke(1.dp, Color(0xFF2C3E50))
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = license.customerName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                    Text(
-                        text = "الجهاز: ${license.deviceId}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = BrandCyanPrimary
-                    )
-                }
-
-                Surface(
-                    color = if (license.expirationEpochMs == null) Color(0xFFFFD700).copy(alpha = 0.2f) else BrandCyanPrimary.copy(alpha = 0.2f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = if (license.expirationEpochMs == null) "Lifetime" else "${license.durationMonths} شهور",
-                        color = if (license.expirationEpochMs == null) Color(0xFFFFD700) else BrandCyanPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onCopy) {
-                    Icon(imageVector = Icons.Default.ContentCopy, contentDescription = "نسخ", tint = BrandCyanPrimary)
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(imageVector = Icons.Default.Delete, contentDescription = "حذف", tint = SemanticExpenseRed)
-                }
-            }
-        }
-    }
-}
 
 @Composable
 private fun AdminPlatformStatsCard(

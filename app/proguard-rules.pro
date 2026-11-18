@@ -1,6 +1,12 @@
-# ProGuard / R8 Rules for SamMikrotik Production Release
+# ProGuard / R8 Full Mode Rules for SamMikrotik Production Release
+# Hardened anti-reverse-engineering configuration
 
-# 1. Line numbers and debugging attributes in crash reports
+# 1. Aggressive Obfuscation & Repackaging
+# Flatten and repackage all obfuscated classes into package 'o' and allow access modification
+-repackageclasses 'o'
+-allowaccessmodification
+
+# Keep only essential metadata for generic reflection (Room/Retrofit/Moshi) and crash symbolication
 -keepattributes SourceFile,LineNumberTable
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
@@ -16,10 +22,15 @@
 }
 -dontwarn androidx.room.paging.**
 
-# 3. Domain Models and Business Entities
--keep class com.example.domain.model.** { *; }
+# 3. Explicitly annotated @Keep DTOs (e.g., Firestore data models)
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep <fields>;
+    @androidx.annotation.Keep <methods>;
+}
 
-# 4. JSON Serialization (Moshi)
+# 4. JSON Serialization (Moshi) & Retrofit Networking DTOs only
+-keep @com.squareup.moshi.JsonClass class * { *; }
 -keepclasseswithmembers class * {
     @com.squareup.moshi.* <methods>;
 }
@@ -33,37 +44,31 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 
-# 4. Firebase and Google Play Services
+# 5. Firebase and Google Play Services
 -keep class com.google.firebase.** { *; }
 -keep class com.google.android.gms.** { *; }
 -dontwarn com.google.firebase.**
 -dontwarn com.google.android.gms.**
 
-# 5. AndroidX Credential Manager & Google ID
+# 6. AndroidX Credential Manager & Google ID
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
 
-# 6. Kotlin Coroutines and Flow
+# 7. Kotlin Coroutines and Flow
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
 -keepclassmembernames class kotlinx.** {
     volatile <fields>;
 }
 
-# 7. Jetpack Compose
+# 8. Jetpack Compose
 -keep class androidx.compose.** { *; }
 -dontwarn androidx.compose.**
 
-# 8. AndroidX Security Crypto (KeyStore / AES-GCM)
+# 9. AndroidX Security Crypto (KeyStore / AES-GCM) & JCA
 -keep class androidx.security.crypto.** { *; }
-
-# 9. LicenseManager — keep only public verification API; DO NOT expose internals
--keep class com.example.util.LicenseManager {
-    public <init>(...);
-    public kotlinx.coroutines.flow.StateFlow getLicenseStatus();
-    public kotlin.Result activateLicenseKey(java.lang.String);
-    public void clearLicense();
-}
+-keep class javax.crypto.** { *; }
+-keep class java.security.** { *; }
 
 # 10. Strip Android Log calls in Release builds (security & performance)
 # R8 removes these as side-effect-free calls — no log output in release APK
@@ -77,6 +82,6 @@
     public static java.lang.String getStackTraceString(java.lang.Throwable);
 }
 
-# 11. Keep AndroidKeyStore-related JCA classes used by RouterCredentialsCryptoHelper
--keep class javax.crypto.** { *; }
--keep class java.security.** { *; }
+# Note: LicenseManager, AppIntegrityGuard, com.example.domain.subscription.**,
+# com.example.core.**, and com.example.domain.model.** are intentionally NOT kept
+# so R8 Full Mode completely obfuscates and repackages licensing and business logic.
