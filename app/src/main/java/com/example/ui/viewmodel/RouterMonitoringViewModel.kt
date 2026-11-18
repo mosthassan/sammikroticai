@@ -12,23 +12,30 @@ import com.example.data.network.CardAndQuotaTelemetry
 import com.example.data.network.DeviceStatus
 import com.example.data.network.HotspotUser
 import com.example.data.network.LiveTrafficManager
+import com.example.data.network.MacPortObservation
 import com.example.data.network.MikrotikApiClient
 import com.example.data.network.MikrotikSmartEngineerService
+import com.example.data.network.NetworkDiagnosticsSnapshotStore
+import com.example.data.network.NetworkDiagnosticsUiState
 import com.example.data.network.NetworkInterfaceTraffic
 import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterConnectionProfile
 import com.example.data.network.RouterProfilesRepository
 import com.example.data.network.SafeFixActionType
+import com.example.data.network.SafeNetworkDiagnosticsEngine
 import com.example.data.network.SmartEngineerExecutionLogEntry
 import com.example.data.network.SmartEngineerToolType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -65,13 +72,30 @@ class RouterMonitoringViewModel(
     private val _smartEngineerState = MutableStateFlow(SmartEngineerUiState())
     val smartEngineerState: StateFlow<SmartEngineerUiState> = _smartEngineerState.asStateFlow()
 
+    private val diagnosticsSnapshotStore = NetworkDiagnosticsSnapshotStore(application)
+    private val diagnosticsEngine = SafeNetworkDiagnosticsEngine(diagnosticsSnapshotStore)
+    private val _networkDiagnosticsState = MutableStateFlow(
+        NetworkDiagnosticsUiState(
+            trustedMacs = diagnosticsSnapshotStore.getTrustedMacs()
+        )
+    )
+    val networkDiagnosticsState: StateFlow<NetworkDiagnosticsUiState> = _networkDiagnosticsState.asStateFlow()
+    private var recentMacObservations: List<MacPortObservation> = emptyList()
+    private var diagnosticsAutoRefreshJob: Job? = null
+    private var isDiagnosticsScreenVisible: Boolean = false
+    private var isAppInForeground: Boolean = true
+
     private val trafficLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onStart(owner: LifecycleOwner) {
+            isAppInForeground = true
             liveTrafficManager.setAppForeground(true)
+            syncDiagnosticsAutoRefreshLoop()
         }
 
         override fun onStop(owner: LifecycleOwner) {
+            isAppInForeground = false
             liveTrafficManager.setAppForeground(false)
+            stopDiagnosticsAutoRefreshLoop()
         }
     }
 
@@ -460,7 +484,154 @@ class RouterMonitoringViewModel(
         )
     }
 
+    // =========================================================================
+    // SAFE NETWORK DIAGNOSTICS ("الطبيب الذكي للشبكة" — 100% Read-Only)
+    // =========================================================================
+
+    fun setNetworkDiagnosticsScreenVisible(visible: Boolean) {
+        isDiagnosticsScreenVisible = visible
+        if (visible) {
+            val activeHost = activeRouterProfile.value?.host.orEmpty()
+            _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+                trustedMacs = diagnosticsSnapshotStore.getTrustedMacs(),
+                savedSnapshotsCount = diagnosticsSnapshotStore.getSnapshotsForRouter(activeHost).size
+            )
+            syncDiagnosticsAutoRefreshLoop()
+        } else {
+            stopDiagnosticsAutoRefreshLoop()
+        }
+    }
+
+    fun setNetworkDiagnosticsAutoRefresh(enabled: Boolean) {
+        _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+            autoRefreshEnabled = enabled,
+            cpuGuardPausedMessage = if (enabled) null else _networkDiagnosticsState.value.cpuGuardPausedMessage
+        )
+        if (enabled) {
+            syncDiagnosticsAutoRefreshLoop()
+        } else {
+            stopDiagnosticsAutoRefreshLoop()
+        }
+    }
+
+    fun toggleShowDiffWithHealthy() {
+        _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+            showDiffWithHealthy = !_networkDiagnosticsState.value.showDiffWithHealthy
+        )
+    }
+
+    fun toggleDiagnosticTrustedMac(macAddress: String) {
+        val updatedTrusted = diagnosticsSnapshotStore.toggleTrustedMac(macAddress)
+        val currentReport = _networkDiagnosticsState.value.lastReport
+        val updatedReport = currentReport?.copy(
+            neighbors = currentReport.neighbors.map { n ->
+                n.copy(isTrusted = n.macAddress in updatedTrusted)
+            }
+        )
+        _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+            trustedMacs = updatedTrusted,
+            lastReport = updatedReport,
+            statusMessage = if (com.example.data.network.OuiVendorLookup.normalizeMac(macAddress) in updatedTrusted) {
+                "تمت إضافة الجهاز ($macAddress) إلى قائمة الأجهزة الموثوقة."
+            } else {
+                "تمت إزالة الجهاز ($macAddress) من قائمة الأجهزة الموثوقة."
+            }
+        )
+    }
+
+    fun runNetworkDiagnosticsScan() {
+        val active = activeRouterProfile.value
+        if (active == null) {
+            _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+                isScanning = false,
+                errorMessage = "لا يوجد راوتر نشط متصل. يرجى الاتصال بالراوتر أولاً من بوابة الراوترات."
+            )
+            return
+        }
+        if (_networkDiagnosticsState.value.isScanning) return
+
+        _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+            isScanning = true,
+            errorMessage = null,
+            statusMessage = "جاري الفحص الميداني الآمن (قراءة فقط)..."
+        )
+
+        val client = MikrotikApiClient(
+            host = active.host,
+            apiPort = active.apiPort,
+            httpPort = active.webPort,
+            username = active.username,
+            password = active.password
+        )
+
+        workScope.launch {
+            val result = diagnosticsEngine.runDiagnostics(
+                client = client,
+                routerHost = active.host,
+                recentMacObservations = recentMacObservations
+            )
+            result.fold(
+                onSuccess = { (report, updatedObservations) ->
+                    recentMacObservations = updatedObservations
+                    val snapshotsCount = diagnosticsSnapshotStore.getSnapshotsForRouter(active.host).size
+                    val cpuPausedMsg = if (report.cpuGuardTriggered) {
+                        "تم إيقاف الفحص الدوري مؤقتاً لأن استهلاك معالج الراوتر وصل إلى ${report.cpuLoadPercent}% (أعلى من 85%)."
+                    } else {
+                        null
+                    }
+                    if (report.cpuGuardTriggered) {
+                        stopDiagnosticsAutoRefreshLoop()
+                    }
+                    _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+                        isScanning = false,
+                        autoRefreshEnabled = if (report.cpuGuardTriggered) false else _networkDiagnosticsState.value.autoRefreshEnabled,
+                        cpuGuardPausedMessage = cpuPausedMsg,
+                        lastReport = report,
+                        trustedMacs = diagnosticsSnapshotStore.getTrustedMacs(),
+                        savedSnapshotsCount = snapshotsCount,
+                        errorMessage = null,
+                        statusMessage = if (report.cpuGuardTriggered) {
+                            cpuPausedMsg
+                        } else {
+                            "اكتمل الفحص الميداني الآمن • صحة الشبكة: ${report.healthScore}% (${report.healthStatusAr})"
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _networkDiagnosticsState.value = _networkDiagnosticsState.value.copy(
+                        isScanning = false,
+                        errorMessage = err.message ?: "تعذر تنفيذ الفحص الميداني على الراوتر.",
+                        statusMessage = null
+                    )
+                }
+            )
+        }
+    }
+
+    private fun syncDiagnosticsAutoRefreshLoop() {
+        stopDiagnosticsAutoRefreshLoop()
+        val state = _networkDiagnosticsState.value
+        if (!state.autoRefreshEnabled || !isDiagnosticsScreenVisible || !isAppInForeground) return
+
+        // Enforce strict minimum 15-second interval to protect Router CPU and phone battery
+        val intervalMs = state.autoRefreshIntervalSeconds.coerceAtLeast(15) * 1_000L
+        diagnosticsAutoRefreshJob = workScope.launch {
+            while (isActive && _networkDiagnosticsState.value.autoRefreshEnabled && isDiagnosticsScreenVisible && isAppInForeground) {
+                if (!_networkDiagnosticsState.value.isScanning) {
+                    runNetworkDiagnosticsScan()
+                }
+                delay(intervalMs)
+            }
+        }
+    }
+
+    private fun stopDiagnosticsAutoRefreshLoop() {
+        diagnosticsAutoRefreshJob?.cancel()
+        diagnosticsAutoRefreshJob = null
+    }
+
     fun release() {
+        stopDiagnosticsAutoRefreshLoop()
         liveTrafficManager.setMonitoringActive(false)
         runCatching {
             ProcessLifecycleOwner.get().lifecycle.removeObserver(trafficLifecycleObserver)

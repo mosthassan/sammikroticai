@@ -309,6 +309,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val isRouterLiveConnected: StateFlow<Boolean> get() = routerMonitoringViewModel.isRouterLiveConnected
     val routerConnectionStatusText: StateFlow<String> get() = routerMonitoringViewModel.routerConnectionStatusText
     val smartEngineerState: StateFlow<SmartEngineerUiState> get() = routerMonitoringViewModel.smartEngineerState
+    val networkDiagnosticsState: StateFlow<com.example.data.network.NetworkDiagnosticsUiState>
+        get() = routerMonitoringViewModel.networkDiagnosticsState
 
     // Accounting State & UseCases
     val batchImportUseCase get() = accountingViewModel.batchImportUseCase
@@ -452,6 +454,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun executeSmartEngineerTool(tool: SmartEngineerToolType, wan1: String? = null, wan2: String? = null) =
         routerMonitoringViewModel.executeSmartEngineerTool(tool, wan1, wan2)
     fun clearSmartEngineerExecutionLogs() = routerMonitoringViewModel.clearSmartEngineerExecutionLogs()
+    fun setNetworkDiagnosticsScreenVisible(visible: Boolean) =
+        routerMonitoringViewModel.setNetworkDiagnosticsScreenVisible(visible)
+    fun setNetworkDiagnosticsAutoRefresh(enabled: Boolean) =
+        routerMonitoringViewModel.setNetworkDiagnosticsAutoRefresh(enabled)
+    fun runNetworkDiagnosticsScan() = routerMonitoringViewModel.runNetworkDiagnosticsScan()
+    fun toggleDiagnosticTrustedMac(macAddress: String) =
+        routerMonitoringViewModel.toggleDiagnosticTrustedMac(macAddress)
+    fun toggleShowDiffWithHealthy() = routerMonitoringViewModel.toggleShowDiffWithHealthy()
 
     // =========================================================================
     // ACCOUNTING DELEGATIONS

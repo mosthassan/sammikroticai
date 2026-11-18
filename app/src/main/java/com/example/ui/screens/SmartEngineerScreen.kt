@@ -28,16 +28,21 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,11 +75,22 @@ fun SmartEngineerScreen(
 
     val activeProfile by viewModel.activeRouterProfile.collectAsState()
     val state by viewModel.smartEngineerState.collectAsState()
+    val diagnosticsState by viewModel.networkDiagnosticsState.collectAsState()
     val liveInterfaces by viewModel.liveInterfaces.collectAsState()
 
+    // 0: تشخيص الشبكة الميداني (الطبيب الذكي - قراءة فقط), 1: أدوات الهندسة والصيانة
+    var selectedSectionTab by rememberSaveable { mutableIntStateOf(0) }
     var pendingConfirmTool by remember { mutableStateOf<SmartEngineerToolType?>(null) }
     var showMultiWanWizard by remember { mutableStateOf(false) }
     var showSafeFixPreviewDialog by remember { mutableStateOf(false) }
+
+    // Lifecycle-aware guard: periodic diagnostics runs ONLY while this screen & tab are visible
+    DisposableEffect(selectedSectionTab) {
+        viewModel.setNetworkDiagnosticsScreenVisible(selectedSectionTab == 0)
+        onDispose {
+            viewModel.setNetworkDiagnosticsScreenVisible(false)
+        }
+    }
 
     val availableInterfaces = remember(state.routerInterfaces, liveInterfaces) {
         if (state.routerInterfaces.isNotEmpty()) {
@@ -161,20 +177,65 @@ fun SmartEngineerScreen(
                 )
             }
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
                     .background(CyberDarkCanvas),
-                contentAlignment = Alignment.TopCenter
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .widthIn(max = 720.dp),
-                    contentPadding = PaddingValues(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                TabRow(
+                    selectedTabIndex = selectedSectionTab,
+                    containerColor = CyberDarkSurface,
+                    contentColor = MikroTikCyan,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
+                    Tab(
+                        selected = selectedSectionTab == 0,
+                        onClick = { selectedSectionTab = 0 },
+                        modifier = Modifier.testTag("smart_engineer_tab_diagnostics"),
+                        text = {
+                            Text(
+                                text = "تشخيص الشبكة الميداني",
+                                fontWeight = if (selectedSectionTab == 0) FontWeight.ExtraBold else FontWeight.Medium,
+                                fontSize = 13.sp
+                            )
+                        }
+                    )
+                    Tab(
+                        selected = selectedSectionTab == 1,
+                        onClick = { selectedSectionTab = 1 },
+                        modifier = Modifier.testTag("smart_engineer_tab_tools"),
+                        text = {
+                            Text(
+                                text = "أدوات الهندسة والصيانة",
+                                fontWeight = if (selectedSectionTab == 1) FontWeight.ExtraBold else FontWeight.Medium,
+                                fontSize = 13.sp
+                            )
+                        }
+                    )
+                }
+
+                if (selectedSectionTab == 0) {
+                    NetworkDiagnosticsTabContent(
+                        state = diagnosticsState,
+                        routerHost = activeProfile?.host,
+                        onRunScanNow = { viewModel.runNetworkDiagnosticsScan() },
+                        onToggleAutoRefresh = { viewModel.setNetworkDiagnosticsAutoRefresh(it) },
+                        onToggleShowDiff = { viewModel.toggleShowDiffWithHealthy() },
+                        onToggleTrustedMac = { viewModel.toggleDiagnosticTrustedMac(it) },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 720.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 720.dp),
+                        contentPadding = PaddingValues(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
                     if (!state.errorMessage.isNullOrBlank()) {
                         item {
                             Surface(
@@ -328,6 +389,7 @@ fun SmartEngineerScreen(
                             logs = state.executionLogs,
                             onClearLogs = { viewModel.clearSmartEngineerExecutionLogs() }
                         )
+                    }
                     }
                 }
             }

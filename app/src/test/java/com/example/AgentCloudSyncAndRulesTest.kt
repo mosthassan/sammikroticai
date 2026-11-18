@@ -38,6 +38,7 @@ class RulesSimulatingFirestoreAdapter(
     val docs = mutableMapOf<String, Map<String, Any?>>()
     var simulateOffline: Boolean = false
     var simulatePermissionDeniedOnGet: Boolean = false
+    var enforceStrictWalletRules: Boolean = false
     val failingWritePaths = mutableSetOf<String>()
 
     var queryCollectionCallCount = 0
@@ -84,11 +85,20 @@ class RulesSimulatingFirestoreAdapter(
     }
 
     private fun isLinkedPosForParty(netId: String, partyId: String): Boolean {
+        if (netId.isBlank() || partyId.isBlank()) return false
         val uid = authUid?.takeIf { it.isNotBlank() } ?: return false
-        val link = docs["users/$uid/linked_pos_networks/$netId"] ?: return false
-        val active = (link["isActive"] as? Boolean) ?: false
-        val linkPartyId = link["partyId"]?.toString().orEmpty()
-        return active && linkPartyId == partyId
+        val link = docs["users/$uid/linked_pos_networks/$netId"]
+        val viaLink = link != null &&
+            ((link["isActive"] as? Boolean) == true) &&
+            (link["partyId"]?.toString().orEmpty() == partyId)
+        val email = authEmailLower()
+        val dir = if (email != null) docs["global_role_directory/$email"] else null
+        val viaDirectory = dir != null &&
+            ((dir["isActive"] as? Boolean) == true) &&
+            (dir["role"]?.toString().orEmpty() == "POS_MERCHANT") &&
+            (dir["networkId"]?.toString().orEmpty() == netId) &&
+            (dir["partyId"]?.toString().orEmpty() == partyId)
+        return viaLink || viaDirectory
     }
 
     private fun isCallerSubordinateRole(): Boolean {
@@ -327,8 +337,32 @@ class RulesSimulatingFirestoreAdapter(
 
             // 7. wallet_vouchers/{voucherId} and voucher_transfers/{transferId}
             segments.size == 2 && segments[0] in setOf("wallet_vouchers", "voucher_transfers") -> {
-                if (authUid.isNullOrBlank()) {
-                    throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                val uid = authUid?.takeIf { it.isNotBlank() }
+                    ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
+                if (enforceStrictWalletRules && segments[0] == "wallet_vouchers") {
+                    val docNet = (existing?.get("networkId") ?: merged["networkId"])?.toString().orEmpty()
+                    val isOwner = !isCallerSubordinateRole() && docNet == uid
+                    val isAgent = isAuthorizedAgentOfNetwork(docNet)
+                    if (existing == null) {
+                        if (!isOwner && !isAgent) {
+                            throw SecurityException("PERMISSION_DENIED: wallet_vouchers create forbidden for $uid")
+                        }
+                    } else {
+                        val existingParty = existing["partyId"]?.toString().orEmpty()
+                        val existingHolder = existing["holderId"]?.toString().orEmpty()
+                        val isPosOwner = isLinkedPosForParty(docNet, existingParty) || isLinkedPosForParty(docNet, existingHolder)
+                        val validPosBurn = isPosOwner &&
+                            existing["status"]?.toString() == "AVAILABLE" &&
+                            merged["status"]?.toString() == "SOLD" &&
+                            merged["networkId"]?.toString().orEmpty() == docNet &&
+                            merged["holderId"]?.toString().orEmpty() == existingHolder &&
+                            merged["partyId"]?.toString().orEmpty() == existingParty &&
+                            merged["username"]?.toString().orEmpty() == existing["username"]?.toString().orEmpty() &&
+                            merged["password"]?.toString().orEmpty() == existing["password"]?.toString().orEmpty()
+                        if (!isOwner && !isAgent && !validPosBurn) {
+                            throw SecurityException("PERMISSION_DENIED: wallet_vouchers update rule failed for $uid on $cleanPath")
+                        }
+                    }
                 }
             }
 
@@ -355,8 +389,16 @@ class RulesSimulatingFirestoreAdapter(
                 .map { (k, v) -> k.removePrefix(prefix) to v }
         }
         if (segments.size == 1 && segments[0] in setOf("wallet_vouchers", "voucher_transfers")) {
-            if (authUid.isNullOrBlank()) {
-                throw SecurityException("PERMISSION_DENIED: unauthenticated list on $cleanCol")
+            val uid = authUid?.takeIf { it.isNotBlank() }
+                ?: throw SecurityException("PERMISSION_DENIED: unauthenticated list on $cleanCol")
+            if (enforceStrictWalletRules) {
+                // Unscoped list of all wallet_vouchers/voucher_transfers fails for POS_MERCHANT (rules are not filters)
+                val email = authEmailLower()
+                val dirRole = if (email != null) docs["global_role_directory/$email"]?.get("role")?.toString() else null
+                val hasPosLink = docs.keys.any { it.startsWith("users/$uid/linked_pos_networks/") }
+                if (dirRole == "POS_MERCHANT" || hasPosLink) {
+                    throw SecurityException("PERMISSION_DENIED: Missing or insufficient permissions (unscoped list on $cleanCol)")
+                }
             }
             val prefix = "$cleanCol/"
             return docs.entries
@@ -380,6 +422,58 @@ class RulesSimulatingFirestoreAdapter(
 
     override suspend fun queryCollection(collectionPath: String, field: String, value: Any): List<Map<String, Any?>> {
         queryCollectionCallCount++
+        val cleanCol = collectionPath.trim('/')
+        if (enforceStrictWalletRules && cleanCol in setOf("wallet_vouchers", "voucher_transfers")) {
+            val uid = authUid?.takeIf { it.isNotBlank() }
+                ?: throw SecurityException("PERMISSION_DENIED: unauthenticated queryCollection on $cleanCol")
+            val targetVal = value.toString()
+            val prefix = "$cleanCol/"
+            val matching = docs.entries
+                .filter { (k, v) ->
+                    k.startsWith(prefix) &&
+                        !k.removePrefix(prefix).contains("/") &&
+                        v[field]?.toString() == targetVal
+                }
+                .map { it.value }
+            // Verify every matched doc satisfies the POS/Owner/Agent read rule (and deny if POS queries another partyId)
+            val isPosQueryFieldAllowed = (cleanCol == "wallet_vouchers" && field in setOf("partyId", "holderId")) ||
+                (cleanCol == "voucher_transfers" && field in setOf("partyId", "toHolderId"))
+            if (isPosQueryFieldAllowed) {
+                // Static check: caller must be linked POS for targetVal on at least one network (or owner/agent)
+                val isOwnerOrAgent = !isCallerSubordinateRole() || docs.values.any { d ->
+                    val net = d["networkId"]?.toString().orEmpty()
+                    net.isNotBlank() && isAuthorizedAgentOfNetwork(net)
+                }
+                val isLinkedForTarget = docs.entries.any { (k, v) ->
+                    (k.startsWith("users/$uid/linked_pos_networks/") &&
+                        (v["isActive"] as? Boolean) == true &&
+                        v["partyId"]?.toString() == targetVal) ||
+                        (authEmailLower() != null &&
+                            k == "global_role_directory/${authEmailLower()}" &&
+                            (v["isActive"] as? Boolean) == true &&
+                            v["role"]?.toString() == "POS_MERCHANT" &&
+                            v["partyId"]?.toString() == targetVal)
+                }
+                if (!isOwnerOrAgent && !isLinkedForTarget) {
+                    throw SecurityException("PERMISSION_DENIED: Missing or insufficient permissions for $field==$targetVal")
+                }
+            }
+            for (doc in matching) {
+                val netId = doc["networkId"]?.toString().orEmpty()
+                val docParty = doc["partyId"]?.toString().orEmpty()
+                val docHolder = doc["holderId"]?.toString().orEmpty()
+                val docTo = doc["toHolderId"]?.toString().orEmpty()
+                val allowed = uid == netId ||
+                    isAuthorizedAgentOfNetwork(netId) ||
+                    isLinkedPosForParty(netId, docParty) ||
+                    (cleanCol == "wallet_vouchers" && isLinkedPosForParty(netId, docHolder)) ||
+                    (cleanCol == "voucher_transfers" && isLinkedPosForParty(netId, docTo))
+                if (!allowed) {
+                    throw SecurityException("PERMISSION_DENIED: Missing or insufficient permissions on $cleanCol doc")
+                }
+            }
+            return matching
+        }
         throw SecurityException("PERMISSION_DENIED: queryCollection (list) is forbidden on $collectionPath")
     }
 
@@ -1565,6 +1659,199 @@ class AgentCloudSyncAndRulesTest {
         assertTrue(com.example.domain.subscription.AdminAuthPolicy.isAdmin("mosthassan.ye@gmail.com"))
         assertTrue(com.example.domain.subscription.AdminAuthPolicy.isAdmin("mosthassan.ye4@gmail.com"))
         assertTrue(com.example.domain.subscription.AdminAuthPolicy.isAdmin(" MOSTHASSAN.YE@GMAIL.COM "))
+    }
+
+    // -------------------------------------------------------------------------
+    // 20. POS_MERCHANT Wallet Vouchers: Scoped Read, Atomic Burn (AVAILABLE -> SOLD),
+    //     and Strict Cross-POS Isolation without PERMISSION_DENIED
+    // -------------------------------------------------------------------------
+    @Test
+    fun `20 POS merchant reads own deposited vouchers and burns atomically without PERMISSION_DENIED`() = runBlocking {
+        val netId = "OWNER_UID_TALQA_NET"
+        val salemUid = "POS_UID_SALEM"
+        val salemEmail = "salem.pos@gmail.com"
+        val salemPartyId = "PARTY_SALEM_01"
+        val otherUid = "POS_UID_OTHER"
+        val otherEmail = "other.pos@gmail.com"
+        val otherPartyId = "PARTY_OTHER_02"
+
+        val fakeFirestore = RulesSimulatingFirestoreAdapter(
+            authUid = netId,
+            authEmail = "owner@talqanet.com"
+        ).apply {
+            enforceStrictWalletRules = true
+        }
+
+        // Link POS Salem via users/{uid}/linked_pos_networks/{netId} AND global_role_directory
+        fakeFirestore.docs["users/$salemUid/linked_pos_networks/$netId"] = mapOf(
+            "networkId" to netId,
+            "partyId" to salemPartyId,
+            "isActive" to true
+        )
+        fakeFirestore.docs["global_role_directory/$salemEmail"] = mapOf(
+            "email" to salemEmail,
+            "role" to "POS_MERCHANT",
+            "networkId" to netId,
+            "partyId" to salemPartyId,
+            "isActive" to true
+        )
+        // Link another POS merchant (Other)
+        fakeFirestore.docs["users/$otherUid/linked_pos_networks/$netId"] = mapOf(
+            "networkId" to netId,
+            "partyId" to otherPartyId,
+            "isActive" to true
+        )
+        fakeFirestore.docs["global_role_directory/$otherEmail"] = mapOf(
+            "email" to otherEmail,
+            "role" to "POS_MERCHANT",
+            "networkId" to netId,
+            "partyId" to otherPartyId,
+            "isActive" to true
+        )
+
+        var currentRole = AppUserRole.NETWORK_OWNER
+        val syncManager = FirestoreSyncManager(
+            context = context,
+            db = db,
+            backupRestoreUseCase = BackupRestoreUseCase(db, context = context),
+            firestoreAdapter = fakeFirestore,
+            activeRoleProvider = { currentRole },
+            authUidProvider = { fakeFirestore.authUid }
+        )
+
+        // 1. Owner imports 4 vouchers into vault
+        val candidates = listOf("501001", "501002", "501003", "501004").mapIndexed { idx, code ->
+            com.example.data.wallet.ParsedVoucherCandidate(
+                code = code,
+                password = "",
+                lineIndex = idx + 1
+            )
+        }
+        val saveRes = syncManager.saveWalletVouchersBatchToCloud(
+            networkId = netId,
+            candidates = candidates,
+            profileName = "200",
+            packageId = "PKG_200",
+            unitPrice = 160L
+        )
+        assertTrue("Owner batch save must succeed: ${saveRes.exceptionOrNull()?.message}", saveRes.isSuccess)
+
+        // 2. Owner distributes 2 vouchers to Salem POS and 1 voucher to Other POS
+        val transferToSalem = syncManager.distributeWalletVouchersInCloud(
+            networkId = netId,
+            fromHolderId = "ADMIN",
+            fromHolderName = "خزينة المالك",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+            toHolderId = salemPartyId,
+            toHolderName = "سالم محمد",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            partyId = salemPartyId,
+            profileName = "200",
+            packageId = "PKG_200",
+            unitPrice = 160L,
+            quantity = 2,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CASH
+        )
+        assertTrue("Deposit to Salem POS must succeed: ${transferToSalem.exceptionOrNull()?.message}", transferToSalem.isSuccess)
+
+        val transferToOther = syncManager.distributeWalletVouchersInCloud(
+            networkId = netId,
+            fromHolderId = "ADMIN",
+            fromHolderName = "خزينة المالك",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+            toHolderId = otherPartyId,
+            toHolderName = "بقالة أخرى",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            partyId = otherPartyId,
+            profileName = "200",
+            packageId = "PKG_200",
+            unitPrice = 160L,
+            quantity = 1,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CASH
+        )
+        assertTrue("Deposit to Other POS must succeed: ${transferToOther.exceptionOrNull()?.message}", transferToOther.isSuccess)
+
+        // 3. Switch to POS_MERCHANT (Salem) — verify scoped refresh succeeds WITHOUT PERMISSION_DENIED
+        //    and returns ONLY Salem's 2 deposited vouchers (never Owner's or Other POS's)
+        currentRole = AppUserRole.POS_MERCHANT
+        fakeFirestore.authUid = salemUid
+        fakeFirestore.authEmail = salemEmail
+
+        val salemRefresh = syncManager.refreshWalletVouchersFromCloud(
+            networkId = netId,
+            role = AppUserRole.POS_MERCHANT,
+            currentUid = salemUid,
+            boundPartyId = salemPartyId
+        )
+        assertTrue(
+            "POS_MERCHANT wallet refresh must succeed without PERMISSION_DENIED: ${salemRefresh.exceptionOrNull()?.message}",
+            salemRefresh.isSuccess
+        )
+        val salemVouchers = salemRefresh.getOrThrow()
+        assertEquals("Salem must see exactly 2 deposited vouchers", 2, salemVouchers.size)
+        assertTrue(salemVouchers.all { it.partyId == salemPartyId && it.holderId == salemPartyId })
+
+        // 4. Salem atomically burns 1 voucher (AVAILABLE -> SOLD) without PERMISSION_DENIED
+        val burnRes = syncManager.popAndSellVoucherAtomically(
+            networkId = netId,
+            sellerHolderId = salemPartyId,
+            sellerName = "سالم محمد",
+            profileName = "200",
+            packageId = "PKG_200",
+            customerPhone = "777123456"
+        )
+        assertTrue(
+            "POS_MERCHANT atomic burn (AVAILABLE -> SOLD) must succeed: ${burnRes.exceptionOrNull()?.message}",
+            burnRes.isSuccess
+        )
+        val burned = burnRes.getOrThrow()
+        assertEquals(com.example.data.wallet.WalletVoucherStatus.SOLD, burned.status)
+        assertEquals(salemPartyId, burned.soldBy)
+
+        // Remaining available for Salem should now be 1
+        val availableAfterBurn = syncManager.walletVouchersFlow.value.filter {
+            it.status == com.example.data.wallet.WalletVoucherStatus.AVAILABLE
+        }
+        assertEquals(1, availableAfterBurn.size)
+
+        // 5. Cross-POS isolation: Other POS trying to query Salem's partyId OR burn Salem's voucher MUST be denied
+        fakeFirestore.authUid = otherUid
+        fakeFirestore.authEmail = otherEmail
+
+        val crossPosQuery = syncManager.refreshWalletVouchersFromCloud(
+            networkId = netId,
+            role = AppUserRole.POS_MERCHANT,
+            currentUid = otherUid,
+            boundPartyId = salemPartyId
+        )
+        assertTrue("Other POS must receive PERMISSION_DENIED when querying Salem's partyId", crossPosQuery.isFailure)
+        assertTrue(
+            crossPosQuery.exceptionOrNull()?.message.orEmpty().contains("PERMISSION_DENIED", ignoreCase = true)
+        )
+
+        val crossPosBurn = syncManager.popAndSellSpecificVoucherAtomically(
+            networkId = netId,
+            voucherId = availableAfterBurn.first().id,
+            sellerHolderId = salemPartyId,
+            sellerName = "مهاجم"
+        )
+        assertTrue("Other POS must be denied burning Salem's voucher", crossPosBurn.isFailure)
+
+        // 6. Verify firestore.rules explicitly contains POS holderId/partyId matching & AVAILABLE -> SOLD guard
+        val rulesFile = java.io.File("../firestore.rules").takeIf { it.exists() }
+            ?: java.io.File("firestore.rules")
+        if (rulesFile.exists()) {
+            val rulesText = rulesFile.readText()
+            assertTrue(
+                "firestore.rules must allow POS wallet_vouchers read via holderId or partyId",
+                rulesText.contains("isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('holderId', ''))")
+            )
+            assertTrue(
+                "firestore.rules must validate AVAILABLE -> SOLD transition for POS burn",
+                rulesText.contains("resource.data.get('status', '') == 'AVAILABLE'") &&
+                    rulesText.contains("request.resource.data.get('status', '') == 'SOLD'")
+            )
+        }
     }
 }
 

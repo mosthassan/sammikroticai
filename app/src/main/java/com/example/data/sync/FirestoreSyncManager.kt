@@ -2574,13 +2574,15 @@ class FirestoreSyncManager(
         networkId: String,
         role: com.example.data.auth.AppUserRole = activeRoleProvider?.invoke() ?: com.example.data.auth.AppUserRole.NETWORK_OWNER,
         agentIds: Set<String> = activeAgentIdProvider?.invoke()?.let { setOf(it) } ?: emptySet(),
-        currentUid: String? = authUidProvider?.invoke()
+        currentUid: String? = authUidProvider?.invoke(),
+        boundPartyId: String? = null
     ) {
         val safeNetId = sanitizeNetworkId(networkId)
         val cleanAgentIds = agentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
         val primaryAgentId = cleanAgentIds.firstOrNull().orEmpty()
         val cleanUid = currentUid?.trim().orEmpty()
-        val scopeKey = "$safeNetId|${role.name}|$primaryAgentId|$cleanUid"
+        val cleanBoundPartyId = boundPartyId?.trim().orEmpty()
+        val scopeKey = "$safeNetId|${role.name}|$primaryAgentId|$cleanUid|$cleanBoundPartyId"
 
         if (firestoreAdapter != null) {
             // In test/adapter mode, no real Firebase ListenerRegistration is needed
@@ -2591,6 +2593,10 @@ class FirestoreSyncManager(
             return
         }
         detachWalletRealtimeListeners()
+        if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isBlank()) {
+            // Avoid attaching unscoped POS queries that would fail Firestore security rules
+            return
+        }
         listeningWalletScopeKey = scopeKey
 
         fun publishMergedAgentTransfers() {
@@ -2603,8 +2609,16 @@ class FirestoreSyncManager(
         }
 
         try {
-            vouchersListenerRegistration = fs.collection("wallet_vouchers")
-                .whereEqualTo("networkId", safeNetId)
+            val vouchersQuery = if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isNotBlank()) {
+                // Firestore "rules are not filters": POS queries MUST explicitly constrain partyId to pass security rules
+                fs.collection("wallet_vouchers")
+                    .whereEqualTo("networkId", safeNetId)
+                    .whereEqualTo("partyId", cleanBoundPartyId)
+            } else {
+                fs.collection("wallet_vouchers")
+                    .whereEqualTo("networkId", safeNetId)
+            }
+            vouchersListenerRegistration = vouchersQuery
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w("FirestoreSyncManager", "wallet_vouchers SnapshotListener error: ${error.message}")
@@ -2666,6 +2680,22 @@ class FirestoreSyncManager(
                             }
                         }
                 }
+            } else if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isNotBlank()) {
+                transfersListenerRegistration = fs.collection("voucher_transfers")
+                    .whereEqualTo("networkId", safeNetId)
+                    .whereEqualTo("partyId", cleanBoundPartyId)
+                    .addSnapshotListener { snapshot, error ->
+                        if (error != null) {
+                            Log.w("FirestoreSyncManager", "voucher_transfers (POS partyId) listener error: ${error.message}")
+                            return@addSnapshotListener
+                        }
+                        if (snapshot != null) {
+                            val list = snapshot.documents.mapNotNull { doc ->
+                                com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
+                            }.sortedByDescending { it.createdAt }
+                            _voucherTransfersFlow.value = list
+                        }
+                    }
             } else {
                 transfersListenerRegistration = fs.collection("voucher_transfers")
                     .whereEqualTo("networkId", safeNetId)
@@ -2853,18 +2883,38 @@ class FirestoreSyncManager(
         networkId: String,
         role: com.example.data.auth.AppUserRole = activeRoleProvider?.invoke() ?: com.example.data.auth.AppUserRole.NETWORK_OWNER,
         agentIds: Set<String> = activeAgentIdProvider?.invoke()?.let { setOf(it) } ?: emptySet(),
-        currentUid: String? = authUidProvider?.invoke()
+        currentUid: String? = authUidProvider?.invoke(),
+        boundPartyId: String? = null
     ): Result<List<com.example.data.wallet.WalletVoucher>> = withContext(Dispatchers.IO) {
         val safeNetId = sanitizeNetworkId(networkId)
         val cleanAgentIds = agentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
         val primaryAgentId = cleanAgentIds.firstOrNull().orEmpty()
         val cleanUid = currentUid?.trim().orEmpty()
+        val cleanBoundPartyId = boundPartyId?.trim().orEmpty()
         try {
+            if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isBlank()) {
+                _walletVouchersFlow.value = emptyList()
+                _voucherTransfersFlow.value = emptyList()
+                return@withContext Result.success(emptyList())
+            }
             // Attempt to flush any locally queued offline vouchers first
             flushPendingWalletVouchersQueue()
-            val pendingLocalVouchers = readPendingQueuedVouchers().filter { it.networkId == safeNetId }
+            val pendingLocalVouchers = readPendingQueuedVouchers().filter {
+                it.networkId == safeNetId && (
+                    role != com.example.data.auth.AppUserRole.POS_MERCHANT ||
+                        it.partyId == cleanBoundPartyId || it.holderId == cleanBoundPartyId
+                    )
+            }
             val pendingLocalTransfers = readPendingQueuedTransfers()
-                .filter { it.networkId == safeNetId && it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
+                .filter {
+                    it.networkId == safeNetId && (
+                        if (role == com.example.data.auth.AppUserRole.POS_MERCHANT) {
+                            it.partyId == cleanBoundPartyId || it.toHolderId == cleanBoundPartyId
+                        } else {
+                            it.isVisibleToRole(role, cleanAgentIds, cleanUid)
+                        }
+                        )
+                }
 
             if (firestoreAdapter != null) {
                 if (!firestoreAdapter.isAvailable() && pendingLocalVouchers.isNotEmpty()) {
@@ -2880,25 +2930,50 @@ class FirestoreSyncManager(
                     }
                     return@withContext Result.success(mergedOffline)
                 }
-                val rawDocs = firestoreAdapter.listCollection("wallet_vouchers")
-                val vouchers = (pendingLocalVouchers + rawDocs.mapNotNull { (_, map) ->
+                val rawVoucherMaps: List<Map<String, Any?>> =
+                    if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isNotBlank()) {
+                        val byParty = firestoreAdapter.queryCollection("wallet_vouchers", "partyId", cleanBoundPartyId)
+                        val byHolder = runCatching {
+                            firestoreAdapter.queryCollection("wallet_vouchers", "holderId", cleanBoundPartyId)
+                        }.getOrDefault(emptyList())
+                        byParty + byHolder
+                    } else {
+                        firestoreAdapter.listCollection("wallet_vouchers").map { it.second }
+                    }
+                val vouchers = (pendingLocalVouchers + rawVoucherMaps.mapNotNull { map ->
                     com.example.data.wallet.WalletVoucher.fromMap(map)
-                }.filter { it.networkId == safeNetId }).distinctBy { it.id }.sortedByDescending { it.createdAt }
+                }.filter { v ->
+                    v.networkId == safeNetId && (
+                        role != com.example.data.auth.AppUserRole.POS_MERCHANT ||
+                            v.partyId == cleanBoundPartyId || v.holderId == cleanBoundPartyId
+                        )
+                }).distinctBy { it.id }.sortedByDescending { it.createdAt }
                 _walletVouchersFlow.value = vouchers
 
-                val rawTransferMaps: List<Map<String, Any?>> = if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank()) {
-                    val toMaps = firestoreAdapter.queryCollection("voucher_transfers", "toHolderId", primaryAgentId)
-                    val fromMaps = firestoreAdapter.queryCollection("voucher_transfers", "fromHolderId", primaryAgentId)
-                    val issuedMaps = if (cleanUid.isNotBlank()) {
-                        firestoreAdapter.queryCollection("voucher_transfers", "issuedByUid", cleanUid)
-                    } else emptyList()
-                    toMaps + fromMaps + issuedMaps
-                } else {
-                    firestoreAdapter.listCollection("voucher_transfers").map { it.second }
-                }
+                val rawTransferMaps: List<Map<String, Any?>> =
+                    if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank()) {
+                        val toMaps = firestoreAdapter.queryCollection("voucher_transfers", "toHolderId", primaryAgentId)
+                        val fromMaps = firestoreAdapter.queryCollection("voucher_transfers", "fromHolderId", primaryAgentId)
+                        val issuedMaps = if (cleanUid.isNotBlank()) {
+                            firestoreAdapter.queryCollection("voucher_transfers", "issuedByUid", cleanUid)
+                        } else emptyList()
+                        toMaps + fromMaps + issuedMaps
+                    } else if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isNotBlank()) {
+                        firestoreAdapter.queryCollection("voucher_transfers", "partyId", cleanBoundPartyId)
+                    } else {
+                        firestoreAdapter.listCollection("voucher_transfers").map { it.second }
+                    }
                 val transfers = (pendingLocalTransfers + rawTransferMaps.mapNotNull { map ->
                     com.example.data.wallet.VoucherTransferRecord.fromMap(map)
-                }.filter { it.networkId == safeNetId && it.isVisibleToRole(role, cleanAgentIds, cleanUid) })
+                }.filter {
+                    it.networkId == safeNetId && (
+                        if (role == com.example.data.auth.AppUserRole.POS_MERCHANT) {
+                            it.partyId == cleanBoundPartyId || it.toHolderId == cleanBoundPartyId
+                        } else {
+                            it.isVisibleToRole(role, cleanAgentIds, cleanUid)
+                        }
+                        )
+                })
                     .distinctBy { it.transferId }
                     .sortedByDescending { it.createdAt }
                 _voucherTransfersFlow.value = transfers
@@ -2908,24 +2983,49 @@ class FirestoreSyncManager(
             val fs = firestore ?: return@withContext Result.failure(
                 IllegalStateException("لا يتوفر اتصال بخدمة Firebase السحابية حالياً")
             )
-            val snap = try {
+            val baseVoucherQuery = if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isNotBlank()) {
+                // Scoped equality query for POS merchant — required by Firestore security rules
                 fs.collection("wallet_vouchers")
                     .whereEqualTo("networkId", safeNetId)
+                    .whereEqualTo("partyId", cleanBoundPartyId)
+            } else {
+                fs.collection("wallet_vouchers")
+                    .whereEqualTo("networkId", safeNetId)
+            }
+            val snap = try {
+                baseVoucherQuery
                     .get(com.google.firebase.firestore.Source.SERVER)
                     .await()
             } catch (e: FirebaseFirestoreException) {
                 if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
-                    fs.collection("wallet_vouchers")
-                        .whereEqualTo("networkId", safeNetId)
+                    baseVoucherQuery
                         .get(com.google.firebase.firestore.Source.DEFAULT)
                         .await()
                 } else {
                     throw e
                 }
             }
-            val vouchers = (pendingLocalVouchers + snap.documents.mapNotNull { doc ->
+            val primaryVouchers = snap.documents.mapNotNull { doc ->
                 com.example.data.wallet.WalletVoucher.fromMap(doc.data)
-            }).distinctBy { it.id }.sortedByDescending { it.createdAt }
+            }
+            // Fallback for legacy POS vouchers written with holderId == partyId without partyId field
+            val fallbackPosVouchers = if (role == com.example.data.auth.AppUserRole.POS_MERCHANT &&
+                cleanBoundPartyId.isNotBlank() &&
+                primaryVouchers.isEmpty()
+            ) {
+                runCatching {
+                    fs.collection("wallet_vouchers")
+                        .whereEqualTo("networkId", safeNetId)
+                        .whereEqualTo("holderId", cleanBoundPartyId)
+                        .get(com.google.firebase.firestore.Source.SERVER)
+                        .await()
+                        .documents.mapNotNull { doc -> com.example.data.wallet.WalletVoucher.fromMap(doc.data) }
+                }.getOrDefault(emptyList())
+            } else emptyList()
+
+            val vouchers = (pendingLocalVouchers + primaryVouchers + fallbackPosVouchers)
+                .distinctBy { it.id }
+                .sortedByDescending { it.createdAt }
             _walletVouchersFlow.value = vouchers
 
             val cloudTransfers: List<com.example.data.wallet.VoucherTransferRecord> =
@@ -2954,6 +3054,17 @@ class FirestoreSyncManager(
                     combinedDocs.mapNotNull { doc ->
                         com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
                     }.filter { it.networkId == safeNetId && it.isVisibleToRole(role, cleanAgentIds, cleanUid) }
+                } else if (role == com.example.data.auth.AppUserRole.POS_MERCHANT && cleanBoundPartyId.isNotBlank()) {
+                    val posTransfersSnap = runCatching {
+                        fs.collection("voucher_transfers")
+                            .whereEqualTo("networkId", safeNetId)
+                            .whereEqualTo("partyId", cleanBoundPartyId)
+                            .get(com.google.firebase.firestore.Source.SERVER)
+                            .await()
+                    }.getOrNull()
+                    posTransfersSnap?.documents?.mapNotNull { doc ->
+                        com.example.data.wallet.VoucherTransferRecord.fromMap(doc.data)
+                    }.orEmpty()
                 } else {
                     val transfersSnap = runCatching {
                         fs.collection("voucher_transfers")
@@ -3293,7 +3404,7 @@ class FirestoreSyncManager(
 
         try {
             if (firestoreAdapter != null) {
-                refreshWalletVouchersFromCloud(safeNetId)
+                refreshWalletVouchersFromCloud(safeNetId, boundPartyId = cleanSellerId)
                 val candidate = _walletVouchersFlow.value.firstOrNull { v ->
                     v.networkId == safeNetId &&
                         (v.holderId == cleanSellerId || v.partyId == cleanSellerId) &&
@@ -3312,7 +3423,7 @@ class FirestoreSyncManager(
                     customerPhone = customerPhone.trim().takeIf { it.isNotBlank() }
                 )
                 firestoreAdapter.set("wallet_vouchers/${soldVoucher.id}", soldVoucher.toMap(), true)
-                refreshWalletVouchersFromCloud(safeNetId)
+                refreshWalletVouchersFromCloud(safeNetId, boundPartyId = cleanSellerId)
                 return@withContext Result.success(soldVoucher)
             }
 
@@ -3320,24 +3431,47 @@ class FirestoreSyncManager(
                 IllegalStateException("يتطلب البيع الفوري اتصالاً مباشراً بالسحابة (Online-First). تحقق من الإنترنت.")
             )
 
-            // Fetch candidate available documents directly from SERVER to avoid stale cache
-            val byHolderSnap = fs.collection("wallet_vouchers")
-                .whereEqualTo("networkId", safeNetId)
-                .whereEqualTo("holderId", cleanSellerId)
-                .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
-                .get(com.google.firebase.firestore.Source.SERVER)
-                .await()
-
-            val combinedDocs = if (byHolderSnap.isEmpty && cleanSellerId != "ADMIN") {
+            // Fetch candidate available documents directly from SERVER to avoid stale cache.
+            // For POS_MERCHANT, query by partyId first (matches security rules cleanly), then fallback to holderId.
+            val isPosSeller = activeRoleProvider?.invoke() == com.example.data.auth.AppUserRole.POS_MERCHANT
+            val combinedDocs = if (isPosSeller && cleanSellerId != "ADMIN") {
                 val byPartySnap = fs.collection("wallet_vouchers")
                     .whereEqualTo("networkId", safeNetId)
                     .whereEqualTo("partyId", cleanSellerId)
                     .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
                     .get(com.google.firebase.firestore.Source.SERVER)
                     .await()
-                byPartySnap.documents
+                if (byPartySnap.isEmpty) {
+                    runCatching {
+                        fs.collection("wallet_vouchers")
+                            .whereEqualTo("networkId", safeNetId)
+                            .whereEqualTo("holderId", cleanSellerId)
+                            .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
+                            .get(com.google.firebase.firestore.Source.SERVER)
+                            .await()
+                            .documents
+                    }.getOrDefault(emptyList())
+                } else {
+                    byPartySnap.documents
+                }
             } else {
-                byHolderSnap.documents
+                val byHolderSnap = fs.collection("wallet_vouchers")
+                    .whereEqualTo("networkId", safeNetId)
+                    .whereEqualTo("holderId", cleanSellerId)
+                    .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
+                    .get(com.google.firebase.firestore.Source.SERVER)
+                    .await()
+                if (byHolderSnap.isEmpty && cleanSellerId != "ADMIN") {
+                    val byPartySnap = fs.collection("wallet_vouchers")
+                        .whereEqualTo("networkId", safeNetId)
+                        .whereEqualTo("partyId", cleanSellerId)
+                        .whereEqualTo("status", com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code)
+                        .get(com.google.firebase.firestore.Source.SERVER)
+                        .await()
+                    byPartySnap.documents
+                } else {
+                    byHolderSnap.documents
+                }
             }
 
             val matchingDocs = combinedDocs.mapNotNull { doc ->
@@ -3440,7 +3574,7 @@ class FirestoreSyncManager(
 
         try {
             if (firestoreAdapter != null) {
-                refreshWalletVouchersFromCloud(safeNetId)
+                refreshWalletVouchersFromCloud(safeNetId, boundPartyId = cleanSellerId)
                 val candidate = _walletVouchersFlow.value.firstOrNull { v ->
                     v.id == cleanVoucherId &&
                         v.networkId == safeNetId &&
@@ -3458,7 +3592,7 @@ class FirestoreSyncManager(
                     customerPhone = customerPhone.trim().takeIf { it.isNotBlank() }
                 )
                 firestoreAdapter.set("wallet_vouchers/${soldVoucher.id}", soldVoucher.toMap(), true)
-                refreshWalletVouchersFromCloud(safeNetId)
+                refreshWalletVouchersFromCloud(safeNetId, boundPartyId = cleanSellerId)
                 return@withContext Result.success(soldVoucher)
             }
 

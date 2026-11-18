@@ -990,11 +990,13 @@ class PosWalletViewModel(
         }
         val agentIds = resolveAgentIdsForSession(role, session)
         val currentUid = session?.uid
+        val boundPartyId = session?.boundPartyId
         syncManager.attachWalletRealtimeListeners(
             networkId = netId,
             role = role,
             agentIds = agentIds,
-            currentUid = currentUid
+            currentUid = currentUid,
+            boundPartyId = boundPartyId
         )
         syncNetworkPackagesForActiveRole()
         workScope.launch {
@@ -1004,7 +1006,8 @@ class PosWalletViewModel(
                 networkId = netId,
                 role = role,
                 agentIds = agentIds,
-                currentUid = currentUid
+                currentUid = currentUid,
+                boundPartyId = boundPartyId
             )
             _isWalletSyncing.value = false
             if (res.isFailure) {
