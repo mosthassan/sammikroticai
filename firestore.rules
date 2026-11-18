@@ -63,7 +63,14 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId)).data.get('isActive', false) == true;
     }
 
-    // 1. Private User Subscriptions (Read by Owner or Admin, Written by Admin only)
+    // 1. User Root Document (Active User Heartbeat: lastActiveAt, appVersion, deviceModel, currentPlan)
+    match /users/{userId} {
+      allow read: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
+      allow create, update: if signedIn() && request.auth.uid == userId;
+      allow delete: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
+    }
+
+    // 1a. Private User Subscriptions (Read by Owner or Admin, Written by Admin only)
     match /users/{userId}/subscription/{docId} {
       allow read: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
       allow write: if isSystemAdmin();

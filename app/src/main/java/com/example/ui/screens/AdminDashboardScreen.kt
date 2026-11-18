@@ -119,6 +119,7 @@ fun AdminDashboardScreen(
     val adminRequests by viewModel.adminSubscriptionRequests.collectAsState()
     val isLoadingRequests by viewModel.isLoadingSubscriptionRequests.collectAsState()
     val subscriptionSettings by viewModel.subscriptionSettings.collectAsState()
+    val platformStats by viewModel.platformUserStats.collectAsState()
 
     val pendingRequestsCount = remember(adminRequests) {
         adminRequests.count { it.status == SubscriptionRequest.STATUS_PENDING }
@@ -173,6 +174,7 @@ fun AdminDashboardScreen(
     var showMethodDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        viewModel.loadPlatformUserStats()
         viewModel.loadAdminSubscriptionRequests()
         viewModel.refreshDynamicSubscriptionSettings()
     }
@@ -247,6 +249,13 @@ fun AdminDashboardScreen(
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
+            // Platform & Users Statistics Top Card
+            AdminPlatformStatsCard(
+                stats = platformStats,
+                onRefresh = { viewModel.loadPlatformUserStats() }
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+
             // Scrollable Tab Strip
             Row(
                 modifier = Modifier
@@ -1421,3 +1430,143 @@ private fun IssuedLicenseCard(
         }
     }
 }
+
+@Composable
+private fun AdminPlatformStatsCard(
+    stats: com.example.data.analytics.PlatformUserStats,
+    onRefresh: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("admin_platform_stats_card"),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "إحصائيات المنصة والمستخدمين 📊",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "نبض الحسابات النشطة وتوزيع الباقات (إحصائيات مجهولة)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.65f)
+                    )
+                }
+                if (stats.isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = BrandCyanPrimary
+                    )
+                } else {
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("admin_refresh_platform_stats_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "تحديث إحصائيات المنصة",
+                            tint = BrandCyanPrimary
+                        )
+                    }
+                }
+            }
+
+            if (!stats.error.isNullOrBlank()) {
+                Text(
+                    text = stats.error,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SemanticWarningAmber
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AdminStatTile(
+                    label = "إجمالي الحسابات",
+                    value = "${stats.totalAccounts}",
+                    accentColor = BrandCyanPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                AdminStatTile(
+                    label = "نشط آخر 24 ساعة",
+                    value = "${stats.activeLast24Hours}",
+                    accentColor = SemanticIncomeGreen,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AdminStatTile(
+                    label = "نشط آخر 7 أيام",
+                    value = "${stats.activeLast7Days}",
+                    accentColor = Color(0xFF64B5F6),
+                    modifier = Modifier.weight(1f)
+                )
+                AdminStatTile(
+                    label = "المدفوع / المجاني",
+                    value = "${stats.paidSubscribers} / ${stats.freeSubscribers}",
+                    accentColor = Color(0xFFFFD700),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdminStatTile(
+    label: String,
+    value: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = accentColor.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.78f),
+                maxLines = 1
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.ExtraBold,
+                color = accentColor
+            )
+        }
+    }
+}
+

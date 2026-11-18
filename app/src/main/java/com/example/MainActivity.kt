@@ -230,6 +230,7 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         com.example.core.firebase.FirebaseInitializer.ensureInitialized(this)
         com.example.data.notifications.LocalNotificationDispatcher.ensureNotificationChannels(this)
+        com.example.data.analytics.AnalyticsTracker.logAppOpened(this)
         extractNotificationDeepLink(intent)
         enableEdgeToEdge()
         setContent {

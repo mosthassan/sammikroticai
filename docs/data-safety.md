@@ -68,9 +68,16 @@
 - **Collected:** **No**.
 - **Explanation:** Although Android requires `ACCESS_FINE_LOCATION` to access Wi-Fi scan results from `WifiManager`, the app **does not collect, store, or transmit GPS or physical location data**. On Android 12+, `NEARBY_WIFI_DEVICES` is declared with `neverForLocation`.
 
+#### F. App Activity, Diagnostics & Privacy-Safe Usage Telemetry
+- **Data Type:** Anonymous operational events (e.g., `app_opened`, `router_connected` with sanitized hardware model only, `vouchers_generated` with coarse quantity bucket, `wifi_spectrum_scanned`, `ai_copilot_used`, `pos_voucher_transferred`) and basic account heartbeat metadata (`lastActiveAt`, `appVersion`, `deviceModel`, `currentPlan`).
+- **Collected:** **Yes** (Via Firebase Analytics and user document heartbeat in Firestore).
+- **Shared:** **No** (Never sold or shared with advertising networks or third-party data brokers).
+- **Purpose:** **Analytics & App Stability** (Measuring feature adoption, platform active user health, and improving service quality).
+- **Privacy Controls:** Strictly excludes all financial amounts, accounting ledgers, private network names/SSIDs, IP addresses, credentials, and customer PII.
+
 ---
 
 ## 3. Advertising & Analytics Verification
 - **Third-Party Advertising SDKs:** None (0).
-- **Analytics / Tracking SDKs:** None (0).
-- **Background Telemetry:** None (0).
+- **Privacy-Safe Analytics SDK:** Firebase Analytics (anonymous operational events only; zero financial data or private network identifiers).
+- **Account Heartbeat Metadata:** Stores `lastActiveAt`, `appVersion`, `deviceModel`, and `currentPlan` on the signed-in user's Firestore document for platform reliability metrics.

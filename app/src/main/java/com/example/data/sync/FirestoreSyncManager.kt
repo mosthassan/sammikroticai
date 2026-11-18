@@ -661,6 +661,72 @@ class FirestoreSyncManager(
     }
 
     /**
+     * Records a privacy-safe Active User Heartbeat in `users/{uid}` containing only:
+     * `lastActiveAt`, `appVersion`, `deviceModel`, and `currentPlan`.
+     */
+    suspend fun recordUserHeartbeat(
+        uid: String,
+        currentPlan: String,
+        appVersion: String,
+        deviceModel: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.success(Unit)
+        }
+        val effectiveUid = adapter.currentAuthUid()?.takeIf { it.isNotBlank() } ?: uid.trim()
+        if (effectiveUid.isBlank()) {
+            return@withContext Result.success(Unit)
+        }
+        return@withContext try {
+            val payload = mapOf(
+                "lastActiveAt" to System.currentTimeMillis(),
+                "appVersion" to appVersion.trim().ifBlank { "unknown" },
+                "deviceModel" to deviceModel.trim().ifBlank { "Android Device" },
+                "currentPlan" to com.example.data.analytics.AnalyticsTracker.normalizePlanName(currentPlan)
+            )
+            adapter.set("users/$effectiveUid", payload, true)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "recordUserHeartbeat warning: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches aggregated Platform User Statistics from `users` for the Super Admin Dashboard.
+     */
+    suspend fun fetchPlatformUserStats(): Result<com.example.data.analytics.PlatformUserStats> =
+        withContext(Dispatchers.IO) {
+            val adapter = effectiveAdapter
+            if (!adapter.isAvailable()) {
+                return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
+            }
+            return@withContext try {
+                val docs = adapter.listCollection("users")
+                val records = docs.map { (docId, map) ->
+                    val lastActive = (map["lastActiveAt"] as? Number)?.toLong() ?: 0L
+                    val appVer = map["appVersion"]?.toString().orEmpty()
+                    val devModel = map["deviceModel"]?.toString().orEmpty()
+                    val plan = map["currentPlan"]?.toString()
+                        ?: map["tier"]?.toString()
+                        ?: "FREE"
+                    com.example.data.analytics.UserHeartbeatRecord(
+                        uid = docId,
+                        lastActiveAt = lastActive,
+                        appVersion = appVer,
+                        deviceModel = devModel,
+                        currentPlan = plan
+                    )
+                }
+                Result.success(com.example.data.analytics.AnalyticsTracker.computePlatformUserStats(records))
+            } catch (e: Exception) {
+                Log.w("FirestoreSyncManager", "fetchPlatformUserStats error: ${e.message}")
+                Result.failure(e)
+            }
+        }
+
+    /**
      * Chunked, GZIP compressed, AES-256-GCM Encrypted Cloud Push.
      * Enforces concurrency lock, per-chunk uploads with retry, and atomic manifest commit.
      */

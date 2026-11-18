@@ -90,6 +90,7 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
 
         lastUserPrompt = prompt
         refreshActiveRouter()
+        com.example.data.analytics.AnalyticsTracker.logAiCopilotUsed(getApplication())
 
         val userMessage = ChatMessage(
             role = MessageRole.USER,

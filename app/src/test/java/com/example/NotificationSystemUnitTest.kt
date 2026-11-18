@@ -168,8 +168,8 @@ class NotificationSystemUnitTest {
         val rulesFile = candidates.firstOrNull { it.exists() }
         assertNotNull("firestore.rules must exist", rulesFile)
         val text = rulesFile?.readText().orEmpty()
-        assertTrue(text.contains("match /fcmTokens/{tokenId}"))
-        assertTrue(text.contains("match /notifications/{notificationId}"))
+        assertTrue(text.contains("match /users/{userId}/fcmTokens/{tokenId}"))
+        assertTrue(text.contains("match /users/{userId}/notifications/{notificationId}"))
         assertTrue(text.contains("affectedKeys().hasOnly(['isRead'])"))
     }
 }

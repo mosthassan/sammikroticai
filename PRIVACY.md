@@ -24,9 +24,10 @@
 - ميزة مساعد الذكاء الاصطناعي اختيارية وتعتمد على نموذج "إحضار مفتاحك الخاص" (Bring-Your-Own-Key - BYOK).
 - لا يقوم التطبيق بتسريب سجلات الدفاتر المحاسبية في الخلفية، ويقتصر الإرسال فقط على نص الاستفسار الصريح الذي يكتبه المستخدم للنموذج المختار (Google Gemini أو OpenAI أو DeepSeek) عبر الاتصال المباشر والمشفر (HTTPS) بمزود الخدمة.
 
-### 5. خلو تام من الإعلانات وأدوات التتبع (Zero Ads & Analytics)
-- التطبيق خالٍ بنسبة 100% من حزم الإعلانات البرمجية (No Ad Networks).
-- لا يحتوي التطبيق على أي مكتبات لتحليل السلوك أو تتبع نشاط المستخدم (No Analytics / No Trackers).
+### 5. خلو تام من الإعلانات وإحصائيات أداء مجهولة (Zero Ads & Privacy-Safe Telemetry)
+- التطبيق خالٍ بنسبة 100% من حزم الإعلانات البرمجية (No Ad Networks) ولا يبيع أو يشارك بيانات المستخدمين مع أي شبكات إعلانية.
+- يجمع التطبيق إحصائيات أداء واستخدام عامة ومجهولة عبر **Firebase Analytics** (مثل فتح التطبيق، نوع موديل الراوتر بشكل عام، عدد مرات فحص الطيف أو توليد الكروت بفئات تقريبية) بالإضافة إلى بيانات نبض تقني أساسية للحساب (`lastActiveAt`، `appVersion`، `deviceModel`، `currentPlan`) بغرض تحسين استقرار الخدمة وجودة الميزات فقط.
+- **ضمان خصوصية صارم:** لا يتم مطلقاً إرسال أو تتبع أي أرقام مالية، فواتير، دفاتر محاسبية، أسماء شبكات خاصة، عناوين IP، أو كلمات مرور ضمن الإحصائيات.
 
 ### 6. حق الحذف والتحكم بالبيانات (Data Deletion Path)
 - يملك المستخدم السيطرة الكاملة على بياناته:
@@ -42,5 +43,5 @@
 2. **No Contact List Access:** The application completely eliminates the `READ_CONTACTS` permission. Contact imports strictly rely on Android's native single-contact picker with temporary permission grants.
 3. **Client-Side Encrypted Cloud Backup:** Cloud backup to Firebase is purely optional and user-initiated. Backups are encrypted locally using AES-256-GCM with keys derived from the user's passphrase via PBKDF2 (210,000 rounds) before being split into chunks (≤ 400KB). The plaintext is never visible to cloud storage.
 4. **Independent AI Integration:** The optional AI Assistant operates on a Bring-Your-Own-Key model and only transmits the user's explicit prompt to the chosen provider over HTTPS.
-5. **No Ads or Analytics:** The app contains zero advertising frameworks, telemetry, or user tracking SDKs.
+5. **Zero Ads & Privacy-Safe Telemetry:** The app contains zero advertising frameworks. It collects anonymous, privacy-safe usage and performance metrics via Firebase Analytics (and basic account heartbeat metadata: `lastActiveAt`, `appVersion`, `deviceModel`, `currentPlan`) strictly to improve service quality—never logging financial figures, accounting ledgers, private network names, or credentials.
 6. **Data Deletion:** Users retain full control to wipe local data via app/system settings and permanently delete cloud backups at any time.

@@ -214,6 +214,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             delay(300)
 
             val state = scannerManager.scan()
+            com.example.data.analytics.AnalyticsTracker.logWifiSpectrumScanned(getApplication())
             val hasPerms = scannerManager.hasRequiredPermissions()
             val wifiEnabled = scannerManager.isWifiEnabled()
             val currentBand = _uiState.value.selectedBand

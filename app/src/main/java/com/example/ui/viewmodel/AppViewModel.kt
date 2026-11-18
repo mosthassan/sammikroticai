@@ -259,6 +259,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             liveTrafficManager.setAuthenticatedState(
                 "تم التحقق من بيانات الدخول إلى ${profile.host}. جاري مزامنة بيانات الراوتر في الخلفية..."
             )
+            com.example.data.analytics.AnalyticsTracker.logRouterConnected(
+                context = getApplication(),
+                routerModel = quickData.boardName
+            )
             if (!_userMessage.tryEmit("✅ تم التحقق من بيانات الدخول إلى الراوتر ${profile.host}")) {
                 android.util.Log.w("AppViewModel", "Login success message was skipped because the snackbar consumer is busy")
             }
@@ -382,6 +386,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val currentUser: StateFlow<UserSession?> = authManager.currentUser
     val activeRole: StateFlow<AppUserRole> = authManager.activeRole
 
+    private val _platformUserStats = MutableStateFlow(com.example.data.analytics.PlatformUserStats())
+    val platformUserStats: StateFlow<com.example.data.analytics.PlatformUserStats> = _platformUserStats.asStateFlow()
+
     init {
         viewModelScope.launch {
             currentUser.collect { session ->
@@ -389,10 +396,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (uid.isNotBlank()) {
                     notificationRepository.startRealtimeListener(uid)
                     launch { notificationRepository.syncCurrentFcmToken(uid) }
+                    launch { recordActiveUserHeartbeat(uid) }
                 } else {
                     notificationRepository.stopRealtimeListener()
                 }
             }
+        }
+    }
+
+    fun recordActiveUserHeartbeat(uidOverride: String? = null) {
+        val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: currentUser.value?.uid?.trim().orEmpty()
+        if (uid.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val planName = runCatching { licenseManager.subscriptionStatus.value.tier.name }.getOrDefault("FREE")
+                syncManager.recordUserHeartbeat(
+                    uid = uid,
+                    currentPlan = planName,
+                    appVersion = com.example.BuildConfig.VERSION_NAME,
+                    deviceModel = com.example.data.analytics.AnalyticsTracker.resolveDeviceModel()
+                )
+            }
+        }
+    }
+
+    fun loadPlatformUserStats() {
+        viewModelScope.launch {
+            _platformUserStats.value = _platformUserStats.value.copy(isLoading = true, error = null)
+            val result = syncManager.fetchPlatformUserStats()
+            _platformUserStats.value = result.fold(
+                onSuccess = { it },
+                onFailure = { err ->
+                    _platformUserStats.value.copy(
+                        isLoading = false,
+                        error = err.message ?: "تعذر تحميل إحصائيات المنصة"
+                    )
+                }
+            )
         }
     }
 
@@ -4157,6 +4198,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 checkLowStockNotifications()
+                com.example.data.analytics.AnalyticsTracker.logPosVoucherTransferred(
+                    context = getApplication(),
+                    quantity = quantity
+                )
                 _userMessage.emit("🔄 تم تحويل $quantity كرت ($profileName) إلى محفظة ($toHolderName) بنجاح")
                 onSuccess(record)
             } else {
@@ -4224,6 +4269,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     batch.cards.filter { it.id in injectedSet }.ifEmpty { batch.cards }
                 } else {
                     batch.cards
+                }
+                if (injectedCards.isNotEmpty()) {
+                    com.example.data.analytics.AnalyticsTracker.logVouchersGenerated(
+                        context = getApplication(),
+                        quantity = injectedCards.size
+                    )
                 }
 
                 val candidates = injectedCards.mapIndexed { idx, card ->
