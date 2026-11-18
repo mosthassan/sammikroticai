@@ -103,7 +103,21 @@ import com.example.util.findActivity
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.SmartToy
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import com.example.data.notifications.LocalNotificationDispatcher
 
 @Composable
 fun DashboardScreen(
@@ -118,6 +132,7 @@ fun DashboardScreen(
     onNavigateToCardStudio: () -> Unit = {},
     onOpenPosInbox: (Int) -> Unit = {},
     onNavigateToSubscription: () -> Unit = {},
+    onOpenNotifications: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val summary by viewModel.dashboardSummary.collectAsState()
@@ -126,11 +141,25 @@ fun DashboardScreen(
     val currentUser by viewModel.currentUser.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
     val pendingPosInboxCount by viewModel.pendingPosInboxCount.collectAsState()
+    val unreadNotificationsCount by viewModel.unreadNotificationsCount.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
     val monthlyInvoicesCount by viewModel.monthlyActiveInvoicesCount.collectAsState()
     val networkDevices by viewModel.networkRepository.devices.collectAsState()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
+
+    var hasNotifPermission by remember {
+        mutableStateOf(LocalNotificationDispatcher.hasNotificationPermission(context))
+    }
+    var notifPromptDismissed by rememberSaveable { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotifPermission = granted
+        if (!granted) {
+            notifPromptDismissed = true
+        }
+    }
 
     LazyColumn(
         modifier = modifier
@@ -138,6 +167,71 @@ fun DashboardScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission && !notifPromptDismissed) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("card_notification_permission_prompt"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(BrandCyanPrimary.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.NotificationsActive,
+                                contentDescription = "تفعيل الإشعارات الفورية",
+                                tint = BrandCyanPrimary
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "تفعيل التنبيهات الفورية",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "استلم إشعاراً فورياً عند وصول طلبات كروت أو شكاوى أو انخفاض المخزون.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                    modifier = Modifier.testTag("btn_allow_notifications")
+                                ) {
+                                    Text("تفعيل الإشعارات", fontWeight = FontWeight.Bold, color = Color.Black)
+                                }
+                                TextButton(
+                                    onClick = { notifPromptDismissed = true },
+                                    modifier = Modifier.testTag("btn_dismiss_notifications_prompt")
+                                ) {
+                                    Text("لاحقاً", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         item {
             com.example.ui.components.SubscriptionCapacityBanner(
                 subscriptionStatus = subscriptionStatus,
@@ -214,6 +308,45 @@ fun DashboardScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                        IconButton(
+                            onClick = onOpenNotifications,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.16f)
+                                    else CyberDarkSurface
+                                )
+                                .border(
+                                    1.dp,
+                                    if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.5f) else CyberBorder,
+                                    RoundedCornerShape(12.dp)
+                                )
+                                .testTag("btn_dashboard_notifications")
+                        ) {
+                            BadgedBox(
+                                badge = {
+                                    if (unreadNotificationsCount > 0) {
+                                        Badge(
+                                            containerColor = SemanticExpenseRed,
+                                            contentColor = Color.White
+                                        ) {
+                                            Text(
+                                                text = if (unreadNotificationsCount > 99) "99+" else "$unreadNotificationsCount",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.ExtraBold
+                                            )
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Notifications,
+                                    contentDescription = "مركز الإشعارات",
+                                    tint = if (unreadNotificationsCount > 0) BrandCyanPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
 

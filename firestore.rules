@@ -69,9 +69,43 @@ service cloud.firestore {
       allow write: if isSystemAdmin();
     }
 
+    // 1b. User FCM Push Tokens (Owner Only)
+    match /users/{userId}/fcmTokens/{tokenId} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
+    }
+
+    // 1c. User In-App & Push Notifications Center
+    // - Owner can read & delete own notifications, and ONLY update the `isRead` boolean field.
+    // - Connected network peers (POS merchants, authorized Agents, Network Owner, or System Admin)
+    //   can create new unread notifications for orders, complaints, approvals, and alerts.
+    match /users/{userId}/notifications/{notificationId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+      allow create: if signedIn()
+        && request.resource.data.get('title', '') is string
+        && request.resource.data.get('title', '').size() > 0
+        && request.resource.data.get('body', '') is string
+        && request.resource.data.get('isRead', false) == false
+        && (
+          request.auth.uid == userId
+          || isSystemAdmin()
+          || isAuthorizedAgentOfNetwork(userId)
+          || isLinkedPosOfNetwork(userId)
+          || (request.resource.data.get('networkId', '') != ''
+              && (request.auth.uid == request.resource.data.get('networkId', '')
+                  || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))))
+        );
+      allow update: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
+        && request.resource.data.get('isRead', false) is bool;
+      allow delete: if signedIn() && request.auth.uid == userId;
+    }
+
     // Private User Backups, Network Profiles, Config & Linked POS Networks (Owner Only)
     match /users/{userId}/{subcollection}/{docId} {
-      allow read, write: if signedIn() && request.auth.uid == userId && subcollection != 'subscription';
+      allow read, write: if signedIn()
+        && request.auth.uid == userId
+        && !(subcollection in ['subscription', 'notifications', 'fcmTokens']);
     }
 
     match /users/{userId}/backups/{backupId}/chunks/{chunkId} {
