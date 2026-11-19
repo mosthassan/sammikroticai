@@ -1837,14 +1837,93 @@ class AgentCloudSyncAndRulesTest {
         )
         assertTrue("Other POS must be denied burning Salem's voucher", crossPosBurn.isFailure)
 
-        // 6. Verify firestore.rules explicitly contains POS holderId/partyId matching & AVAILABLE -> SOLD guard
+        // 6. Simulate a brand-new POS merchant logging in strictly via Access Code (`POS-SALEM9`)
+        //    with NO pre-existing `linked_pos_networks` or `global_role_directory` entry!
+        val codeLoginUid = "POS_UID_CODE_LOGIN"
+        val codeLoginPartyId = "PARTY_CODE_99"
+        val codeEntry = AccessCodeEntry(
+            code = "POS-SALEM9",
+            role = AppUserRole.POS_MERCHANT,
+            networkId = netId,
+            networkName = "شبكة طلقة نت",
+            partyId = codeLoginPartyId,
+            partyName = "بقالة الكود الجديد",
+            isActive = true,
+            ownerUid = netId
+        )
+        // Owner syncs the POS access code & deposits 1 voucher to PARTY_CODE_99
+        currentRole = AppUserRole.NETWORK_OWNER
+        fakeFirestore.authUid = netId
+        fakeFirestore.authEmail = "owner@talqanet.com"
+        assertTrue(syncManager.syncAccessCodeToCloud(netId, codeEntry).isSuccess)
+        val depositForCodePos = syncManager.distributeWalletVouchersInCloud(
+            networkId = netId,
+            fromHolderId = "ADMIN",
+            fromHolderName = "خزينة المالك",
+            fromHolderRole = com.example.data.wallet.WalletHolderRole.ADMIN,
+            toHolderId = codeLoginPartyId,
+            toHolderName = "بقالة الكود الجديد",
+            toHolderRole = com.example.data.wallet.WalletHolderRole.POS,
+            partyId = codeLoginPartyId,
+            profileName = "200",
+            packageId = "PKG_200",
+            unitPrice = 160L,
+            quantity = 1,
+            paymentMode = com.example.data.wallet.VoucherTransferPaymentMode.CASH
+        )
+        assertTrue("Deposit to code-login POS must succeed", depositForCodePos.isSuccess)
+
+        // New POS device logs in with POS-SALEM9 -> persists users/{uid}/linked_pos_networks/{netId}
+        currentRole = AppUserRole.POS_MERCHANT
+        fakeFirestore.authUid = codeLoginUid
+        fakeFirestore.authEmail = "newpos@gmail.com"
+        val authManager = AuthManager(context)
+        val loginRes = authManager.loginWithPosTransparencyCode(
+            codeInput = "POS-SALEM9",
+            emailInput = "newpos@gmail.com",
+            cloudResultLookup = { cleanCode -> syncManager.fetchAccessCodeResultFromCloud(netId, cleanCode) }
+        )
+        assertTrue("POS loginWithPosTransparencyCode must succeed: ${loginRes.exceptionOrNull()?.message}", loginRes.isSuccess)
+        val loggedSession = loginRes.getOrThrow()
+        assertEquals(codeLoginPartyId, loggedSession.boundPartyId)
+
+        val linkRes = syncManager.ensurePosNetworkLinkInCloud(
+            uid = codeLoginUid,
+            networkId = loggedSession.networkId,
+            networkName = loggedSession.networkName,
+            partyId = loggedSession.boundPartyId.orEmpty(),
+            partyName = loggedSession.boundPartyName.orEmpty(),
+            accessCode = loggedSession.accessCode.orEmpty()
+        )
+        assertTrue("ensurePosNetworkLinkInCloud must succeed: ${linkRes.exceptionOrNull()?.message}", linkRes.isSuccess)
+        val storedLink = fakeFirestore.docs["users/$codeLoginUid/linked_pos_networks/$netId"]
+        assertNotNull("users/{uid}/linked_pos_networks/{netId} must exist after code login", storedLink)
+        assertEquals(true, storedLink?.get("isActive"))
+        assertEquals(codeLoginPartyId, storedLink?.get("partyId"))
+
+        // Now POS reads wallet_vouchers immediately without PERMISSION_DENIED
+        val codePosWalletRes = syncManager.refreshWalletVouchersFromCloud(
+            networkId = netId,
+            role = AppUserRole.POS_MERCHANT,
+            currentUid = codeLoginUid,
+            boundPartyId = codeLoginPartyId
+        )
+        assertTrue(
+            "Code-logged-in POS must read wallet_vouchers without PERMISSION_DENIED: ${codePosWalletRes.exceptionOrNull()?.message}",
+            codePosWalletRes.isSuccess
+        )
+        assertEquals(1, codePosWalletRes.getOrThrow().size)
+        assertEquals(codeLoginPartyId, codePosWalletRes.getOrThrow().first().partyId)
+
+        // 7. Verify firestore.rules explicitly contains direct-field allow list & AVAILABLE -> SOLD guard
         val rulesFile = java.io.File("../firestore.rules").takeIf { it.exists() }
             ?: java.io.File("firestore.rules")
         if (rulesFile.exists()) {
             val rulesText = rulesFile.readText()
             assertTrue(
-                "firestore.rules must allow POS wallet_vouchers read via holderId or partyId",
-                rulesText.contains("isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('holderId', ''))")
+                "firestore.rules must allow POS wallet_vouchers list via direct partyId/holderId fields",
+                rulesText.contains("isLinkedPosForParty(resource.data.networkId, resource.data.partyId)") &&
+                    rulesText.contains("isLinkedPosForParty(resource.data.networkId, resource.data.holderId)")
             )
             assertTrue(
                 "firestore.rules must validate AVAILABLE -> SOLD transition for POS burn",

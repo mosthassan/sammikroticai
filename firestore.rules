@@ -47,17 +47,17 @@ service cloud.firestore {
     // Is the signed-in user a POS merchant linked to (networkId, partyId) via either
     // users/{uid}/linked_pos_networks/{networkId} OR global_role_directory/{email}?
     function isLinkedPosForParty(netId, partyId) {
-      let email = tokenEmailLower();
-      let viaLink = exists(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId)).data.get('isActive', false) == true
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId)).data.get('partyId', '') == partyId;
-      let viaDirectory = email != ''
-        && exists(/databases/$(database)/documents/global_role_directory/$(email))
-        && get(/databases/$(database)/documents/global_role_directory/$(email)).data.get('isActive', false) == true
-        && get(/databases/$(database)/documents/global_role_directory/$(email)).data.get('role', '') == 'POS_MERCHANT'
-        && get(/databases/$(database)/documents/global_role_directory/$(email)).data.get('networkId', '') == netId
-        && get(/databases/$(database)/documents/global_role_directory/$(email)).data.get('partyId', '') == partyId;
-      return signedIn() && netId != '' && partyId != '' && (viaLink || viaDirectory);
+      return signedIn() && netId != '' && partyId != '' && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId)).data.get('isActive', false) == true
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)/linked_pos_networks/$(netId)).data.get('partyId', '') == partyId)
+        || (tokenEmailLower() != ''
+          && exists(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower()))
+          && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('isActive', false) == true
+          && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('role', '') == 'POS_MERCHANT'
+          && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('networkId', '') == netId
+          && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('partyId', '') == partyId)
+      );
     }
     // Is the signed-in user recorded in global_role_directory as a subordinate role (Agent or POS)?
     // Subordinate roles must NEVER be treated as a Network Owner even if they set ownerUid == request.auth.uid.
@@ -430,6 +430,8 @@ service cloud.firestore {
     }
 
     // 7. Smart Hierarchical Voucher Wallet & Transfers (Strict Network & Role Scoped)
+    // Note: `allow list` uses direct field access (`resource.data.networkId`, `resource.data.partyId`,
+    // `resource.data.holderId`) so Firestore's static query planner can prove `whereEqualTo` constraints.
     match /wallet_vouchers/{voucherId} {
       allow get: if signedIn() && (
         request.auth.uid == resource.data.get('networkId', '')
@@ -438,10 +440,10 @@ service cloud.firestore {
         || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('holderId', ''))
       );
       allow list: if signedIn() && (
-        request.auth.uid == resource.data.get('networkId', '')
-        || isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
-        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
-        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('holderId', ''))
+        request.auth.uid == resource.data.networkId
+        || isAuthorizedAgentOfNetwork(resource.data.networkId)
+        || isLinkedPosForParty(resource.data.networkId, resource.data.partyId)
+        || isLinkedPosForParty(resource.data.networkId, resource.data.holderId)
       );
       allow create: if signedIn() && (
         (!isCallerSubordinateRole() && (request.resource.data.get('networkId', '') == request.auth.uid || request.resource.data.get('holderId', '') == 'ADMIN'))
@@ -474,13 +476,13 @@ service cloud.firestore {
         || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('toHolderId', ''))
       );
       allow list: if signedIn() && (
-        request.auth.uid == resource.data.get('networkId', '')
-        || (isAuthorizedAgentOfNetwork(resource.data.get('networkId', ''))
-            && (resource.data.get('fromHolderId', '') == callerAgentId(resource.data.get('networkId', ''))
-                || resource.data.get('toHolderId', '') == callerAgentId(resource.data.get('networkId', ''))
-                || resource.data.get('issuedByUid', '') == request.auth.uid))
-        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('partyId', ''))
-        || isLinkedPosForParty(resource.data.get('networkId', ''), resource.data.get('toHolderId', ''))
+        request.auth.uid == resource.data.networkId
+        || (isAuthorizedAgentOfNetwork(resource.data.networkId)
+            && (resource.data.fromHolderId == callerAgentId(resource.data.networkId)
+                || resource.data.toHolderId == callerAgentId(resource.data.networkId)
+                || resource.data.issuedByUid == request.auth.uid))
+        || isLinkedPosForParty(resource.data.networkId, resource.data.partyId)
+        || isLinkedPosForParty(resource.data.networkId, resource.data.toHolderId)
       );
       allow create: if signedIn() && (
         (!isCallerSubordinateRole() && (request.resource.data.get('networkId', '') == request.auth.uid || request.resource.data.get('fromHolderId', '') == 'ADMIN'))

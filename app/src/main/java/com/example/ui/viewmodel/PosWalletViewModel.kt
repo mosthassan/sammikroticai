@@ -461,9 +461,26 @@ class PosWalletViewModel(
                 }
                 val pid = session.boundPartyId
                 if (!pid.isNullOrBlank()) {
+                    val firebaseUid = runCatching {
+                        if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                            FirebaseAuth.getInstance().currentUser?.uid
+                        } else null
+                    }.getOrNull()?.trim().orEmpty().ifBlank { session.uid }
+                    val linkRes = syncManager.ensurePosNetworkLinkInCloud(
+                        uid = firebaseUid,
+                        networkId = session.networkId,
+                        networkName = session.networkName,
+                        partyId = pid,
+                        partyName = session.boundPartyName ?: session.displayName,
+                        accessCode = session.accessCode ?: codeInput
+                    )
+                    linkRes.getOrNull()?.let { link ->
+                        authManager.upsertLinkedPosNetworkAndSwitch(link)
+                    }
                     onLoadStatementOfAccount(pid, AccountConstants.ACCOUNTS_RECEIVABLE, null, null)
                     syncPartyVerificationsWithCloud(pid)
                     syncPosOrdersAndTicketsWithCloud(pid)
+                    startSmartWalletRealtimeSync()
                 }
                 sharedUserMessage.emit("مرحباً بك في بوابة الشفافية الرقمية: ${session.boundPartyName ?: session.displayName}")
                 onSuccess(session)
@@ -991,17 +1008,35 @@ class PosWalletViewModel(
         val agentIds = resolveAgentIdsForSession(role, session)
         val currentUid = session?.uid
         val boundPartyId = session?.boundPartyId
-        syncManager.attachWalletRealtimeListeners(
-            networkId = netId,
-            role = role,
-            agentIds = agentIds,
-            currentUid = currentUid,
-            boundPartyId = boundPartyId
-        )
         syncNetworkPackagesForActiveRole()
         workScope.launch {
             _isWalletSyncing.value = true
             _walletSyncError.value = null
+            if (role == AppUserRole.POS_MERCHANT && !boundPartyId.isNullOrBlank() && session != null) {
+                // Self-heal users/{firebaseUid}/linked_pos_networks/{netId} BEFORE querying wallet_vouchers
+                val firebaseUid = runCatching {
+                    if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                        FirebaseAuth.getInstance().currentUser?.uid
+                    } else null
+                }.getOrNull()?.trim().orEmpty().ifBlank { session.uid }
+                if (firebaseUid.isNotBlank()) {
+                    syncManager.ensurePosNetworkLinkInCloud(
+                        uid = firebaseUid,
+                        networkId = netId,
+                        networkName = session.networkName,
+                        partyId = boundPartyId,
+                        partyName = session.boundPartyName ?: session.displayName,
+                        accessCode = session.accessCode.orEmpty()
+                    )
+                }
+            }
+            syncManager.attachWalletRealtimeListeners(
+                networkId = netId,
+                role = role,
+                agentIds = agentIds,
+                currentUid = currentUid,
+                boundPartyId = boundPartyId
+            )
             val res = syncManager.refreshWalletVouchersFromCloud(
                 networkId = netId,
                 role = role,

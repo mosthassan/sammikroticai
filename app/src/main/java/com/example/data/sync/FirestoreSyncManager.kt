@@ -3715,6 +3715,56 @@ class FirestoreSyncManager(
     }
 
     /**
+     * Ensures `users/{uid}/linked_pos_networks/{networkId}` exists with `isActive = true` and the
+     * canonical `partyId` so Firestore security rules (`isLinkedPosForParty`) immediately authorize
+     * POS reads/burns on `wallet_vouchers` and `voucher_transfers`. Logs any write failure explicitly.
+     */
+    suspend fun ensurePosNetworkLinkInCloud(
+        uid: String,
+        networkId: String,
+        networkName: String,
+        partyId: String,
+        partyName: String,
+        accessCode: String,
+        ownerUid: String = ""
+    ): Result<com.example.data.auth.LinkedPosNetwork> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        val cleanUid = sanitizePathSegment(uid, "")
+        val safeNetId = sanitizeNetworkId(networkId)
+        val cleanPartyId = partyId.trim()
+        if (cleanUid.isBlank() || safeNetId.isBlank() || safeNetId == "DEFAULT_ORG" || cleanPartyId.isBlank()) {
+            val msg = "ensurePosNetworkLinkInCloud skipped: missing uid/networkId/partyId (uid=$cleanUid, net=$safeNetId, party=$cleanPartyId)"
+            Log.w("FirestoreSyncManager", msg)
+            return@withContext Result.failure(IllegalArgumentException(msg))
+        }
+        val link = com.example.data.auth.LinkedPosNetwork(
+            networkId = safeNetId,
+            networkName = networkName.ifBlank { "شبكة $safeNetId" },
+            partyId = cleanPartyId,
+            partyName = partyName.ifBlank { "نقطة بيع" },
+            accessCode = com.example.data.auth.AccessCodeEntry.normalizePosCodeInput(accessCode).ifBlank { accessCode.trim() },
+            boundAtEpochMs = System.currentTimeMillis(),
+            isActive = true,
+            ownerUid = ownerUid.ifBlank { safeNetId }
+        )
+        if (!adapter.isAvailable()) {
+            Log.w("FirestoreSyncManager", "ensurePosNetworkLinkInCloud deferred: adapter unavailable for uid=$cleanUid net=$safeNetId")
+            return@withContext Result.failure(IllegalStateException("السحابة غير متاحة حالياً"))
+        }
+        return@withContext try {
+            adapter.set("users/$cleanUid/linked_pos_networks/$safeNetId", link.toMap(), true)
+            Result.success(link)
+        } catch (e: Exception) {
+            Log.e(
+                "FirestoreSyncManager",
+                "ensurePosNetworkLinkInCloud FAILED for users/$cleanUid/linked_pos_networks/$safeNetId (partyId=$cleanPartyId): ${e.message}",
+                e
+            )
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Fetches all POS networks linked to the authenticated merchant account (`users/{uid}/linked_pos_networks`).
      */
     suspend fun fetchLinkedPosNetworks(
