@@ -658,4 +658,171 @@ class CloudBackupChunkedRestoreTest {
         assertEquals(12, restoredBatch?.cards?.size)
         assertEquals(customTemplateId, restoredBatch?.templateId)
     }
+
+    // 7. Standard JSON Field Names & Optional Legacy Fields Compatibility (R8 Release Restore Protection)
+    @Test
+    fun testStandardJsonFieldNamesAndOptionalFieldsChunkedRestore() = runBlocking {
+        val passphrase = "ReleaseR8JsonCompat2026!"
+        val standardLedgerBackupJson = """
+        {
+          "schemaVersion": 1,
+          "timestamp": 1791682432000,
+          "parties": [
+            {
+              "id": "party-pos-001",
+              "name": "بقالة الأمل",
+              "isCustomer": true
+            }
+          ],
+          "packages": [
+            {
+              "id": "pkg-500",
+              "name": "كرت 500 ريال",
+              "wholesalePriceMinor": 45000,
+              "retailPriceMinor": 50000
+            }
+          ],
+          "treasuries": [
+            {
+              "id": "CASH_YER_MAIN",
+              "name": "الصندوق الرئيسي (ريال يمني)",
+              "glAccountCode": "1101",
+              "currency": "YER",
+              "isActive": true,
+              "allowNegative": false
+            }
+          ],
+          "documents": [
+            {
+              "id": "doc-sale-001",
+              "type": "SALES_INVOICE",
+              "fiscalYear": 2026,
+              "docNumber": 1,
+              "partyId": "party-pos-001",
+              "dateEpochDay": 20500,
+              "currency": "YER",
+              "exchangeRateMicros": 1000000,
+              "totalMinor": 450000,
+              "totalBaseMinor": 450000,
+              "status": "POSTED"
+            }
+          ],
+          "document_items": [
+            {
+              "id": "item-001",
+              "docId": "doc-sale-001",
+              "itemIndex": 0,
+              "packageId": "pkg-500",
+              "description": "كرت 500 ريال",
+              "accountCode": "4101",
+              "quantity": 10,
+              "unitPriceMinor": 45000,
+              "totalMinor": 450000
+            }
+          ],
+          "journal_entries": [
+            {
+              "id": "je-sale-001",
+              "docId": "doc-sale-001",
+              "entryNumber": 1,
+              "entryDateEpochDay": 20500,
+              "type": "NORMAL"
+            }
+          ],
+          "journal_lines": [
+            {
+              "id": "jl-001",
+              "entryId": "je-sale-001",
+              "lineNo": 1,
+              "accountCode": "1201",
+              "partyId": "party-pos-001",
+              "origMinor": 450000,
+              "currency": "YER",
+              "exchangeRateMicros": 1000000,
+              "baseDebitMinor": 450000,
+              "baseCreditMinor": 0
+            },
+            {
+              "id": "jl-002",
+              "entryId": "je-sale-001",
+              "lineNo": 2,
+              "accountCode": "4101",
+              "origMinor": -450000,
+              "currency": "YER",
+              "exchangeRateMicros": 1000000,
+              "baseDebitMinor": 0,
+              "baseCreditMinor": 450000
+            }
+          ],
+          "number_sequences": [
+            {
+              "docType": "SALES_INVOICE",
+              "fiscalYear": 2026,
+              "nextValue": 2
+            }
+          ],
+          "network_devices": [
+            {
+              "id": "dev-main-01",
+              "name": "راوتر الميكروتك الرئيسي",
+              "ipAddress": "10.10.0.1"
+            }
+          ],
+          "network_profile": {
+            "networkName": "شبكة النور اللاسلكية"
+          }
+        }
+        """.trimIndent()
+
+        // Encrypt & chunk the standard JSON payload just like cloud backup
+        val pkg = BackupCryptoEngine.createBackupPackage(
+            jsonString = standardLedgerBackupJson,
+            passphrase = passphrase,
+            uid = "user_r8_compat",
+            userEmail = "r8@sammikrotik.ye"
+        )
+
+        // Decrypt & reassemble chunks
+        val decryptedJson = BackupCryptoEngine.decryptAndAssembleBackupPackage(
+            manifest = pkg.manifest,
+            chunks = pkg.chunks,
+            passphrase = passphrase
+        )
+
+        // Restore into database and verify zero "Missing field" errors
+        val restoreResult = backupRestoreUseCase.restoreDatabaseFromJson(decryptedJson)
+        assertTrue(
+            "Standard JSON restore must succeed without Missing field errors: ${restoreResult.exceptionOrNull()?.message}",
+            restoreResult.isSuccess
+        )
+
+        // Verify restored accounting entities & invariants
+        val restoredParties = db.partyDao().getAllPartiesSync()
+        assertTrue("Party must be restored", restoredParties.any { it.id == "party-pos-001" && it.name == "بقالة الأمل" })
+
+        val restoredDocs = db.documentDao().getAllDocumentsSync()
+        assertEquals(1, restoredDocs.size)
+        assertEquals("doc-sale-001", restoredDocs[0].id)
+
+        val restoredEntries = db.journalDao().getAllEntriesSync()
+        assertEquals(1, restoredEntries.size)
+        assertEquals("je-sale-001", restoredEntries[0].id)
+
+        val restoredLines = db.journalDao().getAllLinesSync()
+        assertEquals(2, restoredLines.size)
+
+        val restoredPackages = db.cardPackageDao().getAllPackagesSync()
+        assertTrue("Package must be restored", restoredPackages.any { it.id == "pkg-500" && it.wholesalePriceMinor == 45000L })
+
+        val check = invariants.verifyAll(failFast = true)
+        assertTrue("Restored ledger invariants must be 100% valid", check.isValid)
+        assertEquals(450000L, check.trialBalanceDebit)
+        assertEquals(450000L, check.trialBalanceCredit)
+
+        // Also verify DataJsonHelper.parseBackupDataFromJson handles omitted optional fields safely
+        val parsedDto = com.example.util.DataJsonHelper.parseBackupDataFromJson(decryptedJson)
+        assertEquals(1, parsedDto.schemaVersion)
+        assertEquals(1, parsedDto.networkDevices.size)
+        assertEquals("شبكة النور اللاسلكية", parsedDto.networkProfile?.networkName)
+    }
 }

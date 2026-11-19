@@ -1,5 +1,6 @@
 package com.example.util
 
+import androidx.annotation.Keep
 import com.example.core.model.CurrencyCode
 import com.example.data.ledger.PurchaseItemSpec
 import com.example.data.local.entity.AllocationEntity
@@ -20,52 +21,55 @@ import com.example.data.network.DeviceEntity
 import com.example.data.network.DeviceStatus
 import com.example.data.network.DeviceType
 import com.example.data.network.NetworkDevice
+import com.squareup.moshi.Json
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import kotlin.math.roundToLong
 
+@Keep
 data class NetworkProfileBackupDto(
-    val networkName: String = "شبكة توزيع الإنترنت",
-    val ownerName: String = "مدير الشبكة",
-    val location: String = "المركز الرئيسي",
-    val welcomeMessage: String = "أهلاً بكم في شبكتنا - إنترنت فائق السرعة",
-    val supportPhone: String = "770000000",
-    val supportWhatsapp: String = "967770000000",
-    val mainRouterModel: String = "MikroTik CCR2004-16G-2S+",
-    val routerOsVersion: String = "v7.16",
-    val hotspotDomain: String = "login.net",
-    val hotspotServerName: String = "hotspot1",
-    val adminPort: Int = 8728,
-    val primaryDns: String = "8.8.8.8",
-    val secondaryDns: String = "1.1.1.1",
-    val approvedSubnet: String = "10.10.0.0/16",
-    val rateZone: String = "SANAA",
-    val defaultUsdRateMicros: Long = 535_000_000L,
-    val defaultSarRateMicros: Long = 140_500_000L,
-    val updatedAt: Long = System.currentTimeMillis()
+    @param:Json(name = "networkName") val networkName: String = "شبكة توزيع الإنترنت",
+    @param:Json(name = "ownerName") val ownerName: String = "مدير الشبكة",
+    @param:Json(name = "location") val location: String = "المركز الرئيسي",
+    @param:Json(name = "welcomeMessage") val welcomeMessage: String = "أهلاً بكم في شبكتنا - إنترنت فائق السرعة",
+    @param:Json(name = "supportPhone") val supportPhone: String = "770000000",
+    @param:Json(name = "supportWhatsapp") val supportWhatsapp: String = "967770000000",
+    @param:Json(name = "mainRouterModel") val mainRouterModel: String = "MikroTik CCR2004-16G-2S+",
+    @param:Json(name = "routerOsVersion") val routerOsVersion: String = "v7.16",
+    @param:Json(name = "hotspotDomain") val hotspotDomain: String = "login.net",
+    @param:Json(name = "hotspotServerName") val hotspotServerName: String = "hotspot1",
+    @param:Json(name = "adminPort") val adminPort: Int = 8728,
+    @param:Json(name = "primaryDns") val primaryDns: String = "8.8.8.8",
+    @param:Json(name = "secondaryDns") val secondaryDns: String = "1.1.1.1",
+    @param:Json(name = "approvedSubnet") val approvedSubnet: String = "10.10.0.0/16",
+    @param:Json(name = "rateZone") val rateZone: String = "SANAA",
+    @param:Json(name = "defaultUsdRateMicros") val defaultUsdRateMicros: Long = 535_000_000L,
+    @param:Json(name = "defaultSarRateMicros") val defaultSarRateMicros: Long = 140_500_000L,
+    @param:Json(name = "updatedAt") val updatedAt: Long = System.currentTimeMillis()
 )
 
+@Keep
 data class AppBackupData(
-    val schemaVersion: Int = 1,
-    val timestamp: Long = System.currentTimeMillis(),
-    val parties: List<PartyEntity> = emptyList(),
-    val packages: List<CardPackageEntity> = emptyList(),
-    val treasuries: List<TreasuryAccountEntity> = emptyList(),
-    val documents: List<DocumentEntity> = emptyList(),
-    val documentItems: List<DocumentItemEntity> = emptyList(),
-    val journalEntries: List<JournalEntryEntity> = emptyList(),
-    val journalLines: List<JournalLineEntity> = emptyList(),
-    val allocations: List<AllocationEntity> = emptyList(),
-    val assets: List<AssetEntity> = emptyList(),
-    val depreciationRuns: List<DepreciationRunEntity> = emptyList(),
-    val numberSequences: List<NumberSequenceEntity> = emptyList(),
-    val fiscalPeriods: List<FiscalPeriodEntity> = emptyList(),
-    val currencyRates: List<CurrencyRateEntity> = emptyList(),
-    val stockMovements: List<StockMovementEntity> = emptyList(),
-    val networkDevices: List<DeviceEntity> = emptyList(),
-    val networkProfile: NetworkProfileBackupDto? = null,
-    val sha256: String = ""
+    @param:Json(name = "schemaVersion") val schemaVersion: Int = 1,
+    @param:Json(name = "timestamp") val timestamp: Long = System.currentTimeMillis(),
+    @param:Json(name = "parties") val parties: List<PartyEntity> = emptyList(),
+    @param:Json(name = "packages") val packages: List<CardPackageEntity> = emptyList(),
+    @param:Json(name = "treasuries") val treasuries: List<TreasuryAccountEntity> = emptyList(),
+    @param:Json(name = "documents") val documents: List<DocumentEntity> = emptyList(),
+    @param:Json(name = "document_items") val documentItems: List<DocumentItemEntity> = emptyList(),
+    @param:Json(name = "journal_entries") val journalEntries: List<JournalEntryEntity> = emptyList(),
+    @param:Json(name = "journal_lines") val journalLines: List<JournalLineEntity> = emptyList(),
+    @param:Json(name = "allocations") val allocations: List<AllocationEntity> = emptyList(),
+    @param:Json(name = "assets") val assets: List<AssetEntity> = emptyList(),
+    @param:Json(name = "depreciation_runs") val depreciationRuns: List<DepreciationRunEntity> = emptyList(),
+    @param:Json(name = "number_sequences") val numberSequences: List<NumberSequenceEntity> = emptyList(),
+    @param:Json(name = "fiscal_periods") val fiscalPeriods: List<FiscalPeriodEntity> = emptyList(),
+    @param:Json(name = "currency_rates") val currencyRates: List<CurrencyRateEntity> = emptyList(),
+    @param:Json(name = "stock_movements") val stockMovements: List<StockMovementEntity> = emptyList(),
+    @param:Json(name = "network_devices") val networkDevices: List<DeviceEntity> = emptyList(),
+    @param:Json(name = "network_profile") val networkProfile: NetworkProfileBackupDto? = null,
+    @param:Json(name = "sha256") val sha256: String = ""
 )
 
 typealias CompleteBackupPayload = AppBackupData
@@ -155,9 +159,10 @@ object DataJsonHelper {
     // 2. Network Devices JSON (Full Backward Compatibility)
     // ==========================================
 
+    @Keep
     data class ParsedDevicesResult(
-        val networkName: String?,
-        val devices: List<NetworkDevice>
+        @param:Json(name = "networkName") val networkName: String? = null,
+        @param:Json(name = "devices") val devices: List<NetworkDevice> = emptyList()
     )
 
     fun exportDevicesToJson(devices: List<NetworkDevice>, networkName: String = "شبكة سام ميكروتك"): String {
@@ -278,13 +283,14 @@ object DataJsonHelper {
     // 3. Purchase Invoices JSON (Full Backward Compatibility)
     // ==========================================
 
+    @Keep
     data class ImportedPurchaseDraft(
-        val vendorName: String,
-        val currencyCode: CurrencyCode,
-        val exchangeRateMicros: Long,
-        val items: List<PurchaseItemSpec>,
-        val notes: String = "",
-        val isCash: Boolean = false
+        @param:Json(name = "vendorName") val vendorName: String = "",
+        @param:Json(name = "currencyCode") val currencyCode: CurrencyCode = CurrencyCode.YER,
+        @param:Json(name = "exchangeRateMicros") val exchangeRateMicros: Long = 1_000_000L,
+        @param:Json(name = "items") val items: List<PurchaseItemSpec> = emptyList(),
+        @param:Json(name = "notes") val notes: String = "",
+        @param:Json(name = "isCash") val isCash: Boolean = false
     )
 
     fun exportPurchasesToJson(
@@ -551,8 +557,8 @@ object DataJsonHelper {
                 devices.add(
                     NetworkDevice(
                         id = obj.optString("id", UUID.randomUUID().toString()),
-                        name = obj.getString("name"),
-                        ipAddress = obj.getString("ipAddress"),
+                        name = obj.optString("name", "جهاز ${i + 1}"),
+                        ipAddress = obj.optString("ipAddress", "0.0.0.0"),
                         deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
                         macAddress = obj.optString("macAddress", ""),
                         towerLocation = obj.optString("towerLocation", "البرج الرئيسي"),

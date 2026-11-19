@@ -1,5 +1,6 @@
 package com.example.data.card
 
+import androidx.annotation.Keep
 import java.util.UUID
 
 /**
@@ -82,6 +83,7 @@ enum class CardCutLineStyle(val labelAr: String) {
     NONE("بدون خطوط")
 }
 
+@Keep
 data class CardPrintGridSettings(
     val isCustom: Boolean = false,
     val columns: Int = 3,
@@ -138,6 +140,7 @@ enum class CardPreviewMode(val displayNameAr: String) {
 /**
  * Element center and dimensions stored as normalized ratios of the card bounds.
  */
+@Keep
 data class ElementLayout(
     val xRatio: Float = 0.5f,
     val yRatio: Float = 0.5f,
@@ -175,6 +178,7 @@ data class ElementLayout(
 /**
  * Card Template Definition with rich styling attributes
  */
+@Keep
 data class CardTemplate(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "قالب سايبر نيون 2026",
@@ -248,6 +252,7 @@ fun defaultElementLayout(elementKey: String): ElementLayout {
 /**
  * Individual Generated Hotspot Card
  */
+@Keep
 data class GeneratedCard(
     val id: String = UUID.randomUUID().toString(),
     val serialNumber: String,
@@ -265,6 +270,7 @@ data class GeneratedCard(
 /**
  * Batch of Generated Cards
  */
+@Keep
 data class CardBatch(
     val id: String = UUID.randomUUID().toString(),
     val batchNumber: Long,
@@ -322,6 +328,7 @@ fun createMikrotikBatchComment(profileName: String, createdAt: Long, sequence: L
  * Dynamic Network Plan Specification (SaaS Plan Object)
  * Read dynamically from tenant package configuration (No hardcoding)
  */
+@Keep
 data class NetworkPlanSpec(
     val id: String = UUID.randomUUID().toString(),
     val name: String,

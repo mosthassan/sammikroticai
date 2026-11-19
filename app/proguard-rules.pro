@@ -41,7 +41,8 @@
     @androidx.annotation.Keep <methods>;
 }
 
-# 4. JSON Serialization (Moshi) & Retrofit Networking DTOs only
+# 4. JSON Serialization (Moshi + Gson) & Retrofit Networking DTOs
+-keep class kotlin.Metadata { *; }
 -keep @com.squareup.moshi.JsonClass class * { *; }
 -keepclasseswithmembers class * {
     @com.squareup.moshi.* <methods>;
@@ -50,6 +51,50 @@
     @com.squareup.moshi.* <fields>;
 }
 -keep class com.squareup.moshi.** { *; }
+
+# Gson serialization safety (Signature, Annotations, SerializedName, TypeToken)
+-keep class com.google.gson.** { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+-keep public class * implements java.lang.reflect.Type
+-keepclassmembers class * {
+    @com.google.gson.annotations.SerializedName <fields>;
+    @com.google.gson.annotations.Expose <fields>;
+}
+-dontwarn com.google.gson.**
+
+# 4b. Preserve all Data, Accounting, Domain, Core, and Backup DTO classes & field names under R8
+# Prevents "Missing field in o.xxx" errors during Cloud Backup/Restore and JSON deserialization
+-keep class com.example.data.** { *; }
+-keepclassmembers class com.example.data.** {
+    <fields>;
+    <init>(...);
+}
+-keep class com.example.domain.** { *; }
+-keepclassmembers class com.example.domain.** {
+    <fields>;
+    <init>(...);
+}
+-keep class com.example.core.** { *; }
+-keepclassmembers class com.example.core.** {
+    <fields>;
+    <init>(...);
+}
+-keep class com.example.util.AppBackupData { *; }
+-keepclassmembers class com.example.util.AppBackupData {
+    <fields>;
+    <init>(...);
+}
+-keep class com.example.util.NetworkProfileBackupDto { *; }
+-keepclassmembers class com.example.util.NetworkProfileBackupDto {
+    <fields>;
+    <init>(...);
+}
+-keep class com.example.util.DataJsonHelper$* { *; }
+-keepclassmembers class com.example.util.DataJsonHelper$* {
+    <fields>;
+    <init>(...);
+}
+
 -keep interface retrofit2.** { *; }
 -keep class retrofit2.** { *; }
 -dontwarn retrofit2.**
@@ -94,6 +139,5 @@
     public static java.lang.String getStackTraceString(java.lang.Throwable);
 }
 
-# Note: LicenseManager, AppIntegrityGuard, com.example.domain.subscription.**,
-# com.example.core.**, and com.example.domain.model.** are intentionally NOT kept
-# so R8 Full Mode completely obfuscates and repackages licensing and business logic.
+# Note: LicenseManager and AppIntegrityGuard (in com.example.util) remain intentionally
+# obfuscated and repackaged by R8 Full Mode.

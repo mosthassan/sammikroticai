@@ -19,21 +19,25 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import androidx.annotation.Keep
+import com.squareup.moshi.Json
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 
+@Keep
 data class BackupExportResult(
-    val json: String,
-    val metadata: BackupPayloadMetadata
+    @param:Json(name = "json") val json: String,
+    @param:Json(name = "metadata") val metadata: BackupPayloadMetadata
 )
 
+@Keep
 data class LocalChangesSinceSyncReport(
-    val lastSyncTimestampEpochMs: Long,
-    val newerDocumentsCount: Int,
-    val newerJournalEntriesCount: Int,
-    val latestLocalChangeEpochMs: Long
+    @param:Json(name = "lastSyncTimestampEpochMs") val lastSyncTimestampEpochMs: Long = 0L,
+    @param:Json(name = "newerDocumentsCount") val newerDocumentsCount: Int = 0,
+    @param:Json(name = "newerJournalEntriesCount") val newerJournalEntriesCount: Int = 0,
+    @param:Json(name = "latestLocalChangeEpochMs") val latestLocalChangeEpochMs: Long = 0L
 ) {
     val hasNewerLocalData: Boolean
         get() = newerDocumentsCount > 0 || newerJournalEntriesCount > 0
@@ -516,11 +520,11 @@ class BackupRestoreUseCase(
                 val p = partiesArr.getJSONObject(i)
                 partyStmt.clearBindings()
                 partyStmt.bindString(1, p.getString("id"))
-                partyStmt.bindString(2, p.getString("name"))
+                partyStmt.bindString(2, p.optString("name", ""))
                 partyStmt.bindString(3, p.optString("phone", ""))
-                partyStmt.bindLong(4, if (p.getBoolean("isCustomer")) 1L else 0L)
-                partyStmt.bindLong(5, if (p.getBoolean("isVendor")) 1L else 0L)
-                partyStmt.bindLong(6, if (p.getBoolean("isPartner")) 1L else 0L)
+                partyStmt.bindLong(4, if (p.optBoolean("isCustomer", false)) 1L else 0L)
+                partyStmt.bindLong(5, if (p.optBoolean("isVendor", false)) 1L else 0L)
+                partyStmt.bindLong(6, if (p.optBoolean("isPartner", false)) 1L else 0L)
                 partyStmt.bindLong(7, p.optLong("equityPercentageBasisPoints", 0L))
                 partyStmt.bindLong(8, p.optLong("creditLimitMinor", 0L))
                 partyStmt.bindLong(9, if (p.optBoolean("isActive", true)) 1L else 0L)
@@ -540,10 +544,10 @@ class BackupRestoreUseCase(
                 val pkg = pkgsArr.getJSONObject(i)
                 pkgStmt.clearBindings()
                 pkgStmt.bindString(1, pkg.getString("id"))
-                pkgStmt.bindString(2, pkg.getString("name"))
-                pkgStmt.bindString(3, pkg.getString("durationOrQuota"))
-                pkgStmt.bindLong(4, pkg.getLong("wholesalePriceMinor"))
-                pkgStmt.bindLong(5, pkg.getLong("retailPriceMinor"))
+                pkgStmt.bindString(2, pkg.optString("name", ""))
+                pkgStmt.bindString(3, pkg.optString("durationOrQuota", ""))
+                pkgStmt.bindLong(4, pkg.optLong("wholesalePriceMinor", 0L))
+                pkgStmt.bindLong(5, pkg.optLong("retailPriceMinor", 0L))
                 pkgStmt.bindLong(6, if (pkg.optBoolean("isActive", true)) 1L else 0L)
                 pkgStmt.executeInsert()
             }
@@ -636,11 +640,11 @@ class BackupRestoreUseCase(
                 entryStmt.clearBindings()
                 entryStmt.bindString(1, je.getString("id"))
                 entryStmt.bindString(2, je.getString("docId"))
-                entryStmt.bindLong(3, je.getLong("entryNumber"))
+                entryStmt.bindLong(3, je.optLong("entryNumber", (i + 1).toLong()))
                 entryStmt.bindLong(4, je.getLong("entryDateEpochDay"))
-                entryStmt.bindString(5, je.getString("type"))
-                entryStmt.bindString(6, je.getString("memo"))
-                if (je.isNull("reversalOfEntryId")) entryStmt.bindNull(7) else entryStmt.bindString(7, je.getString("reversalOfEntryId"))
+                entryStmt.bindString(5, je.optString("type", "NORMAL"))
+                entryStmt.bindString(6, je.optString("memo", ""))
+                if (je.isNull("reversalOfEntryId")) entryStmt.bindNull(7) else entryStmt.bindString(7, je.optString("reversalOfEntryId", ""))
                 entryStmt.bindLong(8, je.optLong("createdAt", System.currentTimeMillis()))
                 entryStmt.executeInsert()
             }
@@ -658,16 +662,16 @@ class BackupRestoreUseCase(
                 lineStmt.clearBindings()
                 lineStmt.bindString(1, jl.getString("id"))
                 lineStmt.bindString(2, jl.getString("entryId"))
-                lineStmt.bindLong(3, jl.getLong("lineNo"))
+                lineStmt.bindLong(3, jl.optLong("lineNo", (i + 1).toLong()))
                 lineStmt.bindString(4, jl.getString("accountCode"))
-                if (jl.isNull("partyId")) lineStmt.bindNull(5) else lineStmt.bindString(5, jl.getString("partyId"))
-                if (jl.isNull("treasuryId")) lineStmt.bindNull(6) else lineStmt.bindString(6, jl.getString("treasuryId"))
-                lineStmt.bindLong(7, jl.getLong("origMinor"))
-                lineStmt.bindString(8, jl.getString("currency"))
-                lineStmt.bindLong(9, jl.getLong("exchangeRateMicros"))
-                lineStmt.bindLong(10, jl.getLong("baseDebitMinor"))
-                lineStmt.bindLong(11, jl.getLong("baseCreditMinor"))
-                lineStmt.bindString(12, jl.getString("memo"))
+                if (jl.isNull("partyId")) lineStmt.bindNull(5) else lineStmt.bindString(5, jl.optString("partyId", ""))
+                if (jl.isNull("treasuryId")) lineStmt.bindNull(6) else lineStmt.bindString(6, jl.optString("treasuryId", ""))
+                lineStmt.bindLong(7, jl.optLong("origMinor", 0L))
+                lineStmt.bindString(8, jl.optString("currency", "YER"))
+                lineStmt.bindLong(9, jl.optLong("exchangeRateMicros", 1_000_000L))
+                lineStmt.bindLong(10, jl.optLong("baseDebitMinor", 0L))
+                lineStmt.bindLong(11, jl.optLong("baseCreditMinor", 0L))
+                lineStmt.bindString(12, jl.optString("memo", ""))
                 lineStmt.executeInsert()
             }
             lineStmt.close()
@@ -825,8 +829,8 @@ class BackupRestoreUseCase(
                     restoredDevices.add(
                         NetworkDevice(
                             id = dObj.optString("id", UUID.randomUUID().toString()),
-                            name = dObj.getString("name"),
-                            ipAddress = dObj.getString("ipAddress"),
+                            name = dObj.optString("name", "جهاز ${i + 1}"),
+                            ipAddress = dObj.optString("ipAddress", "0.0.0.0"),
                             deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
                             macAddress = dObj.optString("macAddress", ""),
                             towerLocation = dObj.optString("towerLocation", "البرج الرئيسي"),

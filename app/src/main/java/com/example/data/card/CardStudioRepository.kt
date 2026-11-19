@@ -192,7 +192,9 @@ class CardStudioRepository(
                 saveTemplatesSync(materialized)
                 materialized.size
             } else 0
-        } catch (_: Exception) {
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             0
         }
     }
@@ -213,7 +215,9 @@ class CardStudioRepository(
             _batches.value = materialized
             saveBatchesSync(materialized)
             materialized.size
-        } catch (_: Exception) {
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             0
         }
     }
