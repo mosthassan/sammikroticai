@@ -126,6 +126,15 @@ fun MikrotikOperationsScreen(
     val cardQuota by viewModel.cardQuotaTelemetry.collectAsState()
     val isLiveConnected by viewModel.isRouterLiveConnected.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
+    val routerCloudBackupMeta by viewModel.routerCloudBackupMeta.collectAsState()
+    val isRouterCloudBackupBusy by viewModel.isRouterCloudBackupBusy.collectAsState()
+    val routerCloudBackupStatus by viewModel.routerCloudBackupStatus.collectAsState()
+    val routerCloudBackupError by viewModel.routerCloudBackupError.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    androidx.compose.runtime.LaunchedEffect(activeRouter?.id) {
+        viewModel.refreshRouterCloudBackupMeta()
+    }
 
     DisposableEffect(Unit) {
         viewModel.setRouterTrafficMonitoringActive(true)
@@ -554,6 +563,20 @@ fun MikrotikOperationsScreen(
         item {
             CardQuotaAndExpiredDetailsCard(
                 telemetry = cardQuota
+            )
+        }
+
+        // 3.2. Encrypted MikroTik RouterOS Configuration & Vouchers Cloud Backup (Overwrite Latest)
+        item {
+            com.example.ui.components.RouterCloudBackupCard(
+                backupMeta = routerCloudBackupMeta,
+                activeRouterName = activeRouter?.let { it.name.ifBlank { it.host } },
+                isBusy = isRouterCloudBackupBusy,
+                statusMessage = routerCloudBackupStatus,
+                errorMessage = routerCloudBackupError,
+                onBackupNow = { viewModel.backupActiveRouterToCloud() },
+                onExportRsc = { viewModel.exportDecryptedRouterBackupRsc(context) },
+                darkSurfaceStyle = true
             )
         }
 

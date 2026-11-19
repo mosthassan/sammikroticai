@@ -1569,6 +1569,371 @@ class MikrotikApiClient(
             }
         }
     }
+
+    /**
+     * Exports a comprehensive MikroTik RouterOS configuration & Hotspot vouchers backup script (`.rsc`)
+     * directly from the connected router via RouterOS API (with RouterOS v7 REST API fallback).
+     *
+     * Includes:
+     * - Router metadata (`identity`, `boardName`, `routerOsVersion`, `timestamp`)
+     * - Raw `/export` output when supported by RouterOS API
+     * - Bridges, IP addresses, IP pools, DHCP servers/networks, DNS, Firewall NAT
+     * - Hotspot servers, server profiles, user profiles, and active/available Hotspot voucher users (`/ip/hotspot/user/print`)
+     */
+    suspend fun exportRouterConfigurationBackup(): Result<RouterConfigurationBackup> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val socketResult = runCatching { exportRouterBackupViaApiSocket(now) }
+        if (socketResult.isSuccess) return@withContext socketResult
+
+        val restResult = runCatching { exportRouterBackupViaRestApi(now) }
+        if (restResult.isSuccess) return@withContext restResult
+
+        Result.failure(
+            Exception(
+                "تعذر سحب نسخة إعدادات الراوتر والكروت عبر API أو REST: " +
+                    "${socketResult.exceptionOrNull()?.message ?: "فشل API"}؛ " +
+                    "${restResult.exceptionOrNull()?.message ?: "فشل REST"}"
+            )
+        )
+    }
+
+    private fun exportRouterBackupViaApiSocket(timestampEpochMs: Long): RouterConfigurationBackup {
+        return withAuthenticatedApiSocket(readTimeoutMs = BULK_API_READ_TIMEOUT_MS) { input, output ->
+            fun safeCmd(words: List<String>): List<Map<String, String>> =
+                runCatching { runApiCommand(input, output, words) }.getOrDefault(emptyList())
+
+            val identityRow = safeCmd(listOf("/system/identity/print")).firstOrNull().orEmpty()
+            val resourceRow = safeCmd(listOf("/system/resource/print")).firstOrNull().orEmpty()
+
+            val identity = identityRow["name"].orEmpty().ifBlank { host }
+            val boardName = resourceRow["board-name"].orEmpty().ifBlank { "MikroTik RouterOS" }
+            val routerOsVersion = resourceRow["version"].orEmpty().ifBlank { "unknown" }
+
+            // Attempt native /export (some RouterOS versions return raw export lines in `ret` or text fields)
+            val rawExportRows = runCatching {
+                runApiCommand(input, output, listOf("/export", "=terse="))
+            }.getOrDefault(emptyList())
+            val rawExportText = rawExportRows
+                .mapNotNull { row -> row["ret"] ?: row["message"] ?: row["text"] }
+                .joinToString("\n")
+                .trim()
+
+            val bridges = safeCmd(listOf("/interface/bridge/print"))
+            val bridgePorts = safeCmd(listOf("/interface/bridge/port/print"))
+            val ipAddresses = safeCmd(listOf("/ip/address/print"))
+            val ipPools = safeCmd(listOf("/ip/pool/print"))
+            val dhcpServers = safeCmd(listOf("/ip/dhcp-server/print"))
+            val dhcpNetworks = safeCmd(listOf("/ip/dhcp-server/network/print"))
+            val dnsRow = safeCmd(listOf("/ip/dns/print")).firstOrNull().orEmpty()
+            val firewallNat = safeCmd(listOf("/ip/firewall/nat/print"))
+            val hotspotServers = safeCmd(listOf("/ip/hotspot/print"))
+            val hotspotServerProfiles = safeCmd(listOf("/ip/hotspot/profile/print"))
+            val hotspotUserProfiles = safeCmd(listOf("/ip/hotspot/user/profile/print"))
+            val hotspotUsers = safeCmd(listOf("/ip/hotspot/user/print"))
+
+            val rscScript = RouterBackupScriptBuilder.buildRscBackupScript(
+                identity = identity,
+                boardName = boardName,
+                routerOsVersion = routerOsVersion,
+                host = host,
+                timestampEpochMs = timestampEpochMs,
+                rawExportSnippet = rawExportText,
+                bridges = bridges,
+                bridgePorts = bridgePorts,
+                ipAddresses = ipAddresses,
+                ipPools = ipPools,
+                dhcpServers = dhcpServers,
+                dhcpNetworks = dhcpNetworks,
+                dnsSettings = dnsRow,
+                firewallNat = firewallNat,
+                hotspotServers = hotspotServers,
+                hotspotServerProfiles = hotspotServerProfiles,
+                hotspotUserProfiles = hotspotUserProfiles,
+                hotspotUsers = hotspotUsers
+            )
+
+            RouterConfigurationBackup(
+                identity = identity,
+                boardName = boardName,
+                routerOsVersion = routerOsVersion,
+                host = host,
+                timestampEpochMs = timestampEpochMs,
+                hotspotUsersCount = hotspotUsers.size,
+                hotspotProfilesCount = hotspotUserProfiles.size,
+                rscScript = rscScript,
+                sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size
+            )
+        }
+    }
+
+    private fun exportRouterBackupViaRestApi(timestampEpochMs: Long): RouterConfigurationBackup {
+        val authHeader = basicAuthHeader()
+        fun safeRestList(path: String): List<Map<String, String>> = runCatching {
+            val arr = httpGetJsonArray(path, authHeader)
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val map = mutableMapOf<String, String>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "")
+                    if (v.isNotEmpty() && v != "null") map[k] = v
+                }
+                map
+            }
+        }.getOrDefault(emptyList())
+
+        fun safeRestObj(path: String): Map<String, String> = runCatching {
+            val obj = httpGetJson(path, authHeader)
+            val map = mutableMapOf<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k, "")
+                if (v.isNotEmpty() && v != "null") map[k] = v
+            }
+            map
+        }.getOrDefault(emptyMap())
+
+        val identityMap = safeRestObj("/rest/system/identity")
+        val resourceMap = safeRestObj("/rest/system/resource")
+        val identity = identityMap["name"].orEmpty().ifBlank { host }
+        val boardName = resourceMap["board-name"].orEmpty().ifBlank { "MikroTik RouterOS" }
+        val routerOsVersion = resourceMap["version"].orEmpty().ifBlank { "unknown" }
+
+        val bridges = safeRestList("/rest/interface/bridge")
+        val bridgePorts = safeRestList("/rest/interface/bridge/port")
+        val ipAddresses = safeRestList("/rest/ip/address")
+        val ipPools = safeRestList("/rest/ip/pool")
+        val dhcpServers = safeRestList("/rest/ip/dhcp-server")
+        val dhcpNetworks = safeRestList("/rest/ip/dhcp-server/network")
+        val dnsMap = safeRestObj("/rest/ip/dns")
+        val firewallNat = safeRestList("/rest/ip/firewall/nat")
+        val hotspotServers = safeRestList("/rest/ip/hotspot")
+        val hotspotServerProfiles = safeRestList("/rest/ip/hotspot/profile")
+        val hotspotUserProfiles = safeRestList("/rest/ip/hotspot/user/profile")
+        val hotspotUsers = safeRestList("/rest/ip/hotspot/user")
+
+        val rscScript = RouterBackupScriptBuilder.buildRscBackupScript(
+            identity = identity,
+            boardName = boardName,
+            routerOsVersion = routerOsVersion,
+            host = host,
+            timestampEpochMs = timestampEpochMs,
+            rawExportSnippet = "",
+            bridges = bridges,
+            bridgePorts = bridgePorts,
+            ipAddresses = ipAddresses,
+            ipPools = ipPools,
+            dhcpServers = dhcpServers,
+            dhcpNetworks = dhcpNetworks,
+            dnsSettings = dnsMap,
+            firewallNat = firewallNat,
+            hotspotServers = hotspotServers,
+            hotspotServerProfiles = hotspotServerProfiles,
+            hotspotUserProfiles = hotspotUserProfiles,
+            hotspotUsers = hotspotUsers
+        )
+
+        return RouterConfigurationBackup(
+            identity = identity,
+            boardName = boardName,
+            routerOsVersion = routerOsVersion,
+            host = host,
+            timestampEpochMs = timestampEpochMs,
+            hotspotUsersCount = hotspotUsers.size,
+            hotspotProfilesCount = hotspotUserProfiles.size,
+            rscScript = rscScript,
+            sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size
+        )
+    }
 }
+
+object RouterBackupScriptBuilder {
+    private fun escapeRsc(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
+
+    private fun formatParams(row: Map<String, String>, keys: List<String>): String =
+        keys.mapNotNull { key ->
+            val raw = row[key]?.trim()
+            if (raw.isNullOrEmpty()) null else "$key=\"${escapeRsc(raw)}\""
+        }.joinToString(" ")
+
+    /**
+     * Builds a clean, deterministic MikroTik RouterOS `.rsc` configuration & hotspot vouchers script.
+     */
+    fun buildRscBackupScript(
+        identity: String,
+        boardName: String,
+        routerOsVersion: String,
+        host: String,
+        timestampEpochMs: Long,
+        rawExportSnippet: String = "",
+        bridges: List<Map<String, String>> = emptyList(),
+        bridgePorts: List<Map<String, String>> = emptyList(),
+        ipAddresses: List<Map<String, String>> = emptyList(),
+        ipPools: List<Map<String, String>> = emptyList(),
+        dhcpServers: List<Map<String, String>> = emptyList(),
+        dhcpNetworks: List<Map<String, String>> = emptyList(),
+        dnsSettings: Map<String, String> = emptyMap(),
+        firewallNat: List<Map<String, String>> = emptyList(),
+        hotspotServers: List<Map<String, String>> = emptyList(),
+        hotspotServerProfiles: List<Map<String, String>> = emptyList(),
+        hotspotUserProfiles: List<Map<String, String>> = emptyList(),
+        hotspotUsers: List<Map<String, String>> = emptyList()
+    ): String {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        val sb = StringBuilder(4096)
+        sb.appendLine("# =======================================================================")
+        sb.appendLine("# SamMikrotik - MikroTik RouterOS Configuration & Hotspot Vouchers Backup")
+        sb.appendLine("# Identity        : ${escapeRsc(identity)}")
+        sb.appendLine("# Board / Model   : ${escapeRsc(boardName)}")
+        sb.appendLine("# RouterOS Version: ${escapeRsc(routerOsVersion)}")
+        sb.appendLine("# Host            : ${escapeRsc(host)}")
+        sb.appendLine("# Exported At     : ${sdf.format(java.util.Date(timestampEpochMs))}")
+        sb.appendLine("# Hotspot Profiles: ${hotspotUserProfiles.size}")
+        sb.appendLine("# Hotspot Vouchers: ${hotspotUsers.size}")
+        sb.appendLine("# =======================================================================")
+        sb.appendLine()
+        sb.appendLine("/system identity set name=\"${escapeRsc(identity)}\"")
+        sb.appendLine()
+
+        if (rawExportSnippet.isNotBlank()) {
+            sb.appendLine("# --- Native /export Output ---")
+            sb.appendLine(rawExportSnippet)
+            sb.appendLine()
+        }
+
+        if (bridges.isNotEmpty()) {
+            sb.appendLine("/interface bridge")
+            bridges.forEach { row ->
+                val params = formatParams(row, listOf("name", "protocol-mode", "comment"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (bridgePorts.isNotEmpty()) {
+            sb.appendLine("/interface bridge port")
+            bridgePorts.forEach { row ->
+                val params = formatParams(row, listOf("bridge", "interface", "comment"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (ipPools.isNotEmpty()) {
+            sb.appendLine("/ip pool")
+            ipPools.forEach { row ->
+                val params = formatParams(row, listOf("name", "ranges", "next-pool"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (ipAddresses.isNotEmpty()) {
+            sb.appendLine("/ip address")
+            ipAddresses.filter { it["dynamic"] != "true" }.forEach { row ->
+                val params = formatParams(row, listOf("address", "interface", "network", "comment"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (dhcpServers.isNotEmpty()) {
+            sb.appendLine("/ip dhcp-server")
+            dhcpServers.forEach { row ->
+                val params = formatParams(row, listOf("name", "interface", "address-pool", "lease-time", "disabled"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (dhcpNetworks.isNotEmpty()) {
+            sb.appendLine("/ip dhcp-server network")
+            dhcpNetworks.forEach { row ->
+                val params = formatParams(row, listOf("address", "gateway", "dns-server", "comment"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (dnsSettings.isNotEmpty()) {
+            val params = formatParams(dnsSettings, listOf("servers", "allow-remote-requests", "cache-size"))
+            if (params.isNotBlank()) {
+                sb.appendLine("/ip dns")
+                sb.appendLine("set $params")
+                sb.appendLine()
+            }
+        }
+
+        if (firewallNat.isNotEmpty()) {
+            sb.appendLine("/ip firewall nat")
+            firewallNat.filter { it["dynamic"] != "true" }.forEach { row ->
+                val params = formatParams(row, listOf("chain", "action", "out-interface", "src-address", "dst-address", "protocol", "dst-port", "to-addresses", "to-ports", "comment"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (hotspotServerProfiles.isNotEmpty()) {
+            sb.appendLine("/ip hotspot profile")
+            hotspotServerProfiles.filter { it["default"] != "true" }.forEach { row ->
+                val params = formatParams(row, listOf("name", "hotspot-address", "dns-name", "html-directory", "login-by", "rate-limit"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (hotspotServers.isNotEmpty()) {
+            sb.appendLine("/ip hotspot")
+            hotspotServers.forEach { row ->
+                val params = formatParams(row, listOf("name", "interface", "address-pool", "profile", "disabled"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (hotspotUserProfiles.isNotEmpty()) {
+            sb.appendLine("/ip hotspot user profile")
+            hotspotUserProfiles.filter { it["default"] != "true" }.forEach { row ->
+                val params = formatParams(row, listOf("name", "rate-limit", "shared-users", "session-timeout", "idle-timeout", "keepalive-timeout", "address-pool", "transparent-proxy"))
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (hotspotUsers.isNotEmpty()) {
+            sb.appendLine("/ip hotspot user")
+            hotspotUsers.filter { it["default"] != "true" }.forEach { row ->
+                val params = formatParams(
+                    row,
+                    listOf("name", "password", "profile", "server", "limit-uptime", "limit-bytes-total", "limit-bytes-in", "limit-bytes-out", "disabled", "comment")
+                )
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        return sb.toString()
+    }
+}
+
+/**
+ * Snapshot of a MikroTik RouterOS configuration and Hotspot vouchers `.rsc` export.
+ */
+data class RouterConfigurationBackup(
+    val identity: String,
+    val boardName: String,
+    val routerOsVersion: String,
+    val host: String,
+    val timestampEpochMs: Long,
+    val hotspotUsersCount: Int,
+    val hotspotProfilesCount: Int,
+    val rscScript: String,
+    val sizeBytes: Int
+)
 
 

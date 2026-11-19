@@ -3834,7 +3834,284 @@ class FirestoreSyncManager(
             else -> null
         }
     }
+
+    // =========================================================================
+    // Encrypted MikroTik RouterOS Cloud Backup (Overwrite Latest Policy)
+    // Path: users/{uid}/router_backups/{routerId}
+    // =========================================================================
+
+    fun buildRouterBackupCryptoKey(uid: String, email: String? = null, customPassphrase: String? = null): String {
+        val custom = customPassphrase?.trim().orEmpty()
+        if (custom.length >= 8) return custom
+        val normalizedUid = sanitizePathSegment(uid, "default_uid")
+        val normalizedEmail = email?.trim()?.lowercase().orEmpty()
+        return BackupCryptoEngine.sha256Hex("sammikrotik_router_backup:$normalizedUid:$normalizedEmail").take(32)
+    }
+
+    fun normalizeRouterBackupId(routerIdOrHost: String): String {
+        val cleaned = routerIdOrHost.trim()
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .replace(Regex("_+"), "_")
+            .trim('_')
+        return cleaned.ifBlank { "default_router" }.take(80)
+    }
+
+    /**
+     * Encrypts [backup] with `BackupCryptoEngine` (GZIP + AES-256-GCM + SHA-256 integrity)
+     * and overwrites `users/{uid}/router_backups/{routerId}` (`merge = false`) ONLY AFTER
+     * full local export & encryption succeed, guaranteeing zero stale-file accumulation
+     * and zero partial-overwrite risk.
+     */
+    suspend fun uploadRouterConfigurationBackupOverwriteLatest(
+        uid: String,
+        routerId: String,
+        backup: com.example.data.network.RouterConfigurationBackup,
+        userEmail: String? = null,
+        customPassphrase: String? = null
+    ): Result<RouterCloudBackupMeta> = withContext(Dispatchers.IO) {
+        val cleanUid = sanitizePathSegment(uid, "")
+        if (cleanUid.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب Google أولاً لحفظ نسخة الراوتر سحابياً."))
+        }
+        val safeRouterId = normalizeRouterBackupId(routerId.ifBlank { backup.host.ifBlank { backup.identity } })
+        if (backup.rscScript.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("محتوى نسخة الراوتر فارغ؛ لم يتم استبدال النسخة السحابية."))
+        }
+
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("لا يتوفر اتصال بخدمة Firebase السحابية حالياً."))
+        }
+
+        return@withContext try {
+            // 1. Complete GZIP compression + AES-256-GCM encryption BEFORE touching Firestore
+            val plainBytes = backup.rscScript.toByteArray(Charsets.UTF_8)
+            val sha256 = BackupCryptoEngine.sha256Hex(plainBytes)
+            val compressed = BackupCryptoEngine.compressGzip(plainBytes)
+            val salt = BackupCryptoEngine.generateSalt()
+            val iv = BackupCryptoEngine.generateIv()
+            val secretKey = BackupCryptoEngine.deriveKey(
+                passphrase = buildRouterBackupCryptoKey(cleanUid, userEmail, customPassphrase),
+                salt = salt
+            )
+            val cipherBytes = BackupCryptoEngine.encryptChunk(compressed, secretKey, iv)
+            val payloadBase64 = java.util.Base64.getEncoder().encodeToString(cipherBytes)
+            val saltBase64 = java.util.Base64.getEncoder().encodeToString(salt)
+            val ivBase64 = java.util.Base64.getEncoder().encodeToString(iv)
+
+            // Guard against Firestore 1 MiB document limit (~900 KB safety ceiling for Base64 payload)
+            require(payloadBase64.length <= 900_000) {
+                "حجم النسخة المشفرة (${payloadBase64.length / 1024} KB) يتجاوز الحد الأقصى لمستند السحابة (900 KB)."
+            }
+
+            val savedAt = System.currentTimeMillis()
+            val docPayload: Map<String, Any?> = mapOf(
+                "routerId" to safeRouterId,
+                "routerHost" to backup.host,
+                "identity" to backup.identity,
+                "boardName" to backup.boardName,
+                "routerOsVersion" to backup.routerOsVersion,
+                "exportedAtEpochMs" to backup.timestampEpochMs,
+                "savedAtEpochMs" to savedAt,
+                "sizeBytes" to plainBytes.size,
+                "encryptedSizeBytes" to cipherBytes.size,
+                "hotspotUsersCount" to backup.hotspotUsersCount,
+                "hotspotProfilesCount" to backup.hotspotProfilesCount,
+                "sha256" to sha256,
+                "isEncrypted" to true,
+                "kdfIterations" to BackupCryptoEngine.KDF_ITERATIONS,
+                "saltBase64" to saltBase64,
+                "ivBase64" to ivBase64,
+                "payloadBase64" to payloadBase64,
+                "policy" to "OVERWRITE_LATEST"
+            )
+
+            // 2. Atomic Overwrite-Latest at fixed path users/{uid}/router_backups/{routerId} (merge = false)
+            adapter.set("users/$cleanUid/router_backups/$safeRouterId", docPayload, false)
+
+            Result.success(
+                RouterCloudBackupMeta(
+                    routerId = safeRouterId,
+                    routerHost = backup.host,
+                    identity = backup.identity,
+                    boardName = backup.boardName,
+                    routerOsVersion = backup.routerOsVersion,
+                    savedAtEpochMs = savedAt,
+                    sizeBytes = plainBytes.size,
+                    encryptedSizeBytes = cipherBytes.size,
+                    hotspotUsersCount = backup.hotspotUsersCount,
+                    hotspotProfilesCount = backup.hotspotProfilesCount,
+                    sha256 = sha256,
+                    isEncrypted = true
+                )
+            )
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "uploadRouterConfigurationBackupOverwriteLatest error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches metadata for a specific router backup (`users/{uid}/router_backups/{routerId}`).
+     */
+    suspend fun fetchRouterBackupMetadata(
+        uid: String,
+        routerId: String
+    ): RouterCloudBackupMeta? = withContext(Dispatchers.IO) {
+        val cleanUid = sanitizePathSegment(uid, "")
+        val safeRouterId = normalizeRouterBackupId(routerId)
+        if (cleanUid.isBlank()) return@withContext null
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext null
+        when (val res = adapter.getResult("users/$cleanUid/router_backups/$safeRouterId")) {
+            is CloudResult.Found -> RouterCloudBackupMeta.fromMap(res.value, safeRouterId)
+            else -> null
+        }
+    }
+
+    /**
+     * Fetches the most recently saved router backup metadata under `users/{uid}/router_backups`.
+     */
+    suspend fun fetchLatestRouterBackupMetadata(
+        uid: String,
+        preferredRouterId: String? = null
+    ): RouterCloudBackupMeta? = withContext(Dispatchers.IO) {
+        val cleanUid = sanitizePathSegment(uid, "")
+        if (cleanUid.isBlank()) return@withContext null
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) return@withContext null
+        if (!preferredRouterId.isNullOrBlank()) {
+            val direct = fetchRouterBackupMetadata(cleanUid, preferredRouterId)
+            if (direct != null) return@withContext direct
+        }
+        return@withContext try {
+            adapter.listCollection("users/$cleanUid/router_backups")
+                .mapNotNull { (docId, map) -> RouterCloudBackupMeta.fromMap(map, docId) }
+                .maxByOrNull { it.savedAtEpochMs }
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "fetchLatestRouterBackupMetadata error: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Downloads and decrypts the router backup stored at `users/{uid}/router_backups/{routerId}`
+     * and verifies SHA-256 integrity before returning the `.rsc` script.
+     */
+    suspend fun downloadAndDecryptRouterBackup(
+        uid: String,
+        routerId: String,
+        userEmail: String? = null,
+        customPassphrase: String? = null
+    ): Result<RouterCloudBackupRestored> = withContext(Dispatchers.IO) {
+        val cleanUid = sanitizePathSegment(uid, "")
+        if (cleanUid.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب Google أولاً لاستعادة نسخة الراوتر."))
+        }
+        val safeRouterId = normalizeRouterBackupId(routerId)
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("لا يتوفر اتصال بخدمة Firebase السحابية حالياً."))
+        }
+
+        return@withContext try {
+            val doc = when (val res = adapter.getResult("users/$cleanUid/router_backups/$safeRouterId")) {
+                is CloudResult.Found -> res.value
+                is CloudResult.NotFound -> return@withContext Result.failure(
+                    IllegalStateException("لا توجد نسخة احتياطية سحابية محفوظة لهذا الراوتر بعد.")
+                )
+                is CloudResult.PermissionDenied -> return@withContext Result.failure(
+                    SecurityException("تعذر الوصول لنسخة الراوتر السحابية (PERMISSION_DENIED).")
+                )
+                is CloudResult.Offline -> return@withContext Result.failure(
+                    IllegalStateException("الجهاز غير متصل بالإنترنت.")
+                )
+                is CloudResult.Failure -> return@withContext Result.failure(IllegalStateException(res.message))
+            }
+
+            val meta = RouterCloudBackupMeta.fromMap(doc, safeRouterId)
+                ?: return@withContext Result.failure(IllegalStateException("بيانات نسخة الراوتر السحابية غير صالحة."))
+
+            val payloadBase64 = doc["payloadBase64"]?.toString().orEmpty()
+            val saltBase64 = doc["saltBase64"]?.toString().orEmpty()
+            val ivBase64 = doc["ivBase64"]?.toString().orEmpty()
+            val kdfIterations = (doc["kdfIterations"] as? Number)?.toInt() ?: BackupCryptoEngine.KDF_ITERATIONS
+
+            if (payloadBase64.isBlank() || saltBase64.isBlank() || ivBase64.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("النسخة السحابية المشفرة تالفة أو غير مكتملة."))
+            }
+
+            val cipherBytes = java.util.Base64.getDecoder().decode(payloadBase64)
+            val salt = java.util.Base64.getDecoder().decode(saltBase64)
+            val iv = java.util.Base64.getDecoder().decode(ivBase64)
+            val secretKey = BackupCryptoEngine.deriveKey(
+                passphrase = buildRouterBackupCryptoKey(cleanUid, userEmail, customPassphrase),
+                salt = salt,
+                iterations = kdfIterations
+            )
+            val compressedBytes = BackupCryptoEngine.decryptChunk(cipherBytes, secretKey, iv)
+            val plainBytes = BackupCryptoEngine.decompressGzip(compressedBytes)
+            val computedSha = BackupCryptoEngine.sha256Hex(plainBytes)
+            if (meta.sha256.isNotBlank() && !meta.sha256.equals(computedSha, ignoreCase = true)) {
+                return@withContext Result.failure(IllegalStateException("فشل التحقق من سلامة النسخة (SHA-256 mismatch)."))
+            }
+
+            Result.success(
+                RouterCloudBackupRestored(
+                    meta = meta,
+                    rscScript = String(plainBytes, Charsets.UTF_8)
+                )
+            )
+        } catch (e: Exception) {
+            Log.e("FirestoreSyncManager", "downloadAndDecryptRouterBackup error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
 }
+
+data class RouterCloudBackupMeta(
+    val routerId: String,
+    val routerHost: String,
+    val identity: String,
+    val boardName: String,
+    val routerOsVersion: String,
+    val savedAtEpochMs: Long,
+    val sizeBytes: Int,
+    val encryptedSizeBytes: Int,
+    val hotspotUsersCount: Int,
+    val hotspotProfilesCount: Int,
+    val sha256: String,
+    val isEncrypted: Boolean = true
+) {
+    val sizeKbFormatted: String
+        get() = String.format(java.util.Locale.US, "%.1f KB", (sizeBytes / 1024.0).coerceAtLeast(0.1))
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>, fallbackRouterId: String = ""): RouterCloudBackupMeta? {
+            val id = map["routerId"]?.toString()?.takeIf { it.isNotBlank() } ?: fallbackRouterId
+            if (id.isBlank()) return null
+            return RouterCloudBackupMeta(
+                routerId = id,
+                routerHost = map["routerHost"]?.toString().orEmpty(),
+                identity = map["identity"]?.toString().orEmpty().ifBlank { id },
+                boardName = map["boardName"]?.toString().orEmpty().ifBlank { "MikroTik RouterOS" },
+                routerOsVersion = map["routerOsVersion"]?.toString().orEmpty(),
+                savedAtEpochMs = (map["savedAtEpochMs"] as? Number)?.toLong() ?: 0L,
+                sizeBytes = (map["sizeBytes"] as? Number)?.toInt() ?: 0,
+                encryptedSizeBytes = (map["encryptedSizeBytes"] as? Number)?.toInt() ?: 0,
+                hotspotUsersCount = (map["hotspotUsersCount"] as? Number)?.toInt() ?: 0,
+                hotspotProfilesCount = (map["hotspotProfilesCount"] as? Number)?.toInt() ?: 0,
+                sha256 = map["sha256"]?.toString().orEmpty(),
+                isEncrypted = (map["isEncrypted"] as? Boolean) ?: true
+            )
+        }
+    }
+}
+
+data class RouterCloudBackupRestored(
+    val meta: RouterCloudBackupMeta,
+    val rscScript: String
+)
 
 
 

@@ -138,7 +138,13 @@ fun CloudSyncSheet(
     var restorePassphraseError by remember { mutableStateOf<String?>(null) }
     var isCheckingRemoteBackup by remember { mutableStateOf(false) }
 
-    androidx.compose.runtime.LaunchedEffect(currentUser?.email) {
+    val routerCloudBackupMeta by viewModel.routerCloudBackupMeta.collectAsState()
+    val isRouterCloudBackupBusy by viewModel.isRouterCloudBackupBusy.collectAsState()
+    val routerCloudBackupStatus by viewModel.routerCloudBackupStatus.collectAsState()
+    val routerCloudBackupError by viewModel.routerCloudBackupError.collectAsState()
+    val activeRouterProfile by viewModel.activeRouterProfile.collectAsState()
+
+    androidx.compose.runtime.LaunchedEffect(currentUser?.email, activeRouterProfile?.id) {
         val email = currentUser?.email ?: ""
         if (email.isNotBlank()) {
             isCustomEncryptionEnabled = passphraseStorage.isEncryptionEnabled(email)
@@ -150,6 +156,7 @@ fun CloudSyncSheet(
                 savePassphraseInKeystore = true
             }
         }
+        viewModel.refreshRouterCloudBackupMeta()
     }
 
     val restoreFilePickerLauncher = rememberLauncherForActivityResult(
@@ -749,6 +756,32 @@ fun CloudSyncSheet(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 3.4. Encrypted MikroTik RouterOS Configuration & Vouchers Cloud Backup (Overwrite Latest)
+            com.example.ui.components.RouterCloudBackupCard(
+                backupMeta = routerCloudBackupMeta,
+                activeRouterName = activeRouterProfile?.let { it.name.ifBlank { it.host } },
+                isBusy = isRouterCloudBackupBusy,
+                statusMessage = routerCloudBackupStatus,
+                errorMessage = routerCloudBackupError,
+                onBackupNow = {
+                    if (currentUser?.isSignedIn != true) {
+                        viewModel.signInWithGoogle(activity ?: context)
+                    } else {
+                        viewModel.backupActiveRouterToCloud(
+                            customPassphrase = if (isCustomEncryptionEnabled) backupPassphrase.takeIf { it.length >= 8 } else null
+                        )
+                    }
+                },
+                onExportRsc = {
+                    viewModel.exportDecryptedRouterBackupRsc(
+                        context = context,
+                        customPassphrase = if (isCustomEncryptionEnabled) restorePassphrase.takeIf { it.length >= 8 } else null
+                    )
+                }
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
 

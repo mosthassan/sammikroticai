@@ -710,6 +710,174 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         cloudAuthViewModel.previewRoleFromAccessCode(entry, onActivated)
     fun switchToNetworkOwnerRole(onSwitched: () -> Unit = {}) = cloudAuthViewModel.switchToNetworkOwnerRole(onSwitched)
 
+    // =========================================================================
+    // Encrypted MikroTik RouterOS Cloud Backup (Overwrite Latest)
+    // =========================================================================
+    private val _routerCloudBackupMeta = MutableStateFlow<com.example.data.sync.RouterCloudBackupMeta?>(null)
+    val routerCloudBackupMeta: StateFlow<com.example.data.sync.RouterCloudBackupMeta?> = _routerCloudBackupMeta.asStateFlow()
+
+    private val _isRouterCloudBackupBusy = MutableStateFlow(false)
+    val isRouterCloudBackupBusy: StateFlow<Boolean> = _isRouterCloudBackupBusy.asStateFlow()
+
+    private val _routerCloudBackupStatus = MutableStateFlow<String?>(null)
+    val routerCloudBackupStatus: StateFlow<String?> = _routerCloudBackupStatus.asStateFlow()
+
+    private val _routerCloudBackupError = MutableStateFlow<String?>(null)
+    val routerCloudBackupError: StateFlow<String?> = _routerCloudBackupError.asStateFlow()
+
+    private fun resolveRouterBackupUid(): String {
+        val firebaseUid = runCatching {
+            if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+            } else null
+        }.getOrNull()?.trim().orEmpty()
+        return firebaseUid.ifBlank { currentUser.value?.uid?.trim().orEmpty() }
+    }
+
+    private fun resolveActiveRouterBackupId(): String {
+        val active = activeRouterProfile.value
+        val raw = active?.id?.takeIf { it.isNotBlank() }
+            ?: active?.host?.takeIf { it.isNotBlank() }
+            ?: _routerCloudBackupMeta.value?.routerId
+            ?: "default_router"
+        return syncManager.normalizeRouterBackupId(raw)
+    }
+
+    fun refreshRouterCloudBackupMeta() {
+        val uid = resolveRouterBackupUid()
+        if (uid.isBlank()) {
+            _routerCloudBackupMeta.value = null
+            return
+        }
+        val preferredRouterId = activeRouterProfile.value?.let {
+            syncManager.normalizeRouterBackupId(it.id.ifBlank { it.host })
+        }
+        viewModelScope.launch {
+            _routerCloudBackupMeta.value = syncManager.fetchLatestRouterBackupMetadata(
+                uid = uid,
+                preferredRouterId = preferredRouterId
+            )
+        }
+    }
+
+    fun backupActiveRouterToCloud(customPassphrase: String? = null) {
+        if (_isRouterCloudBackupBusy.value) return
+        val uid = resolveRouterBackupUid()
+        if (uid.isBlank()) {
+            _routerCloudBackupError.value = "يرجى تسجيل الدخول بحساب Google أولاً لحفظ نسخة الراوتر سحابياً."
+            return
+        }
+        val active = activeRouterProfile.value
+        if (active == null) {
+            _routerCloudBackupError.value = "لا يوجد راوتر MikroTik متصل حالياً. اتصل بالراوتر أولاً ثم أعد المحاولة."
+            return
+        }
+        val routerId = syncManager.normalizeRouterBackupId(active.id.ifBlank { active.host })
+        val userEmail = currentUser.value?.email
+        viewModelScope.launch {
+            _isRouterCloudBackupBusy.value = true
+            _routerCloudBackupError.value = null
+            _routerCloudBackupStatus.value = "جارٍ سحب إعدادات الراوتر والكروت..."
+            try {
+                val client = com.example.data.network.MikrotikApiClient(
+                    host = active.host,
+                    apiPort = active.apiPort,
+                    httpPort = active.webPort,
+                    username = active.username,
+                    password = active.password
+                )
+                val exportRes = client.exportRouterConfigurationBackup()
+                if (exportRes.isFailure) {
+                    val err = exportRes.exceptionOrNull()?.message ?: "تعذر سحب إعدادات الراوتر."
+                    _routerCloudBackupStatus.value = null
+                    _routerCloudBackupError.value = err
+                    return@launch
+                }
+                val backup = exportRes.getOrThrow()
+                _routerCloudBackupStatus.value = "جارٍ تشفير النسخة ورفعها (استبدال النسخة السابقة)..."
+                val uploadRes = syncManager.uploadRouterConfigurationBackupOverwriteLatest(
+                    uid = uid,
+                    routerId = routerId,
+                    backup = backup,
+                    userEmail = userEmail,
+                    customPassphrase = customPassphrase
+                )
+                if (uploadRes.isSuccess) {
+                    val meta = uploadRes.getOrThrow()
+                    _routerCloudBackupMeta.value = meta
+                    _routerCloudBackupError.value = null
+                    val msg = "تم حفظ وتشفير نسخة (${meta.identity}) بنجاح (${meta.sizeKbFormatted} • ${meta.hotspotUsersCount} كرت)."
+                    _routerCloudBackupStatus.value = msg
+                    _userMessage.emit(msg)
+                } else {
+                    val err = uploadRes.exceptionOrNull()?.message ?: "تعذر رفع النسخة السحابية المشفرة."
+                    _routerCloudBackupStatus.value = null
+                    _routerCloudBackupError.value = err
+                }
+            } finally {
+                _isRouterCloudBackupBusy.value = false
+            }
+        }
+    }
+
+    fun exportDecryptedRouterBackupRsc(context: Context, customPassphrase: String? = null) {
+        if (_isRouterCloudBackupBusy.value) return
+        val uid = resolveRouterBackupUid()
+        if (uid.isBlank()) {
+            _routerCloudBackupError.value = "يرجى تسجيل الدخول بحساب Google أولاً لاستعادة نسخة الراوتر."
+            return
+        }
+        val routerId = _routerCloudBackupMeta.value?.routerId?.takeIf { it.isNotBlank() }
+            ?: resolveActiveRouterBackupId()
+        val userEmail = currentUser.value?.email
+        viewModelScope.launch {
+            _isRouterCloudBackupBusy.value = true
+            _routerCloudBackupError.value = null
+            _routerCloudBackupStatus.value = "جارٍ تنزيل وفك تشفير ملف (.rsc)..."
+            try {
+                val downloadRes = syncManager.downloadAndDecryptRouterBackup(
+                    uid = uid,
+                    routerId = routerId,
+                    userEmail = userEmail,
+                    customPassphrase = customPassphrase
+                )
+                if (downloadRes.isFailure) {
+                    val err = downloadRes.exceptionOrNull()?.message ?: "تعذر تنزيل أو فك تشفير نسخة الراوتر."
+                    _routerCloudBackupStatus.value = null
+                    _routerCloudBackupError.value = err
+                    return@launch
+                }
+                val restored = downloadRes.getOrThrow()
+                val scriptsDir = java.io.File(context.cacheDir, "scripts").apply { mkdirs() }
+                val safeIdentity = syncManager.normalizeRouterBackupId(restored.meta.identity)
+                val outFile = java.io.File(scriptsDir, "SamMikrotik_${safeIdentity}_backup.rsc")
+                outFile.writeText(restored.rscScript, Charsets.UTF_8)
+
+                val authority = "${context.packageName}.fileprovider"
+                val contentUri = androidx.core.content.FileProvider.getUriForFile(context, authority, outFile)
+                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_STREAM, contentUri)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, "نسخة إعدادات راوتر MikroTik (${restored.meta.identity}).rsc")
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = android.content.Intent.createChooser(shareIntent, "تصدير / مشاركة ملف (.rsc)").apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(chooser)
+                val msg = "تم فك تشفير وتصدير ملف (${outFile.name}) بنجاح وجاهز للاستيراد على أي راوتر بديل."
+                _routerCloudBackupStatus.value = msg
+                _userMessage.emit(msg)
+            } catch (e: Exception) {
+                val err = e.message ?: "تعذر تصدير ملف (.rsc)"
+                _routerCloudBackupStatus.value = null
+                _routerCloudBackupError.value = err
+            } finally {
+                _isRouterCloudBackupBusy.value = false
+            }
+        }
+    }
+
     override fun onCleared() {
         routerMonitoringViewModel.release()
         cloudAuthViewModel.release()

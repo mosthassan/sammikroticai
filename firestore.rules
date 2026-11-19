@@ -135,11 +135,16 @@ service cloud.firestore {
       allow delete: if signedIn() && request.auth.uid == userId;
     }
 
+    // 1d. Encrypted MikroTik RouterOS Configuration & Vouchers Backups (Owner Only, Overwrite Latest)
+    match /users/{userId}/router_backups/{routerId} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
+    }
+
     // Private User Backups, Network Profiles, Config & Linked POS Networks (Owner Only)
     match /users/{userId}/{subcollection}/{docId} {
       allow read, write: if signedIn()
         && request.auth.uid == userId
-        && !(subcollection in ['subscription', 'notifications', 'fcmTokens']);
+        && !(subcollection in ['subscription', 'notifications', 'fcmTokens', 'router_backups']);
     }
 
     match /users/{userId}/backups/{backupId}/chunks/{chunkId} {
