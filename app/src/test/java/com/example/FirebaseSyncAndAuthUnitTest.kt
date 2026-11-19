@@ -5,7 +5,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.auth.GoogleAuthManager
 import com.example.data.auth.UserProfile
 import com.example.data.local.AppDatabase
-import com.example.data.sync.FirebaseSyncManager
+import com.example.data.sync.FirestoreSyncManager
+import com.example.domain.usecase.BackupRestoreUseCase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -21,7 +22,7 @@ class FirebaseSyncAndAuthUnitTest {
 
     private lateinit var context: Context
     private lateinit var authManager: GoogleAuthManager
-    private lateinit var syncManager: FirebaseSyncManager
+    private lateinit var syncManager: FirestoreSyncManager
     private lateinit var db: AppDatabase
 
     @Before
@@ -29,7 +30,7 @@ class FirebaseSyncAndAuthUnitTest {
         context = ApplicationProvider.getApplicationContext()
         db = AppDatabase.createInMemory(context)
         authManager = GoogleAuthManager(context)
-        syncManager = FirebaseSyncManager(context, db)
+        syncManager = FirestoreSyncManager(context, db, BackupRestoreUseCase(db, context = context))
     }
 
     @Test

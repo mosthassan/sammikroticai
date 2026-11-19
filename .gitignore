@@ -24,4 +24,6 @@ app/google-services.json
 /.aistudio/
 priv.b64
 *.b64
+admin-panel/
+
 

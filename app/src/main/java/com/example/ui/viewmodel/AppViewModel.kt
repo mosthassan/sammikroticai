@@ -63,7 +63,6 @@ import com.example.data.repository.AccountingRepository
 import com.example.data.reseller.AppResellerRepository
 import com.example.data.reseller.ResellerIssuanceOutcome
 import com.example.data.sync.CloudBackupMeta
-import com.example.data.sync.FirebaseSyncManager
 import com.example.data.sync.FirestoreSyncManager
 import com.example.data.sync.SyncLogItem
 import com.example.data.sync.SyncMetadata
@@ -194,7 +193,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val authManager = AuthManager(application)
     val syncManager = FirestoreSyncManager(application, db, backupRestoreUseCase, networkRepository = networkRepository)
     val googleAuthManager = GoogleAuthManager(application)
-    val firebaseSyncManager = FirebaseSyncManager(application, db)
 
     private val _userMessage = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val userMessage: SharedFlow<String> = _userMessage.asSharedFlow()
@@ -276,7 +274,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         authManager = authManager,
         syncManager = syncManager,
         googleAuthManager = googleAuthManager,
-        firebaseSyncManager = firebaseSyncManager,
         notificationRepository = notificationRepository,
         appResellerRepository = appResellerRepository,
         licenseManager = licenseManager,

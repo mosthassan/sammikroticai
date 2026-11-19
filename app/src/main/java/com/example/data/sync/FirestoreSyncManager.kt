@@ -40,6 +40,13 @@ sealed class CloudResult<out T> {
     data class Failure(val message: String) : CloudResult<Nothing>()
 }
 
+sealed class SyncStatus {
+    object Idle : SyncStatus()
+    data class InProgress(val message: String, val progressPercent: Int = 0) : SyncStatus()
+    data class Success(val lastSyncFormatted: String, val recordsSynced: Int) : SyncStatus()
+    data class Error(val errorMessage: String) : SyncStatus()
+}
+
 data class CloudBackupMeta(
     val uid: String,
     val userEmail: String,
@@ -254,6 +261,27 @@ class FirestoreSyncManager(
     val syncHistory: StateFlow<List<SyncLogItem>> = _syncHistory.asStateFlow()
 
     private val prefs = context.getSharedPreferences("sammikrotik_sync_prefs", Context.MODE_PRIVATE)
+    private val legacySyncPrefs = context.getSharedPreferences("firebase_sync_prefs", Context.MODE_PRIVATE)
+
+    private val _syncStatus = MutableStateFlow<SyncStatus>(SyncStatus.Idle)
+    val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
+
+    private val _lastSyncTimestamp = MutableStateFlow<String?>(legacySyncPrefs.getString("last_sync_timestamp", null))
+    val lastSyncTimestamp: StateFlow<String?> = _lastSyncTimestamp.asStateFlow()
+
+    private val _autoSyncEnabled = MutableStateFlow(legacySyncPrefs.getBoolean("auto_sync_enabled", true))
+    val autoSyncEnabled: StateFlow<Boolean> = _autoSyncEnabled.asStateFlow()
+
+    fun setAutoSync(enabled: Boolean) {
+        _autoSyncEnabled.value = enabled
+        legacySyncPrefs.edit().putBoolean("auto_sync_enabled", enabled).apply()
+    }
+
+    fun sanitizeTenantEmail(email: String): String {
+        return email.trim().lowercase()
+            .replace(".", "_")
+            .replace("@", "_at_")
+    }
 
     private val effectiveDeviceDao: DeviceDao?
         get() = deviceDao ?: networkRepository ?: NetworkRepository(context)

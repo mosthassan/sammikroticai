@@ -25,7 +25,6 @@ import com.example.data.notifications.NotificationRepository
 import com.example.data.reseller.AppResellerRepository
 import com.example.data.reseller.ResellerIssuanceOutcome
 import com.example.data.sync.CloudBackupMeta
-import com.example.data.sync.FirebaseSyncManager
 import com.example.data.sync.FirestoreSyncManager
 import com.example.data.sync.LocalDataOverwriteBlockedException
 import com.example.data.sync.SyncLogItem
@@ -76,7 +75,6 @@ class CloudAuthSessionViewModel(
     val authManager: AuthManager,
     val syncManager: FirestoreSyncManager,
     val googleAuthManager: GoogleAuthManager,
-    val firebaseSyncManager: FirebaseSyncManager,
     val notificationRepository: NotificationRepository,
     val appResellerRepository: AppResellerRepository,
     val licenseManager: LicenseManager,
@@ -101,9 +99,9 @@ class CloudAuthSessionViewModel(
     val isAuthLoading: StateFlow<Boolean> = authManager.isLoading
 
     val currentUserProfile: StateFlow<UserProfile?> = googleAuthManager.userProfile
-    val syncStatus: StateFlow<SyncStatus> = firebaseSyncManager.syncStatus
-    val lastSyncTimestamp: StateFlow<String?> = firebaseSyncManager.lastSyncTimestamp
-    val autoSyncEnabled: StateFlow<Boolean> = firebaseSyncManager.autoSyncEnabled
+    val syncStatus: StateFlow<SyncStatus> = syncManager.syncStatus
+    val lastSyncTimestamp: StateFlow<String?> = syncManager.lastSyncTimestamp
+    val autoSyncEnabled: StateFlow<Boolean> = syncManager.autoSyncEnabled
 
     val syncState: StateFlow<SyncState> = syncManager.syncState
     val syncMetadata: StateFlow<SyncMetadata?> = syncManager.syncMetadata
@@ -828,7 +826,7 @@ class CloudAuthSessionViewModel(
     }
 
     fun setAutoSync(enabled: Boolean) {
-        firebaseSyncManager.setAutoSync(enabled)
+        syncManager.setAutoSync(enabled)
     }
 
     fun signInWithGoogleOneTap(context: Context) {

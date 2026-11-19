@@ -16,6 +16,7 @@
 | `android.permission.ACCESS_FINE_LOCATION` | Precise hardware location | Required by the Android OS framework to deliver Wi-Fi access point scan results (BSSID, RSSI, channel). | **No** | **Never used for physical GPS tracking or geolocation.** Data is consumed in-memory only by the spectrum analyzer. |
 | `android.permission.ACCESS_COARSE_LOCATION` | Approximate location | Fallback OS requirement alongside `ACCESS_FINE_LOCATION` for Wi-Fi scanning on older API levels. | **No** | **Never used for geolocation.** |
 | `android.permission.NEARBY_WIFI_DEVICES` | Scan nearby Wi-Fi devices (Android 12+) | Allows scanning nearby Wi-Fi access points on Android 12+ (API 31+). | **No** | Explicitly configured with `android:usesPermissionFlags="neverForLocation"` to guarantee zero location derivation. |
+| `android.permission.POST_NOTIFICATIONS` | Display local & push notifications (Android 13+) | Delivers local and instant alerts for POS card restock orders, support tickets, and low card inventory thresholds. | **No** | Strictly used for operational in-app and local system alerts. Zero notification payload data is shared with third parties or advertising networks. |
 
 > **Crucial Privacy Compliance Note:**  
 > The application has **permanently eliminated** `android.permission.READ_CONTACTS`. Contact association for customers and suppliers strictly invokes Android's native `Intent.ACTION_PICK` system contact picker, granting one-time transient read permission exclusively to the user-selected contact URI.
