@@ -9,17 +9,22 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -30,19 +35,23 @@ import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreditScore
 import androidx.compose.material.icons.filled.Inventory
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -55,6 +64,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -63,6 +73,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -81,6 +92,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -112,6 +124,7 @@ private data class WalletRecipientChoice(
     val holderRole: WalletHolderRole,
     val partyId: String? = null,
     val phone: String = "",
+    val code: String = "",
     val badge: String = ""
 )
 
@@ -145,6 +158,7 @@ fun QuickCardGeneratorScreen(
     var selectedWalletRole by rememberSaveable { mutableStateOf(WalletHolderRole.ADMIN) }
     var selectedRecipientId by rememberSaveable { mutableStateOf("") }
     var selectedPaymentMode by rememberSaveable { mutableStateOf(VoucherTransferPaymentMode.CREDIT) }
+    var showRecipientPickerSheet by remember { mutableStateOf(false) }
 
     val recipientChoices: List<WalletRecipientChoice> = remember(accessCodes, allParties) {
         buildList {
@@ -160,11 +174,12 @@ fun QuickCardGeneratorScreen(
                     add(
                         WalletRecipientChoice(
                             holderId = hId,
-                            holderName = agentCode.agentName.ifBlank { "وكيل ${agentCode.code}" },
+                            holderName = agentCode.agentName.ifBlank { agentCode.code },
                             holderRole = WalletHolderRole.AGENT,
                             partyId = agentCode.partyId,
                             phone = agentCode.agentPhone.ifBlank { matchedPartyPhone },
-                            badge = "وكيل (${agentCode.code})"
+                            code = agentCode.code,
+                            badge = agentCode.code
                         )
                     )
                 }
@@ -184,11 +199,12 @@ fun QuickCardGeneratorScreen(
                         add(
                             WalletRecipientChoice(
                                 holderId = resolvedPartyId,
-                                holderName = posCode.partyName.ifBlank { matchedParty?.name.orEmpty().ifBlank { "نقطة بيع ${posCode.code}" } },
+                                holderName = posCode.partyName.ifBlank { matchedParty?.name.orEmpty().ifBlank { posCode.code } },
                                 holderRole = WalletHolderRole.POS,
                                 partyId = resolvedPartyId,
                                 phone = matchedParty?.phone.orEmpty(),
-                                badge = "نقطة بيع (${posCode.code})"
+                                code = posCode.code,
+                                badge = posCode.code
                             )
                         )
                     }
@@ -206,7 +222,8 @@ fun QuickCardGeneratorScreen(
                             holderRole = WalletHolderRole.POS,
                             partyId = party.id,
                             phone = party.phone,
-                            badge = "طرف مالي / نقطة بيع"
+                            code = "",
+                            badge = ""
                         )
                     )
                 }
@@ -857,32 +874,12 @@ fun QuickCardGeneratorScreen(
                                     )
                                 }
                             } else {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    filteredRecipients.forEach { rec ->
-                                        val isRecSelected = selectedRecipientId == rec.holderId
-                                        FilterChip(
-                                            selected = isRecSelected,
-                                            onClick = { selectedRecipientId = rec.holderId },
-                                            label = {
-                                                Text(
-                                                    text = "${rec.holderName} • ${rec.badge}",
-                                                    fontSize = 11.5.sp,
-                                                    fontWeight = if (isRecSelected) FontWeight.ExtraBold else FontWeight.Medium
-                                                )
-                                            },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = BrandCyanPrimary,
-                                                selectedLabelColor = Color.Black
-                                            ),
-                                            modifier = Modifier.testTag("wallet_recipient_${rec.holderId}")
-                                        )
-                                    }
-                                }
+                                WalletRecipientSelectorField(
+                                    role = selectedWalletRole,
+                                    selectedRecipient = selectedRecipient,
+                                    totalCount = filteredRecipients.size,
+                                    onClick = { showRecipientPickerSheet = true }
+                                )
                             }
 
                             Text(
@@ -1684,6 +1681,444 @@ fun QuickCardGeneratorScreen(
                 }
             }
         )
+    }
+
+    if (showRecipientPickerSheet && selectedWalletRole != WalletHolderRole.ADMIN && filteredRecipients.isNotEmpty()) {
+        WalletRecipientPickerSheet(
+            role = selectedWalletRole,
+            recipients = filteredRecipients,
+            selectedRecipientId = selectedRecipientId,
+            onSelect = { recipient ->
+                selectedRecipientId = recipient.holderId
+                showRecipientPickerSheet = false
+            },
+            onDismiss = { showRecipientPickerSheet = false }
+        )
+    }
+}
+
+@Composable
+private fun WalletRecipientSelectorField(
+    role: WalletHolderRole,
+    selectedRecipient: WalletRecipientChoice?,
+    totalCount: Int,
+    onClick: () -> Unit
+) {
+    val isSelected = selectedRecipient != null
+    val roleIcon = if (role == WalletHolderRole.AGENT) Icons.Default.LocalShipping else Icons.Default.Storefront
+    val placeholderText = if (role == WalletHolderRole.AGENT) {
+        "اضغط لاختيار الوكيل"
+    } else {
+        "اضغط لاختيار نقطة البيع"
+    }
+
+    Surface(
+        color = Color(0xFF0F172A),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            width = 1.2.dp,
+            color = if (isSelected) BrandCyanPrimary.copy(alpha = 0.65f) else Color(0xFF334155)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag("wallet_recipient_selector_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        if (isSelected) BrandCyanPrimary.copy(alpha = 0.14f) else Color(0xFF1E293B)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = roleIcon,
+                    contentDescription = null,
+                    tint = if (isSelected) BrandCyanPrimary else Color(0xFF94A3B8),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (selectedRecipient != null) {
+                    Text(
+                        text = selectedRecipient.holderName,
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (selectedRecipient.code.isNotBlank() || selectedRecipient.phone.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (selectedRecipient.code.isNotBlank()) {
+                                Surface(
+                                    color = Color(0xFF1E293B),
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(0.8.dp, Color(0xFF334155))
+                                ) {
+                                    Text(
+                                        text = selectedRecipient.code,
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            } else if (selectedRecipient.phone.isNotBlank()) {
+                                Text(
+                                    text = selectedRecipient.phone,
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = placeholderText,
+                        color = Color(0xFF94A3B8),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (totalCount > 1) {
+                    Text(
+                        text = "تغيير",
+                        color = BrandCyanPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = if (role == WalletHolderRole.AGENT) "تغيير الوكيل" else "تغيير نقطة البيع",
+                    tint = if (isSelected) BrandCyanPrimary else Color(0xFF94A3B8),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WalletRecipientPickerSheet(
+    role: WalletHolderRole,
+    recipients: List<WalletRecipientChoice>,
+    selectedRecipientId: String,
+    onSelect: (WalletRecipientChoice) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var searchQuery by remember { mutableStateOf("") }
+
+    val visibleRecipients = remember(recipients, searchQuery) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty()) {
+            recipients
+        } else {
+            recipients.filter { recipient ->
+                recipient.holderName.contains(trimmed, ignoreCase = true) ||
+                    recipient.code.contains(trimmed, ignoreCase = true) ||
+                    recipient.phone.contains(trimmed, ignoreCase = true)
+            }
+        }
+    }
+
+    val titleText = if (role == WalletHolderRole.AGENT) {
+        "اختر الوكيل المستلم"
+    } else {
+        "اختر نقطة البيع المستلمة"
+    }
+    val searchPlaceholder = if (role == WalletHolderRole.AGENT) {
+        "ابحث باسم الوكيل أو الكود..."
+    } else {
+        "ابحث باسم النقطة أو الكود (مثل POS-...)..."
+    }
+    val roleIcon = if (role == WalletHolderRole.AGENT) Icons.Default.LocalShipping else Icons.Default.Storefront
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF0F172A),
+        contentColor = Color.White,
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Color(0xFF475569)) }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = titleText,
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Surface(
+                        color = BrandCyanPrimary.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "${recipients.size}",
+                            color = BrandCyanPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "إغلاق",
+                        tint = Color(0xFF94A3B8)
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        text = searchPlaceholder,
+                        fontSize = 12.5.sp,
+                        color = Color(0xFF64748B),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = BrandCyanPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                },
+                trailingIcon = if (searchQuery.isNotBlank()) {
+                    {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "مسح البحث",
+                                tint = Color(0xFF94A3B8),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = BrandCyanPrimary,
+                    unfocusedBorderColor = Color(0xFF334155),
+                    focusedContainerColor = Color(0xFF1E293B),
+                    unfocusedContainerColor = Color(0xFF1E293B),
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    cursorColor = BrandCyanPrimary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wallet_recipient_search_input")
+            )
+
+            if (visibleRecipients.isEmpty()) {
+                Surface(
+                    color = Color(0xFF1E293B),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Color(0xFF334155)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp, horizontal = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text(
+                            text = "لا توجد نتائج مطابقة للبحث",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 400.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 8.dp)
+                ) {
+                    items(
+                        items = visibleRecipients,
+                        key = { it.holderId }
+                    ) { rec ->
+                        val isRecSelected = selectedRecipientId == rec.holderId
+                        Surface(
+                            color = if (isRecSelected) BrandCyanPrimary.copy(alpha = 0.14f) else CyberDarkCardElevated,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                width = if (isRecSelected) 1.5.dp else 1.dp,
+                                color = if (isRecSelected) BrandCyanPrimary else Color(0xFF334155)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelect(rec) }
+                                .testTag("wallet_recipient_${rec.holderId}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (isRecSelected) BrandCyanPrimary.copy(alpha = 0.2f) else Color(0xFF0F172A)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = roleIcon,
+                                        contentDescription = null,
+                                        tint = if (isRecSelected) BrandCyanPrimary else Color(0xFF94A3B8),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = rec.holderName,
+                                        color = if (isRecSelected) Color.White else Color(0xFFE2E8F0),
+                                        fontSize = 14.sp,
+                                        fontWeight = if (isRecSelected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (rec.code.isNotBlank() || rec.phone.isNotBlank()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            if (rec.code.isNotBlank()) {
+                                                Surface(
+                                                    color = if (isRecSelected) BrandCyanPrimary.copy(alpha = 0.18f) else Color(0xFF0F172A),
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    border = BorderStroke(
+                                                        0.8.dp,
+                                                        if (isRecSelected) BrandCyanPrimary.copy(alpha = 0.45f) else Color(0xFF334155)
+                                                    )
+                                                ) {
+                                                    Text(
+                                                        text = rec.code,
+                                                        color = if (isRecSelected) BrandCyanPrimary else Color(0xFF94A3B8),
+                                                        fontSize = 11.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (rec.phone.isNotBlank()) {
+                                                Text(
+                                                    text = rec.phone,
+                                                    color = Color(0xFF94A3B8),
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (isRecSelected) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = "محدد حالياً",
+                                        tint = BrandCyanPrimary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .border(1.5.dp, Color(0xFF475569), CircleShape)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
