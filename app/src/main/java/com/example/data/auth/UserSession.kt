@@ -1531,9 +1531,68 @@ data class PosPortalStatementLineDto(
 }
 
 /**
+ * One archived historical page (`portal_snapshot/archive_p{pageNumber}`) for a POS party
+ * whose ledger exceeds the active window size.
+ */
+data class PosPortalArchivePage(
+    val pageNumber: Int,
+    val networkId: String,
+    val partyId: String,
+    val ownerUid: String = "",
+    val publishedByRole: String = AppUserRole.NETWORK_OWNER.name,
+    val openingBalanceMinor: Long = 0L,
+    val statementLines: List<PosPortalStatementLineDto> = emptyList(),
+    val documents: List<PosPortalDocumentDto> = emptyList(),
+    val updatedAtEpochMs: Long = System.currentTimeMillis()
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "pageNumber" to pageNumber,
+        "networkId" to networkId,
+        "partyId" to partyId,
+        "ownerUid" to ownerUid,
+        "publishedByRole" to publishedByRole,
+        "openingBalanceMinor" to openingBalanceMinor,
+        "statementLines" to statementLines.map { it.toMap() },
+        "documents" to documents.map { it.toMap() },
+        "updatedAtEpochMs" to updatedAtEpochMs
+    )
+
+    companion object {
+        @Suppress("UNCHECKED_CAST")
+        fun fromMap(map: Map<String, Any?>?): PosPortalArchivePage? {
+            if (map == null) return null
+            val pageNumber = (map["pageNumber"] as? Number)?.toInt() ?: return null
+            val networkId = map["networkId"]?.toString()?.trim().orEmpty()
+            val partyId = map["partyId"]?.toString()?.trim().orEmpty()
+            if (pageNumber <= 0 || networkId.isBlank() || partyId.isBlank()) return null
+            val rawLines = map["statementLines"] as? List<Map<String, Any?>> ?: emptyList()
+            val rawDocs = map["documents"] as? List<Map<String, Any?>> ?: emptyList()
+            return PosPortalArchivePage(
+                pageNumber = pageNumber,
+                networkId = networkId,
+                partyId = partyId,
+                ownerUid = map["ownerUid"]?.toString()?.trim().orEmpty(),
+                publishedByRole = map["publishedByRole"]?.toString()?.trim().orEmpty()
+                    .ifBlank { AppUserRole.NETWORK_OWNER.name },
+                openingBalanceMinor = (map["openingBalanceMinor"] as? Number)?.toLong() ?: 0L,
+                statementLines = rawLines.mapNotNull { PosPortalStatementLineDto.fromMap(it) },
+                documents = rawDocs.mapNotNull { PosPortalDocumentDto.fromMap(it) },
+                updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
+            )
+        }
+    }
+}
+
+/**
  * Read-only financial transparency snapshot published by Network Owner / authorized Agent
  * at `networks/{networkId}/parties/{partyId}/portal_snapshot/latest` so standalone POS phones
  * can display real balances, statement lines, documents, and packages without requiring a full backup restore.
+ *
+ * Supports:
+ * - Brought-forward [openingBalanceMinor] for exact accounting continuity.
+ * - Paginated historical archive (`archive_p1..archive_pN`) via [archivePageCount] & [mergeArchivePage].
+ * - Full JSON serialization (`toJson`/`fromJson`) for local Offline Cache on POS devices.
+ * - [publishedByRole] guard to prevent an Agent's partial local DB from overwriting Owner's full history.
  */
 data class PosPortalSnapshot(
     val networkId: String,
@@ -1541,42 +1600,188 @@ data class PosPortalSnapshot(
     val partyId: String,
     val partyName: String,
     val ownerUid: String = "",
+    val openingBalanceMinor: Long = 0L,
     val closingBalanceMinor: Long = 0L,
     val totalDebitMinor: Long = 0L,
     val totalCreditMinor: Long = 0L,
     val statementLines: List<PosPortalStatementLineDto> = emptyList(),
     val documents: List<PosPortalDocumentDto> = emptyList(),
     val packages: List<PosPortalPackageDto> = emptyList(),
+    val totalStatementLinesCount: Int = statementLines.size,
+    val totalDocumentsCount: Int = documents.size,
+    val archivePageCount: Int = 0,
+    val loadedArchivePages: Int = 0,
+    val publishedByRole: String = AppUserRole.NETWORK_OWNER.name,
     val updatedAtEpochMs: Long = System.currentTimeMillis()
 ) {
+    val hasMoreArchivePages: Boolean
+        get() = archivePageCount > loadedArchivePages
+
+    val remainingArchivePages: Int
+        get() = (archivePageCount - loadedArchivePages).coerceAtLeast(0)
+
     fun toMap(): Map<String, Any?> = mapOf(
         "networkId" to networkId,
         "networkName" to networkName,
         "partyId" to partyId,
         "partyName" to partyName,
         "ownerUid" to ownerUid,
+        "openingBalanceMinor" to openingBalanceMinor,
         "closingBalanceMinor" to closingBalanceMinor,
         "totalDebitMinor" to totalDebitMinor,
         "totalCreditMinor" to totalCreditMinor,
         "statementLines" to statementLines.map { it.toMap() },
         "documents" to documents.map { it.toMap() },
         "packages" to packages.map { it.toMap() },
+        "totalStatementLinesCount" to totalStatementLinesCount,
+        "totalDocumentsCount" to totalDocumentsCount,
+        "archivePageCount" to archivePageCount,
+        "publishedByRole" to publishedByRole,
         "updatedAtEpochMs" to updatedAtEpochMs
     )
 
-    fun toStatementOfAccountReport(): com.example.domain.usecase.StatementOfAccountReport =
-        com.example.domain.usecase.StatementOfAccountReport(
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("networkId", networkId)
+        put("networkName", networkName)
+        put("partyId", partyId)
+        put("partyName", partyName)
+        put("ownerUid", ownerUid)
+        put("openingBalanceMinor", openingBalanceMinor)
+        put("closingBalanceMinor", closingBalanceMinor)
+        put("totalDebitMinor", totalDebitMinor)
+        put("totalCreditMinor", totalCreditMinor)
+        put("totalStatementLinesCount", totalStatementLinesCount)
+        put("totalDocumentsCount", totalDocumentsCount)
+        put("archivePageCount", archivePageCount)
+        put("loadedArchivePages", loadedArchivePages)
+        put("publishedByRole", publishedByRole)
+        put("updatedAtEpochMs", updatedAtEpochMs)
+        put("statementLines", org.json.JSONArray().apply {
+            statementLines.forEach { line ->
+                put(JSONObject().apply {
+                    put("entryId", line.entryId)
+                    put("docId", line.docId)
+                    put("entryDateEpochDay", line.entryDateEpochDay)
+                    put("docType", line.docType)
+                    put("docNumber", line.docNumber)
+                    put("memo", line.memo)
+                    put("baseDebitMinor", line.baseDebitMinor)
+                    put("baseCreditMinor", line.baseCreditMinor)
+                    put("origMinor", line.origMinor)
+                    put("currency", line.currency)
+                    put("runningBalanceMinor", line.runningBalanceMinor)
+                })
+            }
+        })
+        put("documents", org.json.JSONArray().apply {
+            documents.forEach { doc ->
+                put(JSONObject().apply {
+                    put("docId", doc.docId)
+                    put("docType", doc.docType)
+                    put("docNumber", doc.docNumber)
+                    put("docDateEpochDay", doc.docDateEpochDay)
+                    put("currency", doc.currency)
+                    put("totalOrigMinor", doc.totalOrigMinor)
+                    put("totalBaseMinor", doc.totalBaseMinor)
+                    put("status", doc.status)
+                    put("memo", doc.memo)
+                })
+            }
+        })
+        put("packages", org.json.JSONArray().apply {
+            packages.forEach { pkg ->
+                put(JSONObject().apply {
+                    put("id", pkg.id)
+                    put("name", pkg.name)
+                    put("priceMinor", pkg.priceMinor)
+                    put("currencyCode", pkg.currencyCode)
+                    put("validityHours", pkg.validityHours)
+                })
+            }
+        })
+    }
+
+    /**
+     * Merges an older [PosPortalArchivePage] into this snapshot, preserving deduplicated
+     * chronological order for statement lines and newest-first order for documents.
+     */
+    fun mergeArchivePage(page: PosPortalArchivePage): PosPortalSnapshot {
+        val mergedLinesMap = LinkedHashMap<String, PosPortalStatementLineDto>()
+        page.statementLines.forEach { mergedLinesMap[it.entryId] = it }
+        statementLines.forEach { mergedLinesMap[it.entryId] = it }
+        val mergedLines = mergedLinesMap.values.sortedWith(
+            compareBy<PosPortalStatementLineDto> { it.entryDateEpochDay }.thenBy { it.docNumber }
+        )
+
+        val mergedDocsMap = LinkedHashMap<String, PosPortalDocumentDto>()
+        documents.forEach { mergedDocsMap[it.docId] = it }
+        page.documents.forEach { if (it.docId !in mergedDocsMap) mergedDocsMap[it.docId] = it }
+        val mergedDocs = mergedDocsMap.values.sortedWith(
+            compareByDescending<PosPortalDocumentDto> { it.docDateEpochDay }.thenByDescending { it.docNumber }
+        )
+
+        return copy(
+            openingBalanceMinor = page.openingBalanceMinor,
+            statementLines = mergedLines,
+            documents = mergedDocs,
+            loadedArchivePages = maxOf(loadedArchivePages, page.pageNumber)
+        )
+    }
+
+    /**
+     * Converts this snapshot into a [com.example.domain.usecase.StatementOfAccountReport],
+     * accurately applying optional [startDateEpochDay] / [endDateEpochDay] filters and computing
+     * the exact period opening/closing balances.
+     */
+    fun toStatementOfAccountReport(
+        startDateEpochDay: Long? = null,
+        endDateEpochDay: Long? = null
+    ): com.example.domain.usecase.StatementOfAccountReport {
+        if (startDateEpochDay == null && endDateEpochDay == null) {
+            return com.example.domain.usecase.StatementOfAccountReport(
+                partyId = partyId,
+                partyName = partyName,
+                controlAccountCode = "1131",
+                startDateEpochDay = null,
+                endDateEpochDay = null,
+                openingBalanceMinor = openingBalanceMinor,
+                totalDebitMinor = totalDebitMinor,
+                totalCreditMinor = totalCreditMinor,
+                closingBalanceMinor = closingBalanceMinor,
+                items = statementLines.map { it.toStatementItem() }
+            )
+        }
+
+        val beforeStart = if (startDateEpochDay != null) {
+            statementLines.filter { it.entryDateEpochDay < startDateEpochDay }
+        } else emptyList()
+
+        val periodOpening = beforeStart.lastOrNull()?.runningBalanceMinor ?: openingBalanceMinor
+
+        val filtered = statementLines.filter { line ->
+            val afterStart = startDateEpochDay == null || line.entryDateEpochDay >= startDateEpochDay
+            val beforeEnd = endDateEpochDay == null || line.entryDateEpochDay <= endDateEpochDay
+            afterStart && beforeEnd
+        }
+
+        val periodDebit = filtered.sumOf { it.baseDebitMinor }
+        val periodCredit = filtered.sumOf { it.baseCreditMinor }
+        val periodClosing = filtered.lastOrNull()?.runningBalanceMinor
+            ?: (periodOpening + periodDebit - periodCredit)
+
+        return com.example.domain.usecase.StatementOfAccountReport(
             partyId = partyId,
             partyName = partyName,
             controlAccountCode = "1131",
-            startDateEpochDay = null,
-            endDateEpochDay = null,
-            openingBalanceMinor = 0L,
-            totalDebitMinor = totalDebitMinor,
-            totalCreditMinor = totalCreditMinor,
-            closingBalanceMinor = closingBalanceMinor,
-            items = statementLines.map { it.toStatementItem() }
+            startDateEpochDay = startDateEpochDay,
+            endDateEpochDay = endDateEpochDay,
+            openingBalanceMinor = periodOpening,
+            totalDebitMinor = periodDebit,
+            totalCreditMinor = periodCredit,
+            closingBalanceMinor = periodClosing,
+            items = filtered.map { it.toStatementItem() }
         )
+    }
 
     companion object {
         @Suppress("UNCHECKED_CAST")
@@ -1588,21 +1793,265 @@ data class PosPortalSnapshot(
             val rawLines = map["statementLines"] as? List<Map<String, Any?>> ?: emptyList()
             val rawDocs = map["documents"] as? List<Map<String, Any?>> ?: emptyList()
             val rawPkgs = map["packages"] as? List<Map<String, Any?>> ?: emptyList()
+            val parsedLines = rawLines.mapNotNull { PosPortalStatementLineDto.fromMap(it) }
+            val parsedDocs = rawDocs.mapNotNull { PosPortalDocumentDto.fromMap(it) }
+            val parsedPkgs = rawPkgs.mapNotNull { PosPortalPackageDto.fromMap(it) }
             return PosPortalSnapshot(
                 networkId = networkId,
                 networkName = map["networkName"]?.toString()?.trim().orEmpty(),
                 partyId = partyId,
                 partyName = map["partyName"]?.toString()?.trim().orEmpty().ifBlank { "نقطة بيع" },
                 ownerUid = map["ownerUid"]?.toString()?.trim().orEmpty(),
+                openingBalanceMinor = (map["openingBalanceMinor"] as? Number)?.toLong() ?: 0L,
                 closingBalanceMinor = (map["closingBalanceMinor"] as? Number)?.toLong() ?: 0L,
                 totalDebitMinor = (map["totalDebitMinor"] as? Number)?.toLong() ?: 0L,
                 totalCreditMinor = (map["totalCreditMinor"] as? Number)?.toLong() ?: 0L,
-                statementLines = rawLines.mapNotNull { PosPortalStatementLineDto.fromMap(it) },
-                documents = rawDocs.mapNotNull { PosPortalDocumentDto.fromMap(it) },
-                packages = rawPkgs.mapNotNull { PosPortalPackageDto.fromMap(it) },
+                statementLines = parsedLines,
+                documents = parsedDocs,
+                packages = parsedPkgs,
+                totalStatementLinesCount = (map["totalStatementLinesCount"] as? Number)?.toInt() ?: parsedLines.size,
+                totalDocumentsCount = (map["totalDocumentsCount"] as? Number)?.toInt() ?: parsedDocs.size,
+                archivePageCount = (map["archivePageCount"] as? Number)?.toInt() ?: 0,
+                loadedArchivePages = 0,
+                publishedByRole = map["publishedByRole"]?.toString()?.trim().orEmpty()
+                    .ifBlank { AppUserRole.NETWORK_OWNER.name },
                 updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
             )
         }
+
+        fun fromJson(json: JSONObject?): PosPortalSnapshot? {
+            if (json == null) return null
+            val networkId = json.optString("networkId", "").trim()
+            val partyId = json.optString("partyId", "").trim()
+            if (networkId.isBlank() || partyId.isBlank()) return null
+
+            val lines = mutableListOf<PosPortalStatementLineDto>()
+            val linesArr = json.optJSONArray("statementLines")
+            if (linesArr != null) {
+                for (i in 0 until linesArr.length()) {
+                    val o = linesArr.optJSONObject(i) ?: continue
+                    val entryId = o.optString("entryId", "").trim()
+                    val docId = o.optString("docId", "").trim()
+                    if (entryId.isBlank() && docId.isBlank()) continue
+                    lines.add(
+                        PosPortalStatementLineDto(
+                            entryId = entryId.ifBlank { docId },
+                            docId = docId,
+                            entryDateEpochDay = o.optLong("entryDateEpochDay", 0L),
+                            docType = o.optString("docType", ""),
+                            docNumber = o.optLong("docNumber", 0L),
+                            memo = o.optString("memo", ""),
+                            baseDebitMinor = o.optLong("baseDebitMinor", 0L),
+                            baseCreditMinor = o.optLong("baseCreditMinor", 0L),
+                            origMinor = o.optLong("origMinor", 0L),
+                            currency = o.optString("currency", "YER").ifBlank { "YER" },
+                            runningBalanceMinor = o.optLong("runningBalanceMinor", 0L)
+                        )
+                    )
+                }
+            }
+
+            val docs = mutableListOf<PosPortalDocumentDto>()
+            val docsArr = json.optJSONArray("documents")
+            if (docsArr != null) {
+                for (i in 0 until docsArr.length()) {
+                    val o = docsArr.optJSONObject(i) ?: continue
+                    val docId = o.optString("docId", "").trim()
+                    if (docId.isBlank()) continue
+                    docs.add(
+                        PosPortalDocumentDto(
+                            docId = docId,
+                            docType = o.optString("docType", "SALES_INVOICE"),
+                            docNumber = o.optLong("docNumber", 0L),
+                            docDateEpochDay = o.optLong("docDateEpochDay", 0L),
+                            currency = o.optString("currency", "YER").ifBlank { "YER" },
+                            totalOrigMinor = o.optLong("totalOrigMinor", 0L),
+                            totalBaseMinor = o.optLong("totalBaseMinor", 0L),
+                            status = o.optString("status", "POSTED"),
+                            memo = o.optString("memo", "")
+                        )
+                    )
+                }
+            }
+
+            val pkgs = mutableListOf<PosPortalPackageDto>()
+            val pkgsArr = json.optJSONArray("packages")
+            if (pkgsArr != null) {
+                for (i in 0 until pkgsArr.length()) {
+                    val o = pkgsArr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim()
+                    val name = o.optString("name", "").trim()
+                    if (id.isBlank() || name.isBlank()) continue
+                    pkgs.add(
+                        PosPortalPackageDto(
+                            id = id,
+                            name = name,
+                            priceMinor = o.optLong("priceMinor", 0L),
+                            currencyCode = o.optString("currencyCode", "YER").ifBlank { "YER" },
+                            validityHours = o.optInt("validityHours", 0)
+                        )
+                    )
+                }
+            }
+
+            return PosPortalSnapshot(
+                networkId = networkId,
+                networkName = json.optString("networkName", "").trim(),
+                partyId = partyId,
+                partyName = json.optString("partyName", "نقطة بيع").trim().ifBlank { "نقطة بيع" },
+                ownerUid = json.optString("ownerUid", "").trim(),
+                openingBalanceMinor = json.optLong("openingBalanceMinor", 0L),
+                closingBalanceMinor = json.optLong("closingBalanceMinor", 0L),
+                totalDebitMinor = json.optLong("totalDebitMinor", 0L),
+                totalCreditMinor = json.optLong("totalCreditMinor", 0L),
+                statementLines = lines,
+                documents = docs,
+                packages = pkgs,
+                totalStatementLinesCount = json.optInt("totalStatementLinesCount", lines.size),
+                totalDocumentsCount = json.optInt("totalDocumentsCount", docs.size),
+                archivePageCount = json.optInt("archivePageCount", 0),
+                loadedArchivePages = json.optInt("loadedArchivePages", 0),
+                publishedByRole = json.optString("publishedByRole", AppUserRole.NETWORK_OWNER.name)
+                    .ifBlank { AppUserRole.NETWORK_OWNER.name },
+                updatedAtEpochMs = json.optLong("updatedAtEpochMs", System.currentTimeMillis())
+            )
+        }
+    }
+}
+
+/**
+ * Packages a POS party's complete historical ledger and documents into:
+ * - Active `portal_snapshot/latest` (latest 100 statement lines + latest 80 documents + exact brought-forward opening balance)
+ * - Paginated archive documents (`portal_snapshot/archive_p1..archive_pN`) preserving 100% of prior history
+ *   without exceeding Firestore's 1 MB document limit.
+ */
+object PosPortalSnapshotPackager {
+    const val ACTIVE_LINES_PAGE_SIZE = 100
+    const val ACTIVE_DOCS_PAGE_SIZE = 80
+
+    data class PackagedPortalSnapshot(
+        val latest: PosPortalSnapshot,
+        val archivePages: List<PosPortalArchivePage>
+    )
+
+    fun packageFullHistory(
+        networkId: String,
+        networkName: String,
+        partyId: String,
+        partyName: String,
+        ownerUid: String = "",
+        publisherRole: AppUserRole = AppUserRole.NETWORK_OWNER,
+        baseOpeningBalanceMinor: Long = 0L,
+        closingBalanceMinor: Long,
+        totalDebitMinor: Long,
+        totalCreditMinor: Long,
+        allStatementLinesChronological: List<PosPortalStatementLineDto>,
+        allDocumentsNewestFirst: List<PosPortalDocumentDto>,
+        packages: List<PosPortalPackageDto>,
+        linesPageSize: Int = ACTIVE_LINES_PAGE_SIZE,
+        docsPageSize: Int = ACTIVE_DOCS_PAGE_SIZE,
+        updatedAtEpochMs: Long = System.currentTimeMillis()
+    ): PackagedPortalSnapshot {
+        val safeLinesPageSize = linesPageSize.coerceAtLeast(1)
+        val safeDocsPageSize = docsPageSize.coerceAtLeast(1)
+
+        val totalLines = allStatementLinesChronological.size
+        val totalDocs = allDocumentsNewestFirst.size
+
+        val activeLinesStartIdx = (totalLines - safeLinesPageSize).coerceAtLeast(0)
+        val activeLines = allStatementLinesChronological.subList(activeLinesStartIdx, totalLines)
+        val olderLinesAll = allStatementLinesChronological.subList(0, activeLinesStartIdx)
+
+        val latestOpeningBalance = if (activeLinesStartIdx > 0) {
+            allStatementLinesChronological[activeLinesStartIdx - 1].runningBalanceMinor
+        } else {
+            baseOpeningBalanceMinor
+        }
+
+        val activeDocs = allDocumentsNewestFirst.take(safeDocsPageSize)
+        val olderDocsAll = if (totalDocs > safeDocsPageSize) {
+            allDocumentsNewestFirst.subList(safeDocsPageSize, totalDocs)
+        } else emptyList()
+
+        // Split older lines from newest-older backwards into pages (page 1 = right before active window)
+        val olderLineChunks = mutableListOf<Pair<Long, List<PosPortalStatementLineDto>>>()
+        var cursorEnd = olderLinesAll.size
+        while (cursorEnd > 0) {
+            val cursorStart = (cursorEnd - safeLinesPageSize).coerceAtLeast(0)
+            val chunkOpening = if (cursorStart > 0) {
+                olderLinesAll[cursorStart - 1].runningBalanceMinor
+            } else {
+                baseOpeningBalanceMinor
+            }
+            olderLineChunks.add(chunkOpening to olderLinesAll.subList(cursorStart, cursorEnd))
+            cursorEnd = cursorStart
+        }
+
+        val olderDocChunks = olderDocsAll.chunked(safeDocsPageSize)
+        val archiveCount = maxOf(olderLineChunks.size, olderDocChunks.size)
+
+        val archivePages = (0 until archiveCount).map { idx ->
+            val pageNum = idx + 1
+            val linePair = olderLineChunks.getOrNull(idx)
+            val docChunk = olderDocChunks.getOrNull(idx).orEmpty()
+            PosPortalArchivePage(
+                pageNumber = pageNum,
+                networkId = networkId,
+                partyId = partyId,
+                ownerUid = ownerUid,
+                publishedByRole = publisherRole.name,
+                openingBalanceMinor = linePair?.first ?: baseOpeningBalanceMinor,
+                statementLines = linePair?.second.orEmpty(),
+                documents = docChunk,
+                updatedAtEpochMs = updatedAtEpochMs
+            )
+        }
+
+        val latest = PosPortalSnapshot(
+            networkId = networkId,
+            networkName = networkName,
+            partyId = partyId,
+            partyName = partyName,
+            ownerUid = ownerUid,
+            openingBalanceMinor = latestOpeningBalance,
+            closingBalanceMinor = closingBalanceMinor,
+            totalDebitMinor = totalDebitMinor,
+            totalCreditMinor = totalCreditMinor,
+            statementLines = activeLines,
+            documents = activeDocs,
+            packages = packages,
+            totalStatementLinesCount = totalLines,
+            totalDocumentsCount = totalDocs,
+            archivePageCount = archivePages.size,
+            loadedArchivePages = 0,
+            publishedByRole = publisherRole.name,
+            updatedAtEpochMs = updatedAtEpochMs
+        )
+
+        return PackagedPortalSnapshot(latest = latest, archivePages = archivePages)
+    }
+
+    /**
+     * Owner History Guard:
+     * Prevents a [AppUserRole.DISTRIBUTOR_AGENT] with a partial local database from overwriting
+     * a fuller or Owner-authored [PosPortalSnapshot] in Firestore.
+     */
+    fun shouldAllowOverwrite(
+        existingCloud: PosPortalSnapshot?,
+        incoming: PosPortalSnapshot,
+        publisherRole: AppUserRole
+    ): Boolean {
+        if (publisherRole == AppUserRole.NETWORK_OWNER) return true
+        if (existingCloud == null) return true
+        if (existingCloud.publishedByRole.equals(AppUserRole.NETWORK_OWNER.name, ignoreCase = true)) {
+            return false
+        }
+        if (existingCloud.totalStatementLinesCount > incoming.totalStatementLinesCount ||
+            existingCloud.totalDocumentsCount > incoming.totalDocumentsCount
+        ) {
+            return false
+        }
+        return true
     }
 }
 

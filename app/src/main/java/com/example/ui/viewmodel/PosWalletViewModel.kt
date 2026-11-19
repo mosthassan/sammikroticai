@@ -23,6 +23,7 @@ import com.example.data.auth.LinkedPosNetwork
 import com.example.data.auth.PosPortalDocumentDto
 import com.example.data.auth.PosPortalPackageDto
 import com.example.data.auth.PosPortalSnapshot
+import com.example.data.auth.PosPortalSnapshotPackager
 import com.example.data.auth.PosPortalStatementLineDto
 import com.example.data.auth.PosRestockOrder
 import com.example.data.auth.PosRestockOrderItem
@@ -184,6 +185,15 @@ class PosWalletViewModel(
 
     internal val _cloudPortalSnapshot = MutableStateFlow<PosPortalSnapshot?>(null)
     val cloudPortalSnapshot: StateFlow<PosPortalSnapshot?> = _cloudPortalSnapshot.asStateFlow()
+
+    private val _isLoadingPortalArchive = MutableStateFlow(false)
+    val isLoadingPortalArchive: StateFlow<Boolean> = _isLoadingPortalArchive.asStateFlow()
+
+    private val _isBulkRepublishingPosSnapshots = MutableStateFlow(false)
+    val isBulkRepublishingPosSnapshots: StateFlow<Boolean> = _isBulkRepublishingPosSnapshots.asStateFlow()
+
+    private var portalSnapshotListener: com.google.firebase.firestore.ListenerRegistration? = null
+    private var portalSnapshotListenerScopeKey: String? = null
 
     private val _isLinkingPosNetwork = MutableStateFlow(false)
     val isLinkingPosNetwork: StateFlow<Boolean> = _isLinkingPosNetwork.asStateFlow()
@@ -577,6 +587,81 @@ class PosWalletViewModel(
         }
     }
 
+    private suspend fun buildAndPublishPackagedSnapshotSync(
+        partyId: String,
+        netId: String,
+        netName: String,
+        publisherRole: AppUserRole
+    ): Result<Unit> {
+        val party = db.partyDao().getPartyById(partyId)
+            ?: return Result.failure(IllegalArgumentException("لم يتم العثور على نقطة البيع"))
+        val statement = statementOfAccountUseCase.generateStatement(
+            partyId = partyId,
+            controlAccountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
+            startDateEpochDay = null,
+            endDateEpochDay = null
+        )
+        val docs = db.documentDao().getDocumentsByPartySync(partyId)
+        val pkgs = db.cardPackageDao().getAllPackagesSync().filter { it.isActive }
+
+        val allLinesChronological = statement.items.map { item ->
+            PosPortalStatementLineDto(
+                entryId = item.entryId,
+                docId = item.docId,
+                entryDateEpochDay = item.entryDateEpochDay,
+                docType = item.docType,
+                docNumber = item.docNumber,
+                memo = item.memo,
+                baseDebitMinor = item.baseDebitMinor,
+                baseCreditMinor = item.baseCreditMinor,
+                origMinor = item.origMinor,
+                currency = item.currency,
+                runningBalanceMinor = item.runningBalanceMinor
+            )
+        }
+        val allDocsNewestFirst = docs.sortedByDescending { it.createdAt }.map { doc ->
+            PosPortalDocumentDto(
+                docId = doc.id,
+                docType = doc.type,
+                docNumber = doc.docNumber,
+                docDateEpochDay = doc.dateEpochDay,
+                currency = doc.currency,
+                totalOrigMinor = doc.totalMinor,
+                totalBaseMinor = doc.totalBaseMinor,
+                status = doc.status,
+                memo = doc.notes
+            )
+        }
+        val pkgDtos = pkgs.map { pkg ->
+            PosPortalPackageDto(
+                id = pkg.id,
+                name = pkg.name,
+                priceMinor = pkg.wholesalePriceMinor.takeIf { it > 0L } ?: pkg.retailPriceMinor,
+                currencyCode = CurrencyCode.FUNCTIONAL.name
+            )
+        }
+
+        val packaged = PosPortalSnapshotPackager.packageFullHistory(
+            networkId = netId,
+            networkName = netName,
+            partyId = party.id,
+            partyName = party.name,
+            publisherRole = publisherRole,
+            baseOpeningBalanceMinor = statement.openingBalanceMinor,
+            closingBalanceMinor = statement.closingBalanceMinor,
+            totalDebitMinor = statement.totalDebitMinor,
+            totalCreditMinor = statement.totalCreditMinor,
+            allStatementLinesChronological = allLinesChronological,
+            allDocumentsNewestFirst = allDocsNewestFirst,
+            packages = pkgDtos
+        )
+        return syncManager.publishPackagedPartyPortalSnapshot(
+            networkId = netId,
+            packaged = packaged,
+            publisherRole = publisherRole
+        )
+    }
+
     fun publishPosPortalSnapshotForParty(partyId: String) {
         if (partyId.isBlank()) return
         val role = activeRole.value
@@ -585,62 +670,120 @@ class PosWalletViewModel(
         val netName = resolveCurrentNetworkName()
         workScope.launch(Dispatchers.IO) {
             runCatching {
-                val party = db.partyDao().getPartyById(partyId) ?: return@runCatching
-                val statement = statementOfAccountUseCase.generateStatement(
-                    partyId = partyId,
-                    controlAccountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
-                    startDateEpochDay = null,
-                    endDateEpochDay = null
+                buildAndPublishPackagedSnapshotSync(partyId, netId, netName, role)
+            }
+        }
+    }
+
+    /**
+     * Network Owner bulk action: republishes full paginated historical snapshots (latest + archive pages)
+     * for all active POS transparency code parties and any queued offline retries.
+     */
+    fun republishAllPosPortalSnapshots(onComplete: (succeeded: Int, total: Int) -> Unit = { _, _ -> }) {
+        val role = activeRole.value
+        if (role != AppUserRole.NETWORK_OWNER) {
+            workScope.launch {
+                sharedUserMessage.emit("هذه العملية متاحة لمالك الشبكة فقط.")
+            }
+            return
+        }
+        if (_isBulkRepublishingPosSnapshots.value) return
+        val netId = resolveCurrentNetworkId()
+        val netName = resolveCurrentNetworkName()
+
+        workScope.launch(Dispatchers.IO) {
+            _isBulkRepublishingPosSnapshots.value = true
+            try {
+                val posPartyIds = (
+                    accessCodes.value
+                        .filter { it.role == AppUserRole.POS_MERCHANT && it.isActive }
+                        .mapNotNull { it.partyId?.takeIf { id -> id.isNotBlank() } } +
+                        syncManager.getPendingPortalSnapshotParties()
+                    ).distinct()
+
+                if (posPartyIds.isEmpty()) {
+                    sharedUserMessage.emit("لا توجد نقاط بيع مفعّلة بأكواد شفافية لإعادة نشر كشوفاتها.")
+                    onComplete(0, 0)
+                    return@launch
+                }
+
+                var succeeded = 0
+                posPartyIds.forEach { pid ->
+                    val res = runCatching {
+                        buildAndPublishPackagedSnapshotSync(pid, netId, netName, AppUserRole.NETWORK_OWNER)
+                    }.getOrNull()
+                    if (res?.isSuccess == true) {
+                        succeeded++
+                    }
+                }
+                sharedUserMessage.emit("☁️ تم مزامنة ونشر السجل الكامل لـ $succeeded من ${posPartyIds.size} نقطة بيع بنجاح")
+                onComplete(succeeded, posPartyIds.size)
+            } finally {
+                _isBulkRepublishingPosSnapshots.value = false
+            }
+        }
+    }
+
+    /**
+     * Starts local Offline Cache hydration + Realtime Firestore Snapshot Listener on `portal_snapshot/latest`
+     * for the active POS merchant session.
+     */
+    fun startPosPortalSnapshotRealtimeSync(onSnapshotUpdated: (PosPortalSnapshot) -> Unit = {}) {
+        val session = currentUser.value ?: return
+        if (session.role != AppUserRole.POS_MERCHANT) return
+        val netId = resolveCurrentNetworkId()
+        val pid = session.boundPartyId?.trim().orEmpty()
+        if (netId.isBlank() || pid.isBlank()) return
+
+        val scopeKey = "$netId|$pid"
+        // Hydrate from local Offline Cache immediately so POS never sees a blank screen offline
+        val cached = syncManager.loadLocalPortalSnapshotCache(netId, pid)
+        if (cached != null && (_cloudPortalSnapshot.value == null || _cloudPortalSnapshot.value?.partyId != pid)) {
+            _cloudPortalSnapshot.value = cached
+            onSnapshotUpdated(cached)
+        }
+
+        if (portalSnapshotListenerScopeKey == scopeKey && portalSnapshotListener != null) return
+        stopPosPortalSnapshotRealtimeSync()
+        portalSnapshotListenerScopeKey = scopeKey
+        portalSnapshotListener = syncManager.observePartyPortalSnapshot(netId, pid) { freshSnapshot ->
+            _cloudPortalSnapshot.value = freshSnapshot
+            onSnapshotUpdated(freshSnapshot)
+        }
+    }
+
+    fun stopPosPortalSnapshotRealtimeSync() {
+        runCatching { portalSnapshotListener?.remove() }
+        portalSnapshotListener = null
+        portalSnapshotListenerScopeKey = null
+    }
+
+    /**
+     * Loads the next older archived history page (`archive_p{loaded + 1}`) for the active POS merchant,
+     * merges it into [_cloudPortalSnapshot], and saves the enriched snapshot to local Offline Cache.
+     */
+    fun loadNextPosPortalArchivePage(onMerged: (PosPortalSnapshot) -> Unit = {}) {
+        val current = _cloudPortalSnapshot.value ?: return
+        if (!current.hasMoreArchivePages || _isLoadingPortalArchive.value) return
+        val nextPageNumber = current.loadedArchivePages + 1
+        workScope.launch(Dispatchers.IO) {
+            _isLoadingPortalArchive.value = true
+            try {
+                val page = syncManager.fetchPartyPortalArchivePage(
+                    networkId = current.networkId,
+                    partyId = current.partyId,
+                    pageNumber = nextPageNumber
                 )
-                val docs = db.documentDao().getDocumentsByPartySync(partyId)
-                val pkgs = db.cardPackageDao().getAllPackagesSync().filter { it.isActive }
-                val snapshot = PosPortalSnapshot(
-                    networkId = netId,
-                    networkName = netName,
-                    partyId = party.id,
-                    partyName = party.name,
-                    closingBalanceMinor = statement.closingBalanceMinor,
-                    totalDebitMinor = statement.totalDebitMinor,
-                    totalCreditMinor = statement.totalCreditMinor,
-                    statementLines = statement.items.takeLast(80).map { item ->
-                        PosPortalStatementLineDto(
-                            entryId = item.entryId,
-                            docId = item.docId,
-                            entryDateEpochDay = item.entryDateEpochDay,
-                            docType = item.docType,
-                            docNumber = item.docNumber,
-                            memo = item.memo,
-                            baseDebitMinor = item.baseDebitMinor,
-                            baseCreditMinor = item.baseCreditMinor,
-                            origMinor = item.origMinor,
-                            currency = item.currency,
-                            runningBalanceMinor = item.runningBalanceMinor
-                        )
-                    },
-                    documents = docs.sortedByDescending { it.createdAt }.take(60).map { doc ->
-                        PosPortalDocumentDto(
-                            docId = doc.id,
-                            docType = doc.type,
-                            docNumber = doc.docNumber,
-                            docDateEpochDay = doc.dateEpochDay,
-                            currency = doc.currency,
-                            totalOrigMinor = doc.totalMinor,
-                            totalBaseMinor = doc.totalBaseMinor,
-                            status = doc.status,
-                            memo = doc.notes
-                        )
-                    },
-                    packages = pkgs.map { pkg ->
-                        PosPortalPackageDto(
-                            id = pkg.id,
-                            name = pkg.name,
-                            priceMinor = pkg.wholesalePriceMinor.takeIf { it > 0L } ?: pkg.retailPriceMinor,
-                            currencyCode = CurrencyCode.FUNCTIONAL.name
-                        )
-                    },
-                    updatedAtEpochMs = System.currentTimeMillis()
-                )
-                syncManager.publishPartyPortalSnapshot(netId, snapshot)
+                if (page != null) {
+                    val merged = current.mergeArchivePage(page)
+                    _cloudPortalSnapshot.value = merged
+                    syncManager.saveLocalPortalSnapshotCache(merged.networkId, merged.partyId, merged)
+                    onMerged(merged)
+                } else {
+                    sharedUserMessage.emit("تعذر تحميل الصفحة الأرشيفية رقم $nextPageNumber. تأكد من الاتصال بالإنترنت.")
+                }
+            } finally {
+                _isLoadingPortalArchive.value = false
             }
         }
     }

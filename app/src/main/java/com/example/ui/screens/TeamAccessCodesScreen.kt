@@ -56,6 +56,7 @@ fun TeamAccessCodesScreen(
     val activeRole by viewModel.activeRole.collectAsStateWithLifecycle()
     val accessCodes by viewModel.accessCodes.collectAsStateWithLifecycle()
     val posCloudSyncStatus by viewModel.posCloudSyncStatusByCode.collectAsStateWithLifecycle()
+    val isBulkRepublishingPosSnapshots by viewModel.isBulkRepublishingPosSnapshots.collectAsStateWithLifecycle()
     val allParties by viewModel.allParties.collectAsStateWithLifecycle()
     val networkName = remember(viewModel.organization.collectAsStateWithLifecycle().value) {
         viewModel.resolveCurrentNetworkName()
@@ -565,6 +566,31 @@ fun TeamAccessCodesScreen(
                                         .fillMaxWidth()
                                         .testTag("pos_codes_search_input")
                                 )
+                                Button(
+                                    onClick = { viewModel.republishAllPosPortalSnapshots() },
+                                    enabled = !isBulkRepublishingPosSnapshots,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("owner_bulk_republish_pos_snapshots_btn")
+                                ) {
+                                    if (isBulkRepublishingPosSnapshots) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("جاري نشر السجل الكامل لجميع نقاط البيع...", fontWeight = FontWeight.Bold)
+                                    } else {
+                                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            "مزامنة ونشر كشوفات جميع نقاط البيع (السجل الكامل)",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

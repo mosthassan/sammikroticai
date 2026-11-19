@@ -325,10 +325,16 @@ service cloud.firestore {
             || ownerOf(resource.data)
             || isAuthorizedAgentOfNetwork(networkId)
             || isLinkedPosForParty(networkId, partyId));
-      allow write: if signedIn()
+      allow create: if signedIn()
         && (request.auth.uid == networkId
             || request.resource.data.get('ownerUid', '') == request.auth.uid
             || isAuthorizedAgentOfNetwork(networkId));
+      allow update: if signedIn()
+        && (request.auth.uid == networkId
+            || request.resource.data.get('ownerUid', '') == request.auth.uid
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && resource.data.get('publishedByRole', '') != 'NETWORK_OWNER'));
+      allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
     }
 
     match /networks/{networkId}/parties/{partyId}/verifications/{documentId} {

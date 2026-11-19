@@ -3800,22 +3800,76 @@ class FirestoreSyncManager(
         }
     }
 
+    private fun portalSnapshotCacheKey(networkId: String, partyId: String): String =
+        "pos_portal_snapshot_cache_${sanitizeNetworkId(networkId)}_${sanitizePathSegment(partyId, "unknown")}"
+
+    fun saveLocalPortalSnapshotCache(
+        networkId: String,
+        partyId: String,
+        snapshot: com.example.data.auth.PosPortalSnapshot
+    ) {
+        try {
+            val key = portalSnapshotCacheKey(networkId, partyId)
+            prefs.edit().putString(key, snapshot.toJson().toString()).apply()
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "saveLocalPortalSnapshotCache error: ${e.message}")
+        }
+    }
+
+    fun loadLocalPortalSnapshotCache(
+        networkId: String,
+        partyId: String
+    ): com.example.data.auth.PosPortalSnapshot? {
+        return try {
+            val key = portalSnapshotCacheKey(networkId, partyId)
+            val raw = prefs.getString(key, null) ?: return null
+            com.example.data.auth.PosPortalSnapshot.fromJson(JSONObject(raw))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun enqueuePendingPortalSnapshotParty(partyId: String) {
+        val clean = partyId.trim()
+        if (clean.isBlank()) return
+        val current = getPendingPortalSnapshotParties().toMutableSet()
+        current.add(clean)
+        prefs.edit().putStringSet("pending_pos_portal_snapshot_parties", current).apply()
+    }
+
+    fun dequeuePendingPortalSnapshotParty(partyId: String) {
+        val clean = partyId.trim()
+        if (clean.isBlank()) return
+        val current = getPendingPortalSnapshotParties().toMutableSet()
+        if (current.remove(clean)) {
+            prefs.edit().putStringSet("pending_pos_portal_snapshot_parties", current).apply()
+        }
+    }
+
+    fun getPendingPortalSnapshotParties(): Set<String> {
+        return prefs.getStringSet("pending_pos_portal_snapshot_parties", emptySet())
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            ?: emptySet()
+    }
+
     /**
-     * Publishes a read-only [com.example.data.auth.PosPortalSnapshot] for a POS party so standalone
-     * POS devices can view accurate balance, statement lines, invoices, and packages in real time.
+     * Publishes a single [com.example.data.auth.PosPortalSnapshot] at `portal_snapshot/latest`.
      */
     suspend fun publishPartyPortalSnapshot(
         networkId: String,
         snapshot: com.example.data.auth.PosPortalSnapshot
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        val adapter = effectiveAdapter
-        if (!adapter.isAvailable()) {
-            return@withContext Result.failure(IllegalStateException("السحابة غير متاحة"))
-        }
         val safeNetId = sanitizeNetworkId(networkId.ifBlank { snapshot.networkId })
         val safePartyId = sanitizePathSegment(snapshot.partyId, "")
         if (safePartyId.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("معرف نقطة البيع غير صالح"))
+        }
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            enqueuePendingPortalSnapshotParty(safePartyId)
+            return@withContext Result.failure(IllegalStateException("السحابة غير متاحة"))
         }
         val ownerUid = resolveOwnerAuthUid(adapter, snapshot.ownerUid, safeNetId)
         val payload = snapshot.copy(
@@ -3826,28 +3880,182 @@ class FirestoreSyncManager(
         ).toMap()
         return@withContext try {
             adapter.set("networks/$safeNetId/parties/$safePartyId/portal_snapshot/latest", payload, true)
+            dequeuePendingPortalSnapshotParty(safePartyId)
             Result.success(Unit)
         } catch (e: Exception) {
+            enqueuePendingPortalSnapshotParty(safePartyId)
             Log.w("FirestoreSyncManager", "publishPartyPortalSnapshot error: ${e.message}")
             Result.failure(e)
         }
     }
 
     /**
-     * Fetches the read-only [com.example.data.auth.PosPortalSnapshot] for a linked POS party.
+     * Publishes a complete packaged POS history (`latest` + `archive_p1..N`) with:
+     * - **Owner History Guard**: prevents a [com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT]
+     *   with a partial local DB from overwriting an Owner-published or richer historical snapshot.
+     * - **Offline Retry Queue**: enqueues `partyId` automatically if cloud write fails.
+     */
+    suspend fun publishPackagedPartyPortalSnapshot(
+        networkId: String,
+        packaged: com.example.data.auth.PosPortalSnapshotPackager.PackagedPortalSnapshot,
+        publisherRole: com.example.data.auth.AppUserRole
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId.ifBlank { packaged.latest.networkId })
+        val safePartyId = sanitizePathSegment(packaged.latest.partyId, "")
+        if (safePartyId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("معرف نقطة البيع غير صالح"))
+        }
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            enqueuePendingPortalSnapshotParty(safePartyId)
+            return@withContext Result.failure(IllegalStateException("السحابة غير متاحة"))
+        }
+
+        // Owner History Guard: if publisher is an Agent, verify we don't overwrite Owner's fuller history
+        if (publisherRole == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT) {
+            val existingRemote = when (val res = adapter.getResult("networks/$safeNetId/parties/$safePartyId/portal_snapshot/latest")) {
+                is CloudResult.Found -> com.example.data.auth.PosPortalSnapshot.fromMap(res.value)
+                else -> null
+            }
+            if (!com.example.data.auth.PosPortalSnapshotPackager.shouldAllowOverwrite(
+                    existingCloud = existingRemote,
+                    incoming = packaged.latest,
+                    publisherRole = publisherRole
+                )
+            ) {
+                Log.i("FirestoreSyncManager", "Owner History Guard: skipped Agent overwrite of Owner snapshot for $safePartyId")
+                return@withContext Result.success(Unit)
+            }
+        }
+
+        val ownerUid = resolveOwnerAuthUid(adapter, packaged.latest.ownerUid, safeNetId)
+        val nowMs = System.currentTimeMillis()
+        return@withContext try {
+            // 1. Write archive pages first so `latest.archivePageCount` never points to missing pages
+            packaged.archivePages.forEach { page ->
+                val pagePayload = page.copy(
+                    networkId = safeNetId,
+                    partyId = safePartyId,
+                    ownerUid = ownerUid,
+                    publishedByRole = publisherRole.name,
+                    updatedAtEpochMs = nowMs
+                ).toMap()
+                adapter.set(
+                    "networks/$safeNetId/parties/$safePartyId/portal_snapshot/archive_p${page.pageNumber}",
+                    pagePayload,
+                    false
+                )
+            }
+            // 2. Write active `latest` snapshot
+            val latestNormalized = packaged.latest.copy(
+                networkId = safeNetId,
+                partyId = safePartyId,
+                ownerUid = ownerUid,
+                publishedByRole = publisherRole.name,
+                updatedAtEpochMs = nowMs
+            )
+            adapter.set(
+                "networks/$safeNetId/parties/$safePartyId/portal_snapshot/latest",
+                latestNormalized.toMap(),
+                false
+            )
+            dequeuePendingPortalSnapshotParty(safePartyId)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            enqueuePendingPortalSnapshotParty(safePartyId)
+            Log.w("FirestoreSyncManager", "publishPackagedPartyPortalSnapshot error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches the read-only [com.example.data.auth.PosPortalSnapshot] for a linked POS party,
+     * persisting it to local Offline Cache on success and falling back to Offline Cache when offline.
      */
     suspend fun fetchPartyPortalSnapshot(
         networkId: String,
         partyId: String
     ): com.example.data.auth.PosPortalSnapshot? = withContext(Dispatchers.IO) {
+        val safeNetId = sanitizeNetworkId(networkId)
+        val safePartyId = sanitizePathSegment(partyId, "")
+        if (safePartyId.isBlank()) return@withContext null
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext loadLocalPortalSnapshotCache(safeNetId, safePartyId)
+        }
+        when (val res = adapter.getResult("networks/$safeNetId/parties/$safePartyId/portal_snapshot/latest")) {
+            is CloudResult.Found -> {
+                val parsed = com.example.data.auth.PosPortalSnapshot.fromMap(res.value)
+                if (parsed != null) {
+                    saveLocalPortalSnapshotCache(safeNetId, safePartyId, parsed)
+                    parsed
+                } else {
+                    null
+                }
+            }
+            is CloudResult.Offline,
+            is CloudResult.Failure -> loadLocalPortalSnapshotCache(safeNetId, safePartyId)
+            is CloudResult.PermissionDenied,
+            is CloudResult.NotFound -> null
+        }
+    }
+
+    /**
+     * Fetches a specific historical archive page (`portal_snapshot/archive_p{pageNumber}`) for a POS party.
+     */
+    suspend fun fetchPartyPortalArchivePage(
+        networkId: String,
+        partyId: String,
+        pageNumber: Int
+    ): com.example.data.auth.PosPortalArchivePage? = withContext(Dispatchers.IO) {
+        if (pageNumber <= 0) return@withContext null
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) return@withContext null
         val safeNetId = sanitizeNetworkId(networkId)
         val safePartyId = sanitizePathSegment(partyId, "")
         if (safePartyId.isBlank()) return@withContext null
-        when (val res = adapter.getResult("networks/$safeNetId/parties/$safePartyId/portal_snapshot/latest")) {
-            is CloudResult.Found -> com.example.data.auth.PosPortalSnapshot.fromMap(res.value)
+        when (val res = adapter.getResult("networks/$safeNetId/parties/$safePartyId/portal_snapshot/archive_p$pageNumber")) {
+            is CloudResult.Found -> com.example.data.auth.PosPortalArchivePage.fromMap(res.value)
             else -> null
+        }
+    }
+
+    /**
+     * Attaches a Realtime Firestore Snapshot Listener to `networks/{networkId}/parties/{partyId}/portal_snapshot/latest`
+     * so standalone POS devices receive new invoices, receipts, and balance changes instantaneously
+     * and persist them to local Offline Cache.
+     */
+    fun observePartyPortalSnapshot(
+        networkId: String,
+        partyId: String,
+        onUpdate: (com.example.data.auth.PosPortalSnapshot) -> Unit
+    ): com.google.firebase.firestore.ListenerRegistration? {
+        if (firestoreAdapter != null) return null
+        val fs = firestore ?: return null
+        val safeNetId = sanitizeNetworkId(networkId)
+        val safePartyId = sanitizePathSegment(partyId, "")
+        if (safeNetId.isBlank() || safePartyId.isBlank()) return null
+
+        return try {
+            fs.collection("networks")
+                .document(safeNetId)
+                .collection("parties")
+                .document(safePartyId)
+                .collection("portal_snapshot")
+                .document("latest")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        Log.w("FirestoreSyncManager", "observePartyPortalSnapshot error: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    val data = snapshot?.data ?: return@addSnapshotListener
+                    val parsed = com.example.data.auth.PosPortalSnapshot.fromMap(data) ?: return@addSnapshotListener
+                    saveLocalPortalSnapshotCache(safeNetId, safePartyId, parsed)
+                    onUpdate(parsed)
+                }
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "observePartyPortalSnapshot attach error: ${e.message}")
+            null
         }
     }
 

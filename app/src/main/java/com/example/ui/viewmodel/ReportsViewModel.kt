@@ -189,6 +189,16 @@ class ReportsViewModel(
         }
     }
 
+    fun applyPortalSnapshotToStatement(
+        snapshot: PosPortalSnapshot,
+        startEpoch: Long? = _currentPartyStatement.value?.startDateEpochDay,
+        endEpoch: Long? = _currentPartyStatement.value?.endDateEpochDay
+    ) {
+        if (activeRole.value == AppUserRole.POS_MERCHANT || _currentPartyStatement.value == null) {
+            _currentPartyStatement.value = snapshot.toStatementOfAccountReport(startEpoch, endEpoch)
+        }
+    }
+
     fun loadStatementOfAccount(partyId: String, controlAccountCode: String, startEpoch: Long?, endEpoch: Long?) {
         if (partyId.isBlank()) {
             _currentPartyStatement.value = null
@@ -208,13 +218,35 @@ class ReportsViewModel(
                 }
                 if (activeRole.value == AppUserRole.POS_MERCHANT || localReport == null) {
                     val netId = resolveCurrentNetworkId()
+                    // 1. Instant Offline Cache display (zero blank screen when offline or loading)
+                    val existingInMemory = cloudPortalSnapshotState.value?.takeIf {
+                        it.networkId == netId && it.partyId == partyId
+                    }
+                    val cachedSnapshot = existingInMemory ?: syncManager?.loadLocalPortalSnapshotCache(netId, partyId)
+                    if (cachedSnapshot != null) {
+                        cloudPortalSnapshotState.value = cachedSnapshot
+                        if (localReport == null || (localReport.items.isEmpty() && cachedSnapshot.statementLines.isNotEmpty())) {
+                            _currentPartyStatement.value = cachedSnapshot.toStatementOfAccountReport(startEpoch, endEpoch)
+                        }
+                    }
+
+                    // 2. Refresh from cloud (preserving any already-loaded archive pages if latest hasn't changed)
                     val remoteSnapshot = syncManager?.fetchPartyPortalSnapshot(netId, partyId)
                     if (remoteSnapshot != null) {
-                        cloudPortalSnapshotState.value = remoteSnapshot
-                        if (localReport == null || (localReport.items.isEmpty() && remoteSnapshot.statementLines.isNotEmpty())) {
-                            _currentPartyStatement.value = remoteSnapshot.toStatementOfAccountReport()
+                        val effectiveSnapshot = if (
+                            cachedSnapshot != null &&
+                            cachedSnapshot.loadedArchivePages > 0 &&
+                            cachedSnapshot.updatedAtEpochMs == remoteSnapshot.updatedAtEpochMs
+                        ) {
+                            cachedSnapshot
+                        } else {
+                            remoteSnapshot
                         }
-                    } else if (localReport == null) {
+                        cloudPortalSnapshotState.value = effectiveSnapshot
+                        if (localReport == null || (localReport.items.isEmpty() && effectiveSnapshot.statementLines.isNotEmpty())) {
+                            _currentPartyStatement.value = effectiveSnapshot.toStatementOfAccountReport(startEpoch, endEpoch)
+                        }
+                    } else if (localReport == null && cachedSnapshot == null) {
                         cloudPortalSnapshotState.value = null
                         val fallbackName = currentUser.value?.boundPartyName ?: "نقطة بيع"
                         _currentPartyStatement.value = StatementOfAccountReport(

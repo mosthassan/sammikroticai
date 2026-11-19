@@ -362,6 +362,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val posSupportTickets: StateFlow<List<PosSupportTicket>> get() = posWalletViewModel.posSupportTickets
     val pendingPosInboxCount: StateFlow<Int> get() = posWalletViewModel.pendingPosInboxCount
     val cloudPortalSnapshot: StateFlow<PosPortalSnapshot?> get() = posWalletViewModel.cloudPortalSnapshot
+    val isLoadingPortalArchive: StateFlow<Boolean> get() = posWalletViewModel.isLoadingPortalArchive
+    val isBulkRepublishingPosSnapshots: StateFlow<Boolean> get() = posWalletViewModel.isBulkRepublishingPosSnapshots
     val isLinkingPosNetwork: StateFlow<Boolean> get() = posWalletViewModel.isLinkingPosNetwork
     val posCloudSyncStatusByCode: StateFlow<Map<String, String>> get() = posWalletViewModel.posCloudSyncStatusByCode
     val walletVouchers: StateFlow<List<WalletVoucher>> get() = posWalletViewModel.walletVouchers
@@ -593,6 +595,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun switchPosNetwork(link: LinkedPosNetwork) = posWalletViewModel.switchPosNetwork(link)
     fun refreshActivePosNetworkData() = posWalletViewModel.refreshActivePosNetworkData()
     fun publishPosPortalSnapshotForParty(partyId: String) = posWalletViewModel.publishPosPortalSnapshotForParty(partyId)
+    fun republishAllPosPortalSnapshots(onComplete: (succeeded: Int, total: Int) -> Unit = { _, _ -> }) =
+        posWalletViewModel.republishAllPosPortalSnapshots(onComplete)
+    fun startPosPortalSnapshotRealtimeSync() =
+        posWalletViewModel.startPosPortalSnapshotRealtimeSync { snapshot ->
+            reportsViewModel.applyPortalSnapshotToStatement(snapshot)
+        }
+    fun stopPosPortalSnapshotRealtimeSync() = posWalletViewModel.stopPosPortalSnapshotRealtimeSync()
+    fun loadNextPosPortalArchivePage() =
+        posWalletViewModel.loadNextPosPortalArchivePage { merged ->
+            reportsViewModel.applyPortalSnapshotToStatement(merged)
+        }
     fun getDocumentVerificationStatus(documentId: String, partyId: String = ""): DocumentVerificationRecord =
         posWalletViewModel.getDocumentVerificationStatus(documentId, partyId)
     fun confirmDocumentReceiptByPos(documentId: String, partyId: String, onConfirmed: (DocumentVerificationRecord) -> Unit = {}) =

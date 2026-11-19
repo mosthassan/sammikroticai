@@ -93,6 +93,7 @@ fun PosMerchantPortalScreen(
     val allSupportTickets by viewModel.posSupportTickets.collectAsStateWithLifecycle()
     val linkedPosNetworks by viewModel.linkedPosNetworks.collectAsStateWithLifecycle()
     val cloudPortalSnapshot by viewModel.cloudPortalSnapshot.collectAsStateWithLifecycle()
+    val isLoadingPortalArchive by viewModel.isLoadingPortalArchive.collectAsStateWithLifecycle()
     val isLinkingPosNetwork by viewModel.isLinkingPosNetwork.collectAsStateWithLifecycle()
     val networkConfig by viewModel.networkRepository.config.collectAsStateWithLifecycle()
     val currentThemeMode by viewModel.themeMode.collectAsStateWithLifecycle()
@@ -140,6 +141,15 @@ fun PosMerchantPortalScreen(
             viewModel.syncPartyVerificationsWithCloud(boundPartyId)
             viewModel.syncPosOrdersAndTicketsWithCloud(boundPartyId)
             viewModel.startSmartWalletRealtimeSync()
+        }
+    }
+
+    DisposableEffect(currentNetworkId, boundPartyId) {
+        if (boundPartyId.isNotBlank()) {
+            viewModel.startPosPortalSnapshotRealtimeSync()
+        }
+        onDispose {
+            viewModel.stopPosPortalSnapshotRealtimeSync()
         }
     }
 
@@ -751,6 +761,39 @@ fun PosMerchantPortalScreen(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            val openingMinor = report?.openingBalanceMinor ?: 0L
+                            if (openingMinor != 0L) {
+                                item(key = "pos_opening_balance_banner") {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MikroTikCyan.copy(alpha = 0.12f),
+                                        border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.4f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "الرصيد الافتتاحي المرحّل لما قبل هذه الصفحة:",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MikroTikCyan
+                                            )
+                                            Text(
+                                                text = Money(openingMinor, curr).format(),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = MikroTikCyan
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             items(filteredStatementItems, key = { "${it.entryId}_${it.docId}" }) { item ->
                                 val verification = verificationsMap[item.docId]
                                     ?: DocumentVerificationRecord(
@@ -775,6 +818,38 @@ fun PosMerchantPortalScreen(
                                         disputeNoteInput = verification.disputeNote
                                     }
                                 )
+                            }
+                            if (cloudPortalSnapshot?.hasMoreArchivePages == true) {
+                                item(key = "pos_load_more_statement_archive") {
+                                    val remaining = cloudPortalSnapshot?.remainingArchivePages ?: 0
+                                    OutlinedButton(
+                                        onClick = { viewModel.loadNextPosPortalArchivePage() },
+                                        enabled = !isLoadingPortalArchive,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, MikroTikCyan),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp)
+                                            .testTag("pos_load_older_archive_btn")
+                                    ) {
+                                        if (isLoadingPortalArchive) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MikroTikCyan
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("جاري تحميل السجل التاريخي الأقدم...")
+                                        } else {
+                                            Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                "تحميل الفواتير والحركات الأقدم (متبقي $remaining صفحة)",
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
