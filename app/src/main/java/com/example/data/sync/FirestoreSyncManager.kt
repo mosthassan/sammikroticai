@@ -2061,12 +2061,20 @@ class FirestoreSyncManager(
         if (adapter.isAvailable()) {
             try {
                 val remoteMaps: List<Map<String, Any?>> = when {
-                    effectiveRole == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank() -> {
-                        val byAgent = adapter.queryCollection("networks/$safeNetId/pos_orders", "assignedAgentId", primaryAgentId)
+                    effectiveRole == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT -> {
+                        val byAgent = if (primaryAgentId.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_orders", "assignedAgentId", primaryAgentId)
+                        } else emptyList()
                         val byTargetUid = if (cleanUid.isNotBlank()) {
                             adapter.queryCollection("networks/$safeNetId/pos_orders", "targetRecipientUid", cleanUid)
                         } else emptyList()
-                        byAgent + byTargetUid
+                        val bySenderUid = if (cleanUid.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_orders", "senderUid", cleanUid)
+                        } else emptyList()
+                        val bySenderAgent = if (primaryAgentId.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_orders", "senderAgentId", primaryAgentId)
+                        } else emptyList()
+                        byAgent + byTargetUid + bySenderUid + bySenderAgent
                     }
                     !partyId.isNullOrBlank() -> {
                         adapter.queryCollection("networks/$safeNetId/pos_orders", "partyId", partyId.trim())
@@ -2194,12 +2202,20 @@ class FirestoreSyncManager(
         if (adapter.isAvailable()) {
             try {
                 val remoteMaps: List<Map<String, Any?>> = when {
-                    effectiveRole == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank() -> {
-                        val byAgent = adapter.queryCollection("networks/$safeNetId/pos_tickets", "assignedAgentId", primaryAgentId)
+                    effectiveRole == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT -> {
+                        val byAgent = if (primaryAgentId.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_tickets", "assignedAgentId", primaryAgentId)
+                        } else emptyList()
                         val byTargetUid = if (cleanUid.isNotBlank()) {
                             adapter.queryCollection("networks/$safeNetId/pos_tickets", "targetRecipientUid", cleanUid)
                         } else emptyList()
-                        byAgent + byTargetUid
+                        val bySenderUid = if (cleanUid.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_tickets", "senderUid", cleanUid)
+                        } else emptyList()
+                        val bySenderAgent = if (primaryAgentId.isNotBlank()) {
+                            adapter.queryCollection("networks/$safeNetId/pos_tickets", "senderAgentId", primaryAgentId)
+                        } else emptyList()
+                        byAgent + byTargetUid + bySenderUid + bySenderAgent
                     }
                     !partyId.isNullOrBlank() -> {
                         adapter.queryCollection("networks/$safeNetId/pos_tickets", "partyId", partyId.trim())

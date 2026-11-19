@@ -1616,7 +1616,15 @@ class AuthManager(private val context: Context) {
         orderId: String? = null,
         createdAtEpochMs: Long = System.currentTimeMillis(),
         assignedAgentId: String? = null,
-        targetRecipientUid: String? = null
+        targetRecipientUid: String? = null,
+        senderRole: AppUserRole = AppUserRole.POS_MERCHANT,
+        senderUid: String? = null,
+        senderAgentId: String? = null,
+        targetRole: AppUserRole = if (senderRole == AppUserRole.DISTRIBUTOR_AGENT || assignedAgentId.isNullOrBlank()) {
+            AppUserRole.NETWORK_OWNER
+        } else {
+            AppUserRole.DISTRIBUTOR_AGENT
+        }
     ): PosRestockOrder {
         val validItems = items.filter { it.requestedQuantity > 0 && it.packageName.isNotBlank() }
         require(validItems.isNotEmpty()) { "يرجى تحديد باقة واحدة على الأقل بكمية أكبر من صفر" }
@@ -1627,7 +1635,9 @@ class AuthManager(private val context: Context) {
             orderId = cleanOrderId,
             networkId = networkId.trim().ifBlank { "DEFAULT_ORG" },
             partyId = partyId.trim(),
-            partyName = partyName.trim().ifBlank { "نقطة بيع" },
+            partyName = partyName.trim().ifBlank {
+                if (senderRole == AppUserRole.DISTRIBUTOR_AGENT) "وكيل توزيع" else "نقطة بيع"
+            },
             createdAtEpochMs = createdAtEpochMs,
             items = validItems,
             note = note?.trim()?.takeIf { it.isNotBlank() },
@@ -1635,7 +1645,11 @@ class AuthManager(private val context: Context) {
             handledBy = null,
             updatedAtEpochMs = createdAtEpochMs,
             assignedAgentId = assignedAgentId?.trim()?.takeIf { it.isNotBlank() },
-            targetRecipientUid = targetRecipientUid?.trim()?.takeIf { it.isNotBlank() }
+            targetRecipientUid = targetRecipientUid?.trim()?.takeIf { it.isNotBlank() },
+            senderRole = senderRole,
+            senderUid = senderUid?.trim()?.takeIf { it.isNotBlank() },
+            senderAgentId = senderAgentId?.trim()?.takeIf { it.isNotBlank() },
+            targetRole = targetRole
         )
         val currentList = _posRestockOrders.value.toMutableList()
         val existingIdx = currentList.indexOfFirst { it.orderId == cleanOrderId }
@@ -1700,7 +1714,15 @@ class AuthManager(private val context: Context) {
         ticketId: String? = null,
         createdAtEpochMs: Long = System.currentTimeMillis(),
         assignedAgentId: String? = null,
-        targetRecipientUid: String? = null
+        targetRecipientUid: String? = null,
+        senderRole: AppUserRole = AppUserRole.POS_MERCHANT,
+        senderUid: String? = null,
+        senderAgentId: String? = null,
+        targetRole: AppUserRole = if (senderRole == AppUserRole.DISTRIBUTOR_AGENT || assignedAgentId.isNullOrBlank()) {
+            AppUserRole.NETWORK_OWNER
+        } else {
+            AppUserRole.DISTRIBUTOR_AGENT
+        }
     ): PosSupportTicket {
         val cleanMsg = message.trim()
         require(cleanMsg.isNotBlank()) { "يرجى كتابة تفاصيل البلاغ أو المشكلة" }
@@ -1711,7 +1733,9 @@ class AuthManager(private val context: Context) {
             ticketId = cleanTicketId,
             networkId = networkId.trim().ifBlank { "DEFAULT_ORG" },
             partyId = partyId.trim(),
-            partyName = partyName.trim().ifBlank { "نقطة بيع" },
+            partyName = partyName.trim().ifBlank {
+                if (senderRole == AppUserRole.DISTRIBUTOR_AGENT) "وكيل توزيع" else "نقطة بيع"
+            },
             category = category,
             voucherCode = voucherCode?.trim()?.takeIf { it.isNotBlank() },
             message = cleanMsg,
@@ -1720,7 +1744,11 @@ class AuthManager(private val context: Context) {
             createdAtEpochMs = createdAtEpochMs,
             resolvedAtEpochMs = null,
             assignedAgentId = assignedAgentId?.trim()?.takeIf { it.isNotBlank() },
-            targetRecipientUid = targetRecipientUid?.trim()?.takeIf { it.isNotBlank() }
+            targetRecipientUid = targetRecipientUid?.trim()?.takeIf { it.isNotBlank() },
+            senderRole = senderRole,
+            senderUid = senderUid?.trim()?.takeIf { it.isNotBlank() },
+            senderAgentId = senderAgentId?.trim()?.takeIf { it.isNotBlank() },
+            targetRole = targetRole
         )
         val currentList = _posSupportTickets.value.toMutableList()
         val existingIdx = currentList.indexOfFirst { it.ticketId == cleanTicketId }

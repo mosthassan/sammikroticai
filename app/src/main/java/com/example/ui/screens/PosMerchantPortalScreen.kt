@@ -1176,11 +1176,28 @@ fun PosMerchantPortalScreen(
         )
     }
 
+    val portalAccessCodes by viewModel.accessCodes.collectAsStateWithLifecycle()
+    val assignedAgentIdForPos = session?.assignedAgentId?.takeIf { it.isNotBlank() }
+        ?: partyEntity.assignedAgentId?.takeIf { it.isNotBlank() }
+    val posRecipientLabel = remember(assignedAgentIdForPos, portalAccessCodes, networkName) {
+        if (!assignedAgentIdForPos.isNullOrBlank()) {
+            val matchedAgentName = portalAccessCodes.firstOrNull { entry ->
+                entry.role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT &&
+                    (entry.agentId.equals(assignedAgentIdForPos, ignoreCase = true) ||
+                        entry.code.equals(assignedAgentIdForPos, ignoreCase = true))
+            }?.agentName?.takeIf { it.isNotBlank() }
+            "سيُرسل إلى الوكيل: ${matchedAgentName ?: assignedAgentIdForPos}"
+        } else {
+            "سيُرسل إلى: إدارة الشبكة ($networkName)"
+        }
+    }
+
     // Phase 3: New POS Restock Order Dialog ("📦 طلب دفعة كروت جديدة")
     if (showNewRestockOrderDialog) {
         PosNewRestockOrderDialog(
             packages = portalPackages,
             partyName = partyEntity.name,
+            recipientLabel = posRecipientLabel,
             onDismiss = { showNewRestockOrderDialog = false },
             onSubmitInApp = { items, note ->
                 viewModel.submitPosRestockOrder(
@@ -1211,6 +1228,7 @@ fun PosMerchantPortalScreen(
     // Phase 3: New Support / Complaint Ticket Dialog ("💬 مراسلة الإدارة / إبلاغ عن مشكلة")
     if (showNewSupportTicketDialog) {
         PosNewSupportTicketDialog(
+            recipientLabel = posRecipientLabel,
             onDismiss = { showNewSupportTicketDialog = false },
             onSubmitTicket = { category, voucherCode, message ->
                 viewModel.submitPosSupportTicket(
@@ -1580,6 +1598,7 @@ private fun formatDocTypeAr(docType: String): String {
 private fun PosNewRestockOrderDialog(
     packages: List<CardPackageEntity>,
     partyName: String,
+    recipientLabel: String = "",
     onDismiss: () -> Unit,
     onSubmitInApp: (items: List<PosRestockOrderItem>, note: String?) -> Unit,
     onSubmitAndShareWhatsApp: (items: List<PosRestockOrderItem>, note: String?) -> Unit
@@ -1659,6 +1678,21 @@ private fun PosNewRestockOrderDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (recipientLabel.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MikroTikCyan.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = recipientLabel,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MikroTikCyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         },
         text = {
@@ -1956,6 +1990,7 @@ private fun PosRestockOrderHistoryCard(
 
 @Composable
 private fun PosNewSupportTicketDialog(
+    recipientLabel: String = "",
     onDismiss: () -> Unit,
     onSubmitTicket: (category: TicketCategory, voucherCode: String?, message: String) -> Unit
 ) {
@@ -1966,11 +2001,28 @@ private fun PosNewSupportTicketDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(
-                text = "💬 مراسلة الإدارة / إبلاغ عن مشكلة",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "💬 إرسال رسالة / إبلاغ عن مشكلة",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                if (recipientLabel.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = SemanticWarningAmber.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = recipientLabel,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SemanticWarningAmber,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
         },
         text = {
             Column(

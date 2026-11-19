@@ -353,45 +353,87 @@ service cloud.firestore {
         && request.auth.uid == networkId;
     }
 
-    // POS Restock Orders (Strict Agent Scoping: Agents read/update ONLY orders assigned to them)
+    // POS & Agent Restock Orders (Strict Hierarchical Scoping:
+    // - Owner reads/writes all network orders
+    // - Agent reads incoming POS orders assigned to them AND outgoing orders they sent to Owner
+    // - Agent updates ONLY incoming POS orders (cannot self-approve their own outgoing orders to Owner)
+    // - POS reads/creates/updates ONLY their own POS orders)
     match /networks/{networkId}/pos_orders/{orderId} {
-      allow read: if signedIn()
+      allow get: if signedIn()
         && (request.auth.uid == networkId
             || (isAuthorizedAgentOfNetwork(networkId)
                 && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
-                    || resource.data.get('targetRecipientUid', '') == request.auth.uid))
-            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid
+                    || resource.data.get('senderUid', '') == request.auth.uid
+                    || resource.data.get('senderAgentId', '') == callerAgentId(networkId)))
+            || (resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
+                && isLinkedPosForParty(networkId, resource.data.get('partyId', ''))));
+      allow list: if signedIn()
+        && (request.auth.uid == networkId
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.assignedAgentId == callerAgentId(networkId)
+                    || resource.data.targetRecipientUid == request.auth.uid
+                    || resource.data.senderUid == request.auth.uid
+                    || resource.data.senderAgentId == callerAgentId(networkId)))
+            || isLinkedPosForParty(networkId, resource.data.partyId));
       allow create: if signedIn()
         && (request.auth.uid == networkId
-            || isAuthorizedAgentOfNetwork(networkId)
-            || isLinkedPosForParty(networkId, request.resource.data.get('partyId', '')));
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (request.resource.data.get('senderUid', '') == request.auth.uid
+                    || request.resource.data.get('senderAgentId', '') == callerAgentId(networkId)
+                    || request.resource.data.get('assignedAgentId', '') == callerAgentId(networkId)))
+            || (request.resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
+                && isLinkedPosForParty(networkId, request.resource.data.get('partyId', ''))));
       allow update: if signedIn()
         && (request.auth.uid == networkId
             || (isAuthorizedAgentOfNetwork(networkId)
+                && resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
                 && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
                     || resource.data.get('targetRecipientUid', '') == request.auth.uid))
-            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+            || (resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
+                && isLinkedPosForParty(networkId, resource.data.get('partyId', ''))));
       allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
     }
 
-    // POS Support Tickets (Strict Agent Scoping: Agents read/update ONLY tickets assigned to them)
+    // POS & Agent Support Tickets (Strict Hierarchical Scoping:
+    // - Owner reads/writes all network tickets
+    // - Agent reads incoming POS tickets assigned to them AND outgoing tickets they sent to Owner
+    // - Agent updates ONLY incoming POS tickets (cannot self-resolve their own outgoing tickets to Owner)
+    // - POS reads/creates/updates ONLY their own POS tickets)
     match /networks/{networkId}/pos_tickets/{ticketId} {
-      allow read: if signedIn()
+      allow get: if signedIn()
         && (request.auth.uid == networkId
             || (isAuthorizedAgentOfNetwork(networkId)
                 && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
-                    || resource.data.get('targetRecipientUid', '') == request.auth.uid))
-            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+                    || resource.data.get('targetRecipientUid', '') == request.auth.uid
+                    || resource.data.get('senderUid', '') == request.auth.uid
+                    || resource.data.get('senderAgentId', '') == callerAgentId(networkId)))
+            || (resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
+                && isLinkedPosForParty(networkId, resource.data.get('partyId', ''))));
+      allow list: if signedIn()
+        && (request.auth.uid == networkId
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (resource.data.assignedAgentId == callerAgentId(networkId)
+                    || resource.data.targetRecipientUid == request.auth.uid
+                    || resource.data.senderUid == request.auth.uid
+                    || resource.data.senderAgentId == callerAgentId(networkId)))
+            || isLinkedPosForParty(networkId, resource.data.partyId));
       allow create: if signedIn()
         && (request.auth.uid == networkId
-            || isAuthorizedAgentOfNetwork(networkId)
-            || isLinkedPosForParty(networkId, request.resource.data.get('partyId', '')));
+            || (isAuthorizedAgentOfNetwork(networkId)
+                && (request.resource.data.get('senderUid', '') == request.auth.uid
+                    || request.resource.data.get('senderAgentId', '') == callerAgentId(networkId)
+                    || request.resource.data.get('assignedAgentId', '') == callerAgentId(networkId)))
+            || (request.resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
+                && isLinkedPosForParty(networkId, request.resource.data.get('partyId', ''))));
       allow update: if signedIn()
         && (request.auth.uid == networkId
             || (isAuthorizedAgentOfNetwork(networkId)
+                && resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
                 && (resource.data.get('assignedAgentId', '') == callerAgentId(networkId)
                     || resource.data.get('targetRecipientUid', '') == request.auth.uid))
-            || isLinkedPosForParty(networkId, resource.data.get('partyId', '')));
+            || (resource.data.get('senderRole', 'POS_MERCHANT') != 'DISTRIBUTOR_AGENT'
+                && isLinkedPosForParty(networkId, resource.data.get('partyId', ''))));
       allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
     }
 

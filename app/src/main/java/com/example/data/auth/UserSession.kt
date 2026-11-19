@@ -702,13 +702,51 @@ data class PosRestockOrder(
     val handledBy: String? = null,
     val updatedAtEpochMs: Long = createdAtEpochMs,
     val assignedAgentId: String? = null,
-    val targetRecipientUid: String? = null
+    val targetRecipientUid: String? = null,
+    val senderRole: AppUserRole = AppUserRole.POS_MERCHANT,
+    val senderUid: String? = null,
+    val senderAgentId: String? = null,
+    val targetRole: AppUserRole = if (!assignedAgentId.isNullOrBlank()) AppUserRole.DISTRIBUTOR_AGENT else AppUserRole.NETWORK_OWNER
 ) {
     val estimatedTotal: Long
         get() = items.sumOf { it.lineTotal }
 
     val totalRequestedCards: Int
         get() = items.sumOf { it.requestedQuantity }
+
+    val isFromAgent: Boolean
+        get() = senderRole == AppUserRole.DISTRIBUTOR_AGENT
+
+    fun isSentByAgent(
+        currentAgentIds: Set<String> = emptySet(),
+        currentUid: String? = null
+    ): Boolean {
+        if (!isFromAgent) return false
+        val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val cleanUid = currentUid?.trim().orEmpty()
+        val orderSenderUid = senderUid?.trim().orEmpty()
+        val orderSenderAgent = senderAgentId?.trim().orEmpty()
+        val matchesSenderUid = cleanUid.isNotBlank() && orderSenderUid.equals(cleanUid, ignoreCase = true)
+        val matchesSenderAgent = orderSenderAgent.isNotBlank() && normalizedIds.any { it.equals(orderSenderAgent, ignoreCase = true) }
+        val matchesPartyAsAgent = partyId.isNotBlank() && normalizedIds.any { it.equals(partyId.trim(), ignoreCase = true) }
+        return matchesSenderUid || matchesSenderAgent || matchesPartyAsAgent
+    }
+
+    fun isIncomingToAgent(
+        currentAgentIds: Set<String> = emptySet(),
+        currentUid: String? = null,
+        assignedPartyIds: Set<String> = emptySet()
+    ): Boolean {
+        if (isFromAgent) return false
+        val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val cleanUid = currentUid?.trim().orEmpty()
+        val orderAgent = assignedAgentId?.trim().orEmpty()
+        val orderTargetUid = targetRecipientUid?.trim().orEmpty()
+        val matchesAgent = orderAgent.isNotBlank() && normalizedIds.any { it.equals(orderAgent, ignoreCase = true) }
+        val matchesTargetUid = cleanUid.isNotBlank() && orderTargetUid.equals(cleanUid, ignoreCase = true)
+        val matchesAssignedParty = partyId.isNotBlank() && assignedPartyIds.contains(partyId)
+        return matchesAgent || matchesTargetUid || matchesAssignedParty
+    }
 
     fun isVisibleToRole(
         role: AppUserRole,
@@ -720,18 +758,12 @@ data class PosRestockOrder(
         return when (role) {
             AppUserRole.NETWORK_OWNER -> true
             AppUserRole.DISTRIBUTOR_AGENT -> {
-                val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
-                val cleanUid = currentUid?.trim().orEmpty()
-                val orderAgent = assignedAgentId?.trim().orEmpty()
-                val orderTargetUid = targetRecipientUid?.trim().orEmpty()
-                val matchesAgent = orderAgent.isNotBlank() && normalizedIds.any { it.equals(orderAgent, ignoreCase = true) }
-                val matchesTargetUid = cleanUid.isNotBlank() && orderTargetUid.equals(cleanUid, ignoreCase = true)
-                val matchesAssignedParty = partyId.isNotBlank() && assignedPartyIds.contains(partyId)
-                matchesAgent || matchesTargetUid || matchesAssignedParty
+                isIncomingToAgent(currentAgentIds, currentUid, assignedPartyIds) ||
+                    isSentByAgent(currentAgentIds, currentUid)
             }
             AppUserRole.POS_MERCHANT -> {
                 val cleanParty = boundPartyId?.trim().orEmpty()
-                cleanParty.isNotBlank() && partyId.trim() == cleanParty
+                !isFromAgent && cleanParty.isNotBlank() && partyId.trim() == cleanParty
             }
         }
     }
@@ -740,7 +772,8 @@ data class PosRestockOrder(
         val itemsSummary = items.joinToString(" + ") { "${it.requestedQuantity} × ${it.packageName}" }
         val notePart = if (!note.isNullOrBlank()) "\nملاحظة: $note" else ""
         val netPart = if (networkName.isNotBlank()) " ($networkName)" else ""
-        return "تذكير بطلب دفعة كروت رقم #$orderId من نقطة البيع: $partyName$netPart\n" +
+        val senderLabel = if (isFromAgent) "وكيل التوزيع: $partyName" else "نقطة البيع: $partyName"
+        return "تذكير بطلب دفعة كروت رقم #$orderId من $senderLabel$netPart\n" +
             "الحالة الحالية: ${status.badgeAr}\n" +
             "الأصناف المطلوبة: $itemsSummary\n" +
             "الإجمالي التقديري: $estimatedTotal ر.ي$notePart"
@@ -758,7 +791,11 @@ data class PosRestockOrder(
         "handledBy" to (handledBy ?: ""),
         "updatedAtEpochMs" to updatedAtEpochMs,
         "assignedAgentId" to (assignedAgentId ?: ""),
-        "targetRecipientUid" to (targetRecipientUid ?: "")
+        "targetRecipientUid" to (targetRecipientUid ?: ""),
+        "senderRole" to senderRole.name,
+        "senderUid" to (senderUid ?: ""),
+        "senderAgentId" to (senderAgentId ?: ""),
+        "targetRole" to targetRole.name
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -776,6 +813,10 @@ data class PosRestockOrder(
         put("updatedAtEpochMs", updatedAtEpochMs)
         put("assignedAgentId", assignedAgentId ?: "")
         put("targetRecipientUid", targetRecipientUid ?: "")
+        put("senderRole", senderRole.name)
+        put("senderUid", senderUid ?: "")
+        put("senderAgentId", senderAgentId ?: "")
+        put("targetRole", targetRole.name)
     }
 
     companion object {
@@ -787,19 +828,36 @@ data class PosRestockOrder(
             val rawItems = map["items"] as? List<Map<String, Any?>> ?: emptyList()
             val parsedItems = rawItems.mapNotNull { PosRestockOrderItem.fromMap(it) }
             val created = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
+            val parsedAssignedAgent = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            val parsedSenderRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(map["senderRole"]?.toString()?.trim(), ignoreCase = true)
+            } ?: AppUserRole.POS_MERCHANT
+            val parsedTargetRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(map["targetRole"]?.toString()?.trim(), ignoreCase = true)
+            } ?: if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT || parsedAssignedAgent.isNullOrBlank()) {
+                AppUserRole.NETWORK_OWNER
+            } else {
+                AppUserRole.DISTRIBUTOR_AGENT
+            }
             return PosRestockOrder(
                 orderId = id,
                 networkId = map["networkId"]?.toString()?.trim().orEmpty().ifBlank { "DEFAULT_ORG" },
                 partyId = map["partyId"]?.toString()?.trim().orEmpty(),
-                partyName = map["partyName"]?.toString()?.trim().orEmpty().ifBlank { "نقطة بيع" },
+                partyName = map["partyName"]?.toString()?.trim().orEmpty().ifBlank {
+                    if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT) "وكيل توزيع" else "نقطة بيع"
+                },
                 createdAtEpochMs = created,
                 items = parsedItems,
                 note = map["note"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
                 status = RestockOrderStatus.fromNameOrDefault(map["status"]?.toString()),
                 handledBy = map["handledBy"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
                 updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: created,
-                assignedAgentId = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
-                targetRecipientUid = map["targetRecipientUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                assignedAgentId = parsedAssignedAgent,
+                targetRecipientUid = map["targetRecipientUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                senderRole = parsedSenderRole,
+                senderUid = map["senderUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                senderAgentId = map["senderAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                targetRole = parsedTargetRole
             )
         }
 
@@ -815,19 +873,36 @@ data class PosRestockOrder(
                 }
             }
             val created = json.optLong("createdAtEpochMs", System.currentTimeMillis())
+            val parsedAssignedAgent = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() }
+            val parsedSenderRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(json.optString("senderRole", "").trim(), ignoreCase = true)
+            } ?: AppUserRole.POS_MERCHANT
+            val parsedTargetRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(json.optString("targetRole", "").trim(), ignoreCase = true)
+            } ?: if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT || parsedAssignedAgent.isNullOrBlank()) {
+                AppUserRole.NETWORK_OWNER
+            } else {
+                AppUserRole.DISTRIBUTOR_AGENT
+            }
             return PosRestockOrder(
                 orderId = id,
                 networkId = json.optString("networkId", "DEFAULT_ORG").ifBlank { "DEFAULT_ORG" },
                 partyId = json.optString("partyId", "").trim(),
-                partyName = json.optString("partyName", "نقطة بيع").trim().ifBlank { "نقطة بيع" },
+                partyName = json.optString("partyName", "").trim().ifBlank {
+                    if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT) "وكيل توزيع" else "نقطة بيع"
+                },
                 createdAtEpochMs = created,
                 items = parsedItems,
                 note = json.optString("note", "").trim().takeIf { it.isNotBlank() },
                 status = RestockOrderStatus.fromNameOrDefault(json.optString("status")),
                 handledBy = json.optString("handledBy", "").trim().takeIf { it.isNotBlank() },
                 updatedAtEpochMs = json.optLong("updatedAtEpochMs", created),
-                assignedAgentId = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() },
-                targetRecipientUid = json.optString("targetRecipientUid", "").trim().takeIf { it.isNotBlank() }
+                assignedAgentId = parsedAssignedAgent,
+                targetRecipientUid = json.optString("targetRecipientUid", "").trim().takeIf { it.isNotBlank() },
+                senderRole = parsedSenderRole,
+                senderUid = json.optString("senderUid", "").trim().takeIf { it.isNotBlank() },
+                senderAgentId = json.optString("senderAgentId", "").trim().takeIf { it.isNotBlank() },
+                targetRole = parsedTargetRole
             )
         }
     }
@@ -870,7 +945,7 @@ enum class TicketStatus(
 }
 
 /**
- * Direct Support & Complaint Ticket (`بلاغ أو شكوى من نقطة البيع`).
+ * Direct Support & Complaint Ticket (`بلاغ أو شكوى من نقطة البيع أو وكيل التوزيع`).
  * Synced under `networks/{networkId}/pos_tickets/{ticketId}` with full local storage fallback.
  */
 data class PosSupportTicket(
@@ -886,8 +961,46 @@ data class PosSupportTicket(
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val resolvedAtEpochMs: Long? = null,
     val assignedAgentId: String? = null,
-    val targetRecipientUid: String? = null
+    val targetRecipientUid: String? = null,
+    val senderRole: AppUserRole = AppUserRole.POS_MERCHANT,
+    val senderUid: String? = null,
+    val senderAgentId: String? = null,
+    val targetRole: AppUserRole = if (!assignedAgentId.isNullOrBlank()) AppUserRole.DISTRIBUTOR_AGENT else AppUserRole.NETWORK_OWNER
 ) {
+    val isFromAgent: Boolean
+        get() = senderRole == AppUserRole.DISTRIBUTOR_AGENT
+
+    fun isSentByAgent(
+        currentAgentIds: Set<String> = emptySet(),
+        currentUid: String? = null
+    ): Boolean {
+        if (!isFromAgent) return false
+        val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val cleanUid = currentUid?.trim().orEmpty()
+        val ticketSenderUid = senderUid?.trim().orEmpty()
+        val ticketSenderAgent = senderAgentId?.trim().orEmpty()
+        val matchesSenderUid = cleanUid.isNotBlank() && ticketSenderUid.equals(cleanUid, ignoreCase = true)
+        val matchesSenderAgent = ticketSenderAgent.isNotBlank() && normalizedIds.any { it.equals(ticketSenderAgent, ignoreCase = true) }
+        val matchesPartyAsAgent = partyId.isNotBlank() && normalizedIds.any { it.equals(partyId.trim(), ignoreCase = true) }
+        return matchesSenderUid || matchesSenderAgent || matchesPartyAsAgent
+    }
+
+    fun isIncomingToAgent(
+        currentAgentIds: Set<String> = emptySet(),
+        currentUid: String? = null,
+        assignedPartyIds: Set<String> = emptySet()
+    ): Boolean {
+        if (isFromAgent) return false
+        val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val cleanUid = currentUid?.trim().orEmpty()
+        val ticketAgent = assignedAgentId?.trim().orEmpty()
+        val ticketTargetUid = targetRecipientUid?.trim().orEmpty()
+        val matchesAgent = ticketAgent.isNotBlank() && normalizedIds.any { it.equals(ticketAgent, ignoreCase = true) }
+        val matchesTargetUid = cleanUid.isNotBlank() && ticketTargetUid.equals(cleanUid, ignoreCase = true)
+        val matchesAssignedParty = partyId.isNotBlank() && assignedPartyIds.contains(partyId)
+        return matchesAgent || matchesTargetUid || matchesAssignedParty
+    }
+
     fun isVisibleToRole(
         role: AppUserRole,
         currentAgentIds: Set<String> = emptySet(),
@@ -898,18 +1011,12 @@ data class PosSupportTicket(
         return when (role) {
             AppUserRole.NETWORK_OWNER -> true
             AppUserRole.DISTRIBUTOR_AGENT -> {
-                val normalizedIds = currentAgentIds.map { it.trim() }.filter { it.isNotBlank() }.toSet()
-                val cleanUid = currentUid?.trim().orEmpty()
-                val ticketAgent = assignedAgentId?.trim().orEmpty()
-                val ticketTargetUid = targetRecipientUid?.trim().orEmpty()
-                val matchesAgent = ticketAgent.isNotBlank() && normalizedIds.any { it.equals(ticketAgent, ignoreCase = true) }
-                val matchesTargetUid = cleanUid.isNotBlank() && ticketTargetUid.equals(cleanUid, ignoreCase = true)
-                val matchesAssignedParty = partyId.isNotBlank() && assignedPartyIds.contains(partyId)
-                matchesAgent || matchesTargetUid || matchesAssignedParty
+                isIncomingToAgent(currentAgentIds, currentUid, assignedPartyIds) ||
+                    isSentByAgent(currentAgentIds, currentUid)
             }
             AppUserRole.POS_MERCHANT -> {
                 val cleanParty = boundPartyId?.trim().orEmpty()
-                cleanParty.isNotBlank() && partyId.trim() == cleanParty
+                !isFromAgent && cleanParty.isNotBlank() && partyId.trim() == cleanParty
             }
         }
     }
@@ -927,7 +1034,11 @@ data class PosSupportTicket(
         "createdAtEpochMs" to createdAtEpochMs,
         "resolvedAtEpochMs" to (resolvedAtEpochMs ?: -1L),
         "assignedAgentId" to (assignedAgentId ?: ""),
-        "targetRecipientUid" to (targetRecipientUid ?: "")
+        "targetRecipientUid" to (targetRecipientUid ?: ""),
+        "senderRole" to senderRole.name,
+        "senderUid" to (senderUid ?: ""),
+        "senderAgentId" to (senderAgentId ?: ""),
+        "targetRole" to targetRole.name
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -944,6 +1055,10 @@ data class PosSupportTicket(
         put("resolvedAtEpochMs", resolvedAtEpochMs ?: -1L)
         put("assignedAgentId", assignedAgentId ?: "")
         put("targetRecipientUid", targetRecipientUid ?: "")
+        put("senderRole", senderRole.name)
+        put("senderUid", senderUid ?: "")
+        put("senderAgentId", senderAgentId ?: "")
+        put("targetRole", targetRole.name)
     }
 
     companion object {
@@ -952,11 +1067,24 @@ data class PosSupportTicket(
             val id = map["ticketId"]?.toString()?.trim().orEmpty()
             if (id.isBlank()) return null
             val resolvedRaw = (map["resolvedAtEpochMs"] as? Number)?.toLong() ?: -1L
+            val parsedAssignedAgent = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            val parsedSenderRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(map["senderRole"]?.toString()?.trim(), ignoreCase = true)
+            } ?: AppUserRole.POS_MERCHANT
+            val parsedTargetRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(map["targetRole"]?.toString()?.trim(), ignoreCase = true)
+            } ?: if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT || parsedAssignedAgent.isNullOrBlank()) {
+                AppUserRole.NETWORK_OWNER
+            } else {
+                AppUserRole.DISTRIBUTOR_AGENT
+            }
             return PosSupportTicket(
                 ticketId = id,
                 networkId = map["networkId"]?.toString()?.trim().orEmpty().ifBlank { "DEFAULT_ORG" },
                 partyId = map["partyId"]?.toString()?.trim().orEmpty(),
-                partyName = map["partyName"]?.toString()?.trim().orEmpty().ifBlank { "نقطة بيع" },
+                partyName = map["partyName"]?.toString()?.trim().orEmpty().ifBlank {
+                    if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT) "وكيل توزيع" else "نقطة بيع"
+                },
                 category = TicketCategory.fromNameOrDefault(map["category"]?.toString()),
                 voucherCode = map["voucherCode"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
                 message = map["message"]?.toString()?.trim().orEmpty(),
@@ -964,8 +1092,12 @@ data class PosSupportTicket(
                 adminReply = map["adminReply"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
                 createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis(),
                 resolvedAtEpochMs = resolvedRaw.takeIf { it > 0L },
-                assignedAgentId = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
-                targetRecipientUid = map["targetRecipientUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                assignedAgentId = parsedAssignedAgent,
+                targetRecipientUid = map["targetRecipientUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                senderRole = parsedSenderRole,
+                senderUid = map["senderUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                senderAgentId = map["senderAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                targetRole = parsedTargetRole
             )
         }
 
@@ -974,11 +1106,24 @@ data class PosSupportTicket(
             val id = json.optString("ticketId", "").trim()
             if (id.isBlank()) return null
             val resolvedRaw = json.optLong("resolvedAtEpochMs", -1L)
+            val parsedAssignedAgent = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() }
+            val parsedSenderRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(json.optString("senderRole", "").trim(), ignoreCase = true)
+            } ?: AppUserRole.POS_MERCHANT
+            val parsedTargetRole = AppUserRole.entries.firstOrNull {
+                it.name.equals(json.optString("targetRole", "").trim(), ignoreCase = true)
+            } ?: if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT || parsedAssignedAgent.isNullOrBlank()) {
+                AppUserRole.NETWORK_OWNER
+            } else {
+                AppUserRole.DISTRIBUTOR_AGENT
+            }
             return PosSupportTicket(
                 ticketId = id,
                 networkId = json.optString("networkId", "DEFAULT_ORG").ifBlank { "DEFAULT_ORG" },
                 partyId = json.optString("partyId", "").trim(),
-                partyName = json.optString("partyName", "نقطة بيع").trim().ifBlank { "نقطة بيع" },
+                partyName = json.optString("partyName", "").trim().ifBlank {
+                    if (parsedSenderRole == AppUserRole.DISTRIBUTOR_AGENT) "وكيل توزيع" else "نقطة بيع"
+                },
                 category = TicketCategory.fromNameOrDefault(json.optString("category")),
                 voucherCode = json.optString("voucherCode", "").trim().takeIf { it.isNotBlank() },
                 message = json.optString("message", "").trim(),
@@ -986,8 +1131,12 @@ data class PosSupportTicket(
                 adminReply = json.optString("adminReply", "").trim().takeIf { it.isNotBlank() },
                 createdAtEpochMs = json.optLong("createdAtEpochMs", System.currentTimeMillis()),
                 resolvedAtEpochMs = resolvedRaw.takeIf { it > 0L },
-                assignedAgentId = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() },
-                targetRecipientUid = json.optString("targetRecipientUid", "").trim().takeIf { it.isNotBlank() }
+                assignedAgentId = parsedAssignedAgent,
+                targetRecipientUid = json.optString("targetRecipientUid", "").trim().takeIf { it.isNotBlank() },
+                senderRole = parsedSenderRole,
+                senderUid = json.optString("senderUid", "").trim().takeIf { it.isNotBlank() },
+                senderAgentId = json.optString("senderAgentId", "").trim().takeIf { it.isNotBlank() },
+                targetRole = parsedTargetRole
             )
         }
     }

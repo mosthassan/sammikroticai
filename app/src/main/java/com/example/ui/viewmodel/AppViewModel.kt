@@ -608,6 +608,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         posWalletViewModel.submitPosSupportTicket(partyId, partyName, category, message, voucherCode, onSubmitted)
     fun updatePosSupportTicketStatus(ticketId: String, newStatus: TicketStatus, adminReply: String? = null, onUpdated: (PosSupportTicket) -> Unit = {}) =
         posWalletViewModel.updatePosSupportTicketStatus(ticketId, newStatus, adminReply, onUpdated)
+    fun submitAgentRestockOrderToOwner(items: List<PosRestockOrderItem>, note: String? = null, onSubmitted: (PosRestockOrder) -> Unit = {}) =
+        posWalletViewModel.submitAgentRestockOrderToOwner(items, note, onSubmitted)
+    fun submitAgentSupportTicketToOwner(category: TicketCategory, message: String, voucherCode: String? = null, onSubmitted: (PosSupportTicket) -> Unit = {}) =
+        posWalletViewModel.submitAgentSupportTicketToOwner(category, message, voucherCode, onSubmitted)
     fun syncPosOrdersAndTicketsWithCloud(partyId: String? = null) = posWalletViewModel.syncPosOrdersAndTicketsWithCloud(partyId)
     fun resolveCurrentWalletHolderId(): String = posWalletViewModel.resolveCurrentWalletHolderId()
     fun resolveCurrentWalletHolderRole(): WalletHolderRole = posWalletViewModel.resolveCurrentWalletHolderRole()

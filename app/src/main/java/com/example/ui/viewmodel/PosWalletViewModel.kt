@@ -162,11 +162,21 @@ class PosWalletViewModel(
         }
     }.stateIn(workScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val pendingPosInboxCount: StateFlow<Int> = combine(posRestockOrders, posSupportTickets) { orders, tickets ->
-        val pendingOrders = orders.count {
+    val pendingPosInboxCount: StateFlow<Int> = combine(
+        posRestockOrders,
+        posSupportTickets,
+        activeRole
+    ) { orders, tickets, role ->
+        val actionableOrders = if (role == AppUserRole.DISTRIBUTOR_AGENT) {
+            orders.filter { !it.isFromAgent }
+        } else orders
+        val actionableTickets = if (role == AppUserRole.DISTRIBUTOR_AGENT) {
+            tickets.filter { !it.isFromAgent }
+        } else tickets
+        val pendingOrders = actionableOrders.count {
             it.status == RestockOrderStatus.PENDING || it.status == RestockOrderStatus.PREPARING
         }
-        val openTickets = tickets.count {
+        val openTickets = actionableTickets.count {
             it.status == TicketStatus.OPEN || it.status == TicketStatus.IN_PROGRESS
         }
         pendingOrders + openTickets
@@ -728,6 +738,7 @@ class PosWalletViewModel(
         )
 
         try {
+            val senderUid = session?.uid?.trim().orEmpty()
             val order = authManager.createPosRestockOrder(
                 partyId = effectivePartyId,
                 partyName = effectivePartyName,
@@ -735,13 +746,16 @@ class PosWalletViewModel(
                 note = note,
                 networkId = netId,
                 assignedAgentId = assignedAgentId,
-                targetRecipientUid = targetRecipientUid
+                targetRecipientUid = targetRecipientUid,
+                senderRole = AppUserRole.POS_MERCHANT,
+                senderUid = senderUid.takeIf { it.isNotBlank() },
+                senderAgentId = null,
+                targetRole = if (!assignedAgentId.isNullOrBlank()) AppUserRole.DISTRIBUTOR_AGENT else AppUserRole.NETWORK_OWNER
             )
             onSubmitted(order)
             workScope.launch {
                 syncManager.syncPosRestockOrderToCloud(netId, order)
                 val totalQty = items.sumOf { it.requestedQuantity }
-                val senderUid = session?.uid?.trim().orEmpty()
                 if (targetRecipientUid.isNotBlank()) {
                     notificationRepository.sendNotification(
                         targetUid = targetRecipientUid,
@@ -786,13 +800,20 @@ class PosWalletViewModel(
         onUpdated(updated)
         workScope.launch {
             syncManager.syncPosRestockOrderToCloud(netId, updated)
-            if (newStatus == RestockOrderStatus.FULFILLED || newStatus == RestockOrderStatus.PREPARING) {
-                val targetUid = updated.partyId.trim().ifBlank { netId }
-                val senderUid = currentUser.value?.uid?.trim().orEmpty()
-                val statusTitle = if (newStatus == RestockOrderStatus.FULFILLED) {
-                    "تم اعتماد وتسليم طلب الكروت #${updated.orderId}"
+            if (newStatus == RestockOrderStatus.FULFILLED || newStatus == RestockOrderStatus.PREPARING || newStatus == RestockOrderStatus.CANCELLED) {
+                val targetUid = if (updated.isFromAgent) {
+                    updated.senderUid?.trim()?.takeIf { it.isNotBlank() }
+                        ?: updated.senderAgentId?.trim()?.takeIf { it.isNotBlank() }
+                        ?: netId
                 } else {
-                    "جاري تجهيز طلب الكروت #${updated.orderId}"
+                    updated.partyId.trim().ifBlank { netId }
+                }
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                val statusTitle = when (newStatus) {
+                    RestockOrderStatus.FULFILLED -> "تم اعتماد وتسليم طلب الكروت #${updated.orderId}"
+                    RestockOrderStatus.PREPARING -> "جاري تجهيز طلب الكروت #${updated.orderId}"
+                    RestockOrderStatus.CANCELLED -> "تم الاعتذار عن طلب الكروت #${updated.orderId}"
+                    else -> "تحديث طلب الكروت #${updated.orderId}"
                 }
                 notificationRepository.sendNotification(
                     targetUid = targetUid,
@@ -806,10 +827,137 @@ class PosWalletViewModel(
                         deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
                         referenceId = updated.orderId
                     ),
-                    dispatchLocallyIfSelf = true
+                    dispatchLocallyIfSelf = (targetUid == senderUid)
                 )
             }
             sharedUserMessage.emit("تم تحديث حالة الطلب (#${updated.orderId}) إلى: ${newStatus.badgeAr}")
+        }
+    }
+
+    /**
+     * Allows a [AppUserRole.DISTRIBUTOR_AGENT] to independently submit a card restock order
+     * directly upward to the [AppUserRole.NETWORK_OWNER].
+     */
+    fun submitAgentRestockOrderToOwner(
+        items: List<PosRestockOrderItem>,
+        note: String? = null,
+        onSubmitted: (PosRestockOrder) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val session = currentUser.value
+        val agentId = session?.agentId?.takeIf { it.isNotBlank() }
+            ?: session?.accessCode?.takeIf { it.isNotBlank() }
+            ?: session?.uid?.takeIf { it.isNotBlank() }
+            ?: "AGENT"
+        val agentName = session?.agentName?.takeIf { it.isNotBlank() }
+            ?: session?.displayName?.takeIf { it.isNotBlank() }
+            ?: "وكيل التوزيع"
+        val senderUid = session?.uid?.trim().orEmpty()
+
+        try {
+            val order = authManager.createPosRestockOrder(
+                partyId = agentId,
+                partyName = agentName,
+                items = items,
+                note = note,
+                networkId = netId,
+                assignedAgentId = null,
+                targetRecipientUid = netId,
+                senderRole = AppUserRole.DISTRIBUTOR_AGENT,
+                senderUid = senderUid.takeIf { it.isNotBlank() },
+                senderAgentId = agentId,
+                targetRole = AppUserRole.NETWORK_OWNER
+            )
+            onSubmitted(order)
+            workScope.launch {
+                syncManager.syncPosRestockOrderToCloud(netId, order)
+                val totalQty = items.sumOf { it.requestedQuantity }
+                if (netId.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = netId,
+                        notification = AppNotification(
+                            recipientUid = netId,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "طلب كروت جديد من الوكيل $agentName",
+                            body = "طلب رقم #${order.orderId} بإجمالي $totalQty كرت.${if (!note.isNullOrBlank()) " ملاحظة: $note" else ""}",
+                            type = NotificationType.POS_ORDER.name,
+                            deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                            referenceId = order.orderId
+                        ),
+                        dispatchLocallyIfSelf = (netId == senderUid)
+                    )
+                }
+                sharedUserMessage.emit("📦 تم إرسال طلب الكروت (#${order.orderId}) إلى مالك الشبكة بنجاح")
+            }
+        } catch (e: Exception) {
+            workScope.launch {
+                sharedUserMessage.emit("تعذر إرسال الطلب: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Allows a [AppUserRole.DISTRIBUTOR_AGENT] to independently submit a complaint or support message
+     * directly upward to the [AppUserRole.NETWORK_OWNER].
+     */
+    fun submitAgentSupportTicketToOwner(
+        category: TicketCategory,
+        message: String,
+        voucherCode: String? = null,
+        onSubmitted: (PosSupportTicket) -> Unit = {}
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val session = currentUser.value
+        val agentId = session?.agentId?.takeIf { it.isNotBlank() }
+            ?: session?.accessCode?.takeIf { it.isNotBlank() }
+            ?: session?.uid?.takeIf { it.isNotBlank() }
+            ?: "AGENT"
+        val agentName = session?.agentName?.takeIf { it.isNotBlank() }
+            ?: session?.displayName?.takeIf { it.isNotBlank() }
+            ?: "وكيل التوزيع"
+        val senderUid = session?.uid?.trim().orEmpty()
+
+        try {
+            val ticket = authManager.createPosSupportTicket(
+                partyId = agentId,
+                partyName = agentName,
+                category = category,
+                message = message,
+                voucherCode = voucherCode,
+                networkId = netId,
+                assignedAgentId = null,
+                targetRecipientUid = netId,
+                senderRole = AppUserRole.DISTRIBUTOR_AGENT,
+                senderUid = senderUid.takeIf { it.isNotBlank() },
+                senderAgentId = agentId,
+                targetRole = AppUserRole.NETWORK_OWNER
+            )
+            onSubmitted(ticket)
+            workScope.launch {
+                syncManager.syncPosSupportTicketToCloud(netId, ticket)
+                if (netId.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = netId,
+                        notification = AppNotification(
+                            recipientUid = netId,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "رسالة / شكوى جديدة من الوكيل $agentName",
+                            body = "${category.labelAr}: ${message.take(140)}",
+                            type = NotificationType.COMPLAINT.name,
+                            deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_TICKETS,
+                            referenceId = ticket.ticketId
+                        ),
+                        dispatchLocallyIfSelf = (netId == senderUid)
+                    )
+                }
+                sharedUserMessage.emit("💬 تم إرسال الرسالة / الشكوى (#${ticket.ticketId}) إلى مالك الشبكة بنجاح")
+            }
+        } catch (e: Exception) {
+            workScope.launch {
+                sharedUserMessage.emit("تعذر إرسال الشكوى: ${e.message}")
+            }
         }
     }
 
@@ -843,6 +991,7 @@ class PosWalletViewModel(
         )
 
         try {
+            val senderUid = session?.uid?.trim().orEmpty()
             val ticket = authManager.createPosSupportTicket(
                 partyId = effectivePartyId,
                 partyName = effectivePartyName,
@@ -851,12 +1000,15 @@ class PosWalletViewModel(
                 voucherCode = voucherCode,
                 networkId = netId,
                 assignedAgentId = assignedAgentId,
-                targetRecipientUid = targetRecipientUid
+                targetRecipientUid = targetRecipientUid,
+                senderRole = AppUserRole.POS_MERCHANT,
+                senderUid = senderUid.takeIf { it.isNotBlank() },
+                senderAgentId = null,
+                targetRole = if (!assignedAgentId.isNullOrBlank()) AppUserRole.DISTRIBUTOR_AGENT else AppUserRole.NETWORK_OWNER
             )
             onSubmitted(ticket)
             workScope.launch {
                 syncManager.syncPosSupportTicketToCloud(netId, ticket)
-                val senderUid = session?.uid?.trim().orEmpty()
                 if (targetRecipientUid.isNotBlank()) {
                     notificationRepository.sendNotification(
                         targetUid = targetRecipientUid,
@@ -897,6 +1049,28 @@ class PosWalletViewModel(
         onUpdated(updated)
         workScope.launch {
             syncManager.syncPosSupportTicketToCloud(netId, updated)
+            if (updated.isFromAgent) {
+                val targetUid = updated.senderUid?.trim()?.takeIf { it.isNotBlank() }
+                    ?: updated.senderAgentId?.trim()?.takeIf { it.isNotBlank() }
+                    ?: ""
+                val senderUid = currentUser.value?.uid?.trim().orEmpty()
+                if (targetUid.isNotBlank()) {
+                    notificationRepository.sendNotification(
+                        targetUid = targetUid,
+                        notification = AppNotification(
+                            recipientUid = targetUid,
+                            senderUid = senderUid,
+                            networkId = netId,
+                            title = "رد مالك الشبكة على البلاغ #${updated.ticketId}",
+                            body = updated.adminReply?.take(140) ?: "تم تحديث حالة البلاغ إلى: ${newStatus.labelAr}",
+                            type = NotificationType.COMPLAINT.name,
+                            deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_TICKETS,
+                            referenceId = updated.ticketId
+                        ),
+                        dispatchLocallyIfSelf = (targetUid == senderUid)
+                    )
+                }
+            }
             sharedUserMessage.emit("تم تحديث حالة البلاغ (#${updated.ticketId}) إلى: ${newStatus.badgeAr}")
         }
     }
