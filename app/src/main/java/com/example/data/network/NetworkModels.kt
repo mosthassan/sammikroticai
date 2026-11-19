@@ -623,11 +623,7 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
     private fun loadArpDevices(): List<NetworkDevice> = emptyList()
 
     private fun resolveActiveRouterProfile(): RouterConnectionProfile? {
-        val repo = RouterProfilesRepository(context)
-        return repo.activeProfile.value
-            ?: repo.profiles.value.firstOrNull { it.isActive }
-            ?: repo.profiles.value.firstOrNull { it.isDefault }
-            ?: repo.profiles.value.firstOrNull()
+        return RouterProfilesRepository.getInstance(context).resolveActiveProfile()
     }
 
     private fun createApiClient(profile: RouterConnectionProfile): MikrotikApiClient {

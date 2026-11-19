@@ -2,6 +2,7 @@ package com.example.data.network
 
 import android.content.Context
 import android.util.Base64
+import androidx.annotation.Keep
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,12 +15,14 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.UUID
 
+@Keep
 enum class RouterConnectionType(val labelArabic: String) {
     IP("عنوان (IP)"),
     DOMAIN("رابط (Domain)"),
     CLOUD("كلاود SamMikrotik")
 }
 
+@Keep
 data class RouterConnectionProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "10.0.0.1",
@@ -41,6 +44,7 @@ data class RouterConnectionProfile(
     val lastConnectedAt: Long? = null
 )
 
+@Keep
 data class ConnectionTestResult(
     val success: Boolean,
     val latencyMs: Long,
@@ -48,9 +52,10 @@ data class ConnectionTestResult(
     val errorCode: String? = null
 )
 
-class RouterProfilesRepository(private val context: Context) {
-    private val profilesFile = File(context.filesDir, "router_connection_profiles.json")
-    private val prefs = context.getSharedPreferences("sammikrotik_router_profiles_prefs", Context.MODE_PRIVATE)
+class RouterProfilesRepository(context: Context) {
+    private val appContext: Context = context.applicationContext ?: context
+    private val profilesFile = File(appContext.filesDir, "router_connection_profiles.json")
+    private val prefs = appContext.getSharedPreferences("sammikrotik_router_profiles_prefs", Context.MODE_PRIVATE)
 
     private val _profiles = MutableStateFlow<List<RouterConnectionProfile>>(loadProfiles())
     val profiles: StateFlow<List<RouterConnectionProfile>> = _profiles.asStateFlow()
@@ -59,6 +64,31 @@ class RouterProfilesRepository(private val context: Context) {
         _profiles.value.find { it.isActive }
     )
     val activeProfile: StateFlow<RouterConnectionProfile?> = _activeProfile.asStateFlow()
+
+    /**
+     * Reloads router profiles from disk and decrypts passwords via [RouterCredentialsCryptoHelper].
+     * Ensures any external restore or profile update is immediately reflected in memory.
+     */
+    fun reloadFromDisk(): RouterConnectionProfile? {
+        val loaded = loadProfiles()
+        _profiles.value = loaded
+        val active = loaded.find { it.isActive } ?: loaded.find { it.isDefault } ?: loaded.firstOrNull()
+        _activeProfile.value = active
+        return active
+    }
+
+    /**
+     * Returns the unified active router profile. If the cached profile is missing or has an empty
+     * password, refreshes from disk once to ensure credentials saved by another screen are loaded.
+     */
+    fun resolveActiveProfile(): RouterConnectionProfile? {
+        val current = _activeProfile.value
+        if (current != null && current.password.isNotBlank()) {
+            return current
+        }
+        val reloaded = reloadFromDisk()
+        return reloaded ?: current
+    }
 
     private fun loadProfiles(): List<RouterConnectionProfile> {
         return try {
@@ -318,5 +348,17 @@ class RouterProfilesRepository(private val context: Context) {
             array.put(obj)
         }
         profilesFile.writeText(array.toString(2))
+    }
+
+    companion object {
+        @Volatile
+        private var INSTANCE: RouterProfilesRepository? = null
+
+        fun getInstance(context: Context): RouterProfilesRepository {
+            val appCtx = context.applicationContext ?: context
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: RouterProfilesRepository(appCtx).also { INSTANCE = it }
+            }
+        }
     }
 }

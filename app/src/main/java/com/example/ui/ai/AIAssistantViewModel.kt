@@ -51,7 +51,7 @@ data class ChatMessage(
 
 class AIAssistantViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val routerProfilesRepository = RouterProfilesRepository(application)
+    private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
     private val cloudFallbackResolver: CentralCloudCopilotResolver = DisabledCentralCloudCopilotResolver
 
     private val _activeRouterProfile = MutableStateFlow<RouterConnectionProfile?>(

@@ -781,9 +781,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _routerCloudBackupError.value = "يرجى تسجيل الدخول بحساب Google أولاً لحفظ نسخة الراوتر سحابياً."
             return
         }
-        val active = activeRouterProfile.value
+        val active = routerMonitoringViewModel.routerProfilesRepository.resolveActiveProfile()
         if (active == null) {
             _routerCloudBackupError.value = "لا يوجد راوتر MikroTik متصل حالياً. اتصل بالراوتر أولاً ثم أعد المحاولة."
+            return
+        }
+        if (active.password.isBlank()) {
+            _routerCloudBackupError.value = "يرجى إعادة إدخال كلمة مرور الراوتر في الإعدادات لتحديث مفتاح التشفير"
             return
         }
         val routerId = syncManager.normalizeRouterBackupId(active.id.ifBlank { active.host })

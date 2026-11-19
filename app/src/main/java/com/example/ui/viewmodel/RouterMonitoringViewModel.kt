@@ -58,7 +58,7 @@ class RouterMonitoringViewModel(
     private val workScope: CoroutineScope
         get() = externalScope ?: viewModelScope
 
-    val routerProfilesRepository = RouterProfilesRepository(application)
+    val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
     val routerProfiles: StateFlow<List<RouterConnectionProfile>> = routerProfilesRepository.profiles
     val activeRouterProfile: StateFlow<RouterConnectionProfile?> = routerProfilesRepository.activeProfile
 

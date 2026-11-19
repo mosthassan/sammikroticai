@@ -152,6 +152,14 @@ fun QuickCardGeneratorScreen(
     val accessCodes by resolvedAppViewModel.accessCodes.collectAsState()
     val allParties by resolvedAppViewModel.allParties.collectAsState()
 
+    LaunchedEffect(viewModel) {
+        viewModel.userMessage.collect { msg ->
+            if (msg.isNotBlank()) {
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     var showAdvancedDetails by remember { mutableStateOf(false) }
 
     val isDigitalWalletMode = uiState.generationDestinationMode == CardGenerationDestinationMode.DIGITAL_WALLET

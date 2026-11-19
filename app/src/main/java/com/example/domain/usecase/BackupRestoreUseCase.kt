@@ -397,7 +397,7 @@ class BackupRestoreUseCase(
                 root.put("card_batches", batchesArr)
             }
             runCatching {
-                val routerRepo = com.example.data.network.RouterProfilesRepository(ctx)
+                val routerRepo = com.example.data.network.RouterProfilesRepository.getInstance(ctx)
                 val routerBackupJson = routerRepo.exportEncryptedBackup()
                 root.put("router_profiles", JSONObject(routerBackupJson))
             }
@@ -891,7 +891,7 @@ class BackupRestoreUseCase(
                 }
                 val routerProfilesObj = root.optJSONObject("router_profiles")
                 if (routerProfilesObj != null) {
-                    val routerRepo = com.example.data.network.RouterProfilesRepository(ctx)
+                    val routerRepo = com.example.data.network.RouterProfilesRepository.getInstance(ctx)
                     routerRepo.restoreEncryptedBackup(routerProfilesObj.toString())
                 }
             }

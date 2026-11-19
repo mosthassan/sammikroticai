@@ -95,6 +95,16 @@
     <init>(...);
 }
 
+# 4c. Router Credentials, MikroTik Config & Crypto Helper (prevent R8 field obfuscation)
+-keep class com.example.data.network.RouterConnectionProfile { *; }
+-keep class com.example.data.network.RouterConnectionType { *; }
+-keep class com.example.data.network.ConnectionTestResult { *; }
+-keep class com.example.data.network.RouterProfilesRepository { *; }
+-keep class com.example.data.network.NetworkDevice { *; }
+-keep class com.example.data.network.MikrotikApiClient { *; }
+-keep class com.example.data.network.MikrotikApiClient$* { *; }
+-keep class com.example.util.RouterCredentialsCryptoHelper { *; }
+
 -keep interface retrofit2.** { *; }
 -keep class retrofit2.** { *; }
 -dontwarn retrofit2.**

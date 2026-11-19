@@ -111,7 +111,7 @@ data class CardStudioUiState(
 class CardStudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = CardStudioRepository.getInstance(application)
-    private val routerProfilesRepository = RouterProfilesRepository(application)
+    private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
 
     val templates: StateFlow<List<CardTemplate>> = repository.templates
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -803,11 +803,18 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         if (onInjectedToRouter != null) {
             pendingPostInjectionCallbacks[batch.id] = onInjectedToRouter
         }
-        val active = routerProfilesRepository.activeProfile.value
+        val active = routerProfilesRepository.resolveActiveProfile()
         if (active == null) {
             pendingPostInjectionCallbacks.remove(batch.id)
             viewModelScope.launch {
                 _userMessage.emit("لا يوجد راوتر متصل حالياً! يرجى الاتصال بالراوتر أولاً من شاشة تسجيل الدخول ⚠️")
+            }
+            return
+        }
+        if (active.password.isBlank()) {
+            pendingPostInjectionCallbacks.remove(batch.id)
+            viewModelScope.launch {
+                _userMessage.emit("يرجى إعادة إدخال كلمة مرور الراوتر في الإعدادات لتحديث مفتاح التشفير")
             }
             return
         }
