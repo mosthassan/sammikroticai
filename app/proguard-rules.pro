@@ -10,17 +10,29 @@
 -keepattributes SourceFile,LineNumberTable
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# 2. Room Database and SQLite — keep only the minimum required for Room/KSP codegen
--keep class * extends androidx.room.RoomDatabase
+# 2. Room Database and SQLite — keep constructors & KSP-generated AppDatabase_Impl
+-keep class * extends androidx.room.RoomDatabase {
+    public <init>();
+    <init>(...);
+}
 -keep @androidx.room.Dao interface * { *; }
 -keep @androidx.room.Entity class * { *; }
 -keep class * extends androidx.room.TypeConverter { *; }
-# Keep KSP-generated AppDatabase_Impl (critical for runtime DB setup)
--keep class com.example.data.local.AppDatabase_Impl {
-    public void createAllTables(androidx.sqlite.db.SupportSQLiteDatabase);
-    public androidx.room.RoomOpenDelegate createOpenDelegate();
-}
+# Keep KSP-generated AppDatabase_Impl and its reflective constructor (critical under -repackageclasses)
+-keep class com.example.data.local.AppDatabase_Impl { *; }
 -dontwarn androidx.room.paging.**
+
+# 2b. AndroidX Lifecycle, ViewModel & Biometric reflective constructors (R8 Full Mode)
+-keep class * extends androidx.lifecycle.ViewModel {
+    public <init>(...);
+}
+-keep class * extends androidx.lifecycle.AndroidViewModel {
+    public <init>(android.app.Application);
+    public <init>(...);
+}
+-keep class androidx.lifecycle.ProcessLifecycleOwner { *; }
+-keep class androidx.lifecycle.ProcessLifecycleInitializer { *; }
+-keep class androidx.biometric.** { *; }
 
 # 3. Explicitly annotated @Keep DTOs (e.g., Firestore data models)
 -keep @androidx.annotation.Keep class * { *; }

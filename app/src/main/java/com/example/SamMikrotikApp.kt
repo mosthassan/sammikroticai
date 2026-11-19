@@ -19,6 +19,7 @@ class SamMikrotikApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        com.example.util.StartupCrashGuard.install(this)
         try {
             val app = FirebaseInitializer.ensureInitialized(this)
             if (app != null) {
@@ -26,17 +27,17 @@ class SamMikrotikApp : Application() {
             } else {
                 Log.w("SamMikrotikApp", "FirebaseInitializer completed in Application.onCreate")
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e("SamMikrotikApp", "Error during early Firebase initialization: ${e.message}", e)
         }
         try {
             com.example.util.AppIntegrityGuard.verify(this)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w("SamMikrotikApp", "AppIntegrityGuard check encountered an error: ${e.message}")
         }
         try {
             com.example.util.AppLockManager.getInstance(this).registerLifecycleObserver()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w("SamMikrotikApp", "Could not register AppLockManager lifecycle observer: ${e.message}")
         }
     }

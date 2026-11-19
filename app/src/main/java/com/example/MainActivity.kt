@@ -228,15 +228,51 @@ class MainActivity : FragmentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        com.example.core.firebase.FirebaseInitializer.ensureInitialized(this)
-        com.example.data.notifications.LocalNotificationDispatcher.ensureNotificationChannels(this)
-        com.example.data.analytics.AnalyticsTracker.logAppOpened(this)
-        extractNotificationDeepLink(intent)
         enableEdgeToEdge()
+
+        val previousCrashReport = com.example.util.StartupCrashGuard.getPendingCrashReport(this)
+        if (previousCrashReport != null) {
+            setContent {
+                SamMikrotikTheme {
+                    com.example.ui.screens.StartupRecoveryScreen(
+                        report = previousCrashReport,
+                        onRetryLaunch = { recreate() }
+                    )
+                }
+            }
+            return
+        }
+
+        runCatching { com.example.core.firebase.FirebaseInitializer.ensureInitialized(this) }
+        runCatching { com.example.data.notifications.LocalNotificationDispatcher.ensureNotificationChannels(this) }
+        runCatching { com.example.data.analytics.AnalyticsTracker.logAppOpened(this) }
+        extractNotificationDeepLink(intent)
+
+        val resolvedAppViewModel = runCatching { this.appViewModel }.getOrElse { err ->
+            com.example.util.StartupCrashGuard.recordCrash(this, err, "MAIN_ACTIVITY_VIEWMODEL_INIT")
+            val report = com.example.util.StartupCrashGuard.getPendingCrashReport(this)
+                ?: com.example.util.StartupCrashReport(
+                    stage = "MAIN_ACTIVITY_VIEWMODEL_INIT",
+                    exceptionClass = err.javaClass.name,
+                    message = err.message ?: "تعذر تهيئة بيانات التطبيق عند الإقلاع",
+                    stackTrace = err.stackTraceToString().take(3500),
+                    timestampEpochMs = System.currentTimeMillis()
+                )
+            setContent {
+                SamMikrotikTheme {
+                    com.example.ui.screens.StartupRecoveryScreen(
+                        report = report,
+                        onRetryLaunch = { recreate() }
+                    )
+                }
+            }
+            return
+        }
+
         setContent {
-            val currentThemeMode by this@MainActivity.appViewModel.themeMode.collectAsState()
+            val currentThemeMode by resolvedAppViewModel.themeMode.collectAsState()
             SamMikrotikTheme(themeMode = currentThemeMode) {
-                val appViewModel: AppViewModel = this@MainActivity.appViewModel
+                val appViewModel: AppViewModel = resolvedAppViewModel
                 val inspectorViewModel: InspectorViewModel = viewModel()
                 val snackbarHostState = remember { SnackbarHostState() }
 

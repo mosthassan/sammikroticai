@@ -88,24 +88,52 @@ abstract class AppDatabase : RoomDatabase() {
         const val DATABASE_NAME = "sammikrotik_accounting.db"
         const val WALK_IN_CASH_PARTY_ID = "WALK_IN_CASH"
 
+        private fun hasColumn(db: SupportSQLiteDatabase, tableName: String, columnName: String): Boolean {
+            db.query("PRAGMA table_info(`$tableName`)").use { cursor ->
+                val nameIndex = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIndex >= 0 && cursor.getString(nameIndex).equals(columnName, ignoreCase = true)) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            tableName: String,
+            columnName: String,
+            columnDefinitionSql: String
+        ) {
+            if (!hasColumn(db, tableName, columnName)) {
+                db.execSQL("ALTER TABLE `$tableName` ADD COLUMN `$columnName` $columnDefinitionSql")
+            }
+        }
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE treasury_accounts ADD COLUMN allowNegative INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "treasury_accounts", "allowNegative", "INTEGER NOT NULL DEFAULT 0")
             }
         }
 
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE organizations ADD COLUMN equityShareMode TEXT NOT NULL DEFAULT 'DERIVED_FROM_CAPITAL'")
+                addColumnIfMissing(
+                    db,
+                    "organizations",
+                    "equityShareMode",
+                    "TEXT NOT NULL DEFAULT 'DERIVED_FROM_CAPITAL'"
+                )
             }
         }
 
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE organizations ADD COLUMN allowNegativeStock INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE organizations ADD COLUMN timeZone TEXT NOT NULL DEFAULT 'Asia/Aden'")
-                db.execSQL("ALTER TABLE documents ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE journal_entries ADD COLUMN reversalOfEntryId TEXT")
+                addColumnIfMissing(db, "organizations", "allowNegativeStock", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "organizations", "timeZone", "TEXT NOT NULL DEFAULT 'Asia/Aden'")
+                addColumnIfMissing(db, "documents", "revision", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "journal_entries", "reversalOfEntryId", "TEXT")
                 // Temporarily drop update trigger to allow deduplicating entry numbers
                 db.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_update")
                 // Resolve any duplicated entryNumber values across entries before creating unique index
@@ -135,7 +163,7 @@ abstract class AppDatabase : RoomDatabase() {
 
         val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE parties ADD COLUMN assignedAgentId TEXT")
+                addColumnIfMissing(db, "parties", "assignedAgentId", "TEXT")
             }
         }
 
@@ -321,7 +349,11 @@ abstract class AppDatabase : RoomDatabase() {
             super.onOpen(db)
             installTriggers(db)
             // Ensure no treasury is allowed to overdrive, correcting any dirty states safely
-            db.execSQL("UPDATE treasury_accounts SET allowNegative = 0")
+            if (!db.isReadOnly) {
+                runCatching {
+                    db.execSQL("UPDATE treasury_accounts SET allowNegative = 0")
+                }
+            }
         }
     }
 }

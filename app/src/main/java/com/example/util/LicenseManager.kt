@@ -107,7 +107,16 @@ class LicenseManager(private val context: Context) {
         resolveHardwareDeviceId()
     }
 
-    private val _subscriptionStatus = MutableStateFlow(loadInitialStatus())
+    private val _subscriptionStatus = MutableStateFlow(
+        runCatching { loadInitialStatus() }.getOrElse {
+            SubscriptionStatus(
+                tier = SubscriptionTier.FREE,
+                hardwareDeviceId = runCatching { hardwareDeviceId }.getOrDefault("SAM-RECOVERY"),
+                hasUsedTrial = false,
+                freeSpectrumScansRemaining = SubscriptionLimits.FREE_MAX_SPECTRUM_SCANS
+            )
+        }
+    )
     val subscriptionStatus: StateFlow<SubscriptionStatus> = _subscriptionStatus.asStateFlow()
 
     private fun initPreferences(): SharedPreferences {
@@ -116,15 +125,18 @@ class LicenseManager(private val context: Context) {
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
 
-            EncryptedSharedPreferences.create(
+            val encrypted = EncryptedSharedPreferences.create(
                 context,
                 PREFS_FILE,
                 masterKey,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
+            // Probe readability so KeyStore invalidation on APK upgrade falls back gracefully
+            encrypted.getLong(KEY_LAST_VERIFIED_EPOCH_MS, 0L)
+            encrypted
         } catch (_: Throwable) {
-            // Safe fallback for unit tests or legacy hardware lacking AndroidKeyStore provider
+            // Safe fallback for unit tests or corrupted KeyStore entries after APK upgrade
             context.getSharedPreferences(FALLBACK_PREFS_FILE, Context.MODE_PRIVATE)
         }
     }

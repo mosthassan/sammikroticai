@@ -76,28 +76,31 @@ class AppLockManager @VisibleForTesting internal constructor(
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
 
-            EncryptedSharedPreferences.create(
+            val encrypted = EncryptedSharedPreferences.create(
                 ctx,
                 ENCRYPTED_PREFS_NAME,
                 masterKey,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
+            // Probe decryption health so corrupted KeyStore entries fall back cleanly on upgrade
+            encrypted.getBoolean(KEY_APP_LOCK_ENABLED, false)
+            encrypted
         } catch (_: Throwable) {
             ctx.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
         }
     }
 
     private fun loadAppLockEnabled(): Boolean =
-        prefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
+        runCatching { prefs.getBoolean(KEY_APP_LOCK_ENABLED, false) }.getOrDefault(false)
 
-    private fun loadLockTimeoutSeconds(): Int {
+    private fun loadLockTimeoutSeconds(): Int = runCatching {
         val raw = prefs.getInt(KEY_LOCK_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS)
-        return if (raw in VALID_TIMEOUTS_SECONDS) raw else DEFAULT_TIMEOUT_SECONDS
-    }
+        if (raw in VALID_TIMEOUTS_SECONDS) raw else DEFAULT_TIMEOUT_SECONDS
+    }.getOrDefault(DEFAULT_TIMEOUT_SECONDS)
 
     private fun loadRequireSensitiveActions(): Boolean =
-        prefs.getBoolean(KEY_REQUIRE_SENSITIVE_ACTIONS, false)
+        runCatching { prefs.getBoolean(KEY_REQUIRE_SENSITIVE_ACTIONS, false) }.getOrDefault(false)
 
     fun registerLifecycleObserver() {
         if (lifecycleRegistered.compareAndSet(false, true)) {
