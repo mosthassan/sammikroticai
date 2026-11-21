@@ -36,9 +36,11 @@ import androidx.compose.material.icons.filled.Sync
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -143,6 +145,15 @@ fun CloudSyncSheet(
     val routerCloudBackupStatus by viewModel.routerCloudBackupStatus.collectAsState()
     val routerCloudBackupError by viewModel.routerCloudBackupError.collectAsState()
     val activeRouterProfile by viewModel.activeRouterProfile.collectAsState()
+
+    var showSigningDiagnosticsSheet by remember { mutableStateOf(false) }
+    var signingDiagnosticsReport by remember {
+        mutableStateOf<com.example.util.SigningDiagnosticsReport?>(null)
+    }
+    val openSigningDiagnostics: () -> Unit = {
+        signingDiagnosticsReport = viewModel.refreshSigningDiagnostics()
+        showSigningDiagnosticsSheet = true
+    }
 
     androidx.compose.runtime.LaunchedEffect(currentUser?.email, activeRouterProfile?.id) {
         val email = currentUser?.email ?: ""
@@ -381,6 +392,35 @@ fun CloudSyncSheet(
                         )
                     }
 
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = openSigningDiagnostics,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_cloud_sync_sha1_checker"),
+                        shape = RoundedCornerShape(10.dp),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            BrandCyanPrimary.copy(alpha = 0.45f)
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Fingerprint,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = BrandCyanPrimary
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "فحص بصمة التطبيق (SHA-1) وإعدادات الربط السحابي",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BrandCyanPrimary
+                        )
+                    }
+
                     if (!authError.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Surface(
@@ -388,23 +428,48 @@ fun CloudSyncSheet(
                             shape = RoundedCornerShape(8.dp),
                             color = SemanticExpenseRed.copy(alpha = 0.12f)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Error,
-                                    contentDescription = null,
-                                    tint = SemanticExpenseRed,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "$authError\n(إذا كنت في بيئة تطوير بدون تطابق SHA-1، يمكنك استخدام زر 'دخول بديل بالبريد')",
-                                    fontSize = 10.sp,
-                                    color = SemanticExpenseRed,
-                                    lineHeight = 14.sp
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Error,
+                                        contentDescription = null,
+                                        tint = SemanticExpenseRed,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "$authError\n(إذا كنت في بيئة تطوير بدون تطابق SHA-1، يمكنك استخدام زر 'دخول بديل بالبريد')",
+                                        fontSize = 10.sp,
+                                        color = SemanticExpenseRed,
+                                        lineHeight = 14.sp
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = openSigningDiagnostics,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.65f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_cloud_sync_open_sha1_diagnostics")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Fingerprint,
+                                        contentDescription = null,
+                                        tint = BrandCyanPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "عرض بصمة SHA-1 الفعلية وتشخيص Error 10",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BrandCyanPrimary
+                                    )
+                                }
                             }
                         }
                     }
@@ -1511,6 +1576,15 @@ fun CloudSyncSheet(
                     Text("إلغاء")
                 }
             }
+        )
+    }
+
+    val activeDiagnostics = signingDiagnosticsReport
+    if (showSigningDiagnosticsSheet && activeDiagnostics != null) {
+        com.example.ui.components.SigningDiagnosticsSheet(
+            report = activeDiagnostics,
+            onRefresh = { openSigningDiagnostics() },
+            onDismiss = { showSigningDiagnosticsSheet = false }
         )
     }
 }

@@ -42,8 +42,10 @@ import com.example.domain.subscription.ResellerQuotaKey
 import com.example.domain.subscription.SubscriptionRequest
 import com.example.domain.subscription.SubscriptionStatus
 import com.example.domain.subscription.SubscriptionTier
+import com.example.util.AppSignatureDiagnosticsHelper
 import com.example.util.LicenseManager
 import com.example.util.ReceiptImageCodec
+import com.example.util.SigningDiagnosticsReport
 import com.google.android.gms.auth.api.signin.GoogleSignInAccount
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.tasks.Task
@@ -145,10 +147,19 @@ class CloudAuthSessionViewModel(
     val pendingCloudRestorePrompt = MutableStateFlow<CloudBackupMeta?>(null)
     val pendingSyncOverwriteConflictPrompt = MutableStateFlow<CloudSyncConflictPrompt?>(null)
 
+    private val _signingDiagnostics = MutableStateFlow<SigningDiagnosticsReport?>(null)
+    val signingDiagnostics: StateFlow<SigningDiagnosticsReport?> = _signingDiagnostics.asStateFlow()
+
     private var pendingGatewayRole: AppUserRole? = null
     private var pendingGatewayOnResult: ((EmailIdentityResolution) -> Unit)? = null
     private var pendingGatewayOnError: ((String) -> Unit)? = null
     private var isPendingRoleGatewayGoogleSignIn: Boolean = false
+
+    fun refreshSigningDiagnostics(): SigningDiagnosticsReport {
+        val report = AppSignatureDiagnosticsHelper.collectDiagnostics(getApplication())
+        _signingDiagnostics.value = report
+        return report
+    }
 
     init {
         workScope.launch {
@@ -514,9 +525,11 @@ class CloudAuthSessionViewModel(
                         triggerInitialCloudSyncOnLogin(user)
                     }
                 } else {
+                    refreshSigningDiagnostics()
                     sharedUserMessage.emit(res.exceptionOrNull()?.localizedMessage ?: "فشل تسجيل الدخول")
                 }
             } catch (e: Exception) {
+                refreshSigningDiagnostics()
                 sharedUserMessage.emit("خطأ في تسجيل الدخول: ${e.localizedMessage ?: e.message}")
             }
         }
@@ -579,8 +592,12 @@ class CloudAuthSessionViewModel(
             } catch (e: ApiException) {
                 val statusCode = e.statusCode
                 Log.w("CloudAuthSessionVM", "GoogleSignIn ApiException statusCode=$statusCode: ${e.message}")
+                val diag = refreshSigningDiagnostics()
                 val err = if (statusCode == 10 || statusCode == 12500) {
-                    "فشل مطابقة شهادة SHA-1 في Firebase Console (Error $statusCode)."
+                    val pkgHint = if (!diag.isRuntimeSha1MatchedInBundledConfig && diag.runtimeSha1ColonSeparated.contains(":")) {
+                        "\nاضغط «فحص بصمة التطبيق (SHA-1)» أدناه لنسخ البصمة الفعلية والتحقق من ملف google-services.json."
+                    } else ""
+                    "فشل مطابقة شهادة SHA-1 في Firebase Console (Error $statusCode).$pkgHint"
                 } else if (statusCode == 12501) {
                     "تم إلغاء اختيار حساب Google"
                 } else {
@@ -590,6 +607,7 @@ class CloudAuthSessionViewModel(
                 sharedUserMessage.emit(err)
             } catch (e: Exception) {
                 Log.e("CloudAuthSessionVM", "GoogleSignIn error: ${e.message}", e)
+                refreshSigningDiagnostics()
                 val err = "خطأ في مصادقة Firebase عبر Google: ${e.localizedMessage ?: e.message}"
                 pendingGatewayOnError?.invoke(err)
                 sharedUserMessage.emit(err)
@@ -1212,11 +1230,13 @@ class CloudAuthSessionViewModel(
                     val err = res.exceptionOrNull()?.localizedMessage ?: "تعذر تسجيل الدخول بحساب Google عبر FirebaseAuth"
                     if (!err.contains("جاري فتح نافذة اختيار حساب Google")) {
                         isPendingRoleGatewayGoogleSignIn = false
+                        refreshSigningDiagnostics()
                         onError(err)
                     }
                 }
             } catch (e: Exception) {
                 isPendingRoleGatewayGoogleSignIn = false
+                refreshSigningDiagnostics()
                 onError(e.localizedMessage ?: "تعذر تسجيل الدخول بحساب Google عبر FirebaseAuth")
             }
         }

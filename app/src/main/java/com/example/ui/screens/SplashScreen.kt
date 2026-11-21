@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Router
@@ -190,6 +192,15 @@ fun SplashScreen(
     var posCodeInput by rememberSaveable { mutableStateOf("") }
     var gatewayError by rememberSaveable { mutableStateOf<String?>(null) }
     var gatewayNotice by rememberSaveable { mutableStateOf<String?>(null) }
+    var showSigningDiagnosticsSheet by rememberSaveable { mutableStateOf(false) }
+    var signingDiagnosticsReport by remember {
+        mutableStateOf<com.example.util.SigningDiagnosticsReport?>(null)
+    }
+    val openSigningDiagnostics: () -> Unit = {
+        signingDiagnosticsReport = viewModel?.refreshSigningDiagnostics()
+            ?: com.example.util.AppSignatureDiagnosticsHelper.collectDiagnostics(context)
+        showSigningDiagnosticsSheet = true
+    }
 
     val infiniteTransition = rememberInfiniteTransition(label = "pulse_glow")
     val glowScale by infiniteTransition.animateFloat(
@@ -434,7 +445,8 @@ fun SplashScreen(
                                 )
                             }
                         },
-                        errorMessage = gatewayError
+                        errorMessage = gatewayError,
+                        onOpenSigningDiagnostics = openSigningDiagnostics
                     )
                 } else {
                     SplashRoleEmailOnboardingCard(
@@ -654,10 +666,20 @@ fun SplashScreen(
                                     }
                                 }
                             }
-                        }
+                        },
+                        onOpenSigningDiagnostics = openSigningDiagnostics
                     )
                 }
             }
+        }
+
+        val activeDiagnostics = signingDiagnosticsReport
+        if (showSigningDiagnosticsSheet && activeDiagnostics != null) {
+            com.example.ui.components.SigningDiagnosticsSheet(
+                report = activeDiagnostics,
+                onRefresh = { openSigningDiagnostics() },
+                onDismiss = { showSigningDiagnosticsSheet = false }
+            )
         }
     }
 }
@@ -666,7 +688,8 @@ fun SplashScreen(
 private fun SplashRoleSelectionGatewayCards(
     onSelectRole: (AppUserRole) -> Unit,
     onQuickCloudEmailRecover: () -> Unit,
-    errorMessage: String?
+    errorMessage: String?,
+    onOpenSigningDiagnostics: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -714,19 +737,53 @@ private fun SplashRoleSelectionGatewayCards(
         )
 
         if (!errorMessage.isNullOrBlank()) {
+            val isShaOrGoogleError = errorMessage.contains("SHA-1", ignoreCase = true) ||
+                errorMessage.contains("Error 10", ignoreCase = true) ||
+                errorMessage.contains("12500") ||
+                errorMessage.contains("Google", ignoreCase = true)
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = SemanticExpenseRed.copy(alpha = 0.16f),
                 border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.5f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = errorMessage,
-                    color = SemanticExpenseRed,
-                    style = MaterialTheme.typography.bodySmall,
+                Column(
                     modifier = Modifier.padding(10.dp),
-                    textAlign = TextAlign.Center
-                )
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = errorMessage,
+                        color = SemanticExpenseRed,
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center
+                    )
+                    if (isShaOrGoogleError) {
+                        OutlinedButton(
+                            onClick = onOpenSigningDiagnostics,
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.7f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("splash_gateway_open_sha1_diagnostics_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Fingerprint,
+                                contentDescription = null,
+                                tint = BrandCyanPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "فحص بصمة التطبيق (SHA-1) وإعدادات الربط",
+                                color = BrandCyanPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -849,7 +906,8 @@ private fun SplashRoleEmailOnboardingCard(
     onBackToRoles: () -> Unit,
     onGoogleOneTapRecoverOrBind: () -> Unit,
     onCheckEmailCloudRecovery: () -> Unit,
-    onSubmitRoleOnboarding: (Boolean) -> Unit
+    onSubmitRoleOnboarding: (Boolean) -> Unit,
+    onOpenSigningDiagnostics: () -> Unit
 ) {
     val accentColor = when (role) {
         AppUserRole.NETWORK_OWNER -> BrandCyanPrimary
@@ -1086,6 +1144,10 @@ private fun SplashRoleEmailOnboardingCard(
             }
 
             if (!errorMessage.isNullOrBlank()) {
+                val isShaOrGoogleError = errorMessage.contains("SHA-1", ignoreCase = true) ||
+                    errorMessage.contains("Error 10", ignoreCase = true) ||
+                    errorMessage.contains("12500") ||
+                    errorMessage.contains("Google", ignoreCase = true)
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = SemanticExpenseRed.copy(alpha = 0.15f),
@@ -1094,12 +1156,41 @@ private fun SplashRoleEmailOnboardingCard(
                         .fillMaxWidth()
                         .testTag("splash_role_error_box")
                 ) {
-                    Text(
-                        text = errorMessage,
-                        color = SemanticExpenseRed,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(10.dp)
-                    )
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            color = SemanticExpenseRed,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (isShaOrGoogleError) {
+                            OutlinedButton(
+                                onClick = onOpenSigningDiagnostics,
+                                border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("splash_onboarding_open_sha1_diagnostics_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Fingerprint,
+                                    contentDescription = null,
+                                    tint = BrandCyanPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "فحص بصمة التطبيق (SHA-1) وإعدادات الربط",
+                                    color = BrandCyanPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1126,17 +1217,29 @@ private fun SplashRoleEmailOnboardingCard(
                 }
             }
 
-            // Diagnostic Build & Server Direct Read Indicator
-            Text(
-                text = "Build ${com.example.data.sync.CLOUD_AUTH_BUILD_VERSION} • FirebaseAuth + Source.SERVER",
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSecondaryDark.copy(alpha = 0.7f),
-                fontSize = 10.sp,
-                textAlign = TextAlign.Center,
+            // Diagnostic Build & Server Direct Read Indicator + Live SHA-1 Checker
+            TextButton(
+                onClick = onOpenSigningDiagnostics,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .testTag("splash_diagnostic_build_badge")
-            )
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Fingerprint,
+                    contentDescription = null,
+                    tint = BrandCyanPrimary.copy(alpha = 0.85f),
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Build ${com.example.data.sync.CLOUD_AUTH_BUILD_VERSION} • FirebaseAuth • فحص بصمة SHA-1",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondaryDark.copy(alpha = 0.85f),
+                    fontSize = 10.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }

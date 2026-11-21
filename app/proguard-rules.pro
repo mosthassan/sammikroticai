@@ -104,6 +104,12 @@
 -keep class com.example.data.network.MikrotikApiClient { *; }
 -keep class com.example.data.network.MikrotikApiClient$* { *; }
 -keep class com.example.util.RouterCredentialsCryptoHelper { *; }
+-keep class com.example.util.GoogleServicesConfigHelper { *; }
+-keep class com.example.util.WebClientIdResolution { *; }
+-keep class com.example.util.WebClientIdSource { *; }
+-keep class com.example.util.AppSignatureDiagnosticsHelper { *; }
+-keep class com.example.util.SigningDiagnosticsReport { *; }
+-keep class com.example.core.firebase.FirebaseInitializer { *; }
 
 -keep interface retrofit2.** { *; }
 -keep class retrofit2.** { *; }

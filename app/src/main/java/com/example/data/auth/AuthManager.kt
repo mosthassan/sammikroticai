@@ -17,6 +17,7 @@ import com.example.util.findActivity
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -549,66 +550,99 @@ class AuthManager(private val context: Context) {
                 context = targetContext,
                 request = request
             )
-
-            val credential = result.credential
-            if (credential is CustomCredential &&
-                credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-            ) {
-                val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
-                val email = googleIdTokenCredential.id
-                val displayName = googleIdTokenCredential.displayName ?: email.substringBefore("@")
-                val photoUrl = googleIdTokenCredential.profilePictureUri?.toString()
-                val idToken = googleIdTokenCredential.idToken
-
-                ensureFirebaseInitialized()
-                val firebaseUser = runCatching {
-                    if (FirebaseApp.getApps(context).isNotEmpty()) {
-                        val firebaseAuth = FirebaseAuth.getInstance()
-                        val authCredential = GoogleAuthProvider.getCredential(idToken, null)
-                        val authResult = firebaseAuth.signInWithCredential(authCredential).await()
-                        authResult.user
-                    } else null
-                }.getOrNull()
-                val uid = firebaseUser?.uid ?: idToken.hashCode().toString()
-
-                val session = UserSession(
-                    email = email,
-                    displayName = displayName,
-                    photoUrl = photoUrl,
-                    uid = uid,
-                    isSignedIn = true,
-                    role = AppUserRole.NETWORK_OWNER,
-                    networkId = uid,
-                    agentPermissions = AgentPermissions.FULL_OWNER
-                )
-                saveOwnerBackupIdentity(session)
-                saveSession(session)
-                _currentUser.value = session
-                _activeRole.value = AppUserRole.NETWORK_OWNER
-                _activeAgentPermissions.value = AgentPermissions.FULL_OWNER
-                _isLoading.value = false
-                Result.success(session)
-            } else {
-                val err = "نوع الاعتماد غير مدعوم من Google"
-                _authError.value = err
-                _isLoading.value = false
-                Result.failure(IllegalStateException(err))
-            }
+            return@withContext handleGoogleCredentialResponse(result.credential)
         } catch (e: GetCredentialCancellationException) {
             _isLoading.value = false
             _authError.value = "تم إلغاء اختيار الحساب"
             Result.failure(e)
         } catch (e: NoCredentialException) {
-            Log.w("AuthManager", "NoCredentialException: ${e.message}. Launching standard GoogleSignIn fallback.")
-            return@withContext launchGoogleSignInFallback(activity, webClientId, e)
+            Log.w("AuthManager", "GetGoogleIdOption NoCredentialException: ${e.message}. Trying GetSignInWithGoogleOption.")
+            return@withContext tryExplicitSignInWithGoogle(targetContext, activity, webClientId)
         } catch (e: GetCredentialException) {
-            Log.w("AuthManager", "GetCredentialException: ${e.message}. Launching standard GoogleSignIn fallback.")
-            return@withContext launchGoogleSignInFallback(activity, webClientId, e)
+            Log.w("AuthManager", "GetGoogleIdOption GetCredentialException: ${e.message}. Trying GetSignInWithGoogleOption.")
+            return@withContext tryExplicitSignInWithGoogle(targetContext, activity, webClientId)
         } catch (e: Exception) {
             _isLoading.value = false
             val msg = e.localizedMessage ?: "فشل تسجيل الدخول باستخدام حساب Google"
             _authError.value = msg
             Result.failure(e)
+        }
+    }
+
+    private suspend fun tryExplicitSignInWithGoogle(
+        targetContext: Context,
+        activity: Activity?,
+        webClientId: String
+    ): Result<UserSession> {
+        return try {
+            val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(webClientId).build()
+            val explicitRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(signInWithGoogleOption)
+                .build()
+            val result: GetCredentialResponse = credentialManager.getCredential(
+                context = targetContext,
+                request = explicitRequest
+            )
+            handleGoogleCredentialResponse(result.credential)
+        } catch (e: GetCredentialCancellationException) {
+            _isLoading.value = false
+            _authError.value = "تم إلغاء اختيار الحساب"
+            Result.failure(e)
+        } catch (e: NoCredentialException) {
+            Log.w("AuthManager", "GetSignInWithGoogleOption NoCredentialException: ${e.message}. Launching standard GoogleSignIn fallback.")
+            launchGoogleSignInFallback(activity, webClientId, e)
+        } catch (e: GetCredentialException) {
+            Log.w("AuthManager", "GetSignInWithGoogleOption GetCredentialException: ${e.message}. Launching standard GoogleSignIn fallback.")
+            launchGoogleSignInFallback(activity, webClientId, e)
+        } catch (e: Exception) {
+            Log.w("AuthManager", "GetSignInWithGoogleOption error: ${e.message}. Launching standard GoogleSignIn fallback.")
+            launchGoogleSignInFallback(activity, webClientId, e)
+        }
+    }
+
+    private suspend fun handleGoogleCredentialResponse(credential: androidx.credentials.Credential): Result<UserSession> {
+        if (credential is CustomCredential &&
+            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+        ) {
+            val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
+            val email = googleIdTokenCredential.id
+            val displayName = googleIdTokenCredential.displayName ?: email.substringBefore("@")
+            val photoUrl = googleIdTokenCredential.profilePictureUri?.toString()
+            val idToken = googleIdTokenCredential.idToken
+
+            ensureFirebaseInitialized()
+            val firebaseUser = runCatching {
+                if (FirebaseApp.getApps(context).isNotEmpty()) {
+                    val firebaseAuth = FirebaseAuth.getInstance()
+                    val authCredential = GoogleAuthProvider.getCredential(idToken, null)
+                    val authResult = firebaseAuth.signInWithCredential(authCredential).await()
+                    authResult.user
+                } else null
+            }.getOrNull()
+            val uid = firebaseUser?.uid ?: idToken.hashCode().toString()
+
+            val session = UserSession(
+                email = email,
+                displayName = displayName,
+                photoUrl = photoUrl,
+                uid = uid,
+                isSignedIn = true,
+                role = AppUserRole.NETWORK_OWNER,
+                networkId = uid,
+                agentPermissions = AgentPermissions.FULL_OWNER
+            )
+            saveOwnerBackupIdentity(session)
+            saveSession(session)
+            _currentUser.value = session
+            _activeRole.value = AppUserRole.NETWORK_OWNER
+            _activeAgentPermissions.value = AgentPermissions.FULL_OWNER
+            _isLoading.value = false
+            return Result.success(session)
+        } else {
+            val err = "نوع الاعتماد غير مدعوم من Google"
+            _authError.value = err
+            _isLoading.value = false
+            return Result.failure(IllegalStateException(err))
         }
     }
 
@@ -636,7 +670,8 @@ class AuthManager(private val context: Context) {
             }
         }
         _isLoading.value = false
-        val msg = "لا تتوفر حسابات Google متوافقة (تأكد من مطابقة SHA-1 في Firebase Console أو استخدم زر الدخول بالبريد أدناه)"
+        val detail = originalException.localizedMessage?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        val msg = "لا تتوفر حسابات Google متوافقة$detail (تأكد من مطابقة SHA-1 في Firebase Console أو استخدم زر الدخول بالبريد أدناه)"
         _authError.value = msg
         return Result.failure(Exception(msg))
     }

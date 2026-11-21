@@ -374,5 +374,71 @@ class FirebaseSyncAndAuthUnitTest {
         assertTrue(restoredDevices.any { it.id == "dev_mkt_alpha_1" && it.ipAddress == "10.10.100.1" })
         assertEquals("شبكة سام ميكروتك المركزية", targetNetRepo.config.value.networkName)
     }
+
+    @Test
+    fun testWebClientIdPrioritizesGradleResourceOverBundledAssets() {
+        val helper = com.example.util.GoogleServicesConfigHelper
+        helper.clearCacheForTest()
+        try {
+            val expectedGradleClientId = "999999999999-gradleresourcepriority.apps.googleusercontent.com"
+            val fakeResId = 0x7f109999
+            val baseContext = context
+            @Suppress("DEPRECATION")
+            val fakeResources = object : android.content.res.Resources(
+                baseContext.assets,
+                baseContext.resources.displayMetrics,
+                baseContext.resources.configuration
+            ) {
+                override fun getIdentifier(name: String?, defType: String?, defPackage: String?): Int {
+                    if (name == "default_web_client_id" && defType == "string") {
+                        return fakeResId
+                    }
+                    return super.getIdentifier(name, defType, defPackage)
+                }
+
+                override fun getString(id: Int): String {
+                    if (id == fakeResId) return expectedGradleClientId
+                    return super.getString(id)
+                }
+            }
+            val wrappedContext = object : android.content.ContextWrapper(baseContext) {
+                override fun getResources(): android.content.res.Resources = fakeResources
+            }
+
+            val resolution = helper.resolveWebClientId(wrappedContext)
+            assertEquals(expectedGradleClientId, resolution.clientId)
+            assertEquals(
+                com.example.util.WebClientIdSource.GOOGLE_SERVICES_RESOURCE,
+                resolution.source
+            )
+        } finally {
+            helper.clearCacheForTest()
+        }
+    }
+
+    @Test
+    fun testAppSignatureDiagnosticsHelperParsesHashesAndDetectsMismatch() {
+        val sampleBytes = "play-app-signing-cert-bytes".toByteArray()
+        val sha1Raw = com.example.util.AppSignatureDiagnosticsHelper.computeDigestRawHex(sampleBytes, "SHA-1")
+        assertEquals(40, sha1Raw.length)
+
+        val sha1Colon = com.example.util.AppSignatureDiagnosticsHelper.rawHexToColonSeparated(sha1Raw)
+        assertEquals(40 + 19, sha1Colon.length)
+        assertTrue(sha1Colon.contains(":"))
+
+        val bundledJson = context.assets.open("google-services.json").bufferedReader().use { it.readText() }
+        val metaTic = com.example.util.AppSignatureDiagnosticsHelper.parseBundledGoogleServicesMetadata(
+            bundledJson,
+            "com.samtecai.sammikrotic"
+        )
+        assertEquals("sam-mikrotic", metaTic.projectId)
+        assertTrue(metaTic.allPackageNames.contains("com.samtecai.sammikrotic"))
+        assertTrue(metaTic.certHashesForPackage.contains("0329e6da78d6fe81aa343c50c9b71c131f85322c"))
+        assertTrue(metaTic.certHashesForPackage.none { it.equals(sha1Raw, ignoreCase = true) })
+
+        val report = com.example.util.AppSignatureDiagnosticsHelper.collectDiagnostics(context)
+        assertTrue(report.packageName.isNotBlank())
+        assertTrue(report.activeWebClientId.contains(".apps.googleusercontent.com"))
+    }
 }
 

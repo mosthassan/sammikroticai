@@ -395,6 +395,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val resellerVouchers: StateFlow<List<ActivationVoucher>> get() = cloudAuthViewModel.resellerVouchers
     val pendingCloudRestorePrompt get() = cloudAuthViewModel.pendingCloudRestorePrompt
     val pendingSyncOverwriteConflictPrompt get() = cloudAuthViewModel.pendingSyncOverwriteConflictPrompt
+    val signingDiagnostics: StateFlow<com.example.util.SigningDiagnosticsReport?> get() = cloudAuthViewModel.signingDiagnostics
 
     init {
         SamThemeController.applyMode(_themeMode.value)
@@ -723,6 +724,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun previewRoleFromAccessCode(entry: AccessCodeEntry, onActivated: () -> Unit = {}) =
         cloudAuthViewModel.previewRoleFromAccessCode(entry, onActivated)
     fun switchToNetworkOwnerRole(onSwitched: () -> Unit = {}) = cloudAuthViewModel.switchToNetworkOwnerRole(onSwitched)
+    fun refreshSigningDiagnostics(): com.example.util.SigningDiagnosticsReport = cloudAuthViewModel.refreshSigningDiagnostics()
 
     // =========================================================================
     // Encrypted MikroTik RouterOS Cloud Backup (Overwrite Latest)

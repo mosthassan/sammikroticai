@@ -16,6 +16,7 @@ import com.example.util.findActivity
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
@@ -132,89 +133,119 @@ class GoogleAuthManager(private val context: Context) {
                 .build()
 
             val response = credentialManager.getCredential(targetContext, request)
-            val credential = response.credential
-
-            if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
-                val rawEmail = googleIdTokenCredential.id.trim().lowercase()
-                val name = googleIdTokenCredential.displayName ?: rawEmail.substringBefore("@")
-                val photo = googleIdTokenCredential.profilePictureUri?.toString()
-                val idToken = googleIdTokenCredential.idToken
-
-                if (idToken.isBlank()) {
-                    val err = "تعذر الحصول على رمز مصادقة Google الرسمي (idToken فارغ)"
-                    _isLoading.value = false
-                    _authError.value = err
-                    return@withContext Result.failure(IllegalStateException(err))
-                }
-
-                // Strictly exchange Google idToken with official Firebase Authentication
-                com.example.core.firebase.FirebaseInitializer.ensureInitialized(context)
-                val firebaseAuth = auth ?: runCatching { FirebaseAuth.getInstance() }.getOrNull()
-                if (firebaseAuth == null) {
-                    val err = "تعذر تهيئة خدمة FirebaseAuth على هذا الجهاز"
-                    _isLoading.value = false
-                    _authError.value = err
-                    return@withContext Result.failure(IllegalStateException(err))
-                }
-
-                val fbUser = try {
-                    val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
-                    val authResult = firebaseAuth.signInWithCredential(firebaseCred).await()
-                    authResult?.user ?: firebaseAuth.currentUser
-                } catch (e: Exception) {
-                    Log.e("GoogleAuthManager", "Firebase Auth signInWithCredential failed: ${e.message}", e)
-                    val err = "فشل توثيق جلسة FirebaseAuth الرسمية: ${e.localizedMessage ?: e.message}"
-                    _isLoading.value = false
-                    _authError.value = err
-                    return@withContext Result.failure(IllegalStateException(err, e))
-                }
-
-                if (fbUser == null || fbUser.uid.isBlank()) {
-                    val err = "لم يتم إنشاء جلسة FirebaseAuth نشطة للحساب ($rawEmail)"
-                    _isLoading.value = false
-                    _authError.value = err
-                    return@withContext Result.failure(IllegalStateException(err))
-                }
-
-                val verifiedEmail = fbUser.email?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: rawEmail
-                val verifiedName = fbUser.displayName?.takeIf { it.isNotBlank() } ?: name
-
-                val profile = UserProfile(
-                    email = verifiedEmail,
-                    displayName = verifiedName,
-                    photoUrl = photo ?: fbUser.photoUrl?.toString(),
-                    idToken = idToken,
-                    uid = fbUser.uid,
-                    isAuthenticated = true
-                )
-
-                persistSession(profile)
-                _userProfile.value = profile
-                _isLoading.value = false
-                Result.success(profile)
-            } else {
-                val err = "نوع بيانات الاعتماد غير مدعوم"
-                _isLoading.value = false
-                _authError.value = err
-                Result.failure(IllegalStateException(err))
-            }
+            return@withContext handleGoogleCredentialResponse(response.credential)
         } catch (e: GetCredentialCancellationException) {
             _isLoading.value = false
             _authError.value = "تم إلغاء تسجيل الدخول"
             Result.failure(e)
         } catch (e: NoCredentialException) {
-            Log.w("GoogleAuthManager", "NoCredentialException: ${e.message}. Launching legacy GoogleSignIn fallback.")
-            return@withContext launchFallbackOrReport(activity, clientId, e)
+            Log.w("GoogleAuthManager", "GetGoogleIdOption NoCredentialException: ${e.message}. Trying GetSignInWithGoogleOption.")
+            return@withContext tryExplicitSignInWithGoogle(targetContext, activity, clientId)
         } catch (e: GetCredentialException) {
-            Log.w("GoogleAuthManager", "GetCredentialException: ${e.message}. Launching legacy GoogleSignIn fallback.")
-            return@withContext launchFallbackOrReport(activity, clientId, e)
+            Log.w("GoogleAuthManager", "GetGoogleIdOption GetCredentialException: ${e.message}. Trying GetSignInWithGoogleOption.")
+            return@withContext tryExplicitSignInWithGoogle(targetContext, activity, clientId)
         } catch (e: Exception) {
             Log.e("GoogleAuthManager", "Google Sign-In Credential Manager error: ${e.message}", e)
             _isLoading.value = false
             val err = e.localizedMessage ?: "فشل تسجيل الدخول عبر Google"
             _authError.value = err
             Result.failure(e)
+        }
+    }
+
+    private suspend fun tryExplicitSignInWithGoogle(
+        targetContext: Context,
+        activity: Activity?,
+        clientId: String
+    ): Result<UserProfile> {
+        return try {
+            val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(clientId).build()
+            val explicitRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(signInWithGoogleOption)
+                .build()
+            val response = credentialManager.getCredential(targetContext, explicitRequest)
+            handleGoogleCredentialResponse(response.credential)
+        } catch (e: GetCredentialCancellationException) {
+            _isLoading.value = false
+            _authError.value = "تم إلغاء تسجيل الدخول"
+            Result.failure(e)
+        } catch (e: NoCredentialException) {
+            Log.w("GoogleAuthManager", "GetSignInWithGoogleOption NoCredentialException: ${e.message}. Launching legacy GoogleSignIn fallback.")
+            launchFallbackOrReport(activity, clientId, e)
+        } catch (e: GetCredentialException) {
+            Log.w("GoogleAuthManager", "GetSignInWithGoogleOption GetCredentialException: ${e.message}. Launching legacy GoogleSignIn fallback.")
+            launchFallbackOrReport(activity, clientId, e)
+        } catch (e: Exception) {
+            Log.e("GoogleAuthManager", "GetSignInWithGoogleOption error: ${e.message}", e)
+            launchFallbackOrReport(activity, clientId, e)
+        }
+    }
+
+    private suspend fun handleGoogleCredentialResponse(credential: androidx.credentials.Credential): Result<UserProfile> {
+        if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
+            val rawEmail = googleIdTokenCredential.id.trim().lowercase()
+            val name = googleIdTokenCredential.displayName ?: rawEmail.substringBefore("@")
+            val photo = googleIdTokenCredential.profilePictureUri?.toString()
+            val idToken = googleIdTokenCredential.idToken
+
+            if (idToken.isBlank()) {
+                val err = "تعذر الحصول على رمز مصادقة Google الرسمي (idToken فارغ)"
+                _isLoading.value = false
+                _authError.value = err
+                return Result.failure(IllegalStateException(err))
+            }
+
+            // Strictly exchange Google idToken with official Firebase Authentication
+            com.example.core.firebase.FirebaseInitializer.ensureInitialized(context)
+            val firebaseAuth = auth ?: runCatching { FirebaseAuth.getInstance() }.getOrNull()
+            if (firebaseAuth == null) {
+                val err = "تعذر تهيئة خدمة FirebaseAuth على هذا الجهاز"
+                _isLoading.value = false
+                _authError.value = err
+                return Result.failure(IllegalStateException(err))
+            }
+
+            val fbUser = try {
+                val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
+                val authResult = firebaseAuth.signInWithCredential(firebaseCred).await()
+                authResult?.user ?: firebaseAuth.currentUser
+            } catch (e: Exception) {
+                Log.e("GoogleAuthManager", "Firebase Auth signInWithCredential failed: ${e.message}", e)
+                val err = "فشل توثيق جلسة FirebaseAuth الرسمية: ${e.localizedMessage ?: e.message}"
+                _isLoading.value = false
+                _authError.value = err
+                return Result.failure(IllegalStateException(err, e))
+            }
+
+            if (fbUser == null || fbUser.uid.isBlank()) {
+                val err = "لم يتم إنشاء جلسة FirebaseAuth نشطة للحساب ($rawEmail)"
+                _isLoading.value = false
+                _authError.value = err
+                return Result.failure(IllegalStateException(err))
+            }
+
+            val verifiedEmail = fbUser.email?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: rawEmail
+            val verifiedName = fbUser.displayName?.takeIf { it.isNotBlank() } ?: name
+
+            val profile = UserProfile(
+                email = verifiedEmail,
+                displayName = verifiedName,
+                photoUrl = photo ?: fbUser.photoUrl?.toString(),
+                idToken = idToken,
+                uid = fbUser.uid,
+                isAuthenticated = true
+            )
+
+            persistSession(profile)
+            _userProfile.value = profile
+            _isLoading.value = false
+            return Result.success(profile)
+        } else {
+            val err = "نوع بيانات الاعتماد غير مدعوم"
+            _isLoading.value = false
+            _authError.value = err
+            return Result.failure(IllegalStateException(err))
         }
     }
 
@@ -242,7 +273,8 @@ class GoogleAuthManager(private val context: Context) {
             }
         }
         _isLoading.value = false
-        val msg = "لا تتوفر بيانات اعتماد Google متوافقة (تأكد من مطابقة SHA-1 في Firebase Console أو استخدم زر الدخول السريع بالبريد)"
+        val detail = originalException.localizedMessage?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        val msg = "تعذر إكمال مصادقة Google عبر مدير الاعتماد$detail. تأكد من مطابقة شهادة SHA-1 في Firebase Console (Error 10)."
         _authError.value = msg
         return Result.failure(Exception(msg))
     }
