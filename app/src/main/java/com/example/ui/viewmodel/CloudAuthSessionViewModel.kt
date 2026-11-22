@@ -525,8 +525,11 @@ class CloudAuthSessionViewModel(
                         triggerInitialCloudSyncOnLogin(user)
                     }
                 } else {
-                    refreshSigningDiagnostics()
-                    sharedUserMessage.emit(res.exceptionOrNull()?.localizedMessage ?: "فشل تسجيل الدخول")
+                    val err = res.exceptionOrNull()?.localizedMessage ?: "فشل تسجيل الدخول"
+                    if (!err.contains("جاري فتح نافذة اختيار حساب Google")) {
+                        refreshSigningDiagnostics()
+                    }
+                    sharedUserMessage.emit(err)
                 }
             } catch (e: Exception) {
                 refreshSigningDiagnostics()

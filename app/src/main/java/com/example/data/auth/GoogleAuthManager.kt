@@ -15,7 +15,6 @@ import com.example.util.GoogleServicesConfigHelper
 import com.example.util.findActivity
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
-import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuth
@@ -54,7 +53,6 @@ class GoogleAuthManager(private val context: Context) {
             }
         }.getOrNull()
     }
-    private val credentialManager: CredentialManager by lazy { CredentialManager.create(context) }
 
     private val _userProfile = MutableStateFlow<UserProfile?>(null)
     val userProfile: StateFlow<UserProfile?> = _userProfile.asStateFlow()
@@ -103,80 +101,64 @@ class GoogleAuthManager(private val context: Context) {
     }
 
     /**
-     * One-Tap Google Sign-In with Credential Manager.
-     * Displays native account chooser bottom sheet.
-     * If NoCredentialException or GetCredentialException occurs, automatically launches
-     * standard GoogleSignInClient fallback intent.
+     * Explicit Google Sign-In via Android Credential Manager ([GetSignInWithGoogleOption]).
+     * Instantiates [CredentialManager] with the resolved [Activity] on [Dispatchers.Main].
+     * On any Credential Manager exception (including [GetCredentialCancellationException] from
+     * premature HiddenActivity dismissal on some OEMs), automatically launches the legacy
+     * [GoogleSignIn] intent fallback so the user never sees raw English cancellation errors.
      */
     suspend fun signInWithGoogleOneTap(
         activityContext: Context,
         serverClientId: String? = null
-    ): Result<UserProfile> = withContext(Dispatchers.IO) {
+    ): Result<UserProfile> {
         _isLoading.value = true
         _authError.value = null
 
         val clientId = serverClientId?.takeIf { it.isNotBlank() }
             ?: GoogleServicesConfigHelper.getWebClientId(context)
 
-        val activity = activityContext.findActivity()
-        val targetContext = activity ?: activityContext
+        val activity = activityContext.findActivity() ?: (activityContext as? Activity)
+        val targetContext: Context = activity ?: activityContext
 
-        try {
-            val googleIdOption = GetGoogleIdOption.Builder()
-                .setFilterByAuthorizedAccounts(false) // Show ALL Google accounts on device
-                .setServerClientId(clientId)
-                .setAutoSelectEnabled(false) // Disables auto-select, shows native account chooser
-                .build()
-
-            val request = GetCredentialRequest.Builder()
-                .addCredentialOption(googleIdOption)
-                .build()
-
-            val response = credentialManager.getCredential(targetContext, request)
-            return@withContext handleGoogleCredentialResponse(response.credential)
-        } catch (e: GetCredentialCancellationException) {
-            _isLoading.value = false
-            _authError.value = "تم إلغاء تسجيل الدخول"
-            Result.failure(e)
-        } catch (e: NoCredentialException) {
-            Log.w("GoogleAuthManager", "GetGoogleIdOption NoCredentialException: ${e.message}. Trying GetSignInWithGoogleOption.")
-            return@withContext tryExplicitSignInWithGoogle(targetContext, activity, clientId)
-        } catch (e: GetCredentialException) {
-            Log.w("GoogleAuthManager", "GetGoogleIdOption GetCredentialException: ${e.message}. Trying GetSignInWithGoogleOption.")
-            return@withContext tryExplicitSignInWithGoogle(targetContext, activity, clientId)
-        } catch (e: Exception) {
-            Log.e("GoogleAuthManager", "Google Sign-In Credential Manager error: ${e.message}", e)
-            _isLoading.value = false
-            val err = e.localizedMessage ?: "فشل تسجيل الدخول عبر Google"
-            _authError.value = err
-            Result.failure(e)
-        }
-    }
-
-    private suspend fun tryExplicitSignInWithGoogle(
-        targetContext: Context,
-        activity: Activity?,
-        clientId: String
-    ): Result<UserProfile> {
         return try {
-            val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(clientId).build()
-            val explicitRequest = GetCredentialRequest.Builder()
-                .addCredentialOption(signInWithGoogleOption)
-                .build()
-            val response = credentialManager.getCredential(targetContext, explicitRequest)
-            handleGoogleCredentialResponse(response.credential)
+            val response = withContext(Dispatchers.Main) {
+                val activityCredentialManager = CredentialManager.create(targetContext)
+                val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(clientId).build()
+                val explicitRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(signInWithGoogleOption)
+                    .build()
+                activityCredentialManager.getCredential(
+                    context = targetContext,
+                    request = explicitRequest
+                )
+            }
+            withContext(Dispatchers.IO) {
+                handleGoogleCredentialResponse(response.credential)
+            }
         } catch (e: GetCredentialCancellationException) {
-            _isLoading.value = false
-            _authError.value = "تم إلغاء تسجيل الدخول"
-            Result.failure(e)
+            Log.w(
+                "GoogleAuthManager",
+                "GetSignInWithGoogleOption cancelled/dismissed (${e.message}). Launching GoogleSignInClient fallback."
+            )
+            launchFallbackOrReport(activity, clientId, e)
         } catch (e: NoCredentialException) {
-            Log.w("GoogleAuthManager", "GetSignInWithGoogleOption NoCredentialException: ${e.message}. Launching legacy GoogleSignIn fallback.")
+            Log.w(
+                "GoogleAuthManager",
+                "GetSignInWithGoogleOption NoCredentialException: ${e.message}. Launching GoogleSignInClient fallback."
+            )
             launchFallbackOrReport(activity, clientId, e)
         } catch (e: GetCredentialException) {
-            Log.w("GoogleAuthManager", "GetSignInWithGoogleOption GetCredentialException: ${e.message}. Launching legacy GoogleSignIn fallback.")
+            Log.w(
+                "GoogleAuthManager",
+                "GetSignInWithGoogleOption GetCredentialException: ${e.message}. Launching GoogleSignInClient fallback."
+            )
             launchFallbackOrReport(activity, clientId, e)
         } catch (e: Exception) {
-            Log.e("GoogleAuthManager", "GetSignInWithGoogleOption error: ${e.message}", e)
+            Log.e(
+                "GoogleAuthManager",
+                "CredentialManager Sign-In error: ${e.message}. Launching GoogleSignInClient fallback.",
+                e
+            )
             launchFallbackOrReport(activity, clientId, e)
         }
     }
@@ -273,7 +255,16 @@ class GoogleAuthManager(private val context: Context) {
             }
         }
         _isLoading.value = false
-        val detail = originalException.localizedMessage?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        val rawDetail = originalException.localizedMessage?.trim().orEmpty()
+        val detail = if (
+            rawDetail.isBlank() ||
+            rawDetail.contains("activity is cancelled", ignoreCase = true) ||
+            originalException is GetCredentialCancellationException
+        ) {
+            ""
+        } else {
+            " ($rawDetail)"
+        }
         val msg = "تعذر إكمال مصادقة Google عبر مدير الاعتماد$detail. تأكد من مطابقة شهادة SHA-1 في Firebase Console (Error 10)."
         _authError.value = msg
         return Result.failure(Exception(msg))
@@ -306,7 +297,7 @@ class GoogleAuthManager(private val context: Context) {
     suspend fun signOut() = withContext(Dispatchers.IO) {
         try {
             auth?.signOut()
-            credentialManager.clearCredentialState(ClearCredentialStateRequest())
+            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
         } catch (e: Exception) {
             Log.w("GoogleAuthManager", "Error clearing credentials: ${e.message}")
         }

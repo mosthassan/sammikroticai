@@ -1,5 +1,6 @@
 package com.example.data.sync
 
+import androidx.annotation.Keep
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -18,6 +19,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
+@Keep
 data class BackupChunk(
     val index: Int,
     val ivBase64: String,
@@ -46,6 +48,7 @@ data class BackupChunk(
     }
 }
 
+@Keep
 data class BackupManifest(
     val schemaVersion: Int = 2,
     val backupId: String,
@@ -119,11 +122,13 @@ data class BackupManifest(
     }
 }
 
+@Keep
 data class BackupPackage(
     val manifest: BackupManifest,
     val chunks: List<BackupChunk>
 )
 
+@Keep
 data class BackupPayloadMetadata(
     val organizationName: String = "",
     val networkName: String = "",

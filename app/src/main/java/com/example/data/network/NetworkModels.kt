@@ -1,6 +1,7 @@
 package com.example.data.network
 
 import android.content.Context
+import androidx.annotation.Keep
 import com.example.core.model.RateZone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -14,6 +15,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
+@Keep
 data class NetworkConfig(
     val networkName: String = "شبكة توزيع الإنترنت",
     val ownerName: String = "مدير الشبكة",
@@ -41,6 +43,7 @@ data class NetworkConfig(
 
 typealias NetworkProfile = NetworkConfig
 
+@Keep
 enum class DeviceType(val labelArabic: String) {
     ACCESS_POINT("سيكتور بث AP"),
     STATION("محطة استقبال Station"),
@@ -49,6 +52,7 @@ enum class DeviceType(val labelArabic: String) {
     ANTENNA("هوائي توجيه Antenna")
 }
 
+@Keep
 enum class DeviceStatus(val labelArabic: String) {
     ONLINE("متصل"),
     WARNING("بلا رد"),
@@ -102,6 +106,7 @@ data class PingAllSummary(
     val routerError: String? = null
 )
 
+@Keep
 enum class DeviceVendorProtocol(val labelArabic: String, val defaultPort: Int) {
     MIKROTIK_ROUTEROS("MikroTik RouterOS", 8728),
     UBIQUITI_AIROS("Ubiquiti airOS", 22),
@@ -133,6 +138,7 @@ fun detectVendorFromNeighbor(
     }
 }
 
+@Keep
 data class NetworkDevice(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -173,6 +179,7 @@ data class NetworkDevice(
     }
 }
 
+@Keep
 data class SubnetRange(
     val id: String = UUID.randomUUID().toString(),
     val name: String,

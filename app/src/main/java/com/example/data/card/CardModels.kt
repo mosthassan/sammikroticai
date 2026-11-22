@@ -6,6 +6,7 @@ import java.util.UUID
 /**
  * Visual Theme Presets for Hotspot Cards (matching SamMikrotik Web Engine)
  */
+@Keep
 enum class CardThemePreset(val displayNameAr: String) {
     CYBER_NEON("سايبر نيون 2026 (أزرق وبنفسجي مشع)"),
     ROYAL_GOLD("ذهب ملكي VIP (أسود وذهبي فخم)"),
@@ -18,6 +19,7 @@ enum class CardThemePreset(val displayNameAr: String) {
 /**
  * Code box styling variations
  */
+@Keep
 enum class CodeBoxStyle(val displayNameAr: String) {
     MODERN_BOX("مربع عصري بإطار ملون"),
     PILL_BADGE("كبسولة نيون مضيئة"),
@@ -29,6 +31,7 @@ enum class CodeBoxStyle(val displayNameAr: String) {
 /**
  * Character set for card codes (matching Yemen / Arab network standards)
  */
+@Keep
 enum class CardCharacterSet(val displayNameAr: String, val subtitleAr: String) {
     NUMBERS_ONLY("أرقام فقط (0 - 9)", "الأسهل في الإدخال بالهاتف"),
     UPPERCASE_ALPHANUMERIC("أرقام وحروف كبيرة", "0-9 + A-Z (أمان أعلى)")
@@ -37,6 +40,7 @@ enum class CardCharacterSet(val displayNameAr: String, val subtitleAr: String) {
 /**
  * Password generation pattern for cards
  */
+@Keep
 enum class PasswordPattern(val displayNameAr: String, val subtitleAr: String = "") {
     SAME_AS_USERNAME("نفس المستخدم", "User = Password"),
     NUMBERS_ONLY("PIN منفصل", "كلمة سر مخصصة"),
@@ -44,6 +48,7 @@ enum class PasswordPattern(val displayNameAr: String, val subtitleAr: String = "
     ALPHANUMERIC("أحرف وأرقام عشوائية معقدة", "أمان فائق")
 }
 
+@Keep
 enum class CardInjectionStatus {
     PENDING,
     INJECTING,
@@ -51,11 +56,13 @@ enum class CardInjectionStatus {
     INJECTED
 }
 
+@Keep
 enum class CardPrintStatus {
     NOT_PRINTED,
     PRINTED
 }
 
+@Keep
 enum class CardInjectionTarget {
     HOTSPOT,
     USER_MANAGER
@@ -64,6 +71,7 @@ enum class CardInjectionTarget {
 /**
  * Printable page format for A4 sheets and POS thermal rolls
  */
+@Keep
 enum class PrintPageFormat(
     val displayNameAr: String,
     val cardsPerPage: Int,
@@ -77,6 +85,7 @@ enum class PrintPageFormat(
     THERMAL_ROLL_80MM("رول فواتير حراري (80 مم)", 1, 1, 1)
 }
 
+@Keep
 enum class CardCutLineStyle(val labelAr: String) {
     CONTINUOUS("مستمر"),
     CORNER_MARKS("علامات زوايا"),
@@ -132,6 +141,7 @@ data class CardPrintGridSettings(
 /**
  * Preview Mode for Card Studio
  */
+@Keep
 enum class CardPreviewMode(val displayNameAr: String) {
     A4_FULL_SHEET("ورقة A4 كاملة للطباعة 📄"),
     SINGLE_CARD("معاينة كرت مفرد 🎴")
