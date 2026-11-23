@@ -332,6 +332,9 @@ class MainActivity : FragmentActivity() {
                         com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION -> {
                             showSubscriptionScreen = true
                         }
+                        com.example.data.notifications.NotificationChannels.DEEP_LINK_DEVICE_MONITOR -> {
+                            showDeviceMonitorScreen = true
+                        }
                         else -> {
                             showNotificationCenter = true
                         }

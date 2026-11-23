@@ -10,6 +10,7 @@ object NotificationChannels {
     const val CHANNEL_POS_ORDERS = "pos_orders"
     const val CHANNEL_COMPLAINTS_SUPPORT = "complaints_support"
     const val CHANNEL_FINANCIAL_ALERTS = "financial_alerts"
+    const val CHANNEL_NETWORK_OUTAGES = "network_outages"
 
     const val EXTRA_DEEP_LINK_TARGET = "extra_deep_link_target"
     const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
@@ -19,6 +20,7 @@ object NotificationChannels {
     const val DEEP_LINK_CARDS_STOCK = "cards_stock"
     const val DEEP_LINK_SUBSCRIPTION = "subscription"
     const val DEEP_LINK_NOTIFICATIONS = "notifications"
+    const val DEEP_LINK_DEVICE_MONITOR = "device_monitor"
 }
 
 enum class NotificationType(
@@ -55,6 +57,16 @@ enum class NotificationType(
         channelId = NotificationChannels.CHANNEL_FINANCIAL_ALERTS,
         labelAr = "تنبيه مالي",
         defaultDeepLink = NotificationChannels.DEEP_LINK_NOTIFICATIONS
+    ),
+    DEVICE_OUTAGE(
+        channelId = NotificationChannels.CHANNEL_NETWORK_OUTAGES,
+        labelAr = "انقطاع جهاز شبكة",
+        defaultDeepLink = NotificationChannels.DEEP_LINK_DEVICE_MONITOR
+    ),
+    DEVICE_RECOVERY(
+        channelId = NotificationChannels.CHANNEL_NETWORK_OUTAGES,
+        labelAr = "عودة جهاز شبكة للعمل",
+        defaultDeepLink = NotificationChannels.DEEP_LINK_DEVICE_MONITOR
     );
 
     companion object {

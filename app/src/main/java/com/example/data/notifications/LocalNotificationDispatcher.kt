@@ -52,8 +52,17 @@ object LocalNotificationDispatcher {
             description = "تنبيهات انخفاض مخزون الكروت، الاشتراكات، والتقارير المالية"
         }
 
+        val networkOutagesChannel = NotificationChannel(
+            NotificationChannels.CHANNEL_NETWORK_OUTAGES,
+            "انقطاع وعودة أجهزة الشبكة",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "تنبيهات فورية عند انقطاع أو عودة الراوترات والأكسسات وأبراج الشبكة"
+            enableVibration(true)
+        }
+
         manager.createNotificationChannels(
-            listOf(posOrdersChannel, complaintsChannel, financialChannel)
+            listOf(posOrdersChannel, complaintsChannel, financialChannel, networkOutagesChannel)
         )
     }
 
@@ -86,7 +95,8 @@ object LocalNotificationDispatcher {
         val channelId = notification.resolvedChannelId()
         val priority = when (channelId) {
             NotificationChannels.CHANNEL_POS_ORDERS,
-            NotificationChannels.CHANNEL_COMPLAINTS_SUPPORT -> NotificationCompat.PRIORITY_HIGH
+            NotificationChannels.CHANNEL_COMPLAINTS_SUPPORT,
+            NotificationChannels.CHANNEL_NETWORK_OUTAGES -> NotificationCompat.PRIORITY_HIGH
             else -> NotificationCompat.PRIORITY_DEFAULT
         }
 

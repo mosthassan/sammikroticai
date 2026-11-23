@@ -40,5 +40,10 @@ class SamMikrotikApp : Application() {
         } catch (e: Throwable) {
             Log.w("SamMikrotikApp", "Could not register AppLockManager lifecycle observer: ${e.message}")
         }
+        try {
+            com.example.domain.network.DeviceOutageScheduler.initialize(this)
+        } catch (e: Throwable) {
+            Log.w("SamMikrotikApp", "Could not initialize DeviceOutageScheduler: ${e.message}")
+        }
     }
 }

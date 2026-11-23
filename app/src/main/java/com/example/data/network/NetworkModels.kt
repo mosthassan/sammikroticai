@@ -839,6 +839,25 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
         )
     }
 
+    suspend fun applyWatchdogProbeUpdates(
+        updates: Map<String, Pair<DeviceStatus, Double?>>
+    ) = withContext(Dispatchers.IO) {
+        if (updates.isEmpty()) return@withContext
+        val checkedTime = currentArabicTimestamp()
+        val updatedList = _devices.value.map { dev ->
+            val u = updates[dev.id] ?: return@map dev
+            dev.copy(
+                status = u.first,
+                pingLatencyMs = u.second,
+                lastCheckedTime = checkedTime
+            )
+        }
+        saveDevicesInternal(updatedList)
+        _devices.value = updatedList
+        _isRouterReachable.value = true
+        _lastSyncTimeText.value = checkedTime
+    }
+
     suspend fun importFromArp(device: NetworkDevice): DeviceSaveResult = withContext(Dispatchers.IO) {
         val current = _devices.value
         val conflict = current.firstOrNull { it.ipAddress.trim().equals(device.ipAddress.trim(), ignoreCase = true) }

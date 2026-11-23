@@ -93,8 +93,17 @@ class NotificationRepository(private val context: Context) {
             null
         }
 
+    private val prefsChangeListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == KEY_LOCAL_NOTIFICATIONS) {
+            val reloaded = loadCachedNotifications()
+            _notifications.value = reloaded
+            _unreadCount.value = reloaded.count { !it.isRead }
+        }
+    }
+
     init {
         LocalNotificationDispatcher.ensureNotificationChannels(appContext)
+        prefs.registerOnSharedPreferenceChangeListener(prefsChangeListener)
     }
 
     private fun loadCachedNotifications(): List<AppNotification> {
@@ -399,5 +408,30 @@ class NotificationRepository(private val context: Context) {
             }
         }
         return emitted
+    }
+
+    suspend fun dispatchLocalDeviceAlert(
+        title: String,
+        body: String,
+        isRecovery: Boolean,
+        deviceKey: String
+    ): Result<AppNotification> {
+        val type = if (isRecovery) NotificationType.DEVICE_RECOVERY else NotificationType.DEVICE_OUTAGE
+        val notification = AppNotification(
+            id = "net_${type.name.lowercase(Locale.ROOT)}_${deviceKey.hashCode()}_${System.currentTimeMillis()}",
+            recipientUid = activeListeningUid.orEmpty(),
+            senderUid = "",
+            networkId = "",
+            title = title,
+            body = body,
+            type = type.name,
+            deepLinkTarget = NotificationChannels.DEEP_LINK_DEVICE_MONITOR,
+            referenceId = deviceKey
+        )
+        return sendNotification(
+            targetUid = "",
+            notification = notification,
+            dispatchLocallyIfSelf = true
+        )
     }
 }

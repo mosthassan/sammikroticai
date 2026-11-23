@@ -28,8 +28,10 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.ReportProblem
+import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -82,6 +84,7 @@ import java.util.Locale
 private enum class NotificationFilter(val titleAr: String) {
     ALL("الكل"),
     UNREAD("غير مقروء"),
+    NETWORK_INFRA("أجهزة الشبكة"),
     ORDERS("الطلبات والكروت"),
     COMPLAINTS("الشكاوى"),
     FINANCIAL("المخزون والمالية")
@@ -106,6 +109,7 @@ fun NotificationCenterScreen(
             when (selectedFilter) {
                 NotificationFilter.ALL -> true
                 NotificationFilter.UNREAD -> !item.isRead
+                NotificationFilter.NETWORK_INFRA -> type == NotificationType.DEVICE_OUTAGE || type == NotificationType.DEVICE_RECOVERY
                 NotificationFilter.ORDERS -> type == NotificationType.POS_ORDER || type == NotificationType.VOUCHER_APPROVED
                 NotificationFilter.COMPLAINTS -> type == NotificationType.COMPLAINT
                 NotificationFilter.FINANCIAL -> type == NotificationType.LOW_STOCK ||
@@ -392,6 +396,8 @@ private fun notificationVisuals(type: NotificationType): Pair<ImageVector, Color
         NotificationType.SUBSCRIPTION_ALERT -> Icons.Default.WorkspacePremium to AiGeminiPurple
         NotificationType.LOW_STOCK -> Icons.Default.Inventory2 to SemanticWarningAmber
         NotificationType.FINANCIAL_ALERT -> Icons.Default.AccountBalanceWallet to MikroTikPrimary
+        NotificationType.DEVICE_OUTAGE -> Icons.Default.WifiOff to SemanticExpenseRed
+        NotificationType.DEVICE_RECOVERY -> Icons.Default.Router to SemanticIncomeGreen
     }
 }
 

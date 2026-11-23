@@ -93,6 +93,7 @@ import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterNeighborDevice
 import com.example.data.network.VlanTelemetrySnapshot
+import com.example.domain.network.DeviceOutageWatchdog
 import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
@@ -147,7 +148,16 @@ fun NetworkDevicesScreen(
     var deviceToDelete by remember { mutableStateOf<NetworkDevice?>(null) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showLimitDialog by remember { mutableStateOf(false) }
+    var showWatchdogSheet by remember { mutableStateOf(false) }
     val licenseManager = remember { com.example.util.LicenseManager.getInstance(context) }
+
+    val watchdogConfig by DeviceOutageWatchdog.config.collectAsState()
+    val watchdogSummary by DeviceOutageWatchdog.summary.collectAsState()
+    val watchdogTargetStates by DeviceOutageWatchdog.targetStates.collectAsState()
+
+    LaunchedEffect(Unit) {
+        DeviceOutageWatchdog.ensureLoaded(context)
+    }
 
     if (onNavigateBack != null) {
         BackHandler { onNavigateBack() }
@@ -469,7 +479,15 @@ fun NetworkDevicesScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutageWatchdogStatusCard(
+            config = watchdogConfig,
+            summary = watchdogSummary,
+            onOpenSettings = { showWatchdogSheet = true }
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         // 4 Tabs: Monitored Devices | ARP Discovered | Neighbors | VLANs & APs
         TabRow(
@@ -995,6 +1013,23 @@ fun NetworkDevicesScreen(
                     Text("حسناً")
                 }
             }
+        )
+    }
+
+    if (showWatchdogSheet) {
+        DeviceOutageWatchdogSheet(
+            config = watchdogConfig,
+            summary = watchdogSummary,
+            targetStates = watchdogTargetStates,
+            devices = devices,
+            onRunManualCheck = {
+                scope.launch {
+                    val result = DeviceOutageWatchdog.runWatchdogCycle(context, forceManual = true)
+                    val msg = result.lastError ?: "اكتمل فحص البنية التحتية: ${result.watchedInfraCount} جهاز مراقب • ${result.activeOutageCount} انقطاع"
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onDismiss = { showWatchdogSheet = false }
         )
     }
 }
