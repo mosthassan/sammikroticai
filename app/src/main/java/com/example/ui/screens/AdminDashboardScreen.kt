@@ -302,6 +302,19 @@ fun AdminDashboardScreen(
                     modifier = Modifier.testTag("admin_tab_resellers")
                 )
                 FilterChip(
+                    selected = selectedTab == 7,
+                    onClick = {
+                        selectedTab = 7
+                        viewModel.loadAdminAiTrainingData()
+                    },
+                    label = { Text("تدريب سام الذكي", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = BrandCyanPrimary,
+                        selectedLabelColor = Color.Black
+                    ),
+                    modifier = Modifier.testTag("admin_tab_ai_training")
+                )
+                FilterChip(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     label = { Text("تفعيل سحابي مباشر", fontSize = 12.sp) },
@@ -351,6 +364,11 @@ fun AdminDashboardScreen(
                     6 -> {
                         item {
                             AdminResellersTabSection(viewModel = viewModel)
+                        }
+                    }
+                    7 -> {
+                        item {
+                            AdminAiTrainingTabSection(viewModel = viewModel)
                         }
                     }
                     // =============================================================

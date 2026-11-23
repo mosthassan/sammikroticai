@@ -10,6 +10,9 @@ import com.example.BuildConfig
 import com.example.core.firebase.FirebaseInitializer
 import com.example.core.ledger.AccountConstants
 import com.example.core.model.UuidUtils
+import com.example.data.ai.AiKnowledgeRule
+import com.example.data.ai.AiTrainingRepository
+import com.example.data.ai.AiTrainingSubmission
 import com.example.data.analytics.AnalyticsTracker
 import com.example.data.analytics.PlatformUserStats
 import com.example.data.auth.AccessCodeEntry
@@ -65,6 +68,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Specialized ViewModel coordinating Authentication, Role Gateway recovery,
@@ -149,6 +153,22 @@ class CloudAuthSessionViewModel(
 
     private val _signingDiagnostics = MutableStateFlow<SigningDiagnosticsReport?>(null)
     val signingDiagnostics: StateFlow<SigningDiagnosticsReport?> = _signingDiagnostics.asStateFlow()
+
+    private val aiTrainingRepository: AiTrainingRepository by lazy {
+        AiTrainingRepository(getApplication(), db)
+    }
+
+    private val _adminTrainingSubmissions = MutableStateFlow<List<AiTrainingSubmission>>(emptyList())
+    val adminTrainingSubmissions: StateFlow<List<AiTrainingSubmission>> = _adminTrainingSubmissions.asStateFlow()
+
+    private val _adminKnowledgeRules = MutableStateFlow<List<AiKnowledgeRule>>(emptyList())
+    val adminKnowledgeRules: StateFlow<List<AiKnowledgeRule>> = _adminKnowledgeRules.asStateFlow()
+
+    private val _isLoadingAiTraining = MutableStateFlow(false)
+    val isLoadingAiTraining: StateFlow<Boolean> = _isLoadingAiTraining.asStateFlow()
+
+    private val _aiTrainingActionMessage = MutableStateFlow<String?>(null)
+    val aiTrainingActionMessage: StateFlow<String?> = _aiTrainingActionMessage.asStateFlow()
 
     private var pendingGatewayRole: AppUserRole? = null
     private var pendingGatewayOnResult: ((EmailIdentityResolution) -> Unit)? = null
@@ -272,6 +292,138 @@ class CloudAuthSessionViewModel(
             val res = appResellerRepository.settleResellerAccount(resellerUid)
             if (res.isSuccess) loadAdminResellers()
             onResult(res)
+        }
+    }
+
+    fun clearAiTrainingActionMessage() {
+        _aiTrainingActionMessage.value = null
+    }
+
+    fun loadAdminAiTrainingData() {
+        if (!AdminAuthPolicy.isAdmin(currentUser.value?.email)) return
+        workScope.launch {
+            _isLoadingAiTraining.value = true
+            _aiTrainingActionMessage.value = null
+            val subRes = aiTrainingRepository.fetchAdminSubmissions()
+            val rulesRes = aiTrainingRepository.fetchAdminKnowledgeRules()
+            subRes.onSuccess { _adminTrainingSubmissions.value = it }
+            rulesRes.onSuccess { _adminKnowledgeRules.value = it }
+            val errorMsg = subRes.exceptionOrNull()?.localizedMessage
+                ?: rulesRes.exceptionOrNull()?.localizedMessage
+            if (!errorMsg.isNullOrBlank()) {
+                _aiTrainingActionMessage.value = "تعذر تحميل بيانات التدريب: $errorMsg"
+            }
+            _isLoadingAiTraining.value = false
+        }
+    }
+
+    fun approveAdminTrainingSubmission(
+        submission: AiTrainingSubmission,
+        editedQuestion: String,
+        editedAnswer: String,
+        editedActionType: String?,
+        editedCategory: String,
+        onResult: (Result<AiKnowledgeRule>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.isAdmin(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("هذه الصلاحية محصورة بالمسؤول الأعلى للنظام فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = aiTrainingRepository.approveAndPromoteSubmission(
+                submission = submission,
+                editedQuestion = editedQuestion,
+                editedAnswer = editedAnswer,
+                editedActionType = editedActionType,
+                editedCategory = editedCategory
+            )
+            if (res.isSuccess) {
+                loadAdminAiTrainingData()
+            }
+            onResult(res)
+        }
+    }
+
+    fun rejectAdminTrainingSubmission(
+        submissionId: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.isAdmin(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("هذه الصلاحية محصورة بالمسؤول الأعلى للنظام فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = aiTrainingRepository.rejectSubmission(submissionId)
+            if (res.isSuccess) {
+                loadAdminAiTrainingData()
+            }
+            onResult(res)
+        }
+    }
+
+    fun upsertAdminKnowledgeRule(
+        rule: AiKnowledgeRule,
+        onResult: (Result<AiKnowledgeRule>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.isAdmin(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("هذه الصلاحية محصورة بالمسؤول الأعلى للنظام فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = aiTrainingRepository.upsertKnowledgeRule(rule)
+            if (res.isSuccess) {
+                loadAdminAiTrainingData()
+            }
+            onResult(res)
+        }
+    }
+
+    fun toggleAdminKnowledgeRule(
+        ruleId: String,
+        isActive: Boolean,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.isAdmin(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("هذه الصلاحية محصورة بالمسؤول الأعلى للنظام فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = aiTrainingRepository.toggleKnowledgeRuleActive(ruleId, isActive)
+            if (res.isSuccess) {
+                loadAdminAiTrainingData()
+            }
+            onResult(res)
+        }
+    }
+
+    fun deleteAdminKnowledgeRule(
+        ruleId: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.isAdmin(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("هذه الصلاحية محصورة بالمسؤول الأعلى للنظام فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = aiTrainingRepository.deleteKnowledgeRule(ruleId)
+            if (res.isSuccess) {
+                loadAdminAiTrainingData()
+            }
+            onResult(res)
+        }
+    }
+
+    fun exportAdminTrainingJsonlFile(onReady: (Result<File>) -> Unit) {
+        if (!AdminAuthPolicy.isAdmin(currentUser.value?.email)) {
+            onReady(Result.failure(SecurityException("هذه الصلاحية محصورة بالمسؤول الأعلى للنظام فقط.")))
+            return
+        }
+        workScope.launch {
+            val rules = _adminKnowledgeRules.value.ifEmpty {
+                aiTrainingRepository.fetchAdminKnowledgeRules().getOrDefault(emptyList())
+            }
+            val res = aiTrainingRepository.buildAndWriteSanitizedJsonlFile(rules)
+            onReady(res)
         }
     }
 

@@ -54,6 +54,7 @@ object RouterOSCopilotExecutor {
                 CopilotActionType.BLOCK_MAC_ADDRESS -> executeBlockMac(client, routerLabel, plan)
                 CopilotActionType.UNBLOCK_MAC_ADDRESS -> executeUnblockMac(client, routerLabel, plan)
                 CopilotActionType.REBOOT_ROUTER -> executeRebootRouter(client, routerLabel)
+                CopilotActionType.ROUTER_FULL_AUDIT -> executeFullRouterAudit(client, routerLabel)
             }
         }
     }
@@ -648,6 +649,44 @@ object RouterOSCopilotExecutor {
             routerLabel = routerLabel,
             summaryArabic = "تم إرسال أمر إعادة تشغيل الراوتر بنجاح.",
             detailsMarkdown = "بدأ الراوتر الآن بإعادة التشغيل. سيعود للاتصال تلقائياً خلال 30 إلى 60 ثانية."
+        )
+    }
+
+    private suspend fun executeFullRouterAudit(
+        client: MikrotikApiClient,
+        routerLabel: String
+    ): CopilotExecutionReport {
+        val service = MikrotikSmartEngineerService(client)
+        val (report, _) = service.runHealthAudit().getOrThrow()
+
+        val issuesCount = buildList {
+            if (report.exhaustedHotspotUsersCount > 0) add("كروت منتهية: ${report.exhaustedHotspotUsersCount}")
+            if (report.insecureEnabledServices.isNotEmpty()) add("خدمات مفتوحة غير مشفرة: ${report.insecureEnabledServices.joinToString(", ")}")
+            if (report.isClockInvalid1970 || !report.ntpEnabled) add("مزامنة الوقت (NTP) غير مضبوطة")
+            if (report.rogueDhcpServers.isNotEmpty()) add("خوادم DHCP دخيلة مكتشفة: ${report.rogueDhcpServers.size}")
+            if (report.foreignSubnetIps.isNotEmpty()) add("عناوين دخيلة خارج الشبكة المحلية: ${report.foreignSubnetIps.size}")
+        }
+
+        val summary = if (issuesCount.isEmpty()) {
+            "الفحص الشامل مكتمل: الشبكة مستقرة ولا توجد مشاكل أمنية واضحة ✅"
+        } else {
+            "الفحص الشامل مكتمل: تم رصد ${issuesCount.size} ملاحظات تحتاج انتباهك ⚠️"
+        }
+
+        val insecureText = if (report.insecureEnabledServices.isEmpty()) "آمنة (مغلقة)" else report.insecureEnabledServices.joinToString(", ")
+        val timeText = if (report.isClockInvalid1970) "غير مضبوطة (1970) ⚠️" else "${report.routerClockDate} ${report.routerClockTime} (${if (report.ntpEnabled) "NTP مفعل" else "NTP معطل"})"
+
+        return CopilotExecutionReport(
+            routerLabel = routerLabel,
+            summaryArabic = summary,
+            detailsMarkdown = """
+                * **البورد والإصدار:** ${report.boardName} (`${report.routerOsVersionRaw}`)
+                * **المعالج والذاكرة:** CPU **${report.cpuLoadPercent}%** • RAM **${report.ramUsedPercent}%**
+                * **المتصلون / الكروت:** ${report.activeHotspotUsers} متصل نشط من أصل ${report.totalHotspotUsers} (منتهية قابلة للتنظيف: **${report.exhaustedHotspotUsersCount}**)
+                * **الخدمات غير الآمنة (Telnet/FTP):** $insecureText
+                * **حالة الوقت والتاريخ:** $timeText
+                * **رادار DHCP والشبكات الدخيلة:** ${report.rogueDhcpServers.size} DHCP دخيل • ${report.foreignSubnetIps.size} عنوان غريب
+            """.trimIndent()
         )
     }
 

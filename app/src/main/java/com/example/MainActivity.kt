@@ -229,6 +229,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        com.example.core.firebase.configureAppCheck(this, intent)
 
         val previousCrashReport = com.example.util.StartupCrashGuard.getPendingCrashReport(this)
         if (previousCrashReport != null) {

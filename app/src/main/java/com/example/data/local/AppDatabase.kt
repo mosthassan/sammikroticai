@@ -8,6 +8,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.core.ledger.AccountConstants
 import com.example.data.local.dao.AccountDao
+import com.example.data.local.dao.AiTrainingDao
 import com.example.data.local.dao.AllocationDao
 import com.example.data.local.dao.AssetDao
 import com.example.data.local.dao.AuditLogDao
@@ -22,6 +23,7 @@ import com.example.data.local.dao.OrganizationDao
 import com.example.data.local.dao.PartyDao
 import com.example.data.local.dao.TreasuryDao
 import com.example.data.local.entity.AccountEntity
+import com.example.data.local.entity.AiTrainingExampleEntity
 import com.example.data.local.entity.AllocationEntity
 import com.example.data.local.entity.AssetEntity
 import com.example.data.local.entity.AuditLogEntity
@@ -62,9 +64,10 @@ import kotlinx.coroutines.launch
         StockMovementEntity::class,
         NumberSequenceEntity::class,
         AuditLogEntity::class,
-        IdempotencyKeyEntity::class
+        IdempotencyKeyEntity::class,
+        AiTrainingExampleEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -83,6 +86,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun numberSequenceDao(): NumberSequenceDao
     abstract fun auditLogDao(): AuditLogDao
     abstract fun idempotencyDao(): IdempotencyDao
+    abstract fun aiTrainingDao(): AiTrainingDao
 
     companion object {
         const val DATABASE_NAME = "sammikrotik_accounting.db"
@@ -167,6 +171,33 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `ai_training_examples` (
+                        `id` TEXT NOT NULL,
+                        `mode` TEXT NOT NULL,
+                        `userQuerySanitized` TEXT NOT NULL,
+                        `assistantResponseSanitized` TEXT NOT NULL,
+                        `plannedActionType` TEXT,
+                        `plannedPreviewSanitized` TEXT,
+                        `rating` INTEGER NOT NULL,
+                        `adminCorrectionText` TEXT NOT NULL,
+                        `expectedActionType` TEXT,
+                        `category` TEXT NOT NULL,
+                        `approvalStatus` TEXT NOT NULL,
+                        `syncStatus` TEXT NOT NULL,
+                        `sourceRole` TEXT NOT NULL,
+                        `createdAtEpochMs` INTEGER NOT NULL,
+                        `updatedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                """)
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_training_examples_syncStatus` ON `ai_training_examples` (`syncStatus`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_training_examples_approvalStatus` ON `ai_training_examples` (`approvalStatus`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -182,7 +213,7 @@ abstract class AppDatabase : RoomDatabase() {
                 AppDatabase::class.java,
                 DATABASE_NAME
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .addCallback(DatabaseCallback())
                 // Destructive migration is strictly forbidden
                 .build()
@@ -193,7 +224,7 @@ abstract class AppDatabase : RoomDatabase() {
                 context.applicationContext,
                 AppDatabase::class.java
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .addCallback(DatabaseCallback())
                 .allowMainThreadQueries()
                 .build()

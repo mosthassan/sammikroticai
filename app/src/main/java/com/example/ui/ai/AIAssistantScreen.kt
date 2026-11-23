@@ -35,15 +35,18 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -62,6 +65,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -113,23 +118,42 @@ fun AIAssistantScreen(
 ) {
     BackHandler { onNavigateBack() }
 
+    val activeMode by viewModel.activeMode.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val loadingStatusText by viewModel.loadingStatusText.collectAsState()
     val activeRouter by viewModel.activeRouterProfile.collectAsState()
+    val liveRouterContext by viewModel.liveRouterContext.collectAsState()
+    val isFetchingRouterContext by viewModel.isFetchingRouterContext.collectAsState()
+    val usingOfflineFallback by viewModel.usingOfflineFallback.collectAsState()
+    val pendingSyncCount by viewModel.pendingSyncCount.collectAsState()
+    val isSyncingTraining by viewModel.isSyncingTraining.collectAsState()
+    val feedbackNotice by viewModel.feedbackNotice.collectAsState()
 
     var inputPrompt by rememberSaveable { mutableStateOf("") }
     var showClearChatDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingSensitiveConfirmMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var correctionTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
 
+    val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
     val density = LocalDensity.current
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
     val lastExecutionStatus = messages.lastOrNull()?.commandCard?.executionStatus
 
     LaunchedEffect(Unit) {
-        viewModel.refreshActiveRouter()
+        viewModel.refreshLiveRouterContext(forceRefresh = false)
     }
 
-    LaunchedEffect(messages.size, isLoading, lastExecutionStatus, isImeVisible) {
+    LaunchedEffect(feedbackNotice) {
+        val note = feedbackNotice
+        if (!note.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(note)
+            viewModel.clearFeedbackNotice()
+        }
+    }
+
+    LaunchedEffect(messages.size, isLoading, lastExecutionStatus, isImeVisible, activeMode) {
         if (messages.isNotEmpty()) {
             val targetIndex = if (isLoading) messages.size else messages.size - 1
             listState.animateScrollToItem(targetIndex.coerceAtMost(messages.size - if (isLoading) 0 else 1))
@@ -140,92 +164,150 @@ fun AIAssistantScreen(
         Scaffold(
             modifier = modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = {
-                TopAppBar(
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Surface(
-                                shape = CircleShape,
-                                color = SamAccentCyan.copy(alpha = 0.16f),
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Default.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = SamAccentCyan,
-                                        modifier = Modifier.size(22.dp)
+                Column {
+                    TopAppBar(
+                        title = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val accentColor = if (activeMode == AssistantMode.NETWORK_COPILOT) SamAccentCyan else SamAccentGreen
+                                Surface(
+                                    shape = CircleShape,
+                                    color = accentColor.copy(alpha = 0.16f),
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (activeMode == AssistantMode.NETWORK_COPILOT) Icons.Default.AutoAwesome else Icons.Default.AccountBalance,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = if (activeMode == AssistantMode.NETWORK_COPILOT) "مهندس سام الذكي" else "مساعد سامي المحاسبي",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = if (activeMode == AssistantMode.NETWORK_COPILOT) Icons.Default.Router else Icons.Default.AccountBalance,
+                                            contentDescription = null,
+                                            tint = if (activeMode == AssistantMode.NETWORK_COPILOT) {
+                                                if (activeRouter != null && activeRouter?.host?.isNotBlank() == true) SamAccentGreen
+                                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                            } else SamAccentGreen,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (activeMode == AssistantMode.NETWORK_COPILOT) {
+                                                activeRouter?.let { profile ->
+                                                    if (profile.name.isNotBlank() && profile.name != profile.host) {
+                                                        "الراوتر النشط: ${profile.name} (${profile.host})"
+                                                    } else {
+                                                        "الراوتر النشط: ${profile.host}:${profile.apiPort}"
+                                                    }
+                                                } ?: "Firebase AI Logic • بدون مفاتيح API"
+                                            } else {
+                                                "وضع قراءة فقط (IFRS) • بدون مفاتيح API"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = accentColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = "مساعد سام الذكي",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
+                        },
+                        navigationIcon = {
+                            IconButton(
+                                onClick = onNavigateBack,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("ai_assistant_back_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "رجوع"
                                 )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                            }
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = { showClearChatDialog = true },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("ai_assistant_clear_chat_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteSweep,
+                                    contentDescription = "مسح المحادثة"
+                                )
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        )
+                    )
+
+                    // Mode Switcher Bar (Network Copilot <-> Read-Only ERP)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = activeMode == AssistantMode.NETWORK_COPILOT,
+                                onClick = { viewModel.switchMode(AssistantMode.NETWORK_COPILOT) },
+                                leadingIcon = {
                                     Icon(
                                         imageVector = Icons.Default.Router,
                                         contentDescription = null,
-                                        tint = if (activeRouter != null && activeRouter?.host?.isNotBlank() == true) {
-                                            SamAccentGreen
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.size(12.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = activeRouter?.let { profile ->
-                                            if (profile.name.isNotBlank() && profile.name != profile.host) {
-                                                "الراوتر النشط: ${profile.name} (${profile.host})"
-                                            } else {
-                                                "الراوتر النشط: ${profile.host}:${profile.apiPort}"
-                                            }
-                                        } ?: "RouterOS Copilot • يعمل بدون مفاتيح API",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = SamAccentCyan,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                },
+                                label = {
+                                    Text("مهندس الشبكة (RouterOS)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 42.dp)
+                                    .testTag("ai_mode_network_btn")
+                            )
+                            FilterChip(
+                                selected = activeMode == AssistantMode.ERP_ACCOUNTING,
+                                onClick = { viewModel.switchMode(AssistantMode.ERP_ACCOUNTING) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.AccountBalance,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                }
-                            }
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(
-                            onClick = onNavigateBack,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("ai_assistant_back_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "رجوع"
+                                },
+                                label = {
+                                    Text("المحاسبة (قراءة فقط)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 42.dp)
+                                    .testTag("ai_mode_erp_btn")
                             )
                         }
-                    },
-                    actions = {
-                        IconButton(
-                            onClick = { showClearChatDialog = true },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("ai_assistant_clear_chat_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteSweep,
-                                contentDescription = "مسح المحادثة"
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    )
-                )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                }
             },
             bottomBar = {
                 Surface(
@@ -240,12 +322,22 @@ fun AIAssistantScreen(
                             .imePadding()
                             .padding(horizontal = 12.dp, vertical = 10.dp)
                     ) {
-                        val quickPrompts = listOf(
-                            Triple("أكثر 5 سحباً للسرعة", "copilot_quick_chip_top_consumers", true),
-                            Triple("فحص حالة الراوتر", "copilot_quick_chip_router_health", true),
-                            Triple("فتح موقع مجاناً", "copilot_quick_chip_walled_garden", false),
-                            Triple("إيقاف كرت محدد", "copilot_quick_chip_disable_voucher", false)
-                        )
+                        val quickPrompts = if (activeMode == AssistantMode.NETWORK_COPILOT) {
+                            listOf(
+                                Triple("أكثر 5 سحباً للسرعة", "copilot_quick_chip_top_consumers", true),
+                                Triple("فحص حالة الراوتر", "copilot_quick_chip_router_health", true),
+                                Triple("فحص شامل للأعطال", "copilot_quick_chip_full_audit", true),
+                                Triple("فتح موقع مجاناً", "copilot_quick_chip_walled_garden", false),
+                                Triple("إيقاف كرت محدد", "copilot_quick_chip_disable_voucher", false)
+                            )
+                        } else {
+                            listOf(
+                                Triple("كم صافي أرباح هذا الشهر؟", "erp_quick_chip_profit", true),
+                                Triple("اعرض التدفقات النقدية", "erp_quick_chip_cashflow", true),
+                                Triple("ملخص الأصول الثابتة", "erp_quick_chip_assets", true),
+                                Triple("حالة أجهزة الشبكة", "erp_quick_chip_devices", true)
+                            )
+                        }
 
                         Row(
                             modifier = Modifier
@@ -282,7 +374,7 @@ fun AIAssistantScreen(
                                     border = FilterChipDefaults.filterChipBorder(
                                         enabled = true,
                                         selected = false,
-                                        borderColor = SamAccentCyan.copy(alpha = 0.35f)
+                                        borderColor = (if (activeMode == AssistantMode.NETWORK_COPILOT) SamAccentCyan else SamAccentGreen).copy(alpha = 0.35f)
                                     ),
                                     shape = RoundedCornerShape(16.dp),
                                     modifier = Modifier
@@ -296,6 +388,7 @@ fun AIAssistantScreen(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val activeAccent = if (activeMode == AssistantMode.NETWORK_COPILOT) SamAccentCyan else SamAccentGreen
                             OutlinedTextField(
                                 value = inputPrompt,
                                 onValueChange = { inputPrompt = it },
@@ -304,7 +397,11 @@ fun AIAssistantScreen(
                                     .testTag("ai_assistant_input_field"),
                                 placeholder = {
                                     Text(
-                                        text = "اكتب طلبك للميكروتك بالعربية (كرت، موقع، ماك، فحص)...",
+                                        text = if (activeMode == AssistantMode.NETWORK_COPILOT) {
+                                            "اكتب طلبك للميكروتك بالعربية (كرت، موقع، ماك، فحص)..."
+                                        } else {
+                                            "اسأل عن الأرباح، الصندوق، كشف حساب عميل، أو الأصول..."
+                                        },
                                         fontSize = 13.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                                     )
@@ -312,7 +409,7 @@ fun AIAssistantScreen(
                                 shape = RoundedCornerShape(24.dp),
                                 maxLines = 4,
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = SamAccentCyan,
+                                    focusedBorderColor = activeAccent,
                                     unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
                                 )
                             )
@@ -320,7 +417,7 @@ fun AIAssistantScreen(
                             Surface(
                                 shape = CircleShape,
                                 color = if (inputPrompt.isNotBlank() && !isLoading) {
-                                    SamAccentCyan
+                                    activeAccent
                                 } else {
                                     MaterialTheme.colorScheme.surfaceVariant
                                 },
@@ -356,31 +453,52 @@ fun AIAssistantScreen(
                 }
             }
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
+                if (activeMode == AssistantMode.NETWORK_COPILOT) {
+                    LiveRouterContextBanner(
+                        snapshot = liveRouterContext,
+                        isFetching = isFetchingRouterContext,
+                        usingOfflineFallback = usingOfflineFallback,
+                        pendingSyncCount = pendingSyncCount,
+                        isSyncingTraining = isSyncingTraining,
+                        onRefreshContext = { viewModel.refreshLiveRouterContext(forceRefresh = true) },
+                        onSyncTrainingBatch = { viewModel.syncPendingTrainingBatch() },
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(horizontal = 14.dp),
-                    contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     items(messages, key = { it.id }) { message ->
                         ChatMessageItem(
                             message = message,
-                            onExecuteCommand = { viewModel.executeCommand(message.id) },
+                            onExecuteCommand = {
+                                if (message.commandCard?.plan?.severity == CopilotCommandSeverity.SENSITIVE_DESTRUCTIVE) {
+                                    pendingSensitiveConfirmMessage = message
+                                } else {
+                                    viewModel.executeCommand(message.id)
+                                }
+                            },
                             onUseSuggestedPrompt = { prompt -> viewModel.sendMessage(prompt) },
-                            onRetry = { viewModel.retryLastMessage() }
+                            onRetry = { viewModel.retryLastMessage() },
+                            onThumbsUp = { viewModel.submitMessageFeedback(message, isPositive = true) },
+                            onCorrectResponse = { correctionTargetMessage = message }
                         )
                     }
 
                     if (isLoading) {
                         item {
-                            ActiveLoadingIndicator()
+                            ActiveLoadingIndicator(statusText = loadingStatusText)
                         }
                     }
                 }
@@ -391,7 +509,7 @@ fun AIAssistantScreen(
             AlertDialog(
                 onDismissRequest = { showClearChatDialog = false },
                 title = { Text("مسح سجل المحادثة", fontWeight = FontWeight.Bold) },
-                text = { Text("هل ترغب في مسح المحادثة الحالية والبدء بجلسة جديدة مع مساعد الميكروتك؟") },
+                text = { Text("هل ترغب في مسح محادثة الوضع الحالي والبدء بجلسة جديدة؟") },
                 confirmButton = {
                     Button(
                         onClick = {
@@ -410,6 +528,36 @@ fun AIAssistantScreen(
                 }
             )
         }
+
+        pendingSensitiveConfirmMessage?.let { msg ->
+            msg.commandCard?.plan?.let { sensitivePlan ->
+                SensitiveCommandConfirmDialog(
+                    plan = sensitivePlan,
+                    onDismiss = { pendingSensitiveConfirmMessage = null },
+                    onConfirmExecute = {
+                        pendingSensitiveConfirmMessage = null
+                        viewModel.executeCommand(msg.id)
+                    }
+                )
+            }
+        }
+
+        correctionTargetMessage?.let { msg ->
+            AiCorrectionFeedbackDialog(
+                targetMessage = msg,
+                onDismiss = { correctionTargetMessage = null },
+                onSubmitCorrection = { correctionText, actionType, category ->
+                    correctionTargetMessage = null
+                    viewModel.submitMessageFeedback(
+                        message = msg,
+                        isPositive = false,
+                        correctionText = correctionText,
+                        expectedActionType = actionType,
+                        category = category
+                    )
+                }
+            )
+        }
     }
 }
 
@@ -419,7 +567,9 @@ fun ChatMessageItem(
     message: ChatMessage,
     onExecuteCommand: () -> Unit,
     onUseSuggestedPrompt: (String) -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onThumbsUp: () -> Unit,
+    onCorrectResponse: () -> Unit
 ) {
     val isUser = message.role == MessageRole.USER
 
@@ -512,6 +662,62 @@ fun ChatMessageItem(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                                         )
                                     }
+                                }
+                            }
+                        }
+                        if (!isUser && !message.sourceQuery.isNullOrBlank() && message.status == MessageStatus.SENT) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val ratedUp = message.feedbackRating == 1
+                                val ratedDown = message.feedbackRating == -1
+                                TextButton(
+                                    onClick = onThumbsUp,
+                                    enabled = message.feedbackRating == null,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 36.dp)
+                                        .testTag("ai_feedback_up_${message.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ThumbUp,
+                                        contentDescription = "تقييم إيجابي",
+                                        tint = if (ratedUp) SamAccentGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (ratedUp) "مفيد ✓" else "مفيد",
+                                        fontSize = 11.sp,
+                                        color = if (ratedUp) SamAccentGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onCorrectResponse,
+                                    enabled = message.feedbackRating == null,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 36.dp)
+                                        .testTag("ai_feedback_correct_${message.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "تصحيح وتدريب",
+                                        tint = if (ratedDown) SamAccentCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (ratedDown) "تم التصحيح ✓" else "تصحيح وتدريب",
+                                        fontSize = 11.sp,
+                                        color = if (ratedDown) SamAccentCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         }
@@ -864,7 +1070,7 @@ fun CopilotCommandPreviewCard(
 }
 
 @Composable
-fun ActiveLoadingIndicator() {
+fun ActiveLoadingIndicator(statusText: String = "جاري تحليل الطلب وتجهيز الرد...") {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -904,7 +1110,7 @@ fun ActiveLoadingIndicator() {
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = "جاري تحليل الطلب وتجهيز أمر الميكروتك...",
+                    text = statusText,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

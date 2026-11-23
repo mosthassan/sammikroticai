@@ -10,6 +10,8 @@ import com.example.core.model.EquityShareMode
 import com.example.core.model.ExchangeRate
 import com.example.core.model.RateSource
 import com.example.core.model.RateZone
+import com.example.data.ai.AiKnowledgeRule
+import com.example.data.ai.AiTrainingSubmission
 import com.example.data.analytics.PlatformUserStats
 import com.example.data.auth.AccessCodeEntry
 import com.example.data.auth.AgentPermissions
@@ -396,6 +398,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val pendingCloudRestorePrompt get() = cloudAuthViewModel.pendingCloudRestorePrompt
     val pendingSyncOverwriteConflictPrompt get() = cloudAuthViewModel.pendingSyncOverwriteConflictPrompt
     val signingDiagnostics: StateFlow<com.example.util.SigningDiagnosticsReport?> get() = cloudAuthViewModel.signingDiagnostics
+    val adminTrainingSubmissions: StateFlow<List<AiTrainingSubmission>> get() = cloudAuthViewModel.adminTrainingSubmissions
+    val adminKnowledgeRules: StateFlow<List<AiKnowledgeRule>> get() = cloudAuthViewModel.adminKnowledgeRules
+    val isLoadingAiTraining: StateFlow<Boolean> get() = cloudAuthViewModel.isLoadingAiTraining
+    val aiTrainingActionMessage: StateFlow<String?> get() = cloudAuthViewModel.aiTrainingActionMessage
 
     init {
         SamThemeController.applyMode(_themeMode.value)
@@ -654,6 +660,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         cloudAuthViewModel.rechargeAppResellerQuotas(resellerUid, quotaDeltas, onResult)
     fun settleAppResellerAccount(resellerUid: String, onResult: (Result<AppResellerProfile>) -> Unit) =
         cloudAuthViewModel.settleAppResellerAccount(resellerUid, onResult)
+    fun clearAiTrainingActionMessage() = cloudAuthViewModel.clearAiTrainingActionMessage()
+    fun loadAdminAiTrainingData() = cloudAuthViewModel.loadAdminAiTrainingData()
+    fun approveAdminTrainingSubmission(
+        submission: AiTrainingSubmission,
+        editedQuestion: String,
+        editedAnswer: String,
+        editedActionType: String?,
+        editedCategory: String,
+        onResult: (Result<AiKnowledgeRule>) -> Unit
+    ) = cloudAuthViewModel.approveAdminTrainingSubmission(submission, editedQuestion, editedAnswer, editedActionType, editedCategory, onResult)
+    fun rejectAdminTrainingSubmission(submissionId: String, onResult: (Result<Unit>) -> Unit) =
+        cloudAuthViewModel.rejectAdminTrainingSubmission(submissionId, onResult)
+    fun upsertAdminKnowledgeRule(rule: AiKnowledgeRule, onResult: (Result<AiKnowledgeRule>) -> Unit) =
+        cloudAuthViewModel.upsertAdminKnowledgeRule(rule, onResult)
+    fun toggleAdminKnowledgeRule(ruleId: String, isActive: Boolean, onResult: (Result<Unit>) -> Unit) =
+        cloudAuthViewModel.toggleAdminKnowledgeRule(ruleId, isActive, onResult)
+    fun deleteAdminKnowledgeRule(ruleId: String, onResult: (Result<Unit>) -> Unit) =
+        cloudAuthViewModel.deleteAdminKnowledgeRule(ruleId, onResult)
+    fun exportAdminTrainingJsonlFile(onReady: (Result<java.io.File>) -> Unit) =
+        cloudAuthViewModel.exportAdminTrainingJsonlFile(onReady)
     fun issueResellerVoucher(quotaKey: ResellerQuotaKey, directDeviceId: String?, onResult: (Result<ResellerIssuanceOutcome>) -> Unit) =
         cloudAuthViewModel.issueResellerVoucher(quotaKey, directDeviceId, onResult)
     fun redeemResellerActivationVoucher(rawCode: String, onResult: (Result<SubscriptionStatus>) -> Unit) =

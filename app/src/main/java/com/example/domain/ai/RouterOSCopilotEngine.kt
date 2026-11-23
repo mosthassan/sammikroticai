@@ -19,7 +19,8 @@ enum class CopilotActionType {
     LOOKUP_MAC_OWNER,
     BLOCK_MAC_ADDRESS,
     UNBLOCK_MAC_ADDRESS,
-    REBOOT_ROUTER
+    REBOOT_ROUTER,
+    ROUTER_FULL_AUDIT
 }
 
 enum class CopilotCommandSeverity {
@@ -317,7 +318,20 @@ object RouterOSCopilotEngine {
             )
         }
 
-        // 5. Router System Resource Health (CPU / RAM / Uptime)
+        // 5. Router Full Smart Audit (Diagnostics & Security checks)
+        if (isFullAuditIntent(norm)) {
+            return buildPlanForTypedTool(
+                actionType = CopilotActionType.ROUTER_FULL_AUDIT,
+                rawPrompt = cleanedInput
+            )?.let { plan ->
+                CopilotParseOutcome.CommandReady(
+                    assistantSummaryArabic = "تم تجهيز **فحص الأعطال والأمان الشامل للراوتر (المهندس الذكي)**.",
+                    plan = plan
+                )
+            } ?: buildHelpOutcome("تعذر تجهيز الفحص الشامل.")
+        }
+
+        // 5b. Router System Resource Health (CPU / RAM / Uptime)
         if (isSystemHealthIntent(norm)) {
             return CopilotParseOutcome.CommandReady(
                 assistantSummaryArabic = "تم تجهيز فحص **حالة الراوتر وموارد النظام (المعالج، الذاكرة، ومدة التشغيل)**.",
@@ -475,6 +489,14 @@ object RouterOSCopilotEngine {
         return (hasTop && hasTraffic && !hasVoucherContext) || matchesAny(norm, "مين يسحب سرعه", "من يسحب السرعه")
     }
 
+    private fun isFullAuditIntent(norm: String): Boolean {
+        return matchesAny(
+            norm,
+            "فحص شامل", "فحص الاعطال", "اعطال الراوتر", "مشاكل الراوتر",
+            "فحص الامان", "ثغرات الراوتر", "تقرير المهندس", "تشخيص شامل", "full audit", "router audit"
+        )
+    }
+
     private fun isSystemHealthIntent(norm: String): Boolean {
         return matchesAny(
             norm,
@@ -490,6 +512,176 @@ object RouterOSCopilotEngine {
             "كم عدد المتصلين", "عدد المتصلين", "المتصلين الان", "المتصلين حاليا",
             "اعرض المتصلين", "عرض المتصلين", "active users", "online users"
         )
+    }
+
+    fun buildPlanForTypedTool(
+        actionType: CopilotActionType,
+        rawPrompt: String = "",
+        voucherCode: String? = null,
+        domain: String? = null,
+        macAddress: String? = null,
+        topCount: Int = 5
+    ): CopilotCommandPlan? {
+        val cleaned = normalizeDigits(rawPrompt)
+        val norm = normalizeArabicForIntent(cleaned)
+        val resolvedVoucher = voucherCode?.trim()?.takeIf { it.matches(Regex("""[A-Za-z0-9_\-]{3,24}""")) }
+            ?: extractVoucherCode(cleaned, norm)
+        val resolvedMac = macAddress?.let { extractMacAddress(it) } ?: extractMacAddress(cleaned)
+        val resolvedDomain = domain?.let { d -> extractDomainInfo(d, normalizeArabicForIntent(d)) }
+            ?: extractDomainInfo(cleaned, norm)
+        val safeTopCount = topCount.coerceIn(1, 50)
+
+        return when (actionType) {
+            CopilotActionType.DISABLE_HOTSPOT_USER -> {
+                val code = resolvedVoucher ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "إيقاف وفصل الكرت $code",
+                    explanationArabic = "سيتم تعطيل الكرت `$code` ومنع دخوله مجدداً، مع طرد الجلسة النشطة إن كان متصلاً الآن.",
+                    previewCommand = "/ip hotspot user disable [find name=\"$code\"]\n/ip hotspot active remove [find user=\"$code\"]",
+                    apiPathSummary = "/ip/hotspot/user/disable + active/remove",
+                    severity = CopilotCommandSeverity.STANDARD_WRITE,
+                    voucherCode = code
+                )
+            }
+            CopilotActionType.ENABLE_HOTSPOT_USER -> {
+                val code = resolvedVoucher ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "تفعيل الكرت $code",
+                    explanationArabic = "سيتم تفعيل حساب الكرت `$code` (`disabled=no`) ليتمكن صاحبه من تسجيل الدخول فوراً.",
+                    previewCommand = "/ip hotspot user enable [find name=\"$code\"]",
+                    apiPathSummary = "/ip/hotspot/user/enable",
+                    severity = CopilotCommandSeverity.STANDARD_WRITE,
+                    voucherCode = code
+                )
+            }
+            CopilotActionType.CHECK_HOTSPOT_USER_BALANCE -> {
+                val code = resolvedVoucher ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "فحص رصيد وحالة الكرت $code",
+                    explanationArabic = "سيتم عرض حالة التفعيل، الباقة، الوقت المستهلك والمتبقي، والبيانات للكرت `$code`.",
+                    previewCommand = "/ip hotspot user print where name=\"$code\"\n/ip hotspot active print where user=\"$code\"",
+                    apiPathSummary = "/ip/hotspot/user/print + active/print",
+                    severity = CopilotCommandSeverity.READ_ONLY,
+                    voucherCode = code
+                )
+            }
+            CopilotActionType.ADD_WALLED_GARDEN -> {
+                val (display, pattern) = resolvedDomain ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "فتح موقع مجاناً بدون كرت (Walled Garden)",
+                    explanationArabic = "سيتم إضافة النطاق `$pattern` إلى قائمة Walled Garden بصلاحية السماح الكامل.",
+                    previewCommand = "/ip hotspot walled-garden add dst-host=\"$pattern\" action=allow comment=\"SamCopilot\"",
+                    apiPathSummary = "/ip/hotspot/walled-garden/add",
+                    severity = CopilotCommandSeverity.STANDARD_WRITE,
+                    dstHostPattern = pattern,
+                    displayDomain = display
+                )
+            }
+            CopilotActionType.REMOVE_WALLED_GARDEN -> {
+                val (display, pattern) = resolvedDomain ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "إزالة موقع من القائمة المجانية",
+                    explanationArabic = "سيتم البحث عن النطاق `$pattern` في Walled Garden وحذفه.",
+                    previewCommand = "/ip hotspot walled-garden remove [find dst-host=\"$pattern\"]",
+                    apiPathSummary = "/ip/hotspot/walled-garden/remove",
+                    severity = CopilotCommandSeverity.STANDARD_WRITE,
+                    dstHostPattern = pattern,
+                    displayDomain = display
+                )
+            }
+            CopilotActionType.LIST_WALLED_GARDEN -> CopilotCommandPlan(
+                actionType = actionType,
+                titleArabic = "عرض المواقع المجانية (Walled Garden)",
+                explanationArabic = "سيتم جلب جميع النطاقات والقواعد المسموح بها في Walled Garden على الراوتر.",
+                previewCommand = "/ip hotspot walled-garden print",
+                apiPathSummary = "/ip/hotspot/walled-garden/print",
+                severity = CopilotCommandSeverity.READ_ONLY
+            )
+            CopilotActionType.TOP_BANDWIDTH_CONSUMERS -> CopilotCommandPlan(
+                actionType = actionType,
+                titleArabic = "أكثر $safeTopCount سحباً للسرعة والبيانات",
+                explanationArabic = "سيتم قراءة جميع الجلسات النشطة في الهوتسبوت وترتيبها تنازلياً حسب حجم الاستهلاك.",
+                previewCommand = "/ip hotspot active print",
+                apiPathSummary = "/ip/hotspot/active/print (Top $safeTopCount)",
+                severity = CopilotCommandSeverity.READ_ONLY,
+                topCount = safeTopCount
+            )
+            CopilotActionType.SYSTEM_RESOURCE_HEALTH -> CopilotCommandPlan(
+                actionType = actionType,
+                titleArabic = "فحص حالة الراوتر والموارد",
+                explanationArabic = "سيتم جلب نسبة ضغط المعالج (CPU)، الذاكرة (RAM)، إصدار RouterOS، ومدة التشغيل.",
+                previewCommand = "/system resource print",
+                apiPathSummary = "/system/resource/print",
+                severity = CopilotCommandSeverity.READ_ONLY
+            )
+            CopilotActionType.LIST_ACTIVE_USERS_SUMMARY -> CopilotCommandPlan(
+                actionType = actionType,
+                titleArabic = "فحص المتصلين النشطين حالياً",
+                explanationArabic = "سيتم عرض إجمالي الجلسات المتصلة حالياً وإجمالي حركة البيانات في الهوتسبوت.",
+                previewCommand = "/ip hotspot active print",
+                apiPathSummary = "/ip/hotspot/active/print",
+                severity = CopilotCommandSeverity.READ_ONLY
+            )
+            CopilotActionType.LOOKUP_MAC_OWNER -> {
+                val mac = resolvedMac ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "فحص بيانات صاحب عنوان MAC",
+                    explanationArabic = "سيتم فحص عقود DHCP وجلسات الهوتسبوت النشطة المرتبطة بالماك `$mac`.",
+                    previewCommand = "/ip dhcp-server lease print where mac-address=\"$mac\"\n/ip hotspot active print where mac-address=\"$mac\"",
+                    apiPathSummary = "/ip/dhcp-server/lease/print + /ip/hotspot/active/print",
+                    severity = CopilotCommandSeverity.READ_ONLY,
+                    macAddress = mac
+                )
+            }
+            CopilotActionType.BLOCK_MAC_ADDRESS -> {
+                val mac = resolvedMac ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "حظر جهاز عبر عنوان MAC",
+                    explanationArabic = "سيتم إضافة الماك `$mac` إلى قائمة الحظر الدائمة في الهوتسبوت وفصل أي جلسة نشطة له.",
+                    previewCommand = "/ip hotspot ip-binding add mac-address=$mac type=blocked comment=\"SamCopilot\"\n/ip hotspot active remove [find mac-address=\"$mac\"]",
+                    apiPathSummary = "/ip/hotspot/ip-binding/add + active/remove",
+                    severity = CopilotCommandSeverity.SENSITIVE_DESTRUCTIVE,
+                    warningMessageArabic = "إجراء وصول حساس: سيتم منع الجهاز صاحب الماك $mac من تصفح الشبكة حتى يتم فك الحظر عنه.",
+                    macAddress = mac
+                )
+            }
+            CopilotActionType.UNBLOCK_MAC_ADDRESS -> {
+                val mac = resolvedMac ?: return null
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = "فك حظر عنوان MAC",
+                    explanationArabic = "سيتم إزالة قاعدة الحظر المرتبطة بالماك `$mac` في IP Binding.",
+                    previewCommand = "/ip hotspot ip-binding remove [find mac-address=\"$mac\" type=blocked]",
+                    apiPathSummary = "/ip/hotspot/ip-binding/remove",
+                    severity = CopilotCommandSeverity.STANDARD_WRITE,
+                    macAddress = mac
+                )
+            }
+            CopilotActionType.REBOOT_ROUTER -> CopilotCommandPlan(
+                actionType = actionType,
+                titleArabic = "إعادة تشغيل الراوتر بالكامل",
+                explanationArabic = "سيقوم هذا الأمر بإرسال إشارة إعادة تشغيل فورية لنظام RouterOS (متوافق مع v6 و v7).",
+                previewCommand = "/system reboot",
+                apiPathSummary = "/system/reboot",
+                severity = CopilotCommandSeverity.SENSITIVE_DESTRUCTIVE,
+                warningMessageArabic = "تحذير حساس: إعادة التشغيل ستقطع الاتصال مؤقتاً عن جميع المشتركين المتصلين لمدة 30 إلى 60 ثانية."
+            )
+            CopilotActionType.ROUTER_FULL_AUDIT -> CopilotCommandPlan(
+                actionType = actionType,
+                titleArabic = "فحص الأعطال والأمان الشامل (المهندس الذكي)",
+                explanationArabic = "سيتم فحص الموارد، الكروت المستنفدة، الخدمات غير الآمنة (Telnet/FTP)، الساعة، ورادار DHCP والشبكات الدخيلة (قراءة فقط).",
+                previewCommand = "/system resource print\n/ip service print\n/system ntp client print\n/ip dhcp-server alert print",
+                apiPathSummary = "MikrotikSmartEngineerService.runHealthAudit()",
+                severity = CopilotCommandSeverity.READ_ONLY
+            )
+        }
     }
 
     private fun isVoucherIntent(norm: String): Boolean {

@@ -664,6 +664,32 @@ service cloud.firestore {
       allow update, delete: if isSystemAdmin();
     }
 
+    // 13. Sanitized AI Training Feedback Submissions (`ai_training_submissions/{submissionId}`)
+    // - Users can create their own sanitized feedback drafts and read their own submissions.
+    // - System Admin can read/list all submissions and promote or reject them.
+    match /ai_training_submissions/{submissionId} {
+      allow get: if signedIn() && (
+        resource.data.get('ownerUid', '') == request.auth.uid
+        || isSystemAdmin()
+      );
+      allow list: if signedIn() && (
+        resource.data.ownerUid == request.auth.uid
+        || isSystemAdmin()
+      );
+      allow create: if signedIn()
+        && request.resource.data.get('ownerUid', '') == request.auth.uid
+        && request.resource.data.get('approvalStatus', '') == 'SYNCED_PENDING_REVIEW';
+      allow update, delete: if isSystemAdmin();
+    }
+
+    // 14. Admin-Curated AI Knowledge Rules & Golden Examples (`ai_knowledge_rules/{ruleId}`)
+    // - Signed-in users can read active rules to ground the AI assistant.
+    // - Only System Admin can create, edit, toggle, or delete rules (prevents prompt poisoning).
+    match /ai_knowledge_rules/{ruleId} {
+      allow get, list: if signedIn();
+      allow create, update, delete: if isSystemAdmin();
+    }
+
     // Default deny for everything else
     match /{document=**} { allow read, write: if false; }
   }
