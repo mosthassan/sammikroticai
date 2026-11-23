@@ -43,12 +43,16 @@ class FirebaseNetworkAgent {
                 description = "Count for top bandwidth consumers (1..50)",
                 nullable = true
             ),
+            "vlanFilter" to Schema.string(
+                description = "Optional VLAN ID, VLAN interface name, or AP name filter (e.g. '20' or 'vlan20')",
+                nullable = true
+            ),
             "suggestedPrompts" to Schema.array(
                 items = Schema.string(),
                 description = "Up to 3 short Arabic follow-up prompts for quick chips"
             )
         ),
-        optionalProperties = listOf("voucherCode", "domain", "macAddress", "topCount", "suggestedPrompts")
+        optionalProperties = listOf("voucherCode", "domain", "macAddress", "topCount", "vlanFilter", "suggestedPrompts")
     )
 
     private val model by lazy {
@@ -124,6 +128,7 @@ class FirebaseNetworkAgent {
                 val domain = json.optString("domain").takeIf { !json.isNull("domain") && it.isNotBlank() }
                 val mac = json.optString("macAddress").takeIf { !json.isNull("macAddress") && it.isNotBlank() }
                 val topCount = if (!json.isNull("topCount")) json.optInt("topCount", 5) else 5
+                val vlanFilter = json.optString("vlanFilter").takeIf { !json.isNull("vlanFilter") && it.isNotBlank() }
 
                 val plan = RouterOSCopilotEngine.buildPlanForTypedTool(
                     actionType = actionType,
@@ -131,7 +136,8 @@ class FirebaseNetworkAgent {
                     voucherCode = voucherCode,
                     domain = domain,
                     macAddress = mac,
-                    topCount = topCount
+                    topCount = topCount,
+                    vlanFilter = vlanFilter
                 )
 
                 if (plan != null) {
@@ -187,7 +193,8 @@ class FirebaseNetworkAgent {
             appendLine("1. اختر أداة واحدة فقط من قائمة actionType المسموحة إذا طلب المشغل فحصاً أو إجراءً على الراوتر، أو اختر NONE للإجابة الاستشارية/التشخيصية.")
             appendLine("2. لا تخترع أي أوامر CLI عشوائية أو معلمات غير موجودة.")
             appendLine("3. إذا احتاج الأمر (كرت / موقع / عنوان MAC) ولم يذكره المشغل بوضوح، اختر actionType=NONE واطلب المعلومة الناقصة بلطف.")
-            appendLine("4. أجب دائماً بعربية مهنية واضحة ومختصرة.")
+            appendLine("4. عند السؤال عن حالة الفيلانات (VLANs) أو أكثر فيلان عليه ضغط سحب أو عدد المتصلين في فيلان معين أو الأكسس بوينت المرتبط، اختر VLAN_STATUS_OVERVIEW (قراءة فقط بالكاش الذكي) وضع رقم/اسم الفيلان في vlanFilter عند التحديد.")
+            appendLine("5. أجب دائماً بعربية مهنية واضحة ومختصرة.")
 
             if (routerContext != null) {
                 appendLine()

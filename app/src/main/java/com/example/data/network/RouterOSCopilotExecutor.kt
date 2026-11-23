@@ -2,6 +2,7 @@ package com.example.data.network
 
 import com.example.domain.ai.CopilotActionType
 import com.example.domain.ai.CopilotCommandPlan
+import com.example.domain.network.VlanTelemetryService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.EOFException
@@ -55,6 +56,7 @@ object RouterOSCopilotExecutor {
                 CopilotActionType.UNBLOCK_MAC_ADDRESS -> executeUnblockMac(client, routerLabel, plan)
                 CopilotActionType.REBOOT_ROUTER -> executeRebootRouter(client, routerLabel)
                 CopilotActionType.ROUTER_FULL_AUDIT -> executeFullRouterAudit(client, routerLabel)
+                CopilotActionType.VLAN_STATUS_OVERVIEW -> executeVlanOverview(profile, routerLabel, plan.vlanFilter)
             }
         }
     }
@@ -686,6 +688,146 @@ object RouterOSCopilotExecutor {
                 * **الخدمات غير الآمنة (Telnet/FTP):** $insecureText
                 * **حالة الوقت والتاريخ:** $timeText
                 * **رادار DHCP والشبكات الدخيلة:** ${report.rogueDhcpServers.size} DHCP دخيل • ${report.foreignSubnetIps.size} عنوان غريب
+            """.trimIndent()
+        )
+    }
+
+    private suspend fun executeVlanOverview(
+        profile: RouterConnectionProfile,
+        routerLabel: String,
+        vlanFilter: String?
+    ): CopilotExecutionReport {
+        val snapshot = VlanTelemetryService.getOrFetchSnapshot(
+            profile = profile,
+            forceRefresh = false
+        ).getOrThrow()
+
+        if (snapshot.vlans.isEmpty()) {
+            return CopilotExecutionReport(
+                routerLabel = routerLabel,
+                summaryArabic = "لا توجد واجهات VLAN مهيأة على هذا الراوتر حالياً.",
+                detailsMarkdown = "لم يتم العثور على واجهات من نوع `vlan` في `/interface/vlan`."
+            )
+        }
+
+        val cacheNote = if (snapshot.fromCache) {
+            "الكاش الذكي (25ث لحماية المعالج • CPU ${snapshot.cpuLoadPercent}%)"
+        } else {
+            "تحديث مباشر الآن من الراوتر (CPU ${snapshot.cpuLoadPercent}%)"
+        }
+
+        val cleanFilter = vlanFilter?.trim()?.takeIf { it.isNotBlank() }
+        val matchedVlans = if (cleanFilter != null) {
+            snapshot.vlans.filter { v ->
+                v.vlanId.toString() == cleanFilter ||
+                    v.name.contains(cleanFilter, ignoreCase = true) ||
+                    v.comment.contains(cleanFilter, ignoreCase = true) ||
+                    (v.linkedAccessPointName?.contains(cleanFilter, ignoreCase = true) == true)
+            }
+        } else {
+            snapshot.vlans
+        }
+
+        if (cleanFilter != null && matchedVlans.isEmpty()) {
+            val available = snapshot.vlans.take(10).joinToString("، ") { "${it.name} (VLAN ${it.vlanId})" }
+            return CopilotExecutionReport(
+                routerLabel = routerLabel,
+                summaryArabic = "لم يتم العثور على فيلان يطابق «$cleanFilter».",
+                detailsMarkdown = """
+                    * **الفيلانات المتاحة حالياً (${snapshot.vlans.size}):** $available
+                    * **مصدر القراءة:** $cacheNote
+                """.trimIndent()
+            )
+        }
+
+        if (cleanFilter != null && matchedVlans.size == 1) {
+            val v = matchedVlans.first()
+            val statusText = when {
+                v.isDisabled -> "معطل (Disabled)"
+                v.isRunning -> "يعمل بنشاط ✅"
+                else -> "غير متصل (No Link) ⚠️"
+            }
+            val apText = v.linkedAccessPointName?.let { ap ->
+                if (!v.linkedAccessPointIp.isNullOrBlank()) "$ap (`${v.linkedAccessPointIp}`)" else ap
+            } ?: "غير مربوط بجهاز أكسس"
+
+            val liveLine = if (v.liveDownloadMbps > 0.0 || v.liveUploadMbps > 0.0) {
+                "\n* **آخر سرعة لحظية مقاسة:** سحب ${String.format(Locale.US, "%.2f", v.liveDownloadMbps)} Mbps • رفع ${String.format(Locale.US, "%.2f", v.liveUploadMbps)} Mbps"
+            } else ""
+
+            val clientRows = v.connectedClients.take(10).joinToString("\n") { c ->
+                val ipLabel = c.ipAddress.ifBlank { "-" }
+                val macLabel = c.macAddress.ifBlank { "-" }
+                val usage = if (c.totalBytes > 0L) formatBytes(c.totalBytes) else "-"
+                "| `${c.displayName}` | `$ipLabel` | `$macLabel` | ${c.source.labelArabic} | $usage |"
+            }
+            val clientsSection = if (v.connectedClients.isEmpty()) {
+                "* لا يوجد متصلون مرصودون حالياً داخل هذا الفيلان."
+            } else {
+                val extra = if (v.connectedClients.size > 10) "\n\n* ... و${v.connectedClients.size - 10} متصلين آخرين (مخفيون للاختصار)." else ""
+                """
+                **أبرز المتصلين حالياً (${v.connectedClients.size} بدون تكرار MAC):**
+                
+                | المشترك / الجهاز | IP | MAC | المصدر | الاستهلاك |
+                |---|---|---|---|---|
+                $clientRows$extra
+                """.trimIndent()
+            }
+
+            return CopilotExecutionReport(
+                routerLabel = routerLabel,
+                summaryArabic = "حالة الفيلان ${v.name} (VLAN ${v.vlanId}): ${v.totalConnectedCount} متصل فعلي",
+                detailsMarkdown = """
+                    * **الواجهة والمنفذ الأب:** `${v.name}` (VLAN **${v.vlanId}** على `${v.parentInterface}`)
+                    * **الحالة التشغيلية:** $statusText • **آخر تشغيل للرابط:** `${v.lastLinkUpTime}` • **الانقطاعات:** ${v.linkDowns}
+                    * **الأكسس بوينت المرتبط:** $apText
+                    * **المتصلون الفعليون (بدون تكرار MAC):** **${v.totalConnectedCount}** (Hotspot: ${v.hotspotClientCount} | DHCP/ARP: ${v.dhcpArpClientCount})
+                    * **السحب والرفع التراكمي:** سحب (TX) **${formatBytes(v.downloadBytes)}** • رفع (RX) **${formatBytes(v.uploadBytes)}**$liveLine
+                    * **مصدر القراءة:** $cacheNote
+                    
+                    $clientsSection
+                """.trimIndent()
+            )
+        }
+
+        val ranked = matchedVlans.sortedWith(
+            compareByDescending<VlanTelemetryCard> { it.totalTrafficBytes }
+                .thenByDescending { it.totalConnectedCount }
+        )
+        val topLoadVlan = ranked.maxByOrNull { it.totalTrafficBytes }
+        val topClientsVlan = ranked.maxByOrNull { it.totalConnectedCount }
+
+        val tableRows = ranked.take(15).joinToString("\n") { v ->
+            val stateIcon = when {
+                v.isDisabled -> "معطل"
+                v.isRunning -> "نشط ✅"
+                else -> "لا رابط ⚠️"
+            }
+            val apName = v.linkedAccessPointName?.takeIf { it.isNotBlank() } ?: "-"
+            "| `${v.name}` (${v.vlanId}) | $stateIcon | **${v.totalConnectedCount}** | ${formatBytes(v.downloadBytes)} | ${formatBytes(v.uploadBytes)} | $apName |"
+        }
+
+        val extraVlanNote = if (ranked.size > 15) "\n* ... و${ranked.size - 15} فيلانات أخرى." else ""
+        val topLoadLine = topLoadVlan?.let {
+            "* **أكثر فيلان عليه ضغط سحب:** `${it.name}` (VLAN **${it.vlanId}**) بإجمالي **${formatBytes(it.totalTrafficBytes)}** (${it.totalConnectedCount} متصل)"
+        }.orEmpty()
+        val topClientsLine = topClientsVlan?.let {
+            "* **أكثر فيلان بعدد المتصلين:** `${it.name}` (**${it.totalConnectedCount}** متصل فعلي بدون تكرار MAC)"
+        }.orEmpty()
+
+        return CopilotExecutionReport(
+            routerLabel = routerLabel,
+            summaryArabic = "تقرير ${ranked.size} فيلان: ${snapshot.runningVlansCount} نشط • ${snapshot.totalUniqueClients} متصل فعلي",
+            detailsMarkdown = """
+                * **الإجمالي:** **${ranked.size}** فيلان (${snapshot.runningVlansCount} نشط) • **${snapshot.totalUniqueClients}** متصل فعلي (Hotspot + DHCP/ARP بدون تكرار MAC)
+                * **إجمالي السحب / الرفع:** سحب **${formatBytes(snapshot.totalDownloadBytes)}** • رفع **${formatBytes(snapshot.totalUploadBytes)}**
+                $topLoadLine
+                $topClientsLine
+                * **مصدر القراءة:** $cacheNote
+                
+                | الفيلان (ID) | الحالة | المتصلون | السحب (TX) | الرفع (RX) | الأكسس المرتبط |
+                |---|---|---|---|---|---|
+                $tableRows$extraVlanNote
             """.trimIndent()
         )
     }

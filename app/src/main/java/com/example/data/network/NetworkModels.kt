@@ -688,6 +688,39 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
         result
     }
 
+    fun getCachedVlanTelemetryIfFresh(): VlanTelemetrySnapshot? {
+        val profile = resolveActiveRouterProfile() ?: return null
+        return com.example.domain.network.VlanTelemetryService.getCachedSnapshotIfFresh(profile.id)
+    }
+
+    suspend fun fetchVlanTelemetry(forceRefresh: Boolean = false): Result<VlanTelemetrySnapshot> {
+        val profile = resolveActiveRouterProfile()
+        if (profile != null && profile.host.isNotBlank()) {
+            _activeRouterHost.value = profile.host
+        }
+        val result = com.example.domain.network.VlanTelemetryService.getOrFetchSnapshot(
+            profile = profile,
+            savedDevices = _devices.value,
+            neighbors = _neighbors.value,
+            forceRefresh = forceRefresh
+        )
+        result.onSuccess {
+            _isRouterReachable.value = true
+            _lastSyncTimeText.value = currentArabicTimestamp()
+        }.onFailure {
+            _isRouterReachable.value = false
+        }
+        return result
+    }
+
+    suspend fun sampleVlanLiveSpeed(interfaceName: String): Pair<Double, Double> {
+        val profile = resolveActiveRouterProfile() ?: return (0.0 to 0.0)
+        return com.example.domain.network.VlanTelemetryService.sampleSingleVlanSpeed(
+            profile = profile,
+            vlanInterfaceName = interfaceName
+        )
+    }
+
     suspend fun pingDevice(device: NetworkDevice): NetworkDevice = withContext(Dispatchers.IO) {
         val profile = resolveActiveRouterProfile()
         _activeRouterHost.value = profile?.host.orEmpty()

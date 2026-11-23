@@ -1464,6 +1464,33 @@ class MikrotikApiClient(
 
     internal fun routerHostLabel(): String = host
 
+    internal fun restGetList(path: String): List<Map<String, String>> {
+        val arr = httpGetJsonArray(path, basicAuthHeader())
+        val rows = ArrayList<Map<String, String>>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val map = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                map[k] = obj.optString(k, "")
+            }
+            rows.add(map)
+        }
+        return rows
+    }
+
+    internal fun restGetSingle(path: String): Map<String, String> {
+        val obj = httpGetJson(path, basicAuthHeader())
+        val map = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            map[k] = obj.optString(k, "")
+        }
+        return map
+    }
+
     /**
      * Updates the wireless frequency (in MHz) on a MikroTik RouterOS AP/Sector.
      * Supports both legacy `/interface/wireless` (RouterOS v6/v7) and `/interface/wifi` (RouterOS v7 wifiwave2).

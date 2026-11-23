@@ -29,7 +29,7 @@ import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class AiTrainingAndSanitizerTest {
 
     private lateinit var context: Context
@@ -181,6 +181,10 @@ class AiTrainingAndSanitizerTest {
         assertEquals(AssistantMode.NETWORK_COPILOT, vm.activeMode.value)
         val initialNetworkCount = vm.messages.value.size
         vm.sendMessage("فحص حالة الراوتر")
+        val sendDeadline = System.currentTimeMillis() + 8_000L
+        while (vm.isLoading.value && System.currentTimeMillis() < sendDeadline) {
+            kotlinx.coroutines.delay(25)
+        }
         assertTrue(vm.messages.value.size > initialNetworkCount)
 
         // Switch to ERP Read-Only mode -> separate conversation stream

@@ -26,7 +26,7 @@ import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class RouterOSCopilotEngineTest {
 
     private val testDispatcher = UnconfinedTestDispatcher()
@@ -165,7 +165,7 @@ class RouterOSCopilotEngineTest {
     }
 
     @Test
-    fun viewModelPreviewsCommandWithoutSilentExecutionAndHandlesMissingRouterHost() = runTest {
+    fun viewModelPreviewsCommandWithoutSilentExecutionAndHandlesMissingRouterHost() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val repo = RouterProfilesRepository(app)
         repo.saveProfile(
@@ -181,6 +181,15 @@ class RouterOSCopilotEngineTest {
         val viewModel = AIAssistantViewModel(app)
         viewModel.sendMessage("أوقف الكرت 123456")
 
+        val parseDeadline = System.currentTimeMillis() + 8_000L
+        while (viewModel.isLoading.value && System.currentTimeMillis() < parseDeadline) {
+            testDispatcher.scheduler.advanceUntilIdle()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(25)
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
         val assistantMsg = viewModel.messages.value.last()
         assertEquals(MessageRole.ASSISTANT, assistantMsg.role)
         val card = assistantMsg.commandCard
@@ -190,8 +199,56 @@ class RouterOSCopilotEngineTest {
 
         // Attempt execution with blank host -> reports clear Arabic error without crashing
         viewModel.executeCommand(assistantMsg.id)
+        val execDeadline = System.currentTimeMillis() + 5_000L
+        while (viewModel.messages.value.last().commandCard?.executionStatus == CommandExecutionStatus.EXECUTING &&
+            System.currentTimeMillis() < execDeadline
+        ) {
+            testDispatcher.scheduler.advanceUntilIdle()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(25)
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         val updatedCard = viewModel.messages.value.last().commandCard
         assertEquals(CommandExecutionStatus.ERROR, updatedCard?.executionStatus)
         assertTrue(updatedCard?.executionError?.contains("ملف راوتر") == true)
+    }
+
+    @Test
+    fun parseVlanOverviewQueriesWithOptionalFilterAndReadOnlySeverity() {
+        val overview = RouterOSCopilotEngine.parse("حالة الفيلانات الآن")
+        assertTrue(overview is CopilotParseOutcome.CommandReady)
+        val overviewPlan = (overview as CopilotParseOutcome.CommandReady).plan
+        assertEquals(CopilotActionType.VLAN_STATUS_OVERVIEW, overviewPlan.actionType)
+        assertEquals(CopilotCommandSeverity.READ_ONLY, overviewPlan.severity)
+        assertNull(overviewPlan.vlanFilter)
+
+        val heaviest = RouterOSCopilotEngine.parse("ما هو أكثر فيلان عليه ضغط وسحب؟")
+        assertTrue(heaviest is CopilotParseOutcome.CommandReady)
+        val heaviestPlan = (heaviest as CopilotParseOutcome.CommandReady).plan
+        assertEquals(CopilotActionType.VLAN_STATUS_OVERVIEW, heaviestPlan.actionType)
+        assertEquals(CopilotCommandSeverity.READ_ONLY, heaviestPlan.severity)
+        assertNull(heaviestPlan.vlanFilter)
+
+        val specificArabicDigits = RouterOSCopilotEngine.parse("كم متصل في فيلان ٢٠؟")
+        assertTrue(specificArabicDigits is CopilotParseOutcome.CommandReady)
+        val specPlan = (specificArabicDigits as CopilotParseOutcome.CommandReady).plan
+        assertEquals(CopilotActionType.VLAN_STATUS_OVERVIEW, specPlan.actionType)
+        assertEquals("20", specPlan.vlanFilter)
+        assertEquals(CopilotCommandSeverity.READ_ONLY, specPlan.severity)
+
+        val specificEnglish = RouterOSCopilotEngine.parse("تفاصيل vlan-30 والأكسسات")
+        assertTrue(specificEnglish is CopilotParseOutcome.CommandReady)
+        val engPlan = (specificEnglish as CopilotParseOutcome.CommandReady).plan
+        assertEquals(CopilotActionType.VLAN_STATUS_OVERVIEW, engPlan.actionType)
+        assertEquals("30", engPlan.vlanFilter)
+
+        // Ensure PII sanitizer masks VLAN client IPs and MACs before training storage/export
+        val rawSummaryWithPii = "متصل الكرت VIP99 على IP 10.20.0.15 و MAC AA:BB:CC:11:22:33 في فيلان 20"
+        val sanitized = AiPiiSanitizer.sanitize(rawSummaryWithPii)
+        assertTrue(!sanitized.contains("10.20.0.15"))
+        assertTrue(!sanitized.contains("AA:BB:CC:11:22:33"))
+        assertTrue(sanitized.contains("<IP>"))
+        assertTrue(sanitized.contains("<MAC>"))
     }
 }

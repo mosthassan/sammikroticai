@@ -20,7 +20,8 @@ enum class CopilotActionType {
     BLOCK_MAC_ADDRESS,
     UNBLOCK_MAC_ADDRESS,
     REBOOT_ROUTER,
-    ROUTER_FULL_AUDIT
+    ROUTER_FULL_AUDIT,
+    VLAN_STATUS_OVERVIEW
 }
 
 enum class CopilotCommandSeverity {
@@ -41,7 +42,8 @@ data class CopilotCommandPlan(
     val dstHostPattern: String? = null,
     val displayDomain: String? = null,
     val macAddress: String? = null,
-    val topCount: Int = 5
+    val topCount: Int = 5,
+    val vlanFilter: String? = null
 )
 
 sealed interface CopilotParseOutcome {
@@ -104,7 +106,8 @@ object RouterOSCopilotEngine {
     private val STOP_CODE_WORDS = setOf(
         "user", "card", "voucher", "hotspot", "router", "mikrotik", "reboot",
         "print", "disable", "enable", "remove", "block", "unblock", "walled",
-        "garden", "allow", "free", "top", "cpu", "ram", "uptime", "mac"
+        "garden", "allow", "free", "top", "cpu", "ram", "uptime", "mac",
+        "vlan", "vlans"
     )
 
     fun parse(rawInput: String): CopilotParseOutcome {
@@ -301,6 +304,23 @@ object RouterOSCopilotEngine {
             }
         }
 
+        // 3b. VLAN & Access Point Deep Telemetry (Read-Only, Smart-Cached 25s)
+        if (isVlanOverviewIntent(norm)) {
+            val vlanFilter = extractVlanFilter(cleanedInput, norm)
+            val plan = buildPlanForTypedTool(
+                actionType = CopilotActionType.VLAN_STATUS_OVERVIEW,
+                rawPrompt = cleanedInput,
+                vlanFilter = vlanFilter
+            )
+            if (plan != null) {
+                val targetLabel = if (!vlanFilter.isNullOrBlank()) " ($vlanFilter)" else ""
+                return CopilotParseOutcome.CommandReady(
+                    assistantSummaryArabic = "تم تجهيز استعلام **حالة الفيلانات والأكسسات والمتصلين$targetLabel** (قراءة ذكية بالكاش 25ث).",
+                    plan = plan
+                )
+            }
+        }
+
         // 4. Top Bandwidth Consumers
         if (isTopConsumersIntent(norm)) {
             val count = extractTopCount(cleanedInput)
@@ -443,14 +463,15 @@ object RouterOSCopilotEngine {
                 
                 * **الكروت:** `أوقف الإنترنت عن الكرت 123456` أو `فعّل الكرت 123456` أو `كم باقي رصيد في الكرت 8899؟`
                 * **المواقع المجانية:** `افتح موقع su.edu.ye مجاناً` أو `خلي موقع بنك الكريمي يفتح بدون كرت` أو `احذف موقع su.edu.ye من المجاني`
+                * **الفيلانات والأكسسات:** `حالة الفيلانات` أو `أكثر فيلان عليه ضغط` أو `كم متصل في فيلان 20؟`
                 * **الأداء والاستهلاك:** `أكثر 5 سحباً للسرعة` أو `فحص حالة الراوتر`
                 * **الماك والأمان:** `مين متصل على الماك AA:BB:CC:DD:EE:FF` أو `احظر الماك ...` أو `أعد تشغيل الراوتر`
             """.trimIndent(),
             suggestedPrompts = listOf(
+                "حالة الفيلانات وضغط الشبكة",
+                "أكثر فيلان عليه ضغط",
                 "أكثر 5 سحباً للسرعة",
-                "فحص حالة الراوتر",
-                "افتح موقع su.edu.ye مجاناً",
-                "كم باقي رصيد في الكرت 8899؟"
+                "فحص حالة الراوتر"
             )
         )
     }
@@ -514,13 +535,49 @@ object RouterOSCopilotEngine {
         )
     }
 
+    private fun isVlanOverviewIntent(norm: String): Boolean {
+        val mentionsVoucherAction = matchesAny(norm, "كرت", "الكرت", "كود", "بطاقه", "يوزر", "رصيد الكرت")
+        if (mentionsVoucherAction) return false
+        val hasVlanWord = matchesAny(
+            norm,
+            "فيلان", "فيلانات", "الفيلان", "الفيلانات", "vlan", "vlans",
+            "اكسسات", "الاكسسات", "اكسس بوينت", "access point"
+        ) || Regex("""\bap\b""", RegexOption.IGNORE_CASE).containsMatchIn(norm)
+        return hasVlanWord
+    }
+
+    private fun extractVlanFilter(cleanedInput: String, norm: String): String? {
+        // Explicit "فيلان 20" / "فيلان رقم 20" / "vlan 20"
+        Regex("""(?i)(?:vlan|فيلان|الفيلان)\s*[:#=\-]?\s*(?:رقم\s*)?(\d{1,4})\b""")
+            .find(cleanedInput)
+            ?.let { return it.groupValues[1].trim() }
+
+        // Attached token like "vlan20" or "vlan-20" or "vlan_20"
+        Regex("""(?i)\bvlan[_\-]?(\d{1,4})\b""")
+            .find(cleanedInput)
+            ?.let { return it.groupValues[1].trim() }
+
+        // Named ASCII VLAN token like "vlan-guest" or "فيلان Hotspot_North"
+        Regex("""(?i)\bvlan[_\-]([A-Za-z0-9_\-]{2,24})\b""")
+            .find(cleanedInput)
+            ?.let { return it.groupValues[0].trim() }
+
+        if (!matchesAny(norm, "فيلانات", "الفيلانات", "vlans")) {
+            Regex("""(?:فيلان|الفيلان)\s+([A-Za-z][A-Za-z0-9_\-]{1,24})\b""")
+                .find(cleanedInput)
+                ?.let { return it.groupValues[1].trim() }
+        }
+        return null
+    }
+
     fun buildPlanForTypedTool(
         actionType: CopilotActionType,
         rawPrompt: String = "",
         voucherCode: String? = null,
         domain: String? = null,
         macAddress: String? = null,
-        topCount: Int = 5
+        topCount: Int = 5,
+        vlanFilter: String? = null
     ): CopilotCommandPlan? {
         val cleaned = normalizeDigits(rawPrompt)
         val norm = normalizeArabicForIntent(cleaned)
@@ -681,6 +738,24 @@ object RouterOSCopilotEngine {
                 apiPathSummary = "MikrotikSmartEngineerService.runHealthAudit()",
                 severity = CopilotCommandSeverity.READ_ONLY
             )
+            CopilotActionType.VLAN_STATUS_OVERVIEW -> {
+                val resolvedFilter = vlanFilter?.trim()?.takeIf { it.isNotBlank() }
+                    ?: extractVlanFilter(cleaned, norm)
+                val filterSuffix = resolvedFilter?.let { " — تصفية: `$it`" }.orEmpty()
+                CopilotCommandPlan(
+                    actionType = actionType,
+                    titleArabic = if (resolvedFilter != null) {
+                        "فحص تفاصيل الفيلان ($resolvedFilter)"
+                    } else {
+                        "فحص حالة الفيلانات والأكسسات والمتصلين"
+                    },
+                    explanationArabic = "سيتم قراءة حالة واجهات VLAN، حجم السحب والرفع (TX/RX)، مدة التشغيل، وعدد المتصلين الفعليين (Hotspot + DHCP/ARP بدون تكرار MAC) عبر الكاش الذكي (25ث)$filterSuffix.",
+                    previewCommand = "/interface vlan print\n/interface print\n/ip hotspot active print\n/ip dhcp-server lease print\n/ip arp print",
+                    apiPathSummary = "VlanTelemetryService.getOrFetchSnapshot(25s Cache)",
+                    severity = CopilotCommandSeverity.READ_ONLY,
+                    vlanFilter = resolvedFilter
+                )
+            }
         }
     }
 

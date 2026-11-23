@@ -27,7 +27,7 @@ import org.robolectric.annotation.Config
 import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class AiAssistantIntegrationTest {
 
     private lateinit var context: Context
@@ -372,6 +372,13 @@ class AiAssistantIntegrationTest {
         assertTrue(viewModel.messages.value.first().content.contains("بدون الحاجة لأي مفتاح API"))
 
         viewModel.sendMessage("فحص حالة الراوتر")
+        val deadline = System.currentTimeMillis() + 8_000L
+        while (viewModel.isLoading.value && System.currentTimeMillis() < deadline) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(25)
+        }
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
         val lastMessage = viewModel.messages.value.last()
         assertEquals(com.example.ui.ai.MessageRole.ASSISTANT, lastMessage.role)
         assertNotNull(lastMessage.commandCard)

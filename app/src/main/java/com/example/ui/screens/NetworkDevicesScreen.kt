@@ -92,6 +92,7 @@ import com.example.data.network.DeviceStatus
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterNeighborDevice
+import com.example.data.network.VlanTelemetrySnapshot
 import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
@@ -129,13 +130,16 @@ fun NetworkDevicesScreen(
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedStatusFilter by remember { mutableStateOf<DeviceStatus?>(null) }
-    var activeSubTab by remember { mutableIntStateOf(0) } // 0: Monitored, 1: ARP, 2: Neighbors
+    var activeSubTab by remember { mutableIntStateOf(0) } // 0: Monitored, 1: ARP, 2: Neighbors, 3: VLANs
     var isPingingAll by remember { mutableStateOf(false) }
 
     var isLoadingArp by remember { mutableStateOf(false) }
     var arpErrorMessage by remember { mutableStateOf<String?>(null) }
     var isLoadingNeighbors by remember { mutableStateOf(false) }
     var neighborsErrorMessage by remember { mutableStateOf<String?>(null) }
+    var vlanSnapshot by remember { mutableStateOf<VlanTelemetrySnapshot?>(networkRepository.getCachedVlanTelemetryIfFresh()) }
+    var isLoadingVlans by remember { mutableStateOf(false) }
+    var vlansErrorMessage by remember { mutableStateOf<String?>(null) }
 
     var isAddingDevice by remember { mutableStateOf(false) }
     var deviceToEdit by remember { mutableStateOf<NetworkDevice?>(null) }
@@ -175,6 +179,22 @@ fun NetworkDevicesScreen(
         }
     }
 
+    fun triggerRefreshVlans(forceRefresh: Boolean = false) {
+        if (isLoadingVlans) return
+        scope.launch {
+            isLoadingVlans = true
+            vlansErrorMessage = null
+            networkRepository.fetchVlanTelemetry(forceRefresh = forceRefresh)
+                .onSuccess { snap ->
+                    vlanSnapshot = snap
+                }
+                .onFailure { err ->
+                    vlansErrorMessage = err.localizedMessage ?: "تعذر جلب بيانات الفيلانات من الراوتر"
+                }
+            isLoadingVlans = false
+        }
+    }
+
     fun triggerRefreshDiscovery() {
         scope.launch {
             isLoadingArp = true
@@ -191,6 +211,9 @@ fun NetworkDevicesScreen(
             }
             isLoadingArp = false
             isLoadingNeighbors = false
+            if (activeSubTab == 3) {
+                triggerRefreshVlans(forceRefresh = true)
+            }
         }
     }
 
@@ -203,6 +226,8 @@ fun NetworkDevicesScreen(
             triggerRefreshArp()
         } else if (activeSubTab == 2 && neighbors.isEmpty() && !isLoadingNeighbors) {
             triggerRefreshNeighbors()
+        } else if (activeSubTab == 3) {
+            triggerRefreshVlans(forceRefresh = false)
         }
     }
 
@@ -446,7 +471,7 @@ fun NetworkDevicesScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // 3 Tabs: Monitored Devices | ARP Discovered | Neighbors
+        // 4 Tabs: Monitored Devices | ARP Discovered | Neighbors | VLANs & APs
         TabRow(
             selectedTabIndex = activeSubTab,
             containerColor = CyberDarkCardElevated,
@@ -469,11 +494,11 @@ fun NetworkDevicesScreen(
                 modifier = Modifier.testTag("tab_monitored_devices"),
                 text = {
                     Text(
-                        "الأجهزة المراقبة\n(${filteredDevices.size})",
+                        "الأجهزة\n(${filteredDevices.size})",
                         fontWeight = if (activeSubTab == 0) FontWeight.Bold else FontWeight.Medium,
                         color = if (activeSubTab == 0) MikroTikCyan else TextSecondaryDark,
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
                         textAlign = TextAlign.Center,
                         maxLines = 2
                     )
@@ -485,11 +510,11 @@ fun NetworkDevicesScreen(
                 modifier = Modifier.testTag("tab_arp_table"),
                 text = {
                     Text(
-                        "جدول ARP المكتشف\n(${arpDevices.size})",
+                        "ARP\n(${arpDevices.size})",
                         fontWeight = if (activeSubTab == 1) FontWeight.Bold else FontWeight.Medium,
                         color = if (activeSubTab == 1) MikroTikCyan else TextSecondaryDark,
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
                         textAlign = TextAlign.Center,
                         maxLines = 2
                     )
@@ -501,11 +526,27 @@ fun NetworkDevicesScreen(
                 modifier = Modifier.testTag("tab_network_neighbors"),
                 text = {
                     Text(
-                        "جيران الشبكة (Neighbors)\n(${neighbors.size})",
+                        "الجيران\n(${neighbors.size})",
                         fontWeight = if (activeSubTab == 2) FontWeight.Bold else FontWeight.Medium,
                         color = if (activeSubTab == 2) MikroTikCyan else TextSecondaryDark,
-                        fontSize = 11.sp,
-                        lineHeight = 14.sp,
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2
+                    )
+                }
+            )
+            Tab(
+                selected = activeSubTab == 3,
+                onClick = { activeSubTab = 3 },
+                modifier = Modifier.testTag("tab_vlan_monitor"),
+                text = {
+                    Text(
+                        "الفيلانات والأكسسات\n(${vlanSnapshot?.vlans?.size ?: 0})",
+                        fontWeight = if (activeSubTab == 3) FontWeight.Bold else FontWeight.Medium,
+                        color = if (activeSubTab == 3) Color(0xFFA855F7) else TextSecondaryDark,
+                        fontSize = 10.sp,
+                        lineHeight = 13.sp,
                         textAlign = TextAlign.Center,
                         maxLines = 2
                     )
@@ -513,7 +554,11 @@ fun NetworkDevicesScreen(
             )
         }
 
-        if (isPingingAll || (activeSubTab == 1 && isLoadingArp) || (activeSubTab == 2 && isLoadingNeighbors)) {
+        if (isPingingAll ||
+            (activeSubTab == 1 && isLoadingArp) ||
+            (activeSubTab == 2 && isLoadingNeighbors) ||
+            (activeSubTab == 3 && isLoadingVlans)
+        ) {
             Spacer(modifier = Modifier.height(6.dp))
             LinearProgressIndicator(
                 modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
@@ -656,7 +701,7 @@ fun NetworkDevicesScreen(
                     }
                 }
 
-                else -> {
+                2 -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         DiscoveryHeaderBar(
                             icon = Icons.Default.Sensors,
@@ -730,6 +775,17 @@ fun NetworkDevicesScreen(
                             }
                         }
                     }
+                }
+
+                else -> {
+                    VlanMonitorTabSection(
+                        snapshot = vlanSnapshot,
+                        isLoading = isLoadingVlans,
+                        errorMessage = vlansErrorMessage,
+                        searchQuery = searchQuery,
+                        networkRepository = networkRepository,
+                        onRefreshRequested = { force -> triggerRefreshVlans(forceRefresh = force) }
+                    )
                 }
             }
         }
