@@ -558,7 +558,23 @@ class AIAssistantViewModel @JvmOverloads constructor(
                 raw.contains("Unable to resolve host", ignoreCase = true) -> "[Network] "
             else -> "[FirebaseAI] "
         }
-        return (tag + raw).take(240)
+        val extraHint = if (tag == "[AppCheck/403] ") {
+            val provider = com.example.core.firebase.AppCheckDiagnostics.providerLabel
+            if (com.example.BuildConfig.DEBUG) {
+                val localSecret = com.example.core.firebase.AppCheckDiagnostics.readLocalDebugTokenHint(getApplication())
+                if (!localSecret.isNullOrBlank()) {
+                    " | [$provider] Debug Token: $localSecret (سجّله في Firebase App Check)"
+                } else {
+                    " | [$provider] شغّل التطبيق مع Debug Token مسجل في Firebase Console -> App Check"
+                }
+            } else {
+                " | [$provider] تأكد من تفعيل Play Integrity في Firebase App Check ومطابقة SHA-256"
+            }
+        } else {
+            ""
+        }
+        val limit = if (tag == "[AppCheck/403] ") 420 else 240
+        return (tag + raw + extraHint).take(limit)
     }
 
     private fun getInitialWelcomeMessages(mode: AssistantMode): List<ChatMessage> {

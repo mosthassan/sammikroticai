@@ -156,6 +156,7 @@ dependencies {
   implementation(libs.androidx.biometric.ktx)
   implementation(libs.androidx.lifecycle.process)
   implementation(libs.androidx.work.runtime.ktx)
+  implementation(libs.firebase.appcheck.playintegrity)
   implementation(libs.firebase.appcheck.recaptcha)
   implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)

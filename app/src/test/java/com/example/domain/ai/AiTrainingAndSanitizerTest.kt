@@ -263,6 +263,7 @@ class AiTrainingAndSanitizerTest {
         val vm = AIAssistantViewModel(context as Application)
         val appCheckErr = vm.formatTechnicalCloudError(IllegalStateException("HTTP 403 AppCheck token rejected"))
         assertTrue(appCheckErr.startsWith("[AppCheck/403]"))
+        assertTrue(appCheckErr.contains("App Check") || appCheckErr.contains("Debug Token"))
 
         val geoErr = vm.formatTechnicalCloudError(IllegalStateException("User location is not supported for the API use."))
         assertTrue(geoErr.startsWith("[Geo-blocked]"))

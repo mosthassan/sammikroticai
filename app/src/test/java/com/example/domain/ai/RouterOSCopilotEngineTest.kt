@@ -168,7 +168,7 @@ class RouterOSCopilotEngineTest {
     @Test
     fun viewModelPreviewsCommandWithoutSilentExecutionAndHandlesMissingRouterHost() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val repo = RouterProfilesRepository(app)
+        val repo = RouterProfilesRepository.getInstance(app)
         repo.saveProfile(
             RouterConnectionProfile(
                 id = "test-empty-host",
