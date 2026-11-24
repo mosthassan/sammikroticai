@@ -189,17 +189,22 @@ class AiTrainingRepository(
         if (fs != null && signedIn) {
             val remote = runCatching {
                 val snap = fs.collection(COLLECTION_KNOWLEDGE_RULES)
-                    .whereEqualTo("isActive", true)
-                    .limit(40)
+                    .limit(60)
                     .get()
                     .await()
                 snap.documents.mapNotNull { docToKnowledgeRule(it.id, it.data) }
+                    .filter { it.isActive && it.answerOrRuleSanitized.isNotBlank() }
                     .sortedWith(compareByDescending<AiKnowledgeRule> { it.priority }.thenByDescending { it.updatedAtEpochMs })
+            }.onFailure { err ->
+                Log.w(TAG, "Failed fetching ai_knowledge_rules from Firestore: ${err.message}", err)
             }.getOrNull()
             if (remote != null) {
+                Log.d(TAG, "Fetched ${remote.size} active ai_knowledge_rules from Firestore.")
                 saveKnowledgeCache(remote)
                 return@withContext remote
             }
+        } else {
+            Log.d(TAG, "Skipping remote ai_knowledge_rules fetch (fs=${fs != null}, signedIn=$signedIn); using local cache.")
         }
         loadKnowledgeCache()
     }
@@ -476,16 +481,40 @@ class AiTrainingRepository(
 
     private fun docToKnowledgeRule(id: String, data: Map<String, Any>?): AiKnowledgeRule? {
         if (data == null) return null
+        val rawActive = data["isActive"] ?: data["active"]
+        val resolvedActive = when (rawActive) {
+            is Boolean -> rawActive
+            is String -> rawActive.trim().equals("true", ignoreCase = true)
+            else -> true
+        }
+        val rawType = (data["ruleType"] as? String ?: data["type"] as? String)
+            ?.trim()
+            ?.uppercase()
+            ?.takeIf { it.isNotBlank() }
+            ?: AiKnowledgeRule.TYPE_EXAMPLE
+        val rawQuestion = (data["questionSanitized"] as? String)
+            ?: (data["question"] as? String)
+            ?: ""
+        val rawAnswerOrRule = (data["answerOrRuleSanitized"] as? String)
+            ?: (data["answer"] as? String)
+            ?: (data["rule"] as? String)
+            ?: (data["content"] as? String)
+            ?: (data["description"] as? String)
+            ?: ""
+        val rawTitle = (data["title"] as? String)
+            ?: (data["name"] as? String)
+            ?: rawQuestion.take(64)
+
         return AiKnowledgeRule(
             id = id,
-            ruleType = data["ruleType"] as? String ?: AiKnowledgeRule.TYPE_EXAMPLE,
-            category = data["category"] as? String ?: "GENERAL",
-            title = data["title"] as? String ?: "",
-            questionSanitized = data["questionSanitized"] as? String ?: "",
-            answerOrRuleSanitized = data["answerOrRuleSanitized"] as? String ?: "",
-            actionType = data["actionType"] as? String,
+            ruleType = rawType,
+            category = (data["category"] as? String)?.ifBlank { "GENERAL" } ?: "GENERAL",
+            title = rawTitle,
+            questionSanitized = rawQuestion,
+            answerOrRuleSanitized = rawAnswerOrRule,
+            actionType = (data["actionType"] as? String)?.takeIf { it.isNotBlank() && it != "NONE" },
             priority = (data["priority"] as? Number)?.toInt() ?: 50,
-            isActive = data["isActive"] as? Boolean ?: true,
+            isActive = resolvedActive,
             createdByEmail = data["createdByEmail"] as? String ?: "",
             updatedAtEpochMs = (data["updatedAtEpochMs"] as? Number)?.toLong() ?: 0L
         )

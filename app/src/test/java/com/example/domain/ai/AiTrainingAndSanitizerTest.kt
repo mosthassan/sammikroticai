@@ -6,6 +6,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.ai.AiKnowledgeRule
 import com.example.data.local.AppDatabase
 import com.example.data.local.entity.AiTrainingExampleEntity
 import com.example.ui.ai.AIAssistantViewModel
@@ -204,5 +205,69 @@ class AiTrainingAndSanitizerTest {
         }
         val updatedNetMsg = vm.messages.value.last()
         assertEquals(1, updatedNetMsg.feedbackRating)
+    }
+
+    @Test
+    fun firebaseNetworkAgentInjectsRulesIntoSystemInstructionAndFormatsAdminErrors() {
+        assertEquals("gemini-2.5-flash", FirebaseNetworkAgent.DEFAULT_MODEL_NAME)
+
+        val agent = FirebaseNetworkAgent()
+        val rules = listOf(
+            AiKnowledgeRule(
+                id = "r1",
+                ruleType = AiKnowledgeRule.TYPE_RULE,
+                title = "تشخيص تذبذب ستارلينك",
+                answerOrRuleSanitized = "افحص مخرج الإيثرنت من التلف وفعّل Failover مع خط بديل أو مضبط Ping Watchdog.",
+                isActive = true
+            ),
+            AiKnowledgeRule(
+                id = "ex1",
+                ruleType = AiKnowledgeRule.TYPE_EXAMPLE,
+                title = "مثال فيلانات",
+                questionSanitized = "كم متصل في فيلان 20؟",
+                answerOrRuleSanitized = "اعرض إحصائية فيلان 20 من الكاش",
+                actionType = CopilotActionType.VLAN_STATUS_OVERVIEW.name,
+                isActive = true
+            ),
+            AiKnowledgeRule(
+                id = "inactive_1",
+                ruleType = AiKnowledgeRule.TYPE_RULE,
+                title = "قاعدة معطلة",
+                answerOrRuleSanitized = "يجب عدم حقن هذه القاعدة",
+                isActive = false
+            )
+        )
+        val routerSnapshot = LiveRouterContextSnapshot(
+            profileId = "r_main",
+            routerLabel = "Main CCR",
+            boardName = "RB1100AHx4",
+            routerOsVersion = "7.24.5",
+            cpuLoadPercent = 14,
+            ramUsedPercent = 50,
+            uptime = "5d",
+            activeHotspotUsers = 78,
+            totalHotspotUsers = 120,
+            blockedMacCount = 3,
+            walledGardenCount = 4,
+            capturedAtEpochMs = System.currentTimeMillis()
+        )
+
+        val sysPrompt = agent.buildSystemPrompt(routerSnapshot, rules)
+        assertTrue(sysPrompt.contains("تشخيص تذبذب ستارلينك"))
+        assertTrue(sysPrompt.contains("Failover"))
+        assertTrue(sysPrompt.contains("كم متصل في فيلان 20؟"))
+        assertTrue(sysPrompt.contains("VLAN_STATUS_OVERVIEW"))
+        assertTrue(sysPrompt.contains("RB1100AHx4"))
+        assertFalse(sysPrompt.contains("يجب عدم حقن هذه القاعدة"))
+
+        val vm = AIAssistantViewModel(context as Application)
+        val appCheckErr = vm.formatTechnicalCloudError(IllegalStateException("HTTP 403 AppCheck token rejected"))
+        assertTrue(appCheckErr.startsWith("[AppCheck/403]"))
+
+        val geoErr = vm.formatTechnicalCloudError(IllegalStateException("User location is not supported for the API use."))
+        assertTrue(geoErr.startsWith("[Geo-blocked]"))
+
+        val modelErr = vm.formatTechnicalCloudError(IllegalStateException("404 models/gemini-x is not found"))
+        assertTrue(modelErr.startsWith("[Model error]"))
     }
 }

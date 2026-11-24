@@ -126,6 +126,8 @@ fun AIAssistantScreen(
     val liveRouterContext by viewModel.liveRouterContext.collectAsState()
     val isFetchingRouterContext by viewModel.isFetchingRouterContext.collectAsState()
     val usingOfflineFallback by viewModel.usingOfflineFallback.collectAsState()
+    val offlineFallbackReason by viewModel.offlineFallbackReason.collectAsState()
+    val isSuperAdmin by viewModel.isSuperAdmin.collectAsState()
     val pendingSyncCount by viewModel.pendingSyncCount.collectAsState()
     val isSyncingTraining by viewModel.isSyncingTraining.collectAsState()
     val feedbackNotice by viewModel.feedbackNotice.collectAsState()
@@ -467,6 +469,8 @@ fun AIAssistantScreen(
                         isSyncingTraining = isSyncingTraining,
                         onRefreshContext = { viewModel.refreshLiveRouterContext(forceRefresh = true) },
                         onSyncTrainingBatch = { viewModel.syncPendingTrainingBatch() },
+                        offlineFallbackError = offlineFallbackReason,
+                        showTechnicalError = isSuperAdmin,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
                 }

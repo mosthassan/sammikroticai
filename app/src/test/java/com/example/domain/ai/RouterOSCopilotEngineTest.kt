@@ -9,6 +9,7 @@ import com.example.ui.ai.CommandExecutionStatus
 import com.example.ui.ai.MessageRole
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -165,7 +166,7 @@ class RouterOSCopilotEngineTest {
     }
 
     @Test
-    fun viewModelPreviewsCommandWithoutSilentExecutionAndHandlesMissingRouterHost() {
+    fun viewModelPreviewsCommandWithoutSilentExecutionAndHandlesMissingRouterHost() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val repo = RouterProfilesRepository(app)
         repo.saveProfile(
@@ -178,14 +179,24 @@ class RouterOSCopilotEngineTest {
         )
         repo.setActiveProfile("test-empty-host")
 
-        val viewModel = AIAssistantViewModel(app)
+        val offlineAgent = object : FirebaseNetworkAgent() {
+            override suspend fun resolveQuery(
+                userPrompt: String,
+                history: List<AiChatTurn>,
+                routerContext: LiveRouterContextSnapshot?,
+                curatedKnowledge: List<com.example.data.ai.AiKnowledgeRule>
+            ): Result<CopilotParseOutcome> = Result.failure(IllegalStateException("Offline test mode"))
+        }
+        val viewModel = AIAssistantViewModel(app, networkAgent = offlineAgent)
         viewModel.sendMessage("أوقف الكرت 123456")
 
         val parseDeadline = System.currentTimeMillis() + 8_000L
-        while (viewModel.isLoading.value && System.currentTimeMillis() < parseDeadline) {
+        while ((viewModel.isLoading.value || viewModel.messages.value.lastOrNull()?.role != MessageRole.ASSISTANT) &&
+            System.currentTimeMillis() < parseDeadline
+        ) {
             testDispatcher.scheduler.advanceUntilIdle()
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            Thread.sleep(25)
+            kotlinx.coroutines.delay(25)
         }
         testDispatcher.scheduler.advanceUntilIdle()
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -205,7 +216,7 @@ class RouterOSCopilotEngineTest {
         ) {
             testDispatcher.scheduler.advanceUntilIdle()
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            Thread.sleep(25)
+            kotlinx.coroutines.delay(25)
         }
         testDispatcher.scheduler.advanceUntilIdle()
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()

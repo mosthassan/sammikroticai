@@ -20,6 +20,7 @@ import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiScannerManager
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -96,7 +97,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private val routerProfilesRepository = RouterProfilesRepository(application)
 
     private val rfAdvisorModel by lazy {
-        Firebase.ai.generativeModel("gemini-3.8-flash")
+        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-2.5-flash")
     }
 
     private val _uiState = MutableStateFlow(

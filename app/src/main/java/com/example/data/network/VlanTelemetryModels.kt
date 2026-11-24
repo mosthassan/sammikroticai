@@ -7,6 +7,7 @@ enum class ClientConnectionSource(val labelArabic: String) {
     HOTSPOT("Hotspot"),
     DHCP("DHCP"),
     ARP("ARP"),
+    BRIDGE_HOST("نشط بالواجهة"),
     HOTSPOT_DHCP("Hotspot + DHCP")
 }
 
@@ -36,6 +37,7 @@ data class VlanTelemetryCard(
     val comment: String = "",
     val isRunning: Boolean = false,
     val isDisabled: Boolean = false,
+    val hasHotspotServer: Boolean = false,
     val lastLinkUpTime: String = "-",
     val linkDowns: Int = 0,
     val downloadBytes: Long = 0L, // Router TX out toward VLAN subscribers
@@ -43,6 +45,7 @@ data class VlanTelemetryCard(
     val linkedAccessPointName: String? = null,
     val linkedAccessPointIp: String? = null,
     val connectedClients: List<VlanConnectedClient> = emptyList(),
+    val waitingDhcpClients: List<VlanConnectedClient> = emptyList(),
     val hotspotClientCount: Int = 0,
     val dhcpArpClientCount: Int = 0,
     val totalConnectedCount: Int = 0,
@@ -51,6 +54,7 @@ data class VlanTelemetryCard(
 ) {
     val totalTrafficBytes: Long get() = downloadBytes + uploadBytes
     val isActiveHealthy: Boolean get() = isRunning && !isDisabled
+    val waitingDhcpCount: Int get() = waitingDhcpClients.size
 }
 
 @Keep
@@ -64,7 +68,20 @@ data class VlanTelemetrySnapshot(
     val capturedAtEpochMs: Long = System.currentTimeMillis(),
     val fromCache: Boolean = false
 ) {
-    val totalUniqueClients: Int get() = vlans.sumOf { it.totalConnectedCount }
+    /**
+     * Global active real clients across active/running VLANs, deduplicated by MAC/dedupeKey.
+     * Waiting/unauthenticated DHCP leases are strictly excluded.
+     */
+    val totalUniqueClients: Int
+        get() = vlans
+            .asSequence()
+            .filter { it.isActiveHealthy }
+            .flatMap { it.connectedClients.asSequence() }
+            .map { it.dedupeKey }
+            .toSet()
+            .size
+
+    val totalWaitingDhcpCount: Int get() = vlans.sumOf { it.waitingDhcpClients.size }
     val runningVlansCount: Int get() = vlans.count { it.isActiveHealthy }
     val totalDownloadBytes: Long get() = vlans.sumOf { it.downloadBytes }
     val totalUploadBytes: Long get() = vlans.sumOf { it.uploadBytes }
@@ -80,5 +97,6 @@ internal data class VlanRawRouterPayload(
     val dhcpServers: List<Map<String, String>>,
     val hotspotActive: List<Map<String, String>>,
     val dhcpLeases: List<Map<String, String>>,
-    val arpEntries: List<Map<String, String>>
+    val arpEntries: List<Map<String, String>>,
+    val bridgeHosts: List<Map<String, String>> = emptyList()
 )

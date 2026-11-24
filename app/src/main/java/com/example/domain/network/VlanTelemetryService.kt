@@ -23,7 +23,11 @@ import java.util.concurrent.ConcurrentHashMap
  * 1. 25-second in-memory TTL cache + Mutex request coalescing so concurrent callers
  *    (UI tabs & Sam AI Copilot) never bombard the router CPU.
  * 2. Single-socket API batch with `.proplist=` projection + RouterOS v7 REST fallback.
- * 3. Deterministic MAC-deduplicated client counting across Hotspot, DHCP bound leases, and ARP.
+ * 3. Strict active client isolation:
+ *    - Hotspot VLANs: count ONLY `/ip/hotspot/active/print` as active connected clients;
+ *      unauthenticated DHCP leases are kept separately in `waitingDhcpClients`.
+ *    - Non-Hotspot VLANs: count ONLY live active devices (`/interface/bridge/host`,
+ *      DHCP leases with `last-seen < 3m`, or `reachable` ARP entries).
  */
 object VlanTelemetryService {
 
@@ -190,21 +194,23 @@ object VlanTelemetryService {
                 }.getOrDefault(emptyList())
 
                 val hotspotServers = runCatching {
-                    client.runApiCommand(input, output, listOf("/ip/hotspot/print", "=.proplist=name,interface"))
+                    client.runApiCommand(input, output, listOf("/ip/hotspot/print", "=.proplist=name,interface,disabled"))
                 }.getOrDefault(emptyList())
 
                 val dhcpServers = runCatching {
-                    client.runApiCommand(input, output, listOf("/ip/dhcp-server/print", "=.proplist=name,interface"))
+                    client.runApiCommand(input, output, listOf("/ip/dhcp-server/print", "=.proplist=name,interface,disabled"))
                 }.getOrDefault(emptyList())
 
                 // CPU Guard: if router CPU > 85%, skip heavy client tables and retain interface/VLAN metrics
                 val hotspotActive: List<Map<String, String>>
                 val dhcpLeases: List<Map<String, String>>
                 val arpEntries: List<Map<String, String>>
+                val bridgeHosts: List<Map<String, String>>
                 if (cpuLoad > 85) {
                     hotspotActive = emptyList()
                     dhcpLeases = emptyList()
                     arpEntries = emptyList()
+                    bridgeHosts = emptyList()
                 } else {
                     hotspotActive = runCatching {
                         client.runApiCommand(
@@ -223,7 +229,7 @@ object VlanTelemetryService {
                             output,
                             listOf(
                                 "/ip/dhcp-server/lease/print",
-                                "=.proplist=address,mac-address,host-name,status,active-address,active-mac-address,server,disabled"
+                                "=.proplist=address,mac-address,host-name,status,active-address,active-mac-address,server,disabled,last-seen"
                             )
                         )
                     }.getOrDefault(emptyList())
@@ -235,6 +241,17 @@ object VlanTelemetryService {
                             listOf(
                                 "/ip/arp/print",
                                 "=.proplist=address,mac-address,interface,status,complete,disabled,invalid"
+                            )
+                        )
+                    }.getOrDefault(emptyList())
+
+                    bridgeHosts = runCatching {
+                        client.runApiCommand(
+                            input,
+                            output,
+                            listOf(
+                                "/interface/bridge/host/print",
+                                "=.proplist=mac-address,interface,on-interface,bridge,age,local,invalid,disabled,dynamic"
                             )
                         )
                     }.getOrDefault(emptyList())
@@ -250,7 +267,8 @@ object VlanTelemetryService {
                     dhcpServers = dhcpServers,
                     hotspotActive = hotspotActive,
                     dhcpLeases = dhcpLeases,
-                    arpEntries = arpEntries
+                    arpEntries = arpEntries,
+                    bridgeHosts = bridgeHosts
                 )
             }
         }
@@ -269,6 +287,7 @@ object VlanTelemetryService {
             val hotspotActive = if (cpuLoad > 85) emptyList() else runCatching { client.restGetList("/rest/ip/hotspot/active") }.getOrDefault(emptyList())
             val dhcpLeases = if (cpuLoad > 85) emptyList() else runCatching { client.restGetList("/rest/ip/dhcp-server/lease") }.getOrDefault(emptyList())
             val arpEntries = if (cpuLoad > 85) emptyList() else runCatching { client.restGetList("/rest/ip/arp") }.getOrDefault(emptyList())
+            val bridgeHosts = if (cpuLoad > 85) emptyList() else runCatching { client.restGetList("/rest/interface/bridge/host") }.getOrDefault(emptyList())
             VlanRawRouterPayload(
                 cpuLoadPercent = cpuLoad,
                 routerUptime = routerUptime,
@@ -279,7 +298,8 @@ object VlanTelemetryService {
                 dhcpServers = dhcpServers,
                 hotspotActive = hotspotActive,
                 dhcpLeases = dhcpLeases,
-                arpEntries = arpEntries
+                arpEntries = arpEntries,
+                bridgeHosts = bridgeHosts
             )
         }
         if (restRes.isSuccess) return restRes.getOrThrow()
@@ -340,12 +360,14 @@ object VlanTelemetryService {
         }
 
         val hotspotServerToIface = payload.hotspotServers.mapNotNull { row ->
+            if (row["disabled"] == "true") return@mapNotNull null
             val srv = row["name"]?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val iface = row["interface"]?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             srv.lowercase(Locale.ROOT) to iface
         }.toMap()
 
         val dhcpServerToIface = payload.dhcpServers.mapNotNull { row ->
+            if (row["disabled"] == "true") return@mapNotNull null
             val srv = row["name"]?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val iface = row["interface"]?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             srv.lowercase(Locale.ROOT) to iface
@@ -377,11 +399,22 @@ object VlanTelemetryService {
             return null
         }
 
-        // Per-VLAN deduplicated client maps keyed by normalized MAC (fallback IP:<ip>)
-        val clientsByVlan = LinkedHashMap<String, LinkedHashMap<String, ClientBuilder>>()
-        vlanKeys.forEach { clientsByVlan[it] = LinkedHashMap() }
+        // Identify all VLANs served by Hotspot (strict separation: ONLY /ip/hotspot/active counts as active there)
+        val hotspotVlanKeys = LinkedHashSet<String>()
+        for (iface in hotspotServerToIface.values) {
+            val k = iface.lowercase(Locale.ROOT)
+            if (k in vlanKeys) hotspotVlanKeys.add(k)
+        }
 
-        // 1. Hotspot active sessions (authoritative for voucher username & session traffic)
+        // Per-VLAN deduplicated active client maps & separate non-active waiting DHCP maps
+        val clientsByVlan = LinkedHashMap<String, LinkedHashMap<String, ClientBuilder>>()
+        val waitingDhcpByVlan = LinkedHashMap<String, LinkedHashMap<String, ClientBuilder>>()
+        vlanKeys.forEach {
+            clientsByVlan[it] = LinkedHashMap()
+            waitingDhcpByVlan[it] = LinkedHashMap()
+        }
+
+        // 1. Hotspot active sessions (EXCLUSIVELY authoritative for Hotspot VLANs)
         for (hs in payload.hotspotActive) {
             val ip = hs["address"]?.trim().orEmpty()
             val mac = normalizeMac(hs["mac-address"])
@@ -392,6 +425,7 @@ object VlanTelemetryService {
                 ipAddress = ip,
                 serverMap = hotspotServerToIface
             ) ?: continue
+            hotspotVlanKeys.add(vKey)
 
             val dedupeKey = if (mac.isNotBlank()) mac else if (ip.isNotBlank()) "IP:$ip" else continue
             val map = clientsByVlan.getOrPut(vKey) { LinkedHashMap() }
@@ -410,6 +444,7 @@ object VlanTelemetryService {
                     hasHotspot = true,
                     hasDhcp = false,
                     hasArp = false,
+                    hasBridgeHost = false,
                     interfaceName = vlanSeedMap[vKey]?.name ?: vKey,
                     uptime = uptime,
                     downloadBytes = bytesOut, // bytes-out toward client in hotspot active = client download
@@ -425,16 +460,61 @@ object VlanTelemetryService {
             }
         }
 
-        // 2. Bound DHCP leases
+        // 2. Live Bridge Hosts for NON-Hotspot VLANs only (/interface/bridge/host/print)
+        for (host in payload.bridgeHosts) {
+            if (host["local"] == "true" || host["invalid"] == "true" || host["disabled"] == "true") continue
+            val mac = normalizeMac(host["mac-address"])
+            if (mac.isBlank()) continue
+            val vKey = resolveVlanKey(
+                explicitIface = host["on-interface"]?.takeIf { it.isNotBlank() },
+                serverName = null,
+                ipAddress = null
+            ) ?: resolveVlanKey(
+                explicitIface = host["interface"],
+                serverName = null,
+                ipAddress = null
+            ) ?: continue
+
+            // Never inject Bridge Host entries into Hotspot VLAN active counts
+            if (vKey in hotspotVlanKeys) continue
+
+            val map = clientsByVlan.getOrPut(vKey) { LinkedHashMap() }
+            val existing = map[mac]
+            val ageText = host["age"]?.trim().orEmpty().ifBlank { "-" }
+            if (existing == null) {
+                map[mac] = ClientBuilder(
+                    dedupeKey = mac,
+                    macAddress = mac,
+                    ipAddress = "",
+                    voucherOrUser = null,
+                    hostName = null,
+                    hasHotspot = false,
+                    hasDhcp = false,
+                    hasArp = false,
+                    hasBridgeHost = true,
+                    interfaceName = vlanSeedMap[vKey]?.name ?: vKey,
+                    uptime = ageText
+                )
+            } else {
+                existing.hasBridgeHost = true
+                if (existing.uptime == "-" && ageText != "-") existing.uptime = ageText
+            }
+        }
+
+        // 3. DHCP leases:
+        //    - On Hotspot VLAN: ONLY enrich matching active Hotspot client's hostName;
+        //      otherwise record in waitingDhcpByVlan (NEVER in active clients).
+        //    - On Non-Hotspot VLAN: count ONLY if already live in bridgeHosts OR bound with last-seen < 3 minutes (180s);
+        //      otherwise record in waitingDhcpByVlan.
         for (lease in payload.dhcpLeases) {
             if (lease["disabled"] == "true") continue
             val status = lease["status"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
             val activeAddr = lease["active-address"]?.trim().orEmpty()
             val ip = activeAddr.ifBlank { lease["address"]?.trim().orEmpty() }
-            if (status.isNotBlank() && status != "bound" && activeAddr.isBlank()) continue
-
             val mac = normalizeMac(lease["active-mac-address"]).ifBlank { normalizeMac(lease["mac-address"]) }
             val hostName = lease["host-name"]?.trim()?.takeIf { it.isNotBlank() }
+            val lastSeenRaw = lease["last-seen"]?.trim().orEmpty().ifBlank { "-" }
+            val lastSeenSec = parseRouterOsDurationToSeconds(lastSeenRaw)
             val vKey = resolveVlanKey(
                 explicitIface = null,
                 serverName = lease["server"],
@@ -443,34 +523,88 @@ object VlanTelemetryService {
             ) ?: continue
 
             val dedupeKey = if (mac.isNotBlank()) mac else if (ip.isNotBlank()) "IP:$ip" else continue
-            val map = clientsByVlan.getOrPut(vKey) { LinkedHashMap() }
-            val existing = map[dedupeKey]
-            if (existing == null) {
-                map[dedupeKey] = ClientBuilder(
-                    dedupeKey = dedupeKey,
-                    macAddress = mac,
-                    ipAddress = ip,
-                    voucherOrUser = null,
-                    hostName = hostName,
-                    hasHotspot = false,
-                    hasDhcp = true,
-                    hasArp = false,
-                    interfaceName = vlanSeedMap[vKey]?.name ?: vKey,
-                    uptime = lease["last-seen"]?.trim().orEmpty().ifBlank { "-" }
-                )
+            val activeMap = clientsByVlan.getOrPut(vKey) { LinkedHashMap() }
+            val existingActive = activeMap[dedupeKey]
+            val isBound = (status.isBlank() && activeAddr.isNotBlank()) || status == "bound"
+
+            if (vKey in hotspotVlanKeys) {
+                if (existingActive != null) {
+                    existingActive.hasDhcp = true
+                    if (!hostName.isNullOrBlank() && existingActive.hostName.isNullOrBlank()) {
+                        existingActive.hostName = hostName
+                    }
+                    if (ip.isNotBlank() && existingActive.ipAddress.isBlank()) {
+                        existingActive.ipAddress = ip
+                    }
+                } else {
+                    val waitMap = waitingDhcpByVlan.getOrPut(vKey) { LinkedHashMap() }
+                    waitMap.putIfAbsent(
+                        dedupeKey,
+                        ClientBuilder(
+                            dedupeKey = dedupeKey,
+                            macAddress = mac,
+                            ipAddress = ip,
+                            voucherOrUser = null,
+                            hostName = hostName,
+                            hasHotspot = false,
+                            hasDhcp = true,
+                            hasArp = false,
+                            hasBridgeHost = false,
+                            interfaceName = vlanSeedMap[vKey]?.name ?: vKey,
+                            uptime = lastSeenRaw
+                        )
+                    )
+                }
             } else {
-                existing.hasDhcp = true
-                if (!hostName.isNullOrBlank() && existing.hostName.isNullOrBlank()) existing.hostName = hostName
-                if (ip.isNotBlank() && existing.ipAddress.isBlank()) existing.ipAddress = ip
+                val isRecentlyActiveDhcp = isBound && lastSeenSec != null && lastSeenSec < DIRECT_VLAN_DHCP_ACTIVE_WINDOW_SEC
+                if (existingActive != null) {
+                    existingActive.hasDhcp = true
+                    if (!hostName.isNullOrBlank() && existingActive.hostName.isNullOrBlank()) existingActive.hostName = hostName
+                    if (ip.isNotBlank() && existingActive.ipAddress.isBlank()) existingActive.ipAddress = ip
+                    if (lastSeenRaw != "-") existingActive.uptime = lastSeenRaw
+                } else if (isRecentlyActiveDhcp) {
+                    activeMap[dedupeKey] = ClientBuilder(
+                        dedupeKey = dedupeKey,
+                        macAddress = mac,
+                        ipAddress = ip,
+                        voucherOrUser = null,
+                        hostName = hostName,
+                        hasHotspot = false,
+                        hasDhcp = true,
+                        hasArp = false,
+                        hasBridgeHost = false,
+                        interfaceName = vlanSeedMap[vKey]?.name ?: vKey,
+                        uptime = lastSeenRaw
+                    )
+                } else {
+                    val waitMap = waitingDhcpByVlan.getOrPut(vKey) { LinkedHashMap() }
+                    waitMap.putIfAbsent(
+                        dedupeKey,
+                        ClientBuilder(
+                            dedupeKey = dedupeKey,
+                            macAddress = mac,
+                            ipAddress = ip,
+                            voucherOrUser = null,
+                            hostName = hostName,
+                            hasHotspot = false,
+                            hasDhcp = true,
+                            hasArp = false,
+                            hasBridgeHost = false,
+                            interfaceName = vlanSeedMap[vKey]?.name ?: vKey,
+                            uptime = lastSeenRaw
+                        )
+                    )
+                }
             }
         }
 
-        // 3. Valid ARP entries (catch static IP / direct ARP users not in Hotspot or DHCP)
+        // 4. ARP entries:
+        //    - Hotspot VLAN: NEVER add ARP entries to active clients.
+        //    - Non-Hotspot VLAN: enrich existing live clients' IP, or accept ONLY `status == "reachable"`
+        //      (never `stale`, `failed`, `delay`, or `incomplete` ARP).
         for (arp in payload.arpEntries) {
             if (arp["disabled"] == "true" || arp["invalid"] == "true") continue
             val arpStatus = arp["status"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            if (arpStatus == "failed") continue
-
             val ip = arp["address"]?.trim().orEmpty()
             val mac = normalizeMac(arp["mac-address"])
             val vKey = resolveVlanKey(
@@ -479,11 +613,17 @@ object VlanTelemetryService {
                 ipAddress = ip
             ) ?: continue
 
+            if (vKey in hotspotVlanKeys) continue
+
             val dedupeKey = if (mac.isNotBlank()) mac else if (ip.isNotBlank()) "IP:$ip" else continue
-            val map = clientsByVlan.getOrPut(vKey) { LinkedHashMap() }
-            val existing = map[dedupeKey]
-            if (existing == null) {
-                map[dedupeKey] = ClientBuilder(
+            val activeMap = clientsByVlan.getOrPut(vKey) { LinkedHashMap() }
+            val existing = activeMap[dedupeKey]
+            if (existing != null) {
+                existing.hasArp = true
+                if (ip.isNotBlank() && existing.ipAddress.isBlank()) existing.ipAddress = ip
+                waitingDhcpByVlan[vKey]?.remove(dedupeKey)
+            } else if (arpStatus == "reachable") {
+                activeMap[dedupeKey] = ClientBuilder(
                     dedupeKey = dedupeKey,
                     macAddress = mac,
                     ipAddress = ip,
@@ -492,11 +632,10 @@ object VlanTelemetryService {
                     hasHotspot = false,
                     hasDhcp = false,
                     hasArp = true,
+                    hasBridgeHost = false,
                     interfaceName = vlanSeedMap[vKey]?.name ?: vKey
                 )
-            } else {
-                existing.hasArp = true
-                if (ip.isNotBlank() && existing.ipAddress.isBlank()) existing.ipAddress = ip
+                waitingDhcpByVlan[vKey]?.remove(dedupeKey)
             }
         }
 
@@ -520,13 +659,19 @@ object VlanTelemetryService {
                 neighbors = neighbors
             )
 
-            val clients = clientsByVlan[vKey].orEmpty().values.map { it.build() }
+            val activeClients = clientsByVlan[vKey].orEmpty().values.map { it.build() }
                 .sortedWith(compareByDescending<VlanConnectedClient> { it.totalBytes }.thenBy { it.displayName })
 
-            val hsCount = clients.count {
+            val activeKeys = activeClients.mapTo(HashSet()) { it.dedupeKey }
+            val waitingClients = waitingDhcpByVlan[vKey].orEmpty().values
+                .filterNot { it.dedupeKey in activeKeys }
+                .map { it.build() }
+                .sortedBy { it.displayName }
+
+            val hsCount = activeClients.count {
                 it.source == ClientConnectionSource.HOTSPOT || it.source == ClientConnectionSource.HOTSPOT_DHCP
             }
-            val nonHsCount = (clients.size - hsCount).coerceAtLeast(0)
+            val nonHsCount = (activeClients.size - hsCount).coerceAtLeast(0)
 
             VlanTelemetryCard(
                 id = ifaceStats[".id"]?.takeIf { it.isNotBlank() } ?: "vlan_${seed.name}",
@@ -536,16 +681,18 @@ object VlanTelemetryService {
                 comment = comment,
                 isRunning = isRunning,
                 isDisabled = isDisabled,
+                hasHotspotServer = vKey in hotspotVlanKeys,
                 lastLinkUpTime = lastLinkUp,
                 linkDowns = linkDowns,
                 downloadBytes = txBytes,
                 uploadBytes = rxBytes,
                 linkedAccessPointName = matchedAp?.first,
                 linkedAccessPointIp = matchedAp?.second,
-                connectedClients = clients,
+                connectedClients = activeClients,
+                waitingDhcpClients = waitingClients,
                 hotspotClientCount = hsCount,
                 dhcpArpClientCount = nonHsCount,
-                totalConnectedCount = clients.size
+                totalConnectedCount = activeClients.size
             )
         }.sortedWith(
             compareByDescending<VlanTelemetryCard> { it.totalConnectedCount }
@@ -623,6 +770,54 @@ object VlanTelemetryService {
         return acc
     }
 
+    private const val DIRECT_VLAN_DHCP_ACTIVE_WINDOW_SEC: Long = 180L
+
+    /**
+     * Parses RouterOS duration strings (`last-seen`, `age`, `uptime`) into total seconds.
+     * Examples: `"now"` -> 0, `"45s"` -> 45, `"2m10s"` -> 130, `"1h05m"` -> 3900,
+     * `"1d02:03:04"` -> 93784, `"00:02:15"` -> 135, `"never"` -> null.
+     */
+    internal fun parseRouterOsDurationToSeconds(raw: String?): Long? {
+        val text = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (text.isBlank() || text == "-" || text == "never") return null
+        if (text == "now" || text == "0" || text.endsWith("ms")) return 0L
+
+        var totalSeconds = 0L
+        var matchedAny = false
+
+        val tokenRegex = Regex("""(\d+)\s*(w|d|h|m|s)""")
+        val matchedText = StringBuilder(text)
+        for (match in tokenRegex.findAll(text)) {
+            matchedAny = true
+            val value = match.groupValues[1].toLongOrNull() ?: continue
+            totalSeconds += when (match.groupValues[2]) {
+                "w" -> value * 604_800L
+                "d" -> value * 86_400L
+                "h" -> value * 3_600L
+                "m" -> value * 60L
+                "s" -> value
+                else -> 0L
+            }
+        }
+
+        // Handle optional trailing HH:MM:SS or MM:SS component (e.g. "1d02:03:04" or "00:02:15")
+        val clockMatch = Regex("""(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$""").find(matchedText.toString())
+        if (clockMatch != null) {
+            matchedAny = true
+            val p1 = clockMatch.groupValues[1].toLongOrNull() ?: 0L
+            val p2 = clockMatch.groupValues[2].toLongOrNull() ?: 0L
+            val p3Str = clockMatch.groupValues[3]
+            if (p3Str.isNotEmpty()) {
+                val p3 = p3Str.toLongOrNull() ?: 0L
+                totalSeconds += (p1 * 3_600L) + (p2 * 60L) + p3
+            } else {
+                totalSeconds += (p1 * 60L) + p2
+            }
+        }
+
+        return if (matchedAny) totalSeconds else text.toLongOrNull()
+    }
+
     private fun extractDigitsFromName(name: String): Int {
         return Regex("""\d{1,4}""").find(name)?.value?.toIntOrNull() ?: 0
     }
@@ -644,6 +839,7 @@ object VlanTelemetryService {
         var hasHotspot: Boolean,
         var hasDhcp: Boolean,
         var hasArp: Boolean,
+        var hasBridgeHost: Boolean,
         val interfaceName: String,
         var uptime: String = "-",
         var downloadBytes: Long = 0L,
@@ -653,6 +849,7 @@ object VlanTelemetryService {
             val source = when {
                 hasHotspot && hasDhcp -> ClientConnectionSource.HOTSPOT_DHCP
                 hasHotspot -> ClientConnectionSource.HOTSPOT
+                hasBridgeHost -> ClientConnectionSource.BRIDGE_HOST
                 hasDhcp -> ClientConnectionSource.DHCP
                 else -> ClientConnectionSource.ARP
             }

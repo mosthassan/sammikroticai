@@ -3,6 +3,7 @@ package com.example.domain.ai
 import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -48,22 +49,24 @@ class FirebaseErpAssistant(
     )
 
     private val plannerModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+            modelName = "gemini-2.5-flash",
             generationConfig = generationConfig {
                 temperature = 0.0f
                 responseMimeType = "application/json"
                 responseSchema = plannerSchema
-            }
+            },
+            systemInstruction = content { text(AiToolDefinitions.SYSTEM_INSTRUCTION) }
         )
     }
 
     private val presenterModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+            modelName = "gemini-2.5-flash",
             generationConfig = generationConfig {
                 temperature = 0.2f
-            }
+            },
+            systemInstruction = content { text(AiToolDefinitions.SYSTEM_INSTRUCTION) }
         )
     }
 

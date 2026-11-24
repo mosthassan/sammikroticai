@@ -29,5 +29,38 @@ Brand Name: `AppBrand.NAME = "SamMikrotik"`
 9. **Never swallow exceptions** inside financial transactions (`try/catch` must not hide posting failures).
 10. **Never use arbitrary percentage estimates** for Cost of Goods Sold. Service-based costing (account 5101) is fed solely by direct upstream ISP payment vouchers (e.g., Starlink, bulk fiber). Card inventory is tracked by quantities only.
 
+## Environment Limitations & Decisions (Updated)
+- Environment: Cloud-based Android Linux build environment (always use `gradle`, never `./gradlew`).
+- No direct ADB/emulator connection for the agent. Emulation is streamed to the user via browser.
+- **Robolectric Offline Container Constraint:** The build container pre-caches Android 13 (`sdk = [33]`) and Android 14 (`sdk = [34]`) `android-all-instrumented` jars; **always annotate new Robolectric tests with `@Config(sdk = [34])`** (never `sdk = [36]`).
+- Database: Room with KSP (`AppDatabase`, migrations up to `MIGRATION_5_6`, `AiTrainingDao`). Schema export enabled in `app/schemas`.
+- Architecture: Unidirectional Data Flow (UDF), MVVM, Single Activity with Jetpack Compose (M3), Kotlin Coroutines and StateFlow.
+- **R8 Full Mode Safety:** `proguard-rules.pro` uses `-repackageclasses 'o'`. Annotate all JSON/DTO/Firestore/Config models with `@Keep` (from `androidx.annotation.Keep`).
+
+## Firebase AI Logic, Knowledge Rules & Training Architecture
+- **AI Backend & Model:** All cloud AI calls (`FirebaseNetworkAgent`, `FirebaseErpAssistant`, `WifiSpectrumViewModel`) MUST use `Firebase.ai(backend = GenerativeBackend.googleAI())` with stable model `"gemini-2.5-flash"` (never `gemini-3.8-flash`) and Firebase App Check configured in `MainActivity.onCreate()` via `configureAppCheck(this, intent)` using synchronous `.commit()` in debug.
+- **Knowledge Grounding (`ai_knowledge_rules`):** `AiTrainingRepository.fetchActiveKnowledgeRules()` fetches active rules/examples from Firestore `ai_knowledge_rules` (with local SharedPreferences cache fallback) and `FirebaseNetworkAgent` injects them + sanitized `LiveRouterContextSnapshot` directly into `systemInstruction`.
+- **PII Protection:** Always sanitize prompts, responses, and training feedback via `AiPiiSanitizer` before Room persistence (`ai_training_examples`), JSONL export, or Firestore sync (`ai_training_submissions`).
+- **Allowlisted Copilot Actions:** `RouterOSCopilotEngine` + `RouterOSCopilotExecutor` execute strictly typed `CopilotActionType` commands (never arbitrary CLI injection); `SENSITIVE_DESTRUCTIVE` actions require explicit confirmation gate (`أوافق`).
+- **Super Admin Diagnostics:** `AIAssistantViewModel` exposes `_offlineFallbackReason` exclusively when `AdminAuthPolicy.isAdmin(...)` is true, showing `[AppCheck/403]`, `[Geo-blocked]`, `[Model error]`, or exception details beneath the offline fallback banner in `LiveRouterContextBanner`.
+
+## Network Monitoring, VLAN Telemetry & Outage Watchdog
+- **VLAN & AP Monitoring (`VlanTelemetryService`, `VlanMonitorTabSection`, `RouterOSCopilotExecutor`):**
+  - **Strict Active Client Counting (No DHCP/ARP Inflation):**
+    - On **Hotspot VLANs** (matched via `/ip/hotspot/print` or active sessions): counts **exclusively** `/ip/hotspot/active/print` as real connected clients (`connectedClients`); DHCP leases only enrich `hostName` for matching active MACs and never inflate `totalConnectedCount`.
+    - On **Non-Hotspot VLANs** (direct broadcast): counts **only** currently live devices (`/interface/bridge/host/print` non-local/valid entries, bound `/ip/dhcp-server/lease/print` entries with `last-seen < 3m`, and `status == "reachable"` ARP entries; `stale`/`failed` ARP and `>= 3m` DHCP leases are excluded).
+    - **Separate Waiting Devices:** Unauthenticated or idle DHCP leases are isolated in `VlanTelemetryCard.waitingDhcpClients` and displayed separately in the VLAN details sheet under `"أجهزة DHCP بالانتظار (غير نشطة)"` — never added to `totalConnectedCount` or `totalUniqueClients`.
+    - **Global Deduplication:** `VlanTelemetrySnapshot.totalUniqueClients` deduplicates active `connectedClients` across running non-disabled VLANs (`isActiveHealthy`) by normalized MAC (`dedupeKey`).
+  - Computes live RX/TX throughput via `/interface/monitor-traffic`, caches snapshots for 25s to protect router CPU, and integrates read-only `CopilotActionType.VLAN_STATUS_OVERVIEW`.
+- **Smart Infrastructure Outage Watchdog (`DeviceOutageWatchdog`, `InfrastructureOutageClassifier`, `DeviceOutageWorker`):**
+  - Strictly isolates saved `NetworkDevice` + verified `RouterNeighborDevice` (MNDP/CDP) while excluding subscriber IPs/MACs (Hotspot active, DHCP leases, ARP clients, subscriber CIDRs).
+  - Applies consecutive-failure debouncing (2–3 checks) + recovery notifications with downtime duration; pauses counters if the main router is unreachable or `CPU > 85%`.
+  - Runs lightweight foreground lifecycle polling (`ProcessLifecycleOwner`) + Play-compliant `WorkManager` periodic checks (`15m`, `NetworkType.CONNECTED`).
+  - Alerts post to `NotificationChannels.CHANNEL_NETWORK_OUTAGES` + `NotificationCenterScreen` with deep-link `NotificationChannels.DEEP_LINK_DEVICE_MONITOR`.
+
 ## Key Learnings & Status
 - Phase 1: Accounting core, SQLite triggers, Room DB, pure posting rules, invariants validator, design system, verification/inspection screens, and comprehensive test suite established.
+- Phase 2: Dual-mode Sam AI Assistant (`NETWORK_COPILOT` + read-only `ERP_ACCOUNTING`), PII sanitizer, Room `MIGRATION_5_6` training drafts, admin `ai_knowledge_rules` promotion & JSONL export, `Firebase.ai(backend = GenerativeBackend.googleAI())` with `gemini-2.5-flash` & Super Admin error diagnostics.
+- Phase 3: Deep VLAN & AP telemetry tab (`VlanMonitorTabSection`) + Sam AI `VLAN_STATUS_OVERVIEW` integration + strict Hotspot-only vs live non-Hotspot active client counting (`waitingDhcpClients` separated, global active MAC deduplication).
+- Phase 4: Smart Infrastructure Outage Watchdog (`DeviceOutageWatchdog` + `DeviceOutageWorker` + `DeviceOutageWatchdogSection`) with strict subscriber isolation, anti-flap debouncing, recovery alerts, and Notification Center deep linking.
+

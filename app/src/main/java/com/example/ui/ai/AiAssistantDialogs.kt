@@ -63,7 +63,9 @@ fun LiveRouterContextBanner(
     isSyncingTraining: Boolean,
     onRefreshContext: () -> Unit,
     onSyncTrainingBatch: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    offlineFallbackError: String? = null,
+    showTechnicalError: Boolean = false
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
@@ -123,12 +125,26 @@ fun LiveRouterContextBanner(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (usingOfflineFallback) {
-                        Text(
-                            text = "الوضع المحلي النشط (بدون إنترنت)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SemanticWarningAmber,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "الوضع المحلي النشط (بدون إنترنت)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SemanticWarningAmber,
+                                fontWeight = FontWeight.Medium
+                            )
+                            if (showTechnicalError && !offlineFallbackError.isNullOrBlank()) {
+                                Text(
+                                    text = "السبب التقني: $offlineFallbackError",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SemanticExpenseRed,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp,
+                                    modifier = Modifier
+                                        .padding(top = 2.dp)
+                                        .testTag("ai_offline_technical_error_text")
+                                )
+                            }
+                        }
                     } else {
                         Spacer(modifier = Modifier.width(1.dp))
                     }

@@ -774,6 +774,14 @@ object RouterOSCopilotExecutor {
                 """.trimIndent()
             }
 
+            val modeBreakdown = if (v.hasHotspotServer) {
+                "Hotspot نشط حصرياً: ${v.hotspotClientCount}" +
+                    if (v.waitingDhcpClients.isNotEmpty()) " • أجهزة DHCP بالانتظار (غير نشطة): ${v.waitingDhcpClients.size}" else ""
+            } else {
+                "بث مباشر نشط لحظياً: ${v.dhcpArpClientCount}" +
+                    if (v.waitingDhcpClients.isNotEmpty()) " • أجهزة DHCP بالانتظار (غير نشطة): ${v.waitingDhcpClients.size}" else ""
+            }
+
             return CopilotExecutionReport(
                 routerLabel = routerLabel,
                 summaryArabic = "حالة الفيلان ${v.name} (VLAN ${v.vlanId}): ${v.totalConnectedCount} متصل فعلي",
@@ -781,7 +789,7 @@ object RouterOSCopilotExecutor {
                     * **الواجهة والمنفذ الأب:** `${v.name}` (VLAN **${v.vlanId}** على `${v.parentInterface}`)
                     * **الحالة التشغيلية:** $statusText • **آخر تشغيل للرابط:** `${v.lastLinkUpTime}` • **الانقطاعات:** ${v.linkDowns}
                     * **الأكسس بوينت المرتبط:** $apText
-                    * **المتصلون الفعليون (بدون تكرار MAC):** **${v.totalConnectedCount}** (Hotspot: ${v.hotspotClientCount} | DHCP/ARP: ${v.dhcpArpClientCount})
+                    * **المتصلون الفعليون:** **${v.totalConnectedCount}** ($modeBreakdown)
                     * **السحب والرفع التراكمي:** سحب (TX) **${formatBytes(v.downloadBytes)}** • رفع (RX) **${formatBytes(v.uploadBytes)}**$liveLine
                     * **مصدر القراءة:** $cacheNote
                     
@@ -809,17 +817,20 @@ object RouterOSCopilotExecutor {
 
         val extraVlanNote = if (ranked.size > 15) "\n* ... و${ranked.size - 15} فيلانات أخرى." else ""
         val topLoadLine = topLoadVlan?.let {
-            "* **أكثر فيلان عليه ضغط سحب:** `${it.name}` (VLAN **${it.vlanId}**) بإجمالي **${formatBytes(it.totalTrafficBytes)}** (${it.totalConnectedCount} متصل)"
+            "* **أكثر فيلان عليه ضغط سحب:** `${it.name}` (VLAN **${it.vlanId}**) بإجمالي **${formatBytes(it.totalTrafficBytes)}** (${it.totalConnectedCount} متصل فعلي)"
         }.orEmpty()
         val topClientsLine = topClientsVlan?.let {
-            "* **أكثر فيلان بعدد المتصلين:** `${it.name}` (**${it.totalConnectedCount}** متصل فعلي بدون تكرار MAC)"
+            "* **أكثر فيلان بعدد المتصلين:** `${it.name}` (**${it.totalConnectedCount}** متصل فعلي نشط)"
         }.orEmpty()
+        val waitingNote = if (snapshot.totalWaitingDhcpCount > 0) {
+            " • بالانتظار DHCP غير نشط (غير محسوب): ${snapshot.totalWaitingDhcpCount}"
+        } else ""
 
         return CopilotExecutionReport(
             routerLabel = routerLabel,
             summaryArabic = "تقرير ${ranked.size} فيلان: ${snapshot.runningVlansCount} نشط • ${snapshot.totalUniqueClients} متصل فعلي",
             detailsMarkdown = """
-                * **الإجمالي:** **${ranked.size}** فيلان (${snapshot.runningVlansCount} نشط) • **${snapshot.totalUniqueClients}** متصل فعلي (Hotspot + DHCP/ARP بدون تكرار MAC)
+                * **الإجمالي:** **${ranked.size}** فيلان (${snapshot.runningVlansCount} نشط) • **${snapshot.totalUniqueClients}** متصل فعلي نشط (بدون تكرار MAC)$waitingNote
                 * **إجمالي السحب / الرفع:** سحب **${formatBytes(snapshot.totalDownloadBytes)}** • رفع **${formatBytes(snapshot.totalUploadBytes)}**
                 $topLoadLine
                 $topClientsLine

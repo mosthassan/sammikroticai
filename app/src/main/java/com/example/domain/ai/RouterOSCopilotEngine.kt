@@ -749,8 +749,8 @@ object RouterOSCopilotEngine {
                     } else {
                         "فحص حالة الفيلانات والأكسسات والمتصلين"
                     },
-                    explanationArabic = "سيتم قراءة حالة واجهات VLAN، حجم السحب والرفع (TX/RX)، مدة التشغيل، وعدد المتصلين الفعليين (Hotspot + DHCP/ARP بدون تكرار MAC) عبر الكاش الذكي (25ث)$filterSuffix.",
-                    previewCommand = "/interface vlan print\n/interface print\n/ip hotspot active print\n/ip dhcp-server lease print\n/ip arp print",
+                    explanationArabic = "سيتم قراءة حالة واجهات VLAN، حجم السحب والرفع (TX/RX)، مدة التشغيل، وعدد المتصلين الفعليين بدقة (Hotspot حصرياً لفيلانات الهوتسبوت، والنشط لحظياً للفيلانات المباشرة بدون تكرار MAC) عبر الكاش الذكي (25ث)$filterSuffix.",
+                    previewCommand = "/interface vlan print\n/interface print\n/ip hotspot active print\n/interface bridge host print\n/ip dhcp-server lease print",
                     apiPathSummary = "VlanTelemetryService.getOrFetchSnapshot(25s Cache)",
                     severity = CopilotCommandSeverity.READ_ONLY,
                     vlanFilter = resolvedFilter

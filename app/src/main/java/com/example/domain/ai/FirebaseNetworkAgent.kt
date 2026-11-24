@@ -3,7 +3,10 @@ package com.example.domain.ai
 import android.util.Log
 import com.example.data.ai.AiKnowledgeRule
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -13,10 +16,11 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 /**
- * Firebase AI Logic Network Copilot powered by Gemini 3.8 Flash + App Check.
- * Produces structured, allowlisted RouterOS actions only (never arbitrary CLI injection).
+ * Firebase AI Logic Network Copilot powered by Gemini 2.5 Flash (Google AI backend) + App Check.
+ * Injects Firestore `ai_knowledge_rules` and sanitized live RouterOS context into `systemInstruction`,
+ * and produces structured, allowlisted RouterOS actions only (never arbitrary CLI injection).
  */
-class FirebaseNetworkAgent {
+open class FirebaseNetworkAgent {
 
     private val responseSchema = Schema.obj(
         properties = mapOf(
@@ -55,18 +59,40 @@ class FirebaseNetworkAgent {
         optionalProperties = listOf("voucherCode", "domain", "macAddress", "topCount", "vlanFilter", "suggestedPrompts")
     )
 
-    private val model by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                temperature = 0.2f
-                responseMimeType = "application/json"
-                responseSchema = this@FirebaseNetworkAgent.responseSchema
-            }
-        )
+    private val structuredConfig = generationConfig {
+        temperature = 0.2f
+        responseMimeType = "application/json"
+        responseSchema = this@FirebaseNetworkAgent.responseSchema
     }
 
-    suspend fun resolveQuery(
+    @Volatile
+    private var cachedSystemInstructionText: String? = null
+
+    @Volatile
+    private var cachedModel: GenerativeModel? = null
+
+    private fun getOrBuildModel(systemInstructionText: String): GenerativeModel {
+        val currentCached = cachedModel
+        if (currentCached != null && cachedSystemInstructionText == systemInstructionText) {
+            return currentCached
+        }
+        synchronized(this) {
+            val rechecked = cachedModel
+            if (rechecked != null && cachedSystemInstructionText == systemInstructionText) {
+                return rechecked
+            }
+            val created = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                modelName = DEFAULT_MODEL_NAME,
+                generationConfig = structuredConfig,
+                systemInstruction = content { text(systemInstructionText) }
+            )
+            cachedSystemInstructionText = systemInstructionText
+            cachedModel = created
+            return created
+        }
+    }
+
+    open suspend fun resolveQuery(
         userPrompt: String,
         history: List<AiChatTurn>,
         routerContext: LiveRouterContextSnapshot?,
@@ -77,24 +103,17 @@ class FirebaseNetworkAgent {
             return Result.success(RouterOSCopilotEngine.parse(trimmed))
         }
 
-        val systemBlock = buildSystemPrompt(routerContext, curatedKnowledge)
+        val systemInstructionText = buildSystemPrompt(routerContext, curatedKnowledge)
 
         return try {
             val response = withTimeout(45_000L) {
-                val promptContent = content("user") {
-                    text(systemBlock)
-                    if (history.isNotEmpty()) {
-                        val recentHistory = history.takeLast(6).joinToString("\n") { turn ->
-                            when (turn) {
-                                is AiChatTurn.User -> "المشغل: ${AiPiiSanitizer.sanitize(turn.text)}"
-                                is AiChatTurn.Assistant -> "المهندس: ${AiPiiSanitizer.sanitize(turn.text)}"
-                            }
-                        }
-                        text("سياق الحوار الأخير (منقى):\n$recentHistory")
-                    }
-                    text("طلب المشغّل الحالي:\n$trimmed")
+                val activeModel = getOrBuildModel(systemInstructionText)
+                val sanitizedHistory = buildAlternatingHistory(history)
+                if (sanitizedHistory.isNotEmpty()) {
+                    activeModel.startChat(history = sanitizedHistory).sendMessage(trimmed)
+                } else {
+                    activeModel.generateContent(trimmed)
                 }
-                model.generateContent(promptContent)
             }
 
             val rawJson = response.text?.takeIf { it.isNotBlank() }
@@ -148,7 +167,6 @@ class FirebaseNetworkAgent {
                         )
                     )
                 } else {
-                    // Model selected an action needing a required parameter (e.g. voucher code or MAC)
                     Result.success(
                         CopilotParseOutcome.ClarificationOrHelp(
                             messageArabic = replyArabic,
@@ -161,40 +179,76 @@ class FirebaseNetworkAgent {
             }
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Firebase AI network copilot timed out", e)
-            Result.failure(IllegalStateException("انتهت مهلة الاتصال بالذكاء السحابي.", e))
+            Result.failure(IllegalStateException("انتهت مهلة الاتصال بالذكاء السحابي (45 ثانية).", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Firebase AI network copilot failed", e)
+            Log.e(TAG, "Firebase AI network copilot failed: ${e.message}", e)
             Result.failure(e)
         }
     }
 
-    private fun buildSystemPrompt(
+    /**
+     * Gemini startChat(history) requires strictly alternating user/model turns starting with "user"
+     * and ending with "model" before sending the next "user" message.
+     */
+    private fun buildAlternatingHistory(history: List<AiChatTurn>): List<Content> {
+        val recent = history.takeLast(8)
+        val result = mutableListOf<Content>()
+        var expectUser = true
+        for (turn in recent) {
+            val sanitized = when (turn) {
+                is AiChatTurn.User -> AiPiiSanitizer.sanitize(turn.text).trim()
+                is AiChatTurn.Assistant -> AiPiiSanitizer.sanitize(turn.text).trim()
+            }
+            if (sanitized.isBlank()) continue
+            if (expectUser && turn is AiChatTurn.User) {
+                result.add(content("user") { text(sanitized) })
+                expectUser = false
+            } else if (!expectUser && turn is AiChatTurn.Assistant) {
+                result.add(content("model") { text(sanitized) })
+                expectUser = true
+            }
+        }
+        // History sent to startChat must end with a "model" turn so sendMessage("user") alternates cleanly
+        if (result.isNotEmpty() && !expectUser) {
+            result.removeAt(result.lastIndex)
+        }
+        return result
+    }
+
+    internal fun buildSystemPrompt(
         routerContext: LiveRouterContextSnapshot?,
         curatedKnowledge: List<AiKnowledgeRule>
     ): String {
-        val rulesText = curatedKnowledge
-            .filter { it.isActive && it.ruleType == AiKnowledgeRule.TYPE_RULE }
-            .take(8)
-            .joinToString("\n") { "- ${it.title}: ${it.answerOrRuleSanitized}" }
+        val activeKnowledge = curatedKnowledge.filter { it.isActive }
+        val rulesText = activeKnowledge
+            .filter { !it.ruleType.equals(AiKnowledgeRule.TYPE_EXAMPLE, ignoreCase = true) }
+            .take(15)
+            .joinToString("\n") { rule ->
+                val title = rule.title.ifBlank { "قاعدة" }
+                val act = rule.actionType?.takeIf { it.isNotBlank() }?.let { " [الأداة المقترحة: $it]" }.orEmpty()
+                "- $title: ${rule.answerOrRuleSanitized}$act"
+            }
 
-        val examplesText = curatedKnowledge
-            .filter { it.isActive && it.ruleType == AiKnowledgeRule.TYPE_EXAMPLE }
-            .take(6)
+        val examplesText = activeKnowledge
+            .filter { it.ruleType.equals(AiKnowledgeRule.TYPE_EXAMPLE, ignoreCase = true) }
+            .take(12)
             .joinToString("\n") { ex ->
-                val act = ex.actionType?.let { " -> الأداة: $it" }.orEmpty()
-                "- سؤال: \"${ex.questionSanitized}\" => التوجيه المعتمد: \"${ex.answerOrRuleSanitized}\"$act"
+                val act = ex.actionType?.takeIf { it.isNotBlank() }?.let { " -> الأداة: $it" }.orEmpty()
+                val q = ex.questionSanitized.ifBlank { ex.title }
+                "- سؤال: \"$q\" => التوجيه المعتمد: \"${ex.answerOrRuleSanitized}\"$act"
             }
 
         return buildString {
-            appendLine("أنت «المهندس سام الذكي» الخبير في إدارة شبكات MikroTik RouterOS (v6 و v7) وأنظمة Hotspot باللغة العربية واللهجة اليمنية.")
+            appendLine("أنت «المهندس سام الذكي» الخبير في إدارة شبكات MikroTik RouterOS (v6 و v7) وأنظمة Hotspot وStarlink باللغة العربية واللهجة اليمنية.")
             appendLine("قواعد صارمة:")
-            appendLine("1. اختر أداة واحدة فقط من قائمة actionType المسموحة إذا طلب المشغل فحصاً أو إجراءً على الراوتر، أو اختر NONE للإجابة الاستشارية/التشخيصية.")
-            appendLine("2. لا تخترع أي أوامر CLI عشوائية أو معلمات غير موجودة.")
-            appendLine("3. إذا احتاج الأمر (كرت / موقع / عنوان MAC) ولم يذكره المشغل بوضوح، اختر actionType=NONE واطلب المعلومة الناقصة بلطف.")
+            appendLine("1. اختر أداة واحدة فقط من قائمة actionType المسموحة إذا طلب المشغل فحصاً أو إجراءً تنفيذياً على الراوتر، أو اختر NONE للإجابة الاستشارية/التشخيصية الهندسية.")
+            appendLine("2. لا تخترع أي أوامر CLI عشوائية أو معلمات غير موجودة في RouterOS.")
+            appendLine("3. إذا احتاج الأمر التنفيذي (كرت / موقع / عنوان MAC) ولم يذكره المشغل بوضوح، اختر actionType=NONE واطلب المعلومة الناقصة بلطف.")
             appendLine("4. عند السؤال عن حالة الفيلانات (VLANs) أو أكثر فيلان عليه ضغط سحب أو عدد المتصلين في فيلان معين أو الأكسس بوينت المرتبط، اختر VLAN_STATUS_OVERVIEW (قراءة فقط بالكاش الذكي) وضع رقم/اسم الفيلان في vlanFilter عند التحديد.")
-            appendLine("5. أجب دائماً بعربية مهنية واضحة ومختصرة.")
+            appendLine("5. طبّق القواعد المعرفية والأمثلة التدريبية المعتمدة أدناه بأولوية قصوى عند مطابقة أسئلة المشغّل.")
+            appendLine("6. أجب دائماً بعربية مهنية واضحة ومختصرة.")
 
             if (routerContext != null) {
                 appendLine()
@@ -216,5 +270,6 @@ class FirebaseNetworkAgent {
 
     companion object {
         private const val TAG = "FirebaseNetworkAgent"
+        const val DEFAULT_MODEL_NAME = "gemini-2.5-flash"
     }
 }

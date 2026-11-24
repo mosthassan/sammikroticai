@@ -187,7 +187,7 @@ fun VlanMonitorTabSection(
                         Column {
                             Text(
                                 text = if (snapshot != null) {
-                                    "${snapshot.vlans.size} فيلان • ${snapshot.totalUniqueClients} متصل فعلي (بدون تكرار)"
+                                    "${snapshot.vlans.size} فيلان (${snapshot.runningVlansCount} نشط) • ${snapshot.totalUniqueClients} متصل فعلي (بدون تكرار)"
                                 } else if (isLoading) {
                                     "جاري فحص الفيلانات والمتصلين..."
                                 } else {
@@ -477,11 +477,21 @@ private fun VlanTelemetryItemCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val clientSubText = buildString {
+                    if (vlan.hasHotspotServer) {
+                        append("Hotspot نشط فقط")
+                    } else {
+                        append("نشط لحظياً")
+                    }
+                    if (vlan.waitingDhcpCount > 0) {
+                        append(" • بالانتظار ${vlan.waitingDhcpCount}")
+                    }
+                }
                 VlanMiniStatBox(
                     icon = Icons.Default.Devices,
                     label = "المتصلون الفعليون",
-                    value = "${vlan.totalConnectedCount} جهاز",
-                    subValue = "Hotspot ${vlan.hotspotClientCount} • DHCP/ARP ${vlan.dhcpArpClientCount}",
+                    value = "${vlan.totalConnectedCount} متصل",
+                    subValue = clientSubText,
                     accent = MikroTikCyan,
                     modifier = Modifier.weight(1.1f)
                 )
@@ -648,38 +658,75 @@ private fun VlanDetailBottomSheetContent(
 
         HorizontalDivider(color = CyberBorder)
 
-        Text(
-            text = "الأجهزة والمشتركون المتصلون (${vlan.totalConnectedCount} — مدموج بدون تكرار):",
-            color = TextPrimaryDark,
-            fontWeight = FontWeight.Bold,
-            fontSize = 13.sp
-        )
+        val activeTitle = if (vlan.hasHotspotServer) {
+            "المتصلون الفعليون (${vlan.totalConnectedCount} — Hotspot نشط حصرياً):"
+        } else {
+            "المتصلون الفعليون (${vlan.totalConnectedCount} — نشط لحظياً بدون تكرار):"
+        }
 
-        if (vlan.connectedClients.isEmpty()) {
-            Surface(
-                color = CyberDarkCardElevated,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 18.dp)
-            ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 420.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 20.dp)
+        ) {
+            item(key = "active_header") {
                 Text(
-                    text = "لا توجد أجهزة أو جلسات Hotspot/DHCP/ARP نشطة مرصودة على هذا الفيلان حالياً.",
-                    color = TextSecondaryDark,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(14.dp)
+                    text = activeTitle,
+                    color = TextPrimaryDark,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
                 )
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 360.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 20.dp)
-            ) {
-                items(vlan.connectedClients, key = { it.dedupeKey }) { client ->
-                    VlanClientRow(client)
+
+            if (vlan.connectedClients.isEmpty()) {
+                item(key = "active_empty") {
+                    Surface(
+                        color = CyberDarkCardElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (vlan.hasHotspotServer) {
+                                "لا توجد جلسات Hotspot نشطة على هذا الفيلان حالياً."
+                            } else {
+                                "لا توجد أجهزة نشطة لحظياً على هذا الفيلان حالياً."
+                            },
+                            color = TextSecondaryDark,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
+                }
+            } else {
+                items(vlan.connectedClients, key = { "active_${it.dedupeKey}" }) { client ->
+                    VlanClientRow(client = client, isWaiting = false)
+                }
+            }
+
+            if (vlan.waitingDhcpClients.isNotEmpty()) {
+                item(key = "waiting_divider") {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    HorizontalDivider(color = CyberBorder)
+                }
+                item(key = "waiting_header") {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "أجهزة DHCP بالانتظار (غير نشطة) (${vlan.waitingDhcpClients.size}):",
+                            color = SemanticWarningAmber,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "أجهزة لم تسجل دخول Hotspot أو لم تُرصد خلال آخر 3 دقائق (لا تُضاف لعداد المتصلين).",
+                            color = TextMutedDark,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+                items(vlan.waitingDhcpClients, key = { "waiting_${it.dedupeKey}" }) { client ->
+                    VlanClientRow(client = client, isWaiting = true)
                 }
             }
         }
@@ -687,18 +734,26 @@ private fun VlanDetailBottomSheetContent(
 }
 
 @Composable
-private fun VlanClientRow(client: VlanConnectedClient) {
-    val badgeColor = when (client.source) {
-        ClientConnectionSource.HOTSPOT -> SemanticIncomeGreen
-        ClientConnectionSource.HOTSPOT_DHCP -> MikroTikCyan
-        ClientConnectionSource.DHCP -> Color(0xFF60A5FA)
-        ClientConnectionSource.ARP -> SemanticWarningAmber
+private fun VlanClientRow(
+    client: VlanConnectedClient,
+    isWaiting: Boolean = false
+) {
+    val badgeColor = if (isWaiting) {
+        TextMutedDark
+    } else {
+        when (client.source) {
+            ClientConnectionSource.HOTSPOT -> SemanticIncomeGreen
+            ClientConnectionSource.HOTSPOT_DHCP -> MikroTikCyan
+            ClientConnectionSource.BRIDGE_HOST -> Color(0xFF38BDF8)
+            ClientConnectionSource.DHCP -> Color(0xFF60A5FA)
+            ClientConnectionSource.ARP -> SemanticWarningAmber
+        }
     }
 
     Surface(
-        color = CyberDarkCardElevated,
+        color = if (isWaiting) CyberDarkSurface else CyberDarkCardElevated,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, CyberBorder),
+        border = BorderStroke(1.dp, if (isWaiting) CyberBorder.copy(alpha = 0.6f) else CyberBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -715,7 +770,7 @@ private fun VlanClientRow(client: VlanConnectedClient) {
                 Column {
                     Text(
                         text = client.displayName,
-                        color = TextPrimaryDark,
+                        color = if (isWaiting) TextSecondaryDark else TextPrimaryDark,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -728,7 +783,9 @@ private fun VlanClientRow(client: VlanConnectedClient) {
                         fontSize = 10.sp
                     )
                     val meta = buildString {
-                        if (client.uptime != "-") append("المدة: ${client.uptime}")
+                        if (client.uptime != "-") {
+                            append(if (isWaiting) "آخر ظهور: ${client.uptime}" else "المدة: ${client.uptime}")
+                        }
                         if (client.totalBytes > 0L) {
                             if (isNotEmpty()) append(" • ")
                             append("استهلاك: ${formatBytesCompact(client.totalBytes)}")
@@ -746,7 +803,7 @@ private fun VlanClientRow(client: VlanConnectedClient) {
                 border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f))
             ) {
                 Text(
-                    text = client.source.labelArabic,
+                    text = if (isWaiting) "بالانتظار" else client.source.labelArabic,
                     color = badgeColor,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,

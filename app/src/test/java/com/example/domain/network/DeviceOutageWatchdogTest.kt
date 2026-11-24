@@ -11,6 +11,7 @@ import com.example.data.notifications.AppNotification
 import com.example.data.notifications.NotificationChannels
 import com.example.data.notifications.NotificationRepository
 import com.example.data.notifications.NotificationType
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -100,8 +101,24 @@ class DeviceOutageWatchdogTest {
         )
 
         val subnets = listOf(
-            SubnetRange(id = "sub1", name = "Hotspot Clients", cidr = "10.20.0.0/24", purpose = "hotspot"),
-            SubnetRange(id = "inf1", name = "Management Towers", cidr = "172.16.10.0/24", purpose = "management")
+            SubnetRange(
+                id = "sub1",
+                name = "Hotspot Clients",
+                cidr = "10.20.0.0/24",
+                gateway = "10.20.0.1",
+                dhcpRangeStart = "10.20.0.10",
+                dhcpRangeEnd = "10.20.0.250",
+                purpose = "hotspot"
+            ),
+            SubnetRange(
+                id = "inf1",
+                name = "Management Towers",
+                cidr = "172.16.10.0/24",
+                gateway = "172.16.10.1",
+                dhcpRangeStart = "172.16.10.10",
+                dhcpRangeEnd = "172.16.10.50",
+                purpose = "management"
+            )
         )
 
         val result = InfrastructureOutageClassifier.classify(
@@ -237,7 +254,7 @@ class DeviceOutageWatchdogTest {
     }
 
     @Test
-    fun `notification channel deep link and repository local dispatch work properly`() {
+    fun `notification channel deep link and repository local dispatch work properly`() = runBlocking {
         val outageNotif = AppNotification(
             id = "outage_1",
             type = NotificationType.DEVICE_OUTAGE.name,

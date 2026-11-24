@@ -22,7 +22,9 @@ import com.example.domain.ai.FirebaseNetworkAgent
 import com.example.domain.ai.LiveRouterContextCollector
 import com.example.domain.ai.LiveRouterContextSnapshot
 import com.example.domain.ai.RouterOSCopilotEngine
+import com.example.domain.subscription.AdminAuthPolicy
 import com.example.domain.usecase.StatementOfAccountUseCase
+import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -72,7 +74,10 @@ data class ChatMessage(
     val mode: AssistantMode = AssistantMode.NETWORK_COPILOT
 )
 
-class AIAssistantViewModel(application: Application) : AndroidViewModel(application) {
+class AIAssistantViewModel @JvmOverloads constructor(
+    application: Application,
+    private val networkAgent: FirebaseNetworkAgent = FirebaseNetworkAgent()
+) : AndroidViewModel(application) {
 
     private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
     private val db = AppDatabase.getInstance(application)
@@ -80,7 +85,6 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
     private val statementOfAccountUseCase = StatementOfAccountUseCase(db)
     private val authManager = AuthManager(application)
     private val trainingRepository = AiTrainingRepository(application, db)
-    private val networkAgent = FirebaseNetworkAgent()
     private val erpAssistant = FirebaseErpAssistant(
         toolExecutor = AiToolExecutor(
             db = db,
@@ -124,6 +128,12 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
 
     private val _usingOfflineFallback = MutableStateFlow(false)
     val usingOfflineFallback: StateFlow<Boolean> = _usingOfflineFallback.asStateFlow()
+
+    private val _offlineFallbackReason = MutableStateFlow<String?>(null)
+    val offlineFallbackReason: StateFlow<String?> = _offlineFallbackReason.asStateFlow()
+
+    private val _isSuperAdmin = MutableStateFlow(isCurrentUserSuperAdmin())
+    val isSuperAdmin: StateFlow<Boolean> = _isSuperAdmin.asStateFlow()
 
     val pendingSyncCount: StateFlow<Int> = trainingRepository.observePendingSyncCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
@@ -235,14 +245,20 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
                     curatedKnowledge = curatedKnowledge
                 )
 
+                _isSuperAdmin.value = isCurrentUserSuperAdmin()
+
                 val outcome = cloudResult.getOrElse { err ->
-                    Log.w(TAG, "Cloud AI network agent failed, using local fallback: ${err.message}")
+                    Log.w(TAG, "Cloud AI network agent failed, using local fallback: ${err.message}", err)
                     _usingOfflineFallback.value = true
+                    _offlineFallbackReason.value = if (_isSuperAdmin.value) {
+                        formatTechnicalCloudError(err)
+                    } else null
                     RouterOSCopilotEngine.parse(prompt)
                 }
 
                 if (cloudResult.isSuccess) {
                     _usingOfflineFallback.value = false
+                    _offlineFallbackReason.value = null
                 }
 
                 val assistantMessage = when (outcome) {
@@ -262,13 +278,12 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
                     )
                 }
 
-                _isLoading.value = false
                 _networkMessages.value = _networkMessages.value + assistantMessage
+                _isLoading.value = false
             } catch (e: CancellationException) {
                 _isLoading.value = false
                 throw e
             } catch (e: Exception) {
-                _isLoading.value = false
                 _networkMessages.value = _networkMessages.value + ChatMessage(
                     role = MessageRole.ASSISTANT,
                     content = "تعذر تحليل طلب الشبكة حالياً: ${e.localizedMessage ?: "خطأ غير متوقع"}",
@@ -276,6 +291,7 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
                     sourceQuery = prompt,
                     mode = AssistantMode.NETWORK_COPILOT
                 )
+                _isLoading.value = false
             }
         }
     }
@@ -322,13 +338,12 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     }
                 )
-                _isLoading.value = false
                 _erpMessages.value = _erpMessages.value + assistantMessage
+                _isLoading.value = false
             } catch (e: CancellationException) {
                 _isLoading.value = false
                 throw e
             } catch (e: Exception) {
-                _isLoading.value = false
                 _erpMessages.value = _erpMessages.value + ChatMessage(
                     role = MessageRole.ASSISTANT,
                     content = "حدث خطأ أثناء قراءة التقارير: ${e.localizedMessage ?: "خطأ غير متوقع"}",
@@ -336,6 +351,7 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
                     sourceQuery = prompt,
                     mode = AssistantMode.ERP_ACCOUNTING
                 )
+                _isLoading.value = false
             }
         }
     }
@@ -506,6 +522,43 @@ class AIAssistantViewModel(application: Application) : AndroidViewModel(applicat
             msg.isNotBlank() -> msg
             else -> "تعذر تنفيذ الأمر على الراوتر."
         }
+    }
+
+    private fun isCurrentUserSuperAdmin(): Boolean {
+        val firebaseEmail = runCatching { FirebaseAuth.getInstance().currentUser?.email }.getOrNull()
+        val sessionEmail = authManager.currentUser.value?.email
+        return AdminAuthPolicy.isAdmin(firebaseEmail) || AdminAuthPolicy.isAdmin(sessionEmail)
+    }
+
+    internal fun formatTechnicalCloudError(err: Throwable): String {
+        val cls = err::class.java.simpleName.ifBlank { "Exception" }
+        val primary = err.localizedMessage?.trim().orEmpty()
+        val causeMsg = err.cause?.localizedMessage?.trim()
+            ?.takeIf { it.isNotBlank() && it != primary }
+        val raw = buildString {
+            append(cls)
+            if (primary.isNotBlank()) append(": ").append(primary)
+            if (!causeMsg.isNullOrBlank()) append(" | ").append(causeMsg)
+        }
+        val tag = when {
+            raw.contains("AppCheck", ignoreCase = true) ||
+                raw.contains("App Check", ignoreCase = true) ||
+                raw.contains("403") -> "[AppCheck/403] "
+            raw.contains("location", ignoreCase = true) ||
+                raw.contains("region", ignoreCase = true) ||
+                raw.contains("country", ignoreCase = true) ||
+                raw.contains("geo", ignoreCase = true) -> "[Geo-blocked] "
+            raw.contains("model", ignoreCase = true) ||
+                raw.contains("404") ||
+                raw.contains("not found", ignoreCase = true) -> "[Model error] "
+            raw.contains("timeout", ignoreCase = true) ||
+                raw.contains("timed out", ignoreCase = true) -> "[Timeout] "
+            raw.contains("network", ignoreCase = true) ||
+                raw.contains("UnknownHost", ignoreCase = true) ||
+                raw.contains("Unable to resolve host", ignoreCase = true) -> "[Network] "
+            else -> "[FirebaseAI] "
+        }
+        return (tag + raw).take(240)
     }
 
     private fun getInitialWelcomeMessages(mode: AssistantMode): List<ChatMessage> {
