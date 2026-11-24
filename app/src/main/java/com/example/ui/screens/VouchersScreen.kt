@@ -131,6 +131,8 @@ fun VouchersScreen(
     val documents by viewModel.allDocuments.collectAsState()
     val parties by viewModel.allParties.collectAsState()
     val treasuries by viewModel.allTreasuries.collectAsState()
+    val journalEntries by viewModel.repository.allEntries.collectAsState(initial = emptyList())
+    val journalLines by viewModel.repository.allLines.collectAsState(initial = emptyList())
     val activeRole by viewModel.activeRole.collectAsState()
     val agentPermissions by viewModel.activeAgentPermissions.collectAsState()
 
@@ -138,6 +140,7 @@ fun VouchersScreen(
     val canCreateDisbursements = com.example.data.auth.RoleAccessPolicy.canCreateDisbursements(activeRole, agentPermissions)
 
     val defaultAllowedTab = when {
+        initialTab == 2 && canCreateDisbursements -> 2
         initialTab == 1 && canCreateDisbursements -> 1
         canCollectReceipts -> 0
         canCreateDisbursements -> 1
@@ -146,7 +149,7 @@ fun VouchersScreen(
 
     var selectedTab by remember(initialTab, canCollectReceipts, canCreateDisbursements) {
         mutableIntStateOf(defaultAllowedTab)
-    } // 0: Receipts (قبض), 1: Payments (صرف)
+    } // 0: Receipts (قبض), 1: Payments (صرف), 2: Exchanges & Transfers (مصارفة وتحويل)
     var showVoucherCreationSheet by remember { mutableStateOf(false) }
     var voucherCreationInitialTab by remember(initialTab) { mutableIntStateOf(defaultAllowedTab) }
 
@@ -159,11 +162,31 @@ fun VouchersScreen(
     var voucherToVoid by remember { mutableStateOf<DocumentEntity?>(null) }
     var voidReason by remember { mutableStateOf("") }
 
+    var treasuryBalances by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    LaunchedEffect(treasuries, documents, journalLines) {
+        treasuryBalances = treasuries.associate { tr ->
+            tr.id to viewModel.repository.getTreasuryBalance(tr.id)
+        }
+    }
+
     val partyMap = remember(parties) { parties.associateBy { it.id } }
+    val treasuryMap = remember(treasuries) { treasuries.associateBy { it.id } }
+    val exchangeMetaMap = remember(documents, journalEntries, journalLines, treasuryMap) {
+        resolveExchangeTransferMetaMap(
+            documents = documents,
+            entries = journalEntries,
+            lines = journalLines,
+            treasuryMap = treasuryMap
+        )
+    }
 
     val filteredVouchers = remember(documents, selectedTab) {
-        val targetType = if (selectedTab == 0) "RECEIPT_VOUCHER" else "PAYMENT_VOUCHER"
-        documents.filter { it.type == targetType }
+        when (selectedTab) {
+            0 -> documents.filter { it.type == "RECEIPT_VOUCHER" }
+            1 -> documents.filter { it.type == "PAYMENT_VOUCHER" }
+            2 -> documents.filter { it.type == "CURRENCY_EXCHANGE" || it.type == "TREASURY_TRANSFER" }
+            else -> emptyList()
+        }
     }
 
     val receiptCount = remember(documents) {
@@ -183,7 +206,9 @@ fun VouchersScreen(
     }
     val netCashFlowMinor = totalReceiptsMinor - totalPaymentsMinor
 
-    val canCreateSelectedVoucher = (selectedTab == 0 && canCollectReceipts) || (selectedTab == 1 && canCreateDisbursements)
+    val canCreateSelectedVoucher = (selectedTab == 0 && canCollectReceipts) ||
+        (selectedTab == 1 && canCreateDisbursements) ||
+        (selectedTab == 2 && canCreateDisbursements)
 
     Scaffold(
         floatingActionButton = {
@@ -193,7 +218,11 @@ fun VouchersScreen(
                         voucherCreationInitialTab = selectedTab
                         showVoucherCreationSheet = true
                     },
-                    containerColor = if (selectedTab == 0) SemanticIncomeGreen else SemanticExpenseRed,
+                    containerColor = when (selectedTab) {
+                        0 -> SemanticIncomeGreen
+                        1 -> SemanticExpenseRed
+                        else -> MikroTikCyan
+                    },
                     contentColor = Color.White,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.testTag("fab_new_voucher")
@@ -205,7 +234,11 @@ fun VouchersScreen(
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            if (selectedTab == 0) "سند قبض جديد" else "سند صرف جديد",
+                            when (selectedTab) {
+                                0 -> "سند قبض جديد"
+                                1 -> "سند صرف جديد"
+                                else -> "مصارفة / تحويل جديد"
+                            },
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp
                         )
@@ -408,7 +441,7 @@ fun VouchersScreen(
                                 color = MikroTikCyan.copy(alpha = 0.22f)
                             ) {
                                 Text(
-                                    "$exchangeCount",
+                                    "$exchangeCount عملية",
                                     color = MikroTikCyan,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
@@ -503,22 +536,34 @@ fun VouchersScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = if (selectedTab == 0) Icons.Default.Receipt else Icons.Default.Payments,
+                                    imageVector = when (selectedTab) {
+                                        0 -> Icons.Default.Receipt
+                                        1 -> Icons.Default.Payments
+                                        else -> Icons.Default.SwapHoriz
+                                    },
                                     contentDescription = null,
-                                    tint = TextMutedDark,
+                                    tint = if (selectedTab == 2) MikroTikCyan else TextMutedDark,
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                if (selectedTab == 0) "لا توجد سندات قبض مسجلة حتى الآن" else "لا توجد سندات صرف مسجلة حتى الآن",
+                                when (selectedTab) {
+                                    0 -> "لا توجد سندات قبض مسجلة حتى الآن"
+                                    1 -> "لا توجد سندات صرف مسجلة حتى الآن"
+                                    else -> "لا توجد عمليات مصارفة أو تحويل مسجلة حتى الآن"
+                                },
                                 color = TextSecondaryDark,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                "اضغط على زر الإضافة بالأسفل لإنشاء سند جديد وترحيله في الأستاذ العام",
+                                if (selectedTab == 2) {
+                                    "اضغط على زر الإضافة بالأسفل لتسجيل مصارفة عملة أو تحويل بين الصناديق"
+                                } else {
+                                    "اضغط على زر الإضافة بالأسفل لإنشاء سند جديد وترحيله في الأستاذ العام"
+                                },
                                 color = TextMutedDark,
                                 fontSize = 11.sp
                             )
@@ -527,80 +572,100 @@ fun VouchersScreen(
                 }
 
                 items(filteredVouchers) { voucher ->
-                    val partyName = partyMap[voucher.partyId]?.name ?: "طرف عام"
-                    val isReceipt = voucher.type == "RECEIPT_VOUCHER"
+                    if (voucher.type == "CURRENCY_EXCHANGE" || voucher.type == "TREASURY_TRANSFER") {
+                        val meta = exchangeMetaMap[voucher.id] ?: ExchangeTransferDocMeta(
+                            sourceTreasuryId = null,
+                            sourceTreasuryName = "الصندوق المصدر",
+                            sourceAmountMinor = voucher.totalMinor,
+                            sourceCurrency = CurrencyCode.fromString(voucher.currency),
+                            destTreasuryId = null,
+                            destTreasuryName = "الصندوق الوجهة",
+                            destAmountMinor = voucher.totalMinor,
+                            destCurrency = CurrencyCode.fromString(voucher.currency),
+                            isSameCurrencyTransfer = voucher.type == "TREASURY_TRANSFER",
+                            derivedRateDisplay = null
+                        )
+                        ExchangeTransferVoucherCard(
+                            voucher = voucher,
+                            meta = meta,
+                            onClick = { selectedVoucherForDetail = voucher }
+                        )
+                    } else {
+                        val partyName = partyMap[voucher.partyId]?.name ?: "طرف عام"
+                        val isReceipt = voucher.type == "RECEIPT_VOUCHER"
 
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(BorderStroke(1.dp, CyberBorder), RoundedCornerShape(14.dp))
-                            .clickable { selectedVoucherForDetail = voucher }
-                            .testTag("voucher_item_${voucher.docNumber}")
-                    ) {
-                        Row(
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .border(BorderStroke(1.dp, CyberBorder), RoundedCornerShape(14.dp))
+                                .clickable { selectedVoucherForDetail = voucher }
+                                .testTag("voucher_item_${voucher.docNumber}")
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = if (isReceipt) SemanticIncomeGreen.copy(alpha = 0.18f) else SemanticExpenseRed.copy(alpha = 0.18f)
-                                    ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (isReceipt) SemanticIncomeGreen.copy(alpha = 0.18f) else SemanticExpenseRed.copy(alpha = 0.18f)
+                                        ) {
+                                            Text(
+                                                text = if (isReceipt) "قبض" else "صرف",
+                                                color = if (isReceipt) SemanticIncomeGreen else SemanticExpenseRed,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = if (isReceipt) "قبض" else "صرف",
-                                            color = if (isReceipt) SemanticIncomeGreen else SemanticExpenseRed,
+                                            text = "سند #${voucher.docNumber}",
                                             fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp,
+                                            color = TextPrimaryDark
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        StatusChip(status = voucher.status)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = com.example.util.TransactionDateUtils.formatEpochDay(voucher.dateEpochDay),
                                             fontSize = 11.sp,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            color = TextSecondaryDark,
+                                            fontFamily = FontFamily.Monospace
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "سند #${voucher.docNumber}",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        color = TextPrimaryDark
+                                        text = "الطرف: $partyName",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextSecondaryDark
                                     )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    StatusChip(status = voucher.status)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = com.example.util.TransactionDateUtils.formatEpochDay(voucher.dateEpochDay),
-                                        fontSize = 11.sp,
-                                        color = TextSecondaryDark,
-                                        fontFamily = FontFamily.Monospace
-                                    )
+                                    if (voucher.notes.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            voucher.notes,
+                                            fontSize = 11.sp,
+                                            color = TextMutedDark,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "الطرف: $partyName",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextSecondaryDark
-                                )
-                                if (voucher.notes.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        voucher.notes,
-                                        fontSize = 11.sp,
-                                        color = TextMutedDark,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
 
-                            AmountText(
-                                money = Money(voucher.totalMinor, CurrencyCode.fromString(voucher.currency)),
-                                semanticType = if (isReceipt) AmountSemanticType.INCOME else AmountSemanticType.EXPENSE,
-                                fontSize = 15,
-                                fontWeight = FontWeight.Bold
-                            )
+                                AmountText(
+                                    money = Money(voucher.totalMinor, CurrencyCode.fromString(voucher.currency)),
+                                    semanticType = if (isReceipt) AmountSemanticType.INCOME else AmountSemanticType.EXPENSE,
+                                    fontSize = 15,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -616,6 +681,9 @@ fun VouchersScreen(
             initialTab = voucherCreationInitialTab,
             parties = parties,
             treasuries = treasuries,
+            treasuryBalances = treasuryBalances,
+            canCollectReceipts = canCollectReceipts,
+            canCreateDisbursements = canCreateDisbursements,
             resolver = viewModel.exchangeRateResolver,
             networkConfig = networkConfig,
             onDismiss = { showVoucherCreationSheet = false },
@@ -646,12 +714,48 @@ fun VouchersScreen(
                     rateZone = rateZone,
                     onSuccess = { showVoucherCreationSheet = false }
                 )
+            },
+            onSubmitExchange = { sourceTreasuryId, sourceAmountMinor, destTreasuryId, destAmountMinor, rateZone, notes, onError ->
+                viewModel.postCurrencyExchange(
+                    sourceTreasuryId = sourceTreasuryId,
+                    sourceAmountOrigMinor = sourceAmountMinor,
+                    destTreasuryId = destTreasuryId,
+                    destAmountOrigMinor = destAmountMinor,
+                    notes = notes,
+                    rateZone = rateZone,
+                    rateSource = RateSource.MANUAL_OVERRIDE,
+                    onError = onError,
+                    onSuccess = { showVoucherCreationSheet = false }
+                )
             }
         )
     }
 
     // Voucher Detail Dialog
     selectedVoucherForDetail?.let { voucher ->
+        if (voucher.type == "CURRENCY_EXCHANGE" || voucher.type == "TREASURY_TRANSFER") {
+            val meta = exchangeMetaMap[voucher.id] ?: ExchangeTransferDocMeta(
+                sourceTreasuryId = null,
+                sourceTreasuryName = "الصندوق المصدر",
+                sourceAmountMinor = voucher.totalMinor,
+                sourceCurrency = CurrencyCode.fromString(voucher.currency),
+                destTreasuryId = null,
+                destTreasuryName = "الصندوق الوجهة",
+                destAmountMinor = voucher.totalMinor,
+                destCurrency = CurrencyCode.fromString(voucher.currency),
+                isSameCurrencyTransfer = voucher.type == "TREASURY_TRANSFER",
+                derivedRateDisplay = null
+            )
+            ExchangeTransferDetailDialog(
+                voucher = voucher,
+                meta = meta,
+                onDismiss = { selectedVoucherForDetail = null },
+                onVoidClick = { docToVoid ->
+                    voucherToVoid = docToVoid
+                    selectedVoucherForDetail = null
+                }
+            )
+        } else {
         val partyName = partyMap[voucher.partyId]?.name ?: "طرف عام"
         val isReceipt = voucher.type == "RECEIPT_VOUCHER"
 
@@ -765,6 +869,7 @@ fun VouchersScreen(
             },
             containerColor = CyberDarkSurface
         )
+        }
     }
 
     // Void Dialog
@@ -831,14 +936,27 @@ fun VoucherCreationBottomSheet(
     initialTab: Int,
     parties: List<PartyEntity>,
     treasuries: List<TreasuryAccountEntity>,
+    treasuryBalances: Map<String, Long> = emptyMap(),
+    canCollectReceipts: Boolean = true,
+    canCreateDisbursements: Boolean = true,
     resolver: ExchangeRateResolver? = null,
     networkConfig: NetworkConfig? = null,
     onDismiss: () -> Unit,
     onSubmitReceipt: (partyId: String, treasuryId: String, amountMinor: Long, currency: CurrencyCode, rate: ExchangeRate, rateZone: RateZone, notes: String) -> Unit,
-    onSubmitPayment: (recipientId: String, treasuryId: String, amountMinor: Long, currency: CurrencyCode, rate: ExchangeRate, rateZone: RateZone, paymentType: PaymentVoucherType, customExp: String?, notes: String) -> Unit
+    onSubmitPayment: (recipientId: String, treasuryId: String, amountMinor: Long, currency: CurrencyCode, rate: ExchangeRate, rateZone: RateZone, paymentType: PaymentVoucherType, customExp: String?, notes: String) -> Unit,
+    onSubmitExchange: (sourceTreasuryId: String, sourceAmountMinor: Long, destTreasuryId: String, destAmountMinor: Long, rateZone: RateZone, notes: String, onError: (String) -> Unit) -> Unit = { _, _, _, _, _, _, _ -> }
 ) {
-    var voucherMode by remember { mutableIntStateOf(initialTab) } // 0: Receipt, 1: Payment
+    val resolvedInitialMode = when {
+        initialTab == 2 && canCreateDisbursements -> 2
+        initialTab == 1 && canCreateDisbursements -> 1
+        initialTab == 0 && canCollectReceipts -> 0
+        canCollectReceipts -> 0
+        canCreateDisbursements -> 1
+        else -> 0
+    }
+    var voucherMode by remember { mutableIntStateOf(resolvedInitialMode) } // 0: Receipt, 1: Payment, 2: Exchange/Transfer
     val isReceipt = voucherMode == 0
+    val isExchange = voucherMode == 2
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val effectiveConfig = networkConfig ?: remember {
@@ -862,9 +980,14 @@ fun VoucherCreationBottomSheet(
     }
     var selectedTreasuryId by remember { mutableStateOf(treasuries.firstOrNull()?.id ?: "TR_MAIN_YER") }
     var amountText by remember { mutableStateOf("") }
+    var exchangeSourceAmountText by remember { mutableStateOf("") }
+    var exchangeDestAmountText by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
 
-    val hasEnteredData = amountText.isNotBlank() || notes.isNotBlank()
+    val hasEnteredData = amountText.isNotBlank() ||
+        exchangeSourceAmountText.isNotBlank() ||
+        exchangeDestAmountText.isNotBlank() ||
+        notes.isNotBlank()
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { newState ->
@@ -956,7 +1079,11 @@ fun VoucherCreationBottomSheet(
         }
     }
 
-    val themeColor = if (isReceipt) SemanticIncomeGreen else SemanticExpenseRed
+    val themeColor = when (voucherMode) {
+        0 -> SemanticIncomeGreen
+        1 -> SemanticExpenseRed
+        else -> MikroTikCyan
+    }
     val amountMinor = (amountText.toLongOrNull() ?: 0L) * 100L
 
     ModalBottomSheet(
@@ -990,7 +1117,11 @@ fun VoucherCreationBottomSheet(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (isReceipt) Icons.Default.Receipt else Icons.Default.Payments,
+                            imageVector = when (voucherMode) {
+                                0 -> Icons.Default.Receipt
+                                1 -> Icons.Default.Payments
+                                else -> Icons.Default.SwapHoriz
+                            },
                             contentDescription = null,
                             tint = themeColor,
                             modifier = Modifier.size(20.dp)
@@ -999,13 +1130,21 @@ fun VoucherCreationBottomSheet(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = if (isReceipt) "إنشاء سند قبض نقدي" else "إنشاء سند صرف نقدي",
+                            text = when (voucherMode) {
+                                0 -> "إنشاء سند قبض نقدي"
+                                1 -> "إنشاء سند صرف نقدي"
+                                else -> "مصارفة عملات وتحويل صناديق"
+                            },
                             color = TextPrimaryDark,
                             fontWeight = FontWeight.Bold,
                             fontSize = 16.sp
                         )
                         Text(
-                            text = if (isReceipt) "تسجيل مقبوضات نقدية وإيداعها في الصندوق" else "صرف نفقات أو دفعات للموردين والشركاء",
+                            text = when (voucherMode) {
+                                0 -> "تسجيل مقبوضات نقدية وإيداعها في الصندوق"
+                                1 -> "صرف نفقات أو دفعات للموردين والشركاء"
+                                else -> "مصارفة بين عملات مختلفة أو تحويل 1:1 بين الصناديق"
+                            },
                             color = TextSecondaryDark,
                             fontSize = 11.sp
                         )
@@ -1025,7 +1164,7 @@ fun VoucherCreationBottomSheet(
 
             HorizontalDivider(color = CyberBorder)
 
-            // Segmented Switcher for Voucher Mode (Switch effortlessly between Receipt & Payment)
+            // Segmented Switcher for Voucher Mode (Receipt / Payment / Exchange & Transfer)
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1040,77 +1179,119 @@ fun VoucherCreationBottomSheet(
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Receipt Mode Tab
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { voucherMode = 0 }
-                            .then(
-                                if (isReceipt) Modifier.border(
-                                    BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.6f)),
-                                    RoundedCornerShape(10.dp)
-                                ) else Modifier
-                            ),
-                        color = if (isReceipt) SemanticIncomeGreen.copy(alpha = 0.18f) else Color.Transparent
-                    ) {
-                        Row(
+                    if (canCollectReceipts) {
+                        // Receipt Mode Tab
+                        Surface(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 9.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { voucherMode = 0 }
+                                .then(
+                                    if (isReceipt) Modifier.border(
+                                        BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.6f)),
+                                        RoundedCornerShape(10.dp)
+                                    ) else Modifier
+                                ),
+                            color = if (isReceipt) SemanticIncomeGreen.copy(alpha = 0.18f) else Color.Transparent
                         ) {
-                            Icon(
-                                Icons.Default.ArrowDownward,
-                                contentDescription = null,
-                                tint = if (isReceipt) SemanticIncomeGreen else TextSecondaryDark,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                "سند قبض (وارد)",
-                                color = if (isReceipt) Color.White else TextSecondaryDark,
-                                fontWeight = if (isReceipt) FontWeight.Bold else FontWeight.Medium,
-                                fontSize = 13.sp
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.ArrowDownward,
+                                    contentDescription = null,
+                                    tint = if (isReceipt) SemanticIncomeGreen else TextSecondaryDark,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    "قبض",
+                                    color = if (isReceipt) Color.White else TextSecondaryDark,
+                                    fontWeight = if (isReceipt) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
 
-                    // Payment Mode Tab
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { voucherMode = 1 }
-                            .then(
-                                if (!isReceipt) Modifier.border(
-                                    BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.6f)),
-                                    RoundedCornerShape(10.dp)
-                                ) else Modifier
-                            ),
-                        color = if (!isReceipt) SemanticExpenseRed.copy(alpha = 0.18f) else Color.Transparent
-                    ) {
-                        Row(
+                    if (canCreateDisbursements) {
+                        // Payment Mode Tab
+                        val isPaymentMode = voucherMode == 1
+                        Surface(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 9.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { voucherMode = 1 }
+                                .then(
+                                    if (isPaymentMode) Modifier.border(
+                                        BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.6f)),
+                                        RoundedCornerShape(10.dp)
+                                    ) else Modifier
+                                ),
+                            color = if (isPaymentMode) SemanticExpenseRed.copy(alpha = 0.18f) else Color.Transparent
                         ) {
-                            Icon(
-                                Icons.Default.ArrowUpward,
-                                contentDescription = null,
-                                tint = if (!isReceipt) SemanticExpenseRed else TextSecondaryDark,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                "سند صرف (صادر)",
-                                color = if (!isReceipt) Color.White else TextSecondaryDark,
-                                fontWeight = if (!isReceipt) FontWeight.Bold else FontWeight.Medium,
-                                fontSize = 13.sp
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.ArrowUpward,
+                                    contentDescription = null,
+                                    tint = if (isPaymentMode) SemanticExpenseRed else TextSecondaryDark,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    "صرف",
+                                    color = if (isPaymentMode) Color.White else TextSecondaryDark,
+                                    fontWeight = if (isPaymentMode) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+
+                        // Exchange & Transfer Mode Tab
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { voucherMode = 2 }
+                                .then(
+                                    if (isExchange) Modifier.border(
+                                        BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.6f)),
+                                        RoundedCornerShape(10.dp)
+                                    ) else Modifier
+                                ),
+                            color = if (isExchange) MikroTikCyan.copy(alpha = 0.18f) else Color.Transparent
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.SwapHoriz,
+                                    contentDescription = null,
+                                    tint = if (isExchange) MikroTikCyan else TextSecondaryDark,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    "مصارفة",
+                                    color = if (isExchange) Color.White else TextSecondaryDark,
+                                    fontWeight = if (isExchange) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
                 }
@@ -1124,6 +1305,20 @@ fun VoucherCreationBottomSheet(
                     .padding(horizontal = 20.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (isExchange) {
+                    ExchangeTransferFormContent(
+                        treasuries = treasuries,
+                        treasuryBalances = treasuryBalances,
+                        inheritedZone = inheritedZone,
+                        sourceAmountText = exchangeSourceAmountText,
+                        onSourceAmountChange = { exchangeSourceAmountText = it },
+                        destAmountText = exchangeDestAmountText,
+                        onDestAmountChange = { exchangeDestAmountText = it },
+                        notes = notes,
+                        onNotesChange = { notes = it },
+                        onSubmitExchange = onSubmitExchange
+                    )
+                } else {
                 // If Payment: 2x2 Memory-Activating FinTech Category Grid
                 if (!isReceipt) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1580,6 +1775,7 @@ fun VoucherCreationBottomSheet(
                 }
 
                 Spacer(modifier = Modifier.height(18.dp))
+                }
             }
         }
     }
