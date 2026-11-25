@@ -209,7 +209,8 @@ class AiTrainingAndSanitizerTest {
 
     @Test
     fun firebaseNetworkAgentInjectsRulesIntoSystemInstructionAndFormatsAdminErrors() {
-        assertEquals("gemini-2.5-flash", FirebaseNetworkAgent.DEFAULT_MODEL_NAME)
+        assertEquals("gemini-3.8-flash", FirebaseNetworkAgent.DEFAULT_MODEL_NAME)
+        assertEquals("gemini-3.5-flash-lite", FirebaseNetworkAgent.FALLBACK_MODEL_NAME)
 
         val agent = FirebaseNetworkAgent()
         val rules = listOf(

@@ -18,9 +18,13 @@ import org.json.JSONObject
  * Phase 1: Structured tool routing -> selects exact read-only accounting function(s) + args.
  * Phase 2: Local AiToolExecutor queries AppDatabase IFRS ledgers -> Gemini synthesizes Markdown report.
  */
-class FirebaseErpAssistant(
-    private val toolExecutor: AiToolExecutor
+class FirebaseErpAssistant internal constructor(
+    private val toolExecutor: AiToolExecutor,
+    private val plannerInvoker: (suspend (modelName: String, prompt: com.google.firebase.ai.type.Content) -> String?)? = null,
+    private val presenterStreamInvoker: (suspend (modelName: String, prompt: com.google.firebase.ai.type.Content, onChunk: (String) -> Unit) -> Unit)? = null
 ) {
+
+    constructor(toolExecutor: AiToolExecutor) : this(toolExecutor, null, null)
 
     private val plannerSchema = Schema.obj(
         properties = mapOf(
@@ -48,26 +52,41 @@ class FirebaseErpAssistant(
         optionalProperties = listOf("month", "year", "start_date", "end_date", "party_name", "clarificationArabic")
     )
 
-    private val plannerModel by lazy {
-        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-            modelName = "gemini-2.5-flash",
-            generationConfig = generationConfig {
-                temperature = 0.0f
-                responseMimeType = "application/json"
-                responseSchema = plannerSchema
-            },
-            systemInstruction = content { text(AiToolDefinitions.SYSTEM_INSTRUCTION) }
-        )
+    private val plannerConfig = generationConfig {
+        temperature = 0.0f
+        responseMimeType = "application/json"
+        responseSchema = plannerSchema
     }
 
-    private val presenterModel by lazy {
-        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-            modelName = "gemini-2.5-flash",
-            generationConfig = generationConfig {
-                temperature = 0.2f
-            },
-            systemInstruction = content { text(AiToolDefinitions.SYSTEM_INSTRUCTION) }
-        )
+    private val presenterConfig = generationConfig {
+        temperature = 0.2f
+    }
+
+    private val plannerModels = mutableMapOf<String, com.google.firebase.ai.GenerativeModel>()
+    private val presenterModels = mutableMapOf<String, com.google.firebase.ai.GenerativeModel>()
+
+    private fun getPlannerModel(modelName: String): com.google.firebase.ai.GenerativeModel {
+        return synchronized(plannerModels) {
+            plannerModels.getOrPut(modelName) {
+                Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                    modelName = modelName,
+                    generationConfig = plannerConfig,
+                    systemInstruction = content { text(AiToolDefinitions.SYSTEM_INSTRUCTION) }
+                )
+            }
+        }
+    }
+
+    private fun getPresenterModel(modelName: String): com.google.firebase.ai.GenerativeModel {
+        return synchronized(presenterModels) {
+            presenterModels.getOrPut(modelName) {
+                Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                    modelName = modelName,
+                    generationConfig = presenterConfig,
+                    systemInstruction = content { text(AiToolDefinitions.SYSTEM_INSTRUCTION) }
+                )
+            }
+        }
     }
 
     suspend fun askReadOnlyErp(
@@ -81,40 +100,51 @@ class FirebaseErpAssistant(
         }
 
         return try {
-            // Phase 1: Deterministic read-only tool selection
-            val plannerResponse = withTimeout(45_000L) {
-                val recentHistory = history.takeLast(4).joinToString("\n") { turn ->
-                    when (turn) {
-                        is AiChatTurn.User -> "المستخدم: ${turn.text}"
-                        is AiChatTurn.Assistant -> "المساعد: ${turn.text.take(240)}"
+            // Phase 1: Deterministic read-only tool selection with selective model fallback
+            val recentHistory = history.takeLast(4).joinToString("\n") { turn ->
+                when (turn) {
+                    is AiChatTurn.User -> "المستخدم: ${turn.text}"
+                    is AiChatTurn.Assistant -> "المساعد: ${turn.text.take(240)}"
+                }
+            }
+            val plannerPrompt = content("user") {
+                text(
+                    """
+                    ${AiToolDefinitions.SYSTEM_INSTRUCTION}
+
+                    مهمتك الآن تحديد أداة القراءة المحاسبية المناسبة لسؤال المستخدم.
+                    الأدوات المتاحة:
+                    - get_monthly_profit_report (month, year): صافي الربح والمبيعات والمصاريف الشهرية.
+                    - get_cash_flow_statement (start_date, end_date): التدفقات النقدية وأرصدة الصناديق.
+                    - get_party_ledger (party_name, start_date, end_date): كشف حساب عميل أو وكيل أو مورد.
+                    - get_assets_summary (): سجل الأصول الثابتة وإهلاكها.
+                    - get_network_devices_status (): حالة أجهزة الشبكة والأبراج المسجلة.
+                    إذا كان السؤال عن كشف حساب دون ذكر اسم، اختر NONE واطلب الاسم في clarificationArabic.
+                    """.trimIndent()
+                )
+                if (recentHistory.isNotBlank()) {
+                    text("المحادثة السابقة:\n$recentHistory")
+                }
+                text("السؤال الحالي: $trimmed")
+            }
+
+            val plannerText = withTimeout(45_000L) {
+                FirebaseAiModelPolicy.executeWithFallback(
+                    tag = TAG,
+                    primaryModel = PRIMARY_MODEL_NAME,
+                    fallbackModel = FALLBACK_MODEL_NAME
+                ) { modelName ->
+                    val invoker = plannerInvoker
+                    if (invoker != null) {
+                        invoker(modelName, plannerPrompt)
+                    } else {
+                        getPlannerModel(modelName).generateContent(plannerPrompt).text
                     }
                 }
-                plannerModel.generateContent(
-                    content("user") {
-                        text(
-                            """
-                            ${AiToolDefinitions.SYSTEM_INSTRUCTION}
-
-                            مهمتك الآن تحديد أداة القراءة المحاسبية المناسبة لسؤال المستخدم.
-                            الأدوات المتاحة:
-                            - get_monthly_profit_report (month, year): صافي الربح والمبيعات والمصاريف الشهرية.
-                            - get_cash_flow_statement (start_date, end_date): التدفقات النقدية وأرصدة الصناديق.
-                            - get_party_ledger (party_name, start_date, end_date): كشف حساب عميل أو وكيل أو مورد.
-                            - get_assets_summary (): سجل الأصول الثابتة وإهلاكها.
-                            - get_network_devices_status (): حالة أجهزة الشبكة والأبراج المسجلة.
-                            إذا كان السؤال عن كشف حساب دون ذكر اسم، اختر NONE واطلب الاسم في clarificationArabic.
-                            """.trimIndent()
-                        )
-                        if (recentHistory.isNotBlank()) {
-                            text("المحادثة السابقة:\n$recentHistory")
-                        }
-                        text("السؤال الحالي: $trimmed")
-                    }
-                )
             }
 
             val planJson = JSONObject(
-                plannerResponse.text?.takeIf { it.isNotBlank() }
+                plannerText?.takeIf { it.isNotBlank() }
                     ?: throw IllegalStateException("تعذر تحليل الاستعلام المحاسبي.")
             )
 
@@ -130,39 +160,58 @@ class FirebaseErpAssistant(
             val args = JSONObject().apply {
                 if (!planJson.isNull("month")) put("month", planJson.optInt("month"))
                 if (!planJson.isNull("year")) put("year", planJson.optInt("year"))
-                if (!planJson.isNull("start_date")) put("start_date", planJson.optString("start_date"))
-                if (!planJson.isNull("end_date")) put("end_date", planJson.optString("end_date"))
-                if (!planJson.isNull("party_name")) put("party_name", planJson.optString("party_name"))
+                planJson.optString("start_date")
+                    .takeIf { !planJson.isNull("start_date") && it.isNotBlank() }
+                    ?.let { put("start_date", it.trim()) }
+                planJson.optString("end_date")
+                    .takeIf { !planJson.isNull("end_date") && it.isNotBlank() }
+                    ?.let { put("end_date", it.trim()) }
+                planJson.optString("party_name")
+                    .takeIf { !planJson.isNull("party_name") && it.isNotBlank() }
+                    ?.let { put("party_name", it.trim()) }
             }
 
             val toolOutput = toolExecutor.execute(selectedTool, args)
 
-            // Phase 2: Stream or synthesize clean Arabic report from verified DB figures only
-            val synthesis = StringBuilder()
-            withTimeout(60_000L) {
-                presenterModel.generateContentStream(
-                    content("user") {
-                        text(
-                            """
-                            ${AiToolDefinitions.SYSTEM_INSTRUCTION}
+            // Phase 2: Stream clean Arabic report from verified DB figures only, with clean fallback buffer reset
+            val presenterPrompt = content("user") {
+                text(
+                    """
+                    ${AiToolDefinitions.SYSTEM_INSTRUCTION}
 
-                            سؤال المستخدم:
-                            $trimmed
+                    سؤال المستخدم:
+                    $trimmed
 
-                            الأداة المنفذة (قراءة فقط): $selectedTool
-                            النتائج الموثوقة من دفتر الأستاذ IFRS (استخدم هذه الأرقام حرفياً دون أي تخمين أو تعديل):
-                            $toolOutput
+                    الأداة المنفذة (قراءة فقط): $selectedTool
+                    النتائج الموثوقة من دفتر الأستاذ IFRS (استخدم هذه الأرقام حرفياً دون أي تخمين أو تعديل):
+                    $toolOutput
 
-                            قدّم إجابة عربية منظمة تستخدم جداول Markdown للمقارنات، الخط العريض للأرقام الرئيسية، ونقاطاً موجزة.
-                            """.trimIndent()
-                        )
+                    قدّم إجابة عربية منظمة تستخدم جداول Markdown للمقارنات، الخط العريض للأرقام الرئيسية، ونقاطاً موجزة.
+                    """.trimIndent()
+                )
+            }
+
+            val finalReport = withTimeout(60_000L) {
+                FirebaseAiModelPolicy.executeWithFallback(
+                    tag = TAG,
+                    primaryModel = PRIMARY_MODEL_NAME,
+                    fallbackModel = FALLBACK_MODEL_NAME
+                ) { modelName ->
+                    val synthesis = StringBuilder()
+                    val streamInvoker = presenterStreamInvoker
+                    if (streamInvoker != null) {
+                        streamInvoker(modelName, presenterPrompt) { chunkText ->
+                            synthesis.append(chunkText)
+                        }
+                    } else {
+                        getPresenterModel(modelName).generateContentStream(presenterPrompt).collect { chunk ->
+                            synthesis.append(chunk.text.orEmpty())
+                        }
                     }
-                ).collect { chunk ->
-                    synthesis.append(chunk.text.orEmpty())
+                    synthesis.toString().trim()
                 }
             }
 
-            val finalReport = synthesis.toString().trim()
             if (finalReport.isBlank()) {
                 throw IllegalStateException("لم يُرجع النموذج تقريراً نصياً.")
             }
@@ -180,5 +229,7 @@ class FirebaseErpAssistant(
 
     companion object {
         private const val TAG = "FirebaseErpAssistant"
+        const val PRIMARY_MODEL_NAME = FirebaseAiModelPolicy.PRIMARY_MODEL
+        const val FALLBACK_MODEL_NAME = FirebaseAiModelPolicy.FALLBACK_MODEL
     }
 }

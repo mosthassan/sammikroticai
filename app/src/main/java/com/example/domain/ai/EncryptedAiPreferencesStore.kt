@@ -38,11 +38,25 @@ class EncryptedAiPreferencesStore(context: Context) {
 
     fun loadSettings(): AiSettings {
         val provider = AiProvider.fromId(prefs.getString(KEY_PROVIDER, AiProvider.GEMINI.id))
+        val rawModel = prefs.getString(KEY_MODEL, provider.defaultModel).orEmpty().ifBlank { provider.defaultModel }
+        val rawFallback = prefs.getString(KEY_FALLBACK_MODEL, provider.defaultFallbackModel).orEmpty().ifBlank { provider.defaultFallbackModel }
+
+        val resolvedModel = if (provider == AiProvider.GEMINI && FirebaseAiModelPolicy.isDeprecatedModel(rawModel)) {
+            provider.defaultModel
+        } else {
+            rawModel
+        }
+        val resolvedFallback = if (provider == AiProvider.GEMINI && FirebaseAiModelPolicy.isDeprecatedModel(rawFallback)) {
+            provider.defaultFallbackModel
+        } else {
+            rawFallback
+        }
+
         return AiSettings(
             provider = provider,
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
-            model = prefs.getString(KEY_MODEL, provider.defaultModel).orEmpty().ifBlank { provider.defaultModel },
-            fallbackModel = prefs.getString(KEY_FALLBACK_MODEL, provider.defaultFallbackModel).orEmpty().ifBlank { provider.defaultFallbackModel },
+            model = resolvedModel,
+            fallbackModel = resolvedFallback,
             customBaseUrl = prefs.getString(KEY_BASE_URL, "").orEmpty()
         )
     }

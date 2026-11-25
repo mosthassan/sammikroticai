@@ -18,6 +18,7 @@ import com.example.data.wifi.SignalHistoryPoint
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiScannerManager
+import com.example.domain.ai.FirebaseAiModelPolicy
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
@@ -96,8 +97,14 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private val networkRepository = NetworkRepository(application)
     private val routerProfilesRepository = RouterProfilesRepository(application)
 
-    private val rfAdvisorModel by lazy {
-        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel("gemini-2.5-flash")
+    private val rfAdvisorPrimaryModel by lazy {
+        Firebase.ai(backend = GenerativeBackend.googleAI())
+            .generativeModel(FirebaseAiModelPolicy.PRIMARY_MODEL)
+    }
+
+    private val rfAdvisorFallbackModel by lazy {
+        Firebase.ai(backend = GenerativeBackend.googleAI())
+            .generativeModel(FirebaseAiModelPolicy.FALLBACK_MODEL)
     }
 
     private val _uiState = MutableStateFlow(
@@ -391,7 +398,18 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
             try {
                 val response = withTimeout(60_000L) {
-                    rfAdvisorModel.generateContent(prompt)
+                    FirebaseAiModelPolicy.executeWithFallback(
+                        tag = "WifiSpectrumViewModel",
+                        primaryModel = FirebaseAiModelPolicy.PRIMARY_MODEL,
+                        fallbackModel = FirebaseAiModelPolicy.FALLBACK_MODEL
+                    ) { modelName ->
+                        val activeModel = if (modelName == FirebaseAiModelPolicy.PRIMARY_MODEL) {
+                            rfAdvisorPrimaryModel
+                        } else {
+                            rfAdvisorFallbackModel
+                        }
+                        activeModel.generateContent(prompt)
+                    }
                 }
                 val advice = response.text?.trim().orEmpty()
                 if (advice.isBlank()) {

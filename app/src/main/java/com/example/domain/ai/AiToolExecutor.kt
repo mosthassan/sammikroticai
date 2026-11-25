@@ -133,19 +133,38 @@ class AiToolExecutor(
 
     private suspend fun executePartyLedger(args: JSONObject): JSONObject {
         val partyId = args.optString("party_id", "").trim().takeIf { it.isNotBlank() }
+        val partyName = args.optString("party_name", "").trim().takeIf { it.isNotBlank() }
         val status = args.optString("status", "").trim().lowercase()
 
         val result = JSONObject()
 
-        if (partyId != null) {
-            val party = db.partyDao().getPartyById(partyId)
-            if (party == null) {
-                result.put("error", "الجهة برقم $partyId غير موجودة في النظام")
-                return result
+        val resolvedParty = when {
+            partyId != null -> db.partyDao().getPartyById(partyId).also { found ->
+                if (found == null) {
+                    result.put("error", "الجهة برقم $partyId غير موجودة في النظام")
+                }
             }
+            partyName != null -> {
+                val allParties = db.partyDao().getAllPartiesSync()
+                val exact = allParties.firstOrNull { it.name.equals(partyName, ignoreCase = true) }
+                val partial = exact ?: allParties.firstOrNull { it.name.contains(partyName, ignoreCase = true) }
+                if (partial == null) {
+                    result.put("error", "لم يتم العثور على جهة باسم '$partyName' في الدليل المحاسبي")
+                }
+                partial
+            }
+            else -> null
+        }
+
+        if (result.has("error")) {
+            return result
+        }
+
+        if (resolvedParty != null) {
+            val party = resolvedParty
 
             val controlAccount = if (party.isCustomer) AccountConstants.ACCOUNTS_RECEIVABLE else AccountConstants.ACCOUNTS_PAYABLE
-            val statement = statementOfAccountUseCase.generateStatement(partyId = partyId, controlAccountCode = controlAccount)
+            val statement = statementOfAccountUseCase.generateStatement(partyId = party.id, controlAccountCode = controlAccount)
 
             result.put("partyId", party.id)
             result.put("partyName", party.name)

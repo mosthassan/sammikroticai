@@ -15,9 +15,9 @@ enum class AiProvider(
         id = "GEMINI",
         displayName = "Google Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
-        defaultModel = "gemini-2.5-flash",
-        defaultFallbackModel = "gemini-1.5-flash",
-        popularModels = listOf("gemini-2.5-flash", "gemini-1.5-flash", "gemini-1.5-pro")
+        defaultModel = FirebaseAiModelPolicy.PRIMARY_MODEL,
+        defaultFallbackModel = FirebaseAiModelPolicy.FALLBACK_MODEL,
+        popularModels = FirebaseAiModelPolicy.MODEL_CHAIN
     ),
     OPENAI_COMPATIBLE(
         id = "OPENAI_COMPATIBLE",
@@ -94,7 +94,7 @@ data class AiSettings(
          * Strictly sanitizes model string by:
          * - Stripping leading/trailing double quotes, single quotes, backticks
          * - Trimming leading/trailing whitespace
-         * - Stripping leading "models/" prefix (e.g. "models/gemini-1.5-flash" -> "gemini-1.5-flash")
+         * - Stripping leading "models/" prefix (e.g. "models/gemini-3.8-flash" -> "gemini-3.8-flash")
          */
         fun sanitizeModel(raw: String?): String {
             if (raw.isNullOrBlank()) return ""

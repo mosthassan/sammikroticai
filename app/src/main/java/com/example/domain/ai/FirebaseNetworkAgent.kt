@@ -16,7 +16,8 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 /**
- * Firebase AI Logic Network Copilot powered by Gemini 2.5 Flash (Google AI backend) + App Check.
+ * Firebase AI Logic Network Copilot powered by Gemini 3.8 Flash (Google AI backend) + App Check,
+ * with selective automatic fallback to Gemini 3.5 Flash-Lite on model unavailability or overload.
  * Injects Firestore `ai_knowledge_rules` and sanitized live RouterOS context into `systemInstruction`,
  * and produces structured, allowlisted RouterOS actions only (never arbitrary CLI injection).
  */
@@ -68,27 +69,21 @@ open class FirebaseNetworkAgent {
     @Volatile
     private var cachedSystemInstructionText: String? = null
 
-    @Volatile
-    private var cachedModel: GenerativeModel? = null
+    private val cachedModelsByName = mutableMapOf<String, GenerativeModel>()
 
-    private fun getOrBuildModel(systemInstructionText: String): GenerativeModel {
-        val currentCached = cachedModel
-        if (currentCached != null && cachedSystemInstructionText == systemInstructionText) {
-            return currentCached
-        }
+    private fun getOrBuildModel(modelName: String, systemInstructionText: String): GenerativeModel {
         synchronized(this) {
-            val rechecked = cachedModel
-            if (rechecked != null && cachedSystemInstructionText == systemInstructionText) {
-                return rechecked
+            if (cachedSystemInstructionText != systemInstructionText) {
+                cachedModelsByName.clear()
+                cachedSystemInstructionText = systemInstructionText
             }
-            val created = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                modelName = DEFAULT_MODEL_NAME,
-                generationConfig = structuredConfig,
-                systemInstruction = content { text(systemInstructionText) }
-            )
-            cachedSystemInstructionText = systemInstructionText
-            cachedModel = created
-            return created
+            return cachedModelsByName.getOrPut(modelName) {
+                Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                    modelName = modelName,
+                    generationConfig = structuredConfig,
+                    systemInstruction = content { text(systemInstructionText) }
+                )
+            }
         }
     }
 
@@ -106,13 +101,19 @@ open class FirebaseNetworkAgent {
         val systemInstructionText = buildSystemPrompt(routerContext, curatedKnowledge)
 
         return try {
+            val sanitizedHistory = buildAlternatingHistory(history)
             val response = withTimeout(45_000L) {
-                val activeModel = getOrBuildModel(systemInstructionText)
-                val sanitizedHistory = buildAlternatingHistory(history)
-                if (sanitizedHistory.isNotEmpty()) {
-                    activeModel.startChat(history = sanitizedHistory).sendMessage(trimmed)
-                } else {
-                    activeModel.generateContent(trimmed)
+                FirebaseAiModelPolicy.executeWithFallback(
+                    tag = TAG,
+                    primaryModel = DEFAULT_MODEL_NAME,
+                    fallbackModel = FALLBACK_MODEL_NAME
+                ) { modelName ->
+                    val activeModel = getOrBuildModel(modelName, systemInstructionText)
+                    if (sanitizedHistory.isNotEmpty()) {
+                        activeModel.startChat(history = sanitizedHistory).sendMessage(trimmed)
+                    } else {
+                        activeModel.generateContent(trimmed)
+                    }
                 }
             }
 
@@ -270,6 +271,7 @@ open class FirebaseNetworkAgent {
 
     companion object {
         private const val TAG = "FirebaseNetworkAgent"
-        const val DEFAULT_MODEL_NAME = "gemini-2.5-flash"
+        const val DEFAULT_MODEL_NAME = FirebaseAiModelPolicy.PRIMARY_MODEL
+        const val FALLBACK_MODEL_NAME = FirebaseAiModelPolicy.FALLBACK_MODEL
     }
 }

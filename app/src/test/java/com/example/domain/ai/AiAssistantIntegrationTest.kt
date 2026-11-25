@@ -142,6 +142,15 @@ class AiAssistantIntegrationTest {
         assertEquals("party_ai_test_1", partyResult.getString("partyId"))
         assertEquals("وكيل المحطة الشمالية", partyResult.getString("partyName"))
         assertTrue(partyResult.has("closingBalance"))
+
+        // 3. Specific party inquiry by party_name (as emitted by Sammi ERP planner)
+        val partyByNameResult = toolExecutor.execute(
+            "get_party_ledger",
+            JSONObject().apply { put("party_name", "المحطة الشمالية") }
+        )
+        assertEquals("party_ai_test_1", partyByNameResult.getString("partyId"))
+        assertEquals("وكيل المحطة الشمالية", partyByNameResult.getString("partyName"))
+        assertTrue(partyByNameResult.has("closingBalance"))
     }
 
     @Test
@@ -229,8 +238,8 @@ class AiAssistantIntegrationTest {
     fun testAiSettingsDefaultsAndCustomResolution() {
         // 1. Default Gemini settings
         val geminiSettings = AiSettings(provider = AiProvider.GEMINI)
-        assertEquals("gemini-2.5-flash", geminiSettings.model)
-        assertEquals("gemini-1.5-flash", geminiSettings.fallbackModel)
+        assertEquals("gemini-3.8-flash", geminiSettings.model)
+        assertEquals("gemini-3.5-flash-lite", geminiSettings.fallbackModel)
         assertEquals(AiProvider.GEMINI.defaultBaseUrl, geminiSettings.effectiveBaseUrl)
 
         // 2. Custom OpenAI settings with custom URL
@@ -247,18 +256,18 @@ class AiAssistantIntegrationTest {
 
     @Test
     fun testModelSanitizationStripsQuotesAndPrefixes() {
-        assertEquals("gemini-1.5-flash", AiSettings.sanitizeModel("\"gemini-1.5-flash\""))
-        assertEquals("gemini-2.5-flash", AiSettings.sanitizeModel("'models/gemini-2.5-flash'"))
-        assertEquals("gemini-2.5-flash", AiSettings.sanitizeModel("  models/gemini-2.5-flash  "))
+        assertEquals("gemini-3.5-flash-lite", AiSettings.sanitizeModel("\"gemini-3.5-flash-lite\""))
+        assertEquals("gemini-3.8-flash", AiSettings.sanitizeModel("'models/gemini-3.8-flash'"))
+        assertEquals("gemini-3.8-flash", AiSettings.sanitizeModel("  models/gemini-3.8-flash  "))
         assertEquals("gpt-4o-mini", AiSettings.sanitizeModel(" `gpt-4o-mini` "))
 
         val settingsWithMessyInputs = AiSettings(
             apiKey = "  AIzaSyTestKey  ",
-            model = " \"models/gemini-2.5-flash\" ",
-            fallbackModel = " 'gemini-1.5-flash' "
+            model = " \"models/gemini-3.8-flash\" ",
+            fallbackModel = " 'gemini-3.5-flash-lite' "
         )
-        assertEquals("gemini-2.5-flash", settingsWithMessyInputs.cleanModel)
-        assertEquals("gemini-1.5-flash", settingsWithMessyInputs.cleanFallbackModel)
+        assertEquals("gemini-3.8-flash", settingsWithMessyInputs.cleanModel)
+        assertEquals("gemini-3.5-flash-lite", settingsWithMessyInputs.cleanFallbackModel)
         assertEquals("AIzaSyTestKey", settingsWithMessyInputs.cleanApiKey)
     }
 
@@ -267,9 +276,9 @@ class AiAssistantIntegrationTest {
         val settings = AiSettings(
             provider = AiProvider.GEMINI,
             apiKey = "AIzaSySecret",
-            model = "gemini-2.5-flash"
+            model = "gemini-3.8-flash"
         )
-        val expectedUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        val expectedUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
         val actualUrl = settings.getGeminiGenerateContentUrl()
         assertEquals(expectedUrl, actualUrl)
         assertFalse("Gemini URL must not leak apiKey query parameter", actualUrl.contains("key="))
@@ -336,7 +345,7 @@ class AiAssistantIntegrationTest {
 
     @Test
     fun testTestConnectionWithoutApiKeyFailsGracefully(): Unit = runBlocking {
-        val settings = AiSettings(apiKey = "", model = "gemini-2.5-flash")
+        val settings = AiSettings(apiKey = "", model = "gemini-3.8-flash")
         val client = GeminiApiClient(toolExecutor = toolExecutor)
         val res = client.testConnection(settings)
         assertTrue(res.isFailure)
@@ -353,14 +362,15 @@ class AiAssistantIntegrationTest {
     }
 
     @Test
-    fun testGeminiPresetsContainOnlyStableEndpoints() {
+    fun testGeminiPresetsContainOnlySupportedModels() {
         val geminiPresets = AiProvider.GEMINI.popularModels
-        assertTrue(geminiPresets.contains("gemini-2.5-flash"))
-        assertTrue(geminiPresets.contains("gemini-1.5-flash"))
-        assertTrue(geminiPresets.contains("gemini-1.5-pro"))
-        // Ensure obsolete or broken identifiers are NOT in the presets
-        assertTrue(!geminiPresets.contains("gemini-3.8-flash"))
-        assertTrue(!geminiPresets.contains("gemini-2.0-flash"))
+        assertTrue(geminiPresets.contains("gemini-3.8-flash"))
+        assertTrue(geminiPresets.contains("gemini-3.5-flash-lite"))
+        // Ensure retired/deprecated identifiers are NOT in the presets
+        assertFalse(geminiPresets.contains("gemini-2.5-flash"))
+        assertFalse(geminiPresets.contains("gemini-2.0-flash"))
+        assertFalse(geminiPresets.contains("gemini-1.5-flash"))
+        assertFalse(geminiPresets.contains("gemini-1.5-pro"))
     }
 
     @Test
