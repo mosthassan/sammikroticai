@@ -4799,6 +4799,33 @@ private fun BatchesAndPrintTab(
     onDeleteBatch: (String) -> Unit
 ) {
     var batchToRecheck by remember { mutableStateOf<CardBatch?>(null) }
+    var externalWalletPrintWarningBatch by remember { mutableStateOf<CardBatch?>(null) }
+    externalWalletPrintWarningBatch?.let { batch ->
+        AlertDialog(
+            onDismissRequest = { externalWalletPrintWarningBatch = null },
+            title = { Text("تنبيه: دفعة محفظة خارجية ⚠️", color = SemanticWarningAmber, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "الدفعة #${batch.batchNumber} مميّزة كـ «محفظة خارجية (CSV/TXT)». طباعتها ورقياً قد تؤدي إلى بيع نفس الكروت مرتين بالخطأ.\n\nهل أنت متأكد من رغبتك في طباعتها كملف PDF؟",
+                    color = Color.LightGray
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onExportPdf(batch, selectedFormat)
+                    externalWalletPrintWarningBatch = null
+                }) {
+                    Text("نعم، طباعة على مسؤوليتي", color = SemanticWarningAmber, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { externalWalletPrintWarningBatch = null }) {
+                    Text("إلغاء", color = Color.LightGray)
+                }
+            },
+            containerColor = CyberDarkCardElevated
+        )
+    }
     batchToRecheck?.let { batch ->
         AlertDialog(
             onDismissRequest = { batchToRecheck = null },
@@ -4921,20 +4948,63 @@ private fun BatchesAndPrintTab(
                         border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF1E293B))
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
-                            Surface(
-                                color = if (batch.printStatus == CardPrintStatus.PRINTED) {
-                                    SemanticIncomeGreen.copy(alpha = 0.18f)
-                                } else {
-                                    Color(0xFF334155)
-                                },
-                                shape = RoundedCornerShape(6.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Surface(
+                                    color = if (batch.printStatus == CardPrintStatus.PRINTED) {
+                                        SemanticIncomeGreen.copy(alpha = 0.18f)
+                                    } else {
+                                        Color(0xFF334155)
+                                    },
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (batch.printStatus == CardPrintStatus.PRINTED) "🖨️ تمت الطباعة" else "غير مطبوعة",
+                                        color = if (batch.printStatus == CardPrintStatus.PRINTED) SemanticIncomeGreen else Color.LightGray,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                if (batch.exportDestination == com.example.data.card.CardBatchExportDestination.EXTERNAL_WALLET) {
+                                    Surface(
+                                        color = Color(0xFF3B1F5E),
+                                        shape = RoundedCornerShape(6.dp),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFA855F7))
+                                    ) {
+                                        Text(
+                                            text = "📤 محفظة خارجية (CSV/TXT)",
+                                            color = Color(0xFFE9D5FF),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                } else if (batch.exportDestination == com.example.data.card.CardBatchExportDestination.INTERNAL_WALLET) {
+                                    Surface(
+                                        color = Color(0xFF064E3B),
+                                        shape = RoundedCornerShape(6.dp),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.6f))
+                                    ) {
+                                        Text(
+                                            text = "👛 محفظة رقمية داخلية",
+                                            color = Color(0xFFA7F3D0),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (batch.exportDestination == com.example.data.card.CardBatchExportDestination.EXTERNAL_WALLET) {
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = if (batch.printStatus == CardPrintStatus.PRINTED) "🖨️ تمت الطباعة" else "غير مطبوعة",
-                                    color = if (batch.printStatus == CardPrintStatus.PRINTED) SemanticIncomeGreen else Color.LightGray,
+                                    text = "⚠️ دفعة مصدّرة لمحفظة خارجية — تجنّب طباعتها أو بيعها مرتين",
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    color = SemanticWarningAmber
                                 )
                             }
                             Row(
@@ -5005,7 +5075,13 @@ private fun BatchesAndPrintTab(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Button(
-                                    onClick = { onExportPdf(batch, selectedFormat) },
+                                    onClick = {
+                                        if (batch.exportDestination == com.example.data.card.CardBatchExportDestination.EXTERNAL_WALLET) {
+                                            externalWalletPrintWarningBatch = batch
+                                        } else {
+                                            onExportPdf(batch, selectedFormat)
+                                        }
+                                    },
                                     colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
                                     shape = RoundedCornerShape(8.dp),
                                     modifier = Modifier.weight(1f).height(42.dp)

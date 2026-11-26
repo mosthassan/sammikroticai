@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,7 +49,9 @@ import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storefront
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
@@ -99,6 +103,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.model.CurrencyCode
 import com.example.core.model.Money
 import com.example.data.auth.AppUserRole
+import com.example.data.card.CardBatch
+import com.example.data.card.CardBatchExportDestination
 import com.example.data.card.CardCharacterSet
 import com.example.data.card.PasswordPattern
 import com.example.data.card.profileName
@@ -110,12 +116,15 @@ import com.example.data.wallet.VoucherTransferPaymentMode
 import com.example.data.wallet.WalletHolderRole
 import com.example.ui.cardstudio.CardStudioViewModel
 import com.example.ui.cardstudio.CardSystemTarget
+import com.example.ui.cardstudio.ExternalWalletExecutionMode
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.viewmodel.AppViewModel
+import com.example.util.ExternalWalletExportFormat
+import com.example.util.ExternalWalletFileExporter
 import com.example.util.WhatsAppDispatcher
 
 private data class WalletRecipientChoice(
@@ -163,10 +172,32 @@ fun QuickCardGeneratorScreen(
     var showAdvancedDetails by remember { mutableStateOf(false) }
 
     val isDigitalWalletMode = uiState.generationDestinationMode == CardGenerationDestinationMode.DIGITAL_WALLET
+    val isExternalWalletMode = uiState.generationDestinationMode == CardGenerationDestinationMode.EXTERNAL_WALLET
+    val isPrintMode = uiState.generationDestinationMode == CardGenerationDestinationMode.PRINT_PDF
     var selectedWalletRole by rememberSaveable { mutableStateOf(WalletHolderRole.ADMIN) }
     var selectedRecipientId by rememberSaveable { mutableStateOf("") }
     var selectedPaymentMode by rememberSaveable { mutableStateOf(VoucherTransferPaymentMode.CREDIT) }
     var showRecipientPickerSheet by remember { mutableStateOf(false) }
+
+    var pendingSaveBatch by remember { mutableStateOf<CardBatch?>(null) }
+    val saveCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(ExternalWalletExportFormat.CSV.mimeType)
+    ) { uri ->
+        val batch = pendingSaveBatch
+        pendingSaveBatch = null
+        if (uri != null && batch != null) {
+            viewModel.saveExternalWalletFileToUri(context, uri, batch, ExternalWalletExportFormat.CSV)
+        }
+    }
+    val saveTxtLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(ExternalWalletExportFormat.TXT.mimeType)
+    ) { uri ->
+        val batch = pendingSaveBatch
+        pendingSaveBatch = null
+        if (uri != null && batch != null) {
+            viewModel.saveExternalWalletFileToUri(context, uri, batch, ExternalWalletExportFormat.TXT)
+        }
+    }
 
     val recipientChoices: List<WalletRecipientChoice> = remember(accessCodes, allParties) {
         buildList {
@@ -285,10 +316,11 @@ fun QuickCardGeneratorScreen(
                             )
                         }
                         Text(
-                            text = if (isDigitalWalletMode) {
-                                "توليد وحقن مباشر في الميكروتك والمحفظة الرقمية السحابية"
-                            } else {
-                                "إنشاء كروت وحقنها فوراً في الراوتر أو تجهيزها للطباعة"
+                            text = when {
+                                uiState.completedBatchSummary != null -> "ملخص الدفعة المنجزة وجاهزية التصدير والطباعة"
+                                isExternalWalletMode -> "توليد أكواد مشفّرة وتصديرها لمحفظة خارجية (CSV / TXT)"
+                                isDigitalWalletMode -> "توليد وحقن مباشر في الميكروتك والمحفظة الرقمية السحابية"
+                                else -> "إنشاء كروت وحقنها فوراً في الراوتر أو تجهيزها للطباعة"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFF94A3B8)
@@ -328,6 +360,56 @@ fun QuickCardGeneratorScreen(
             )
         }
     ) { innerPadding ->
+        val completedSummary = uiState.completedBatchSummary
+        if (completedSummary != null) {
+            QuickCardBatchSuccessView(
+                summary = completedSummary,
+                isGeneratingPdf = uiState.isGeneratingPdf,
+                onSaveCsv = { batch ->
+                    pendingSaveBatch = batch
+                    saveCsvLauncher.launch(
+                        ExternalWalletFileExporter.suggestedFileName(batch, ExternalWalletExportFormat.CSV)
+                    )
+                },
+                onShareCsv = { batch ->
+                    viewModel.shareExternalWalletFile(context, batch, ExternalWalletExportFormat.CSV)
+                },
+                onSaveTxt = { batch ->
+                    pendingSaveBatch = batch
+                    saveTxtLauncher.launch(
+                        ExternalWalletFileExporter.suggestedFileName(batch, ExternalWalletExportFormat.TXT)
+                    )
+                },
+                onShareTxt = { batch ->
+                    viewModel.shareExternalWalletFile(context, batch, ExternalWalletExportFormat.TXT)
+                },
+                onPrintPdf = { batch ->
+                    viewModel.exportAndSharePdf(context, batch)
+                },
+                onShareRsc = { batch ->
+                    viewModel.shareMikrotikScript(context, batch)
+                },
+                onOpenCardStudio = {
+                    viewModel.selectTab(com.example.ui.cardstudio.CardStudioTab.BATCHES)
+                    onNavigateToCardStudio()
+                },
+                onSendWalletWhatsApp = { walletSummary ->
+                    val netConfig = resolvedAppViewModel.networkRepository.config.value
+                    val msg = SmartVoucherParser.buildWalletRechargeWhatsAppMessage(
+                        summary = walletSummary,
+                        networkName = resolvedAppViewModel.resolveCurrentNetworkName(),
+                        supportPhone = netConfig.supportPhone
+                    )
+                    WhatsAppDispatcher.sendTextMessage(
+                        context = context,
+                        phoneNumber = walletSummary.recipientPhone,
+                        message = msg
+                    )
+                },
+                onStartNewBatch = { viewModel.startNewBatch() },
+                modifier = Modifier.padding(innerPadding)
+            )
+        } else {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -337,7 +419,7 @@ fun QuickCardGeneratorScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // ==========================================
-            // 0. وجهة التوليد (للطباعة PDF vs لمحفظة رقمية)
+            // 0. وجهة التوليد (طباعة PDF / محفظة داخلية / محفظة خارجية CSV-TXT)
             // ==========================================
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -358,14 +440,13 @@ fun QuickCardGeneratorScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // Mode 1: Print PDF / Paper
-                        val isPrintMode = !isDigitalWalletMode
                         Surface(
                             color = if (isPrintMode) Color(0xFF0F2B48) else Color(0xFF1E293B),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.5.dp, if (isPrintMode) BrandCyanPrimary else Color(0xFF334155)),
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable {
+                                .clickable(enabled = !uiState.isActionBusy) {
                                     viewModel.selectGenerationDestinationMode(CardGenerationDestinationMode.PRINT_PDF)
                                 }
                                 .testTag("mode_print_pdf")
@@ -398,14 +479,14 @@ fun QuickCardGeneratorScreen(
                             }
                         }
 
-                        // Mode 2: Digital Wallet
+                        // Mode 2: Internal Digital Wallet
                         Surface(
                             color = if (isDigitalWalletMode) Color(0xFF064E3B) else Color(0xFF1E293B),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.5.dp, if (isDigitalWalletMode) SemanticIncomeGreen else Color(0xFF334155)),
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable {
+                                .clickable(enabled = !uiState.isActionBusy) {
                                     viewModel.selectGenerationDestinationMode(CardGenerationDestinationMode.DIGITAL_WALLET)
                                 }
                                 .testTag("mode_digital_wallet")
@@ -424,7 +505,7 @@ fun QuickCardGeneratorScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Column {
                                     Text(
-                                        text = "توليد رقمي لمحفظة",
+                                        text = "محفظة رقمية داخلية",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = if (isDigitalWalletMode) Color.White else Color.LightGray
@@ -435,6 +516,56 @@ fun QuickCardGeneratorScreen(
                                         color = if (isDigitalWalletMode) Color(0xFFA7F3D0) else Color.Gray
                                     )
                                 }
+                            }
+                        }
+                    }
+
+                    // Mode 3: External Digital Wallet (CSV / TXT)
+                    Surface(
+                        color = if (isExternalWalletMode) Color(0xFF2E1065) else Color(0xFF1E293B),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            width = 1.5.dp,
+                            color = if (isExternalWalletMode) Color(0xFFA855F7) else Color(0xFF334155)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !uiState.isActionBusy) {
+                                viewModel.selectGenerationDestinationMode(CardGenerationDestinationMode.EXTERNAL_WALLET)
+                            }
+                            .testTag("mode_external_wallet")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(vertical = 12.dp, horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.TableChart,
+                                contentDescription = null,
+                                tint = if (isExternalWalletMode) Color(0xFFD8B4FE) else Color.LightGray,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "تصدير لمحفظة خارجية (CSV / TXT)",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isExternalWalletMode) Color.White else Color.LightGray
+                                )
+                                Text(
+                                    text = "ملفات قياسية لـ Excel ومنصات الدفع الإلكتروني مع حماية من الطباعة المكررة",
+                                    fontSize = 10.sp,
+                                    color = if (isExternalWalletMode) Color(0xFFE9D5FF) else Color.Gray
+                                )
+                            }
+                            if (isExternalWalletMode) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = Color(0xFFD8B4FE),
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                         }
                     }
@@ -670,8 +801,9 @@ fun QuickCardGeneratorScreen(
             // ==========================================
             // 3. في وضع الطباعة: اختيار قالب الطباعة (A4)
             //    في وضع المحفظة الرقمية: تحديد المحفظة المستلمة ونوع العملية المالية
+            //    في وضع المحفظة الخارجية: اختيار أسلوب التصدير والحقن
             // ==========================================
-            if (!isDigitalWalletMode) {
+            if (isPrintMode) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
@@ -764,6 +896,89 @@ fun QuickCardGeneratorScreen(
                                 }
                             }
                         }
+                    }
+                }
+            } else if (isExternalWalletMode) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFA855F7).copy(alpha = 0.55f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "3. طريقة تنفيذ وتصدير دفعة المحفظة الخارجية:",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+
+                        ExternalWalletExecutionMode.entries.forEach { execMode ->
+                            val selected = uiState.externalWalletExecutionMode == execMode
+                            val tag = if (execMode == ExternalWalletExecutionMode.INJECT_AND_EXPORT) {
+                                "ext_wallet_mode_inject"
+                            } else {
+                                "ext_wallet_mode_rsc"
+                            }
+                            Surface(
+                                color = if (selected) Color(0xFF2E1065) else Color(0xFF1E293B),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(
+                                    1.5.dp,
+                                    if (selected) Color(0xFFA855F7) else Color(0xFF334155)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !uiState.isActionBusy) {
+                                        viewModel.selectExternalWalletExecutionMode(execMode)
+                                    }
+                                    .testTag(tag)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (execMode == ExternalWalletExecutionMode.INJECT_AND_EXPORT) {
+                                            Icons.Default.Bolt
+                                        } else {
+                                            Icons.Default.ContentCopy
+                                        },
+                                        contentDescription = null,
+                                        tint = if (selected) Color(0xFFD8B4FE) else Color.LightGray,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = execMode.titleAr,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            text = execMode.subtitleAr,
+                                            fontSize = 10.sp,
+                                            color = if (selected) Color(0xFFE9D5FF) else Color(0xFF94A3B8)
+                                        )
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = null,
+                                            tint = Color(0xFFD8B4FE),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "ستظهر بعد التنفيذ أزرار منفصلة لحفظ ومشاركة ملف CSV (UTF-8 BOM) وملف TXT مباشرة.",
+                            fontSize = 10.5.sp,
+                            color = Color(0xFF94A3B8)
+                        )
                     }
                 }
             } else {
@@ -1024,18 +1239,18 @@ fun QuickCardGeneratorScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = if (isDigitalWalletMode) {
-                            "4. عدد الكروت الرقمية المطلوبة للتوليد:"
-                        } else {
-                            "4. عدد الكروت المطلوبة للتوليد:"
+                        text = when {
+                            isExternalWalletMode -> "4. عدد الكروت المطلوبة للتصدير للمحفظة الخارجية:"
+                            isDigitalWalletMode -> "4. عدد الكروت الرقمية المطلوبة للتوليد:"
+                            else -> "4. عدد الكروت المطلوبة للتوليد:"
                         },
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
 
-                    // Quick Chips: In Digital Wallet mode replace paper presets (24, 42) with commercial presets (50, 100, 200)
-                    val presetCounts = if (isDigitalWalletMode) {
+                    // Quick Chips: Wallet modes focus on commercial presets (50, 100, 200); Print includes A4 presets (24, 42)
+                    val presetCounts = if (isDigitalWalletMode || isExternalWalletMode) {
                         listOf(50, 100, 200)
                     } else {
                         listOf(24, 42, 50, 100, 200)
@@ -1054,8 +1269,8 @@ fun QuickCardGeneratorScreen(
                                 label = {
                                     Text(
                                         text = when {
-                                            !isDigitalWalletMode && cnt == 24 -> "24 كرت (ورقة A4 كاملة 3×8) ⭐"
-                                            !isDigitalWalletMode && cnt == 42 -> "42 كرت (ورقة A4 شريط 3×14)"
+                                            isPrintMode && cnt == 24 -> "24 كرت (ورقة A4 كاملة 3×8) ⭐"
+                                            isPrintMode && cnt == 42 -> "42 كرت (ورقة A4 شريط 3×14)"
                                             else -> "$cnt كرت"
                                         },
                                         fontSize = 11.sp
@@ -1166,7 +1381,7 @@ fun QuickCardGeneratorScreen(
                                 color = Color.White
                             )
                             Text(
-                                text = "طول الكود (${uiState.batchUserLengthInput} أرقام) • بادئة (${uiState.batchPrefixInput.ifBlank { "بدون" }})",
+                                text = "توليد مشفّر (${uiState.batchUserLengthInput} خانات) • ${uiState.batchCharacterSet.displayNameAr} • بادئة (${uiState.batchPrefixInput.ifBlank { "بدون" }})",
                                 fontSize = 11.sp,
                                 color = Color.LightGray
                             )
@@ -1279,6 +1494,32 @@ fun QuickCardGeneratorScreen(
                             }
                         }
 
+                        // Quick Cryptographic Code Length Presets (8 default, 10, 12)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("أطوال قياسية آمنة:", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            listOf(8, 10, 12).forEach { presetLen ->
+                                FilterChip(
+                                    selected = uiState.batchUserLengthInput == presetLen,
+                                    onClick = { viewModel.updateBatchConfig(userLength = presetLen) },
+                                    label = {
+                                        Text(
+                                            text = if (presetLen == 8) "8 خانات (افتراضي)" else "$presetLen خانات",
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = BrandCyanPrimary,
+                                        selectedLabelColor = Color.Black
+                                    ),
+                                    modifier = Modifier.testTag("code_length_preset_$presetLen")
+                                )
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1298,28 +1539,57 @@ fun QuickCardGeneratorScreen(
                         }
 
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilterChip(
                                 selected = uiState.batchCharacterSet == CardCharacterSet.NUMBERS_ONLY,
                                 onClick = { viewModel.updateBatchConfig(characterSet = CardCharacterSet.NUMBERS_ONLY) },
-                                label = { Text("أرقام فقط (123456)", fontSize = 11.sp) },
-                                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = BrandCyanPrimary, selectedLabelColor = Color.Black)
+                                label = { Text("أرقام عشوائية مشفّرة (8+ أرقام)", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = BrandCyanPrimary, selectedLabelColor = Color.Black),
+                                modifier = Modifier.testTag("charset_numeric")
                             )
                             FilterChip(
                                 selected = uiState.batchCharacterSet == CardCharacterSet.UPPERCASE_ALPHANUMERIC,
                                 onClick = { viewModel.updateBatchConfig(characterSet = CardCharacterSet.UPPERCASE_ALPHANUMERIC) },
-                                label = { Text("أرقام وحروف (A8K2F9)", fontSize = 11.sp) },
-                                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = BrandCyanPrimary, selectedLabelColor = Color.Black)
+                                label = { Text("أرقام وحروف آمنة (بدون 0,O,1,I,L)", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = BrandCyanPrimary, selectedLabelColor = Color.Black),
+                                modifier = Modifier.testTag("charset_alphanumeric")
                             )
+                        }
+
+                        Surface(
+                            color = Color(0xFF0F172A),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = null,
+                                    tint = SemanticIncomeGreen,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "تشفير SecureRandom: يمنع الصفر البادئ، والتسلسلات (1234/9876)، والتكرار (555/121212)، ويضمن عدم تكرار أي كود عبر جميع الدفعات السابقة.",
+                                    fontSize = 10.5.sp,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
                         }
                     }
                 }
             }
 
             // ==========================================
-            // 6. Action Execution Buttons (أزرار التنفيذ)
+            // 6. Action Execution Buttons (أزرار التنفيذ - محمية بقفل منع التكرار)
             // ==========================================
             if (isDigitalWalletMode) {
                 Button(
@@ -1350,6 +1620,8 @@ fun QuickCardGeneratorScreen(
                         viewModel.generateBatchWithAction(
                             andInjectToRouter = true,
                             switchToBatchesTab = false,
+                            showSuccessSummary = true,
+                            exportDestination = CardBatchExportDestination.INTERNAL_WALLET,
                             onInjectedToRouter = { injectedBatch, stockResult ->
                                 resolvedAppViewModel.completeInjectedBatchToDigitalWallet(
                                     batch = injectedBatch,
@@ -1361,13 +1633,13 @@ fun QuickCardGeneratorScreen(
                                     recipientPhone = targetPhone,
                                     paymentMode = targetPayMode,
                                     onSuccess = { summary ->
-                                        viewModel.showDigitalWalletSummary(summary)
+                                        viewModel.showDigitalWalletSummary(summary, injectedBatch)
                                     }
                                 )
                             }
                         )
                     },
-                    enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
+                    enabled = !uiState.isActionBusy,
                     colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -1375,7 +1647,7 @@ fun QuickCardGeneratorScreen(
                         .height(54.dp)
                         .testTag("btn_generate_and_inject_wallet")
                 ) {
-                    if (uiState.isGenerating || uiState.isInjectingToRouter) {
+                    if (uiState.isActionBusy) {
                         CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("جاري التوليد والحقن وتغذية المحفظة...", color = Color.Black, fontWeight = FontWeight.Bold)
@@ -1395,13 +1667,66 @@ fun QuickCardGeneratorScreen(
                         )
                     }
                 }
+            } else if (isExternalWalletMode) {
+                val willInject = uiState.externalWalletExecutionMode == ExternalWalletExecutionMode.INJECT_AND_EXPORT
+                Button(
+                    onClick = {
+                        viewModel.generateBatchWithAction(
+                            andInjectToRouter = willInject,
+                            switchToBatchesTab = false,
+                            showSuccessSummary = true,
+                            exportDestination = CardBatchExportDestination.EXTERNAL_WALLET,
+                            externalWalletMode = uiState.externalWalletExecutionMode
+                        )
+                    },
+                    enabled = !uiState.isActionBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA855F7)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("btn_generate_external_wallet")
+                ) {
+                    if (uiState.isActionBusy) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (willInject) "جاري التوليد والحقن وتجهيز الملف..." else "جاري توليد وتجهيز ملف المحفظة...",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (willInject) Icons.Default.Bolt else Icons.Default.TableChart,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (willInject) {
+                                "حقن في الراوتر وتجهيز ملف المحفظة (CSV/TXT)"
+                            } else {
+                                "توليد وتجهيز ملف المحفظة + سكربت RSC"
+                            },
+                            color = Color.White,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.5.sp
+                        )
+                    }
+                }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = {
-                            viewModel.generateBatchWithAction(andInjectToRouter = true)
+                            viewModel.generateBatchWithAction(
+                                andInjectToRouter = true,
+                                switchToBatchesTab = false,
+                                showSuccessSummary = true,
+                                exportDestination = CardBatchExportDestination.PRINT_PDF
+                            )
                         },
-                        enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
+                        enabled = !uiState.isActionBusy,
                         colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -1409,7 +1734,7 @@ fun QuickCardGeneratorScreen(
                             .height(52.dp)
                             .testTag("btn_generate_and_inject")
                     ) {
-                        if (uiState.isGenerating) {
+                        if (uiState.isActionBusy) {
                             CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("جاري توليد الكروت وحقن الراوتر...", color = Color.Black, fontWeight = FontWeight.Bold)
@@ -1432,16 +1757,19 @@ fun QuickCardGeneratorScreen(
                     ) {
                         Button(
                             onClick = {
-                                viewModel.generateBatchWithAction(andInjectToRouter = false) { _ ->
-                                    onNavigateToCardStudio()
-                                }
+                                viewModel.generateBatchWithAction(
+                                    andInjectToRouter = false,
+                                    switchToBatchesTab = false,
+                                    showSuccessSummary = true,
+                                    exportDestination = CardBatchExportDestination.PRINT_PDF
+                                )
                             },
-                            enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
+                            enabled = !uiState.isActionBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(46.dp)
+                                .height(48.dp)
                                 .testTag("btn_generate_for_print")
                         ) {
                             Icon(Icons.Default.Print, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
@@ -1451,17 +1779,23 @@ fun QuickCardGeneratorScreen(
 
                         Button(
                             onClick = {
-                                viewModel.generateBatchWithAction(andInjectToRouter = false) { batch ->
+                                viewModel.generateBatchWithAction(
+                                    andInjectToRouter = false,
+                                    switchToBatchesTab = false,
+                                    showSuccessSummary = true,
+                                    exportDestination = CardBatchExportDestination.PRINT_PDF
+                                ) { batch ->
                                     viewModel.shareMikrotikScript(context, batch)
                                 }
                             },
-                            enabled = !uiState.isGenerating && !uiState.isInjectingToRouter,
+                            enabled = !uiState.isActionBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
                             border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.6f)),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(46.dp)
+                                .height(48.dp)
+                                .testTag("btn_generate_rsc")
                         ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
@@ -1472,6 +1806,7 @@ fun QuickCardGeneratorScreen(
             }
 
             Spacer(modifier = Modifier.height(20.dp))
+        }
         }
     }
 

@@ -47,7 +47,8 @@ enum class VoucherTransferPaymentMode(val code: String, val labelAr: String) {
  */
 enum class CardGenerationDestinationMode(val code: String, val labelAr: String) {
     PRINT_PDF("PRINT_PDF", "توليد للطباعة (PDF / ورق)"),
-    DIGITAL_WALLET("DIGITAL_WALLET", "توليد رقمي لمحفظة (Digital Wallet)")
+    DIGITAL_WALLET("DIGITAL_WALLET", "محفظة رقمية داخلية (Digital Wallet)"),
+    EXTERNAL_WALLET("EXTERNAL_WALLET", "تصدير لمحفظة خارجية (CSV / TXT)")
 }
 
 /**

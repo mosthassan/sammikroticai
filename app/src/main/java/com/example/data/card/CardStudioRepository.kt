@@ -7,6 +7,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.entity.CardPackageEntity
 import com.example.data.local.entity.StockMovementEntity
 import com.example.core.model.UuidUtils
+import com.example.domain.card.CryptographicCardCodeEngine
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -53,8 +54,6 @@ class CardStudioRepository(
 
     private val _batches = MutableStateFlow<List<CardBatch>>(emptyList())
     val batches: Flow<List<CardBatch>> = _batches.asStateFlow()
-
-    private val secureRandom = SecureRandom()
 
     init {
         loadData()
@@ -310,7 +309,8 @@ class CardStudioRepository(
         characterSet: CardCharacterSet = CardCharacterSet.NUMBERS_ONLY,
         targetMikrotikHost: String = "",
         internalNote: String = "",
-        injectionTarget: CardInjectionTarget = CardInjectionTarget.HOTSPOT
+        injectionTarget: CardInjectionTarget = CardInjectionTarget.HOTSPOT,
+        exportDestination: CardBatchExportDestination = CardBatchExportDestination.PRINT_PDF
     ): CardBatch = withContext(ioDispatcher) {
         batchMutex.withLock {
         val nextBatchNum = (_batches.value.maxOfOrNull { it.batchNumber } ?: 0L) + 1L
@@ -322,18 +322,27 @@ class CardStudioRepository(
         val displayTitle = "$packageTitle (${template.quotaText}) - $date #$nextBatchNum"
 
         val cards = mutableListOf<GeneratedCard>()
-        val existingUsernames = mutableSetOf<String>()
+        // Global cross-batch deduplication: seed with all previously generated voucher usernames
+        val existingUsernames = _batches.value
+            .asSequence()
+            .flatMap { it.cards.asSequence() }
+            .map { it.username }
+            .toMutableSet()
 
         for (i in 1..count) {
-            val username = generateUniqueUsername(prefix, usernameLength, existingUsernames, characterSet)
+            val username = CryptographicCardCodeEngine.generateUniqueCode(
+                prefix = prefix,
+                totalLength = usernameLength,
+                characterSet = characterSet,
+                existingCodes = existingUsernames
+            )
             existingUsernames.add(username)
 
-            val password = when (passwordPattern) {
-                PasswordPattern.SAME_AS_USERNAME -> username
-                PasswordPattern.NUMBERS_ONLY -> generateRandomNumeric(6)
-                PasswordPattern.NO_PASSWORD -> ""
-                PasswordPattern.ALPHANUMERIC -> generateRandomAlphanumeric(6)
-            }
+            val password = CryptographicCardCodeEngine.generatePassword(
+                pattern = passwordPattern,
+                username = username,
+                length = CryptographicCardCodeEngine.DEFAULT_PASSWORD_LENGTH
+            )
 
             val serialNumber = String.format(java.util.Locale.US, "%06d", i)
 
@@ -376,7 +385,8 @@ class CardStudioRepository(
             cards = cards,
             createdAt = now,
             isSyncedToMikrotik = false,
-            targetMikrotikHost = targetMikrotikHost
+            targetMikrotikHost = targetMikrotikHost,
+            exportDestination = exportDestination
         )
 
         val updatedBatches = listOf(batch) + _batches.value
@@ -552,6 +562,17 @@ class CardStudioRepository(
         }
     }
 
+    suspend fun markBatchExternalWalletExported(batchId: String) = withContext(ioDispatcher) {
+        batchMutex.withLock {
+            updateBatch(batchId) {
+                it.copy(
+                    exportDestination = CardBatchExportDestination.EXTERNAL_WALLET,
+                    externalWalletExportedAt = System.currentTimeMillis()
+                )
+            }
+        }
+    }
+
     private suspend fun updateBatch(batchId: String, transform: (CardBatch) -> CardBatch) {
         val current = _batches.value.map { batch ->
             val journalIds = injectedIdsByBatch[batch.id].orEmpty()
@@ -585,44 +606,6 @@ class CardStudioRepository(
     private fun parsePriceMinor(priceText: String): Long {
         val wholeCurrency = priceText.filter { it in '0'..'9' }.toLongOrNull() ?: 0L
         return Math.multiplyExact(wholeCurrency, 100L)
-    }
-
-    private fun generateUniqueUsername(
-        prefix: String,
-        length: Int,
-        existing: Set<String>,
-        characterSet: CardCharacterSet = CardCharacterSet.NUMBERS_ONLY
-    ): String {
-        val cleanPrefix = prefix.trim()
-        val randomLen = (length - cleanPrefix.length).coerceAtLeast(3)
-        var candidate: String
-        do {
-            val randomPart = if (characterSet == CardCharacterSet.NUMBERS_ONLY) {
-                generateRandomNumeric(randomLen)
-            } else {
-                generateRandomAlphanumeric(randomLen)
-            }
-            candidate = "$cleanPrefix$randomPart"
-        } while (existing.contains(candidate))
-        return candidate
-    }
-
-    private fun generateRandomNumeric(length: Int): String {
-        val chars = "0123456789"
-        val sb = StringBuilder(length)
-        for (i in 0 until length) {
-            sb.append(chars[secureRandom.nextInt(chars.length)])
-        }
-        return sb.toString()
-    }
-
-    private fun generateRandomAlphanumeric(length: Int): String {
-        val chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-        val sb = StringBuilder(length)
-        for (i in 0 until length) {
-            sb.append(chars[secureRandom.nextInt(chars.length)])
-        }
-        return sb.toString()
     }
 
     private fun saveTemplatesSync(list: List<CardTemplate>) {

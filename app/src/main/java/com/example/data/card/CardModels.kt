@@ -33,8 +33,8 @@ enum class CodeBoxStyle(val displayNameAr: String) {
  */
 @Keep
 enum class CardCharacterSet(val displayNameAr: String, val subtitleAr: String) {
-    NUMBERS_ONLY("أرقام فقط (0 - 9)", "الأسهل في الإدخال بالهاتف"),
-    UPPERCASE_ALPHANUMERIC("أرقام وحروف كبيرة", "0-9 + A-Z (أمان أعلى)")
+    NUMBERS_ONLY("أرقام عشوائية مشفّرة", "8 أرقام افتراضياً • بدون صفر بادئ أو تسلسل"),
+    UPPERCASE_ALPHANUMERIC("أرقام وحروف آمنة", "بدون الأحرف المربكة (0, O, 1, I, L)")
 }
 
 /**
@@ -66,6 +66,13 @@ enum class CardPrintStatus {
 enum class CardInjectionTarget {
     HOTSPOT,
     USER_MANAGER
+}
+
+@Keep
+enum class CardBatchExportDestination(val labelAr: String) {
+    PRINT_PDF("طباعة PDF"),
+    INTERNAL_WALLET("محفظة رقمية داخلية"),
+    EXTERNAL_WALLET("محفظة خارجية (CSV/TXT)")
 }
 
 /**
@@ -311,7 +318,9 @@ data class CardBatch(
     val isStockAdded: Boolean = false,
     val inventoryPackageId: String? = null,
     val printStatus: CardPrintStatus = CardPrintStatus.NOT_PRINTED,
-    val printedAt: Long? = null
+    val printedAt: Long? = null,
+    val exportDestination: CardBatchExportDestination = CardBatchExportDestination.PRINT_PDF,
+    val externalWalletExportedAt: Long? = null
 ) {
     val technicalMikrotikComment: String
         get() = mikrotikComment.takeIf { it.isNotBlank() && it.all { char -> char.code in 0x20..0x7E } }
