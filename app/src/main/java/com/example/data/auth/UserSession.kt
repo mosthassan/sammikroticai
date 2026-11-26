@@ -118,6 +118,7 @@ data class AgentPermissions(
 object RoleAccessPolicy {
     // Hard-restricted owner-only capabilities (NEVER accessible to DISTRIBUTOR_AGENT or POS_MERCHANT)
     fun canAccessRouterOsSettings(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
+    fun canAccessRouterOsTerminal(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessWifiSpectrum(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessPartnerEquityAndCapital(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessNetProfitReports(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER

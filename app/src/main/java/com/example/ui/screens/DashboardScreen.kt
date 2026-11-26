@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.Wifi
@@ -129,6 +130,7 @@ fun DashboardScreen(
     onNavigateToReports: () -> Unit,
     onNavigateToWifiSpectrum: () -> Unit = {},
     onNavigateToAiAssistant: () -> Unit = {},
+    onNavigateToTerminal: () -> Unit = {},
     onNavigateToCardStudio: () -> Unit = {},
     onOpenPosInbox: (Int) -> Unit = {},
     onNavigateToSubscription: () -> Unit = {},
@@ -140,6 +142,7 @@ fun DashboardScreen(
     val periodFilter by viewModel.selectedPeriodFilter.collectAsState()
     val invariantResult by viewModel.invariantResult.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
+    val activeRole by viewModel.activeRole.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
     val pendingPosInboxCount by viewModel.pendingPosInboxCount.collectAsState()
     val unreadNotificationsCount by viewModel.unreadNotificationsCount.collectAsState()
@@ -739,6 +742,88 @@ fun DashboardScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("سند صرف", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
+                }
+            }
+        }
+
+        // Owner-Only Quick Shortcut: Interactive RouterOS API Terminal
+        if (com.example.data.auth.RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { onNavigateToTerminal() }
+                        .testTag("dashboard_router_terminal_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = Color(0xFF0A1220)
+                    ),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        Color(0xFF34D399).copy(alpha = 0.45f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF34D399).copy(alpha = 0.15f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Terminal,
+                                contentDescription = "فتح تيرمينال RouterOS",
+                                tint = Color(0xFF34D399),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "تيرمينال RouterOS API",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = Color(0xFF34D399).copy(alpha = 0.14f),
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        Color(0xFF34D399).copy(alpha = 0.45f)
+                                    )
+                                ) {
+                                    Text(
+                                        text = "لمالك الشبكة",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFF34D399),
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "تنفيذ أوامر CLI مباشرة عبر RouterOS API مع مساعد الأوامر وحماية الأوامر التدميرية.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
+                            contentDescription = null,
+                            tint = Color(0xFF34D399),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }

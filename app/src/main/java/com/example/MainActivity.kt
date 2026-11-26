@@ -296,6 +296,7 @@ class MainActivity : FragmentActivity() {
 
                 var showCloudSyncSheet by rememberSaveable { mutableStateOf(false) }
                 var showAiAssistant by rememberSaveable { mutableStateOf(false) }
+                var pendingAiAssistantPrompt by rememberSaveable { mutableStateOf<String?>(null) }
                 var showSubscriptionScreen by rememberSaveable { mutableStateOf(false) }
                 var showAdminDashboard by rememberSaveable { mutableStateOf(false) }
                 var showTeamAccessCodesScreen by rememberSaveable { mutableStateOf(false) }
@@ -309,6 +310,7 @@ class MainActivity : FragmentActivity() {
                 var showDeviceMonitorScreen by rememberSaveable { mutableStateOf(false) }
                 var showHotspotUsersScreen by rememberSaveable { mutableStateOf(false) }
                 var showSmartEngineerScreen by rememberSaveable { mutableStateOf(false) }
+                var showRouterTerminalScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterLoginScreen by rememberSaveable { mutableStateOf(false) }
                 var isRouterSessionLoggedIn by rememberSaveable {
                     mutableStateOf(appViewModel.isOnboardingComplete.value && appViewModel.currentUser.value != null)
@@ -379,14 +381,19 @@ class MainActivity : FragmentActivity() {
                         showCloudAccountMenuDialog = false
                         showRouterLoginScreen = false
                         showSmartEngineerScreen = false
+                        showRouterTerminalScreen = false
+                        pendingAiAssistantPrompt = null
                         isRouterSessionLoggedIn = false
                         skipSplashAnimation = true
                         showSplashScreen = true
                     }
                 }
 
-                // Ensure selectedTabIndex is always valid for the current role
+                // Ensure selectedTabIndex is always valid for the current role & revoke owner-only terminal
                 LaunchedEffect(activeRole, visibleTabs) {
+                    if (!RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
+                        showRouterTerminalScreen = false
+                    }
                     if (activeRole == AppUserRole.DISTRIBUTOR_AGENT) {
                         val allowedIndices = visibleTabs.map { it.first }
                         if (selectedTabIndex !in allowedIndices) {
@@ -518,7 +525,18 @@ class MainActivity : FragmentActivity() {
                     )
                 } else if (showAiAssistant && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                     AIAssistantScreen(
-                        onNavigateBack = { showAiAssistant = false }
+                        onNavigateBack = { showAiAssistant = false },
+                        initialPrompt = pendingAiAssistantPrompt,
+                        onInitialPromptConsumed = { pendingAiAssistantPrompt = null }
+                    )
+                } else if (showRouterTerminalScreen && RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
+                    com.example.ui.terminal.RouterTerminalScreen(
+                        onNavigateBack = { showRouterTerminalScreen = false },
+                        onAnalyzeErrorWithSamAi = { sanitizedPrompt ->
+                            showRouterTerminalScreen = false
+                            pendingAiAssistantPrompt = sanitizedPrompt
+                            showAiAssistant = true
+                        }
                     )
                 } else if (showCardStudio && RoleAccessPolicy.canAccessCardStudioGeneration(activeRole)) {
                     com.example.ui.cardstudio.CardStudioScreen(
@@ -931,6 +949,11 @@ class MainActivity : FragmentActivity() {
                             onNavigateToRouterLogin = { showRouterLoginScreen = true },
                             onNavigateToHotspotUsers = { showHotspotUsersScreen = true },
                             onNavigateToSmartEngineer = { showSmartEngineerScreen = true },
+                            onNavigateToTerminal = {
+                                if (RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
+                                    showRouterTerminalScreen = true
+                                }
+                            },
                             onNavigateToSubscription = { showSubscriptionScreen = true },
                             modifier = modifier
                         )
@@ -952,6 +975,11 @@ class MainActivity : FragmentActivity() {
                                 selectedTabIndex = 7
                             },
                             onNavigateToAiAssistant = { showAiAssistant = true },
+                            onNavigateToTerminal = {
+                                if (RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
+                                    showRouterTerminalScreen = true
+                                }
+                            },
                             onNavigateToCardStudio = { selectedTabIndex = 6 },
                             onOpenPosInbox = { tab ->
                                 posInboxInitialTab = tab

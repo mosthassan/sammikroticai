@@ -114,6 +114,8 @@ import kotlinx.coroutines.delay
 fun AIAssistantScreen(
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
+    initialPrompt: String? = null,
+    onInitialPromptConsumed: () -> Unit = {},
     viewModel: AIAssistantViewModel = viewModel()
 ) {
     BackHandler { onNavigateBack() }
@@ -145,6 +147,15 @@ fun AIAssistantScreen(
 
     LaunchedEffect(Unit) {
         viewModel.refreshLiveRouterContext(forceRefresh = false)
+    }
+
+    LaunchedEffect(initialPrompt) {
+        val prompt = initialPrompt?.trim()
+        if (!prompt.isNullOrBlank()) {
+            viewModel.switchMode(AssistantMode.NETWORK_COPILOT)
+            viewModel.sendMessage(prompt)
+            onInitialPromptConsumed()
+        }
     }
 
     LaunchedEffect(feedbackNotice) {

@@ -1774,6 +1774,271 @@ class MikrotikApiClient(
             sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size
         )
     }
+
+    /**
+     * Executes an interactive RouterOS Terminal command directly over the native RouterOS API
+     * binary TCP protocol with live `!re` streaming, `!trap` reporting, and real `/cancel` support.
+     */
+    suspend fun executeTerminalCommandStreaming(
+        parsed: com.example.domain.network.RouterOsTerminalEngine.ParsedTerminalCommand,
+        onHandleReady: (TerminalExecutionHandle) -> Unit = {},
+        onRow: (Map<String, String>) -> Unit = {},
+        onTrap: (String) -> Unit = {},
+        onInfo: (String) -> Unit = {}
+    ): Result<TerminalCommandExecutionSummary> = withContext(Dispatchers.IO) {
+        if (host.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("لم يتم تحديد عنوان IP للراوتر النشط."))
+        }
+        val socket = Socket()
+        val writeLock = Any()
+        val cancelRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cancelSent = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        try {
+            socket.connect(InetSocketAddress(host, apiPort), 6_000)
+            socket.soTimeout = 6_000
+            val inStream = socket.getInputStream()
+            val outStream = socket.getOutputStream()
+
+            loginRouterOs(inStream, outStream)
+
+            // Two-step resolution when CLI used `where` on `set`/`remove`/`enable`/`disable`
+            if (parsed.requiresIdResolution) {
+                val handle = TerminalExecutionHandle {
+                    cancelRequested.set(true)
+                    runCatching { socket.close() }
+                }
+                onHandleReady(handle)
+
+                val lookupWords = buildList {
+                    add("${parsed.resourcePath}/print")
+                    add("=.proplist=.id,name,user,address")
+                    addAll(parsed.queryWords)
+                }
+                val matchedRows = executeCommand(inStream, outStream, lookupWords)
+                if (matchedRows.isEmpty()) {
+                    onInfo("لم يتم العثور على أي سجل مطابق للشرط في ${parsed.resourcePath}.")
+                    return@withContext Result.success(
+                        TerminalCommandExecutionSummary(
+                            rows = emptyList(),
+                            trapError = null,
+                            wasCancelled = false,
+                            affectedCount = 0
+                        )
+                    )
+                }
+
+                var affected = 0
+                var lastTrap: String? = null
+                for (row in matchedRows) {
+                    if (cancelRequested.get() || !currentCoroutineContext().isActive) {
+                        return@withContext Result.success(
+                            TerminalCommandExecutionSummary(
+                                rows = emptyList(),
+                                trapError = lastTrap,
+                                wasCancelled = true,
+                                affectedCount = affected
+                            )
+                        )
+                    }
+                    val targetId = row[".id"]?.takeIf { it.isNotBlank() } ?: continue
+                    val mutationWords = buildList {
+                        add(parsed.apiPath)
+                        add("=.id=$targetId")
+                        addAll(parsed.paramWords)
+                    }
+                    try {
+                        executeCommand(inStream, outStream, mutationWords)
+                        affected++
+                    } catch (e: Exception) {
+                        val msg = e.message?.removePrefix("خطأ من الراوتر: ") ?: "فشل تنفيذ الأمر على $targetId"
+                        lastTrap = msg
+                        onTrap(msg)
+                    }
+                }
+                onInfo("تم تنفيذ ${parsed.apiPath} بنجاح على $affected من أصل ${matchedRows.size} سجل مطابق.")
+                return@withContext Result.success(
+                    TerminalCommandExecutionSummary(
+                        rows = emptyList(),
+                        trapError = lastTrap,
+                        wasCancelled = false,
+                        affectedCount = affected
+                    )
+                )
+            }
+
+            // Standard or continuous streaming command with unique .tag and real RouterOS /cancel support
+            val tag = "term_${System.nanoTime()}"
+            val sendCancelNow: () -> Unit = {
+                cancelRequested.set(true)
+                if (cancelSent.compareAndSet(false, true)) {
+                    runCatching {
+                        synchronized(writeLock) {
+                            if (!socket.isClosed) {
+                                writeSentence(outStream, listOf("/cancel", "=tag=$tag"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            onHandleReady(
+                TerminalExecutionHandle {
+                    Thread {
+                        sendCancelNow()
+                        runCatching { Thread.sleep(1_800) }
+                        if (!socket.isClosed) {
+                            runCatching { socket.close() }
+                        }
+                    }.apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            )
+
+            socket.soTimeout = 1_200
+            val taggedWords = parsed.apiWords + ".tag=$tag"
+            synchronized(writeLock) {
+                writeSentence(outStream, taggedWords)
+            }
+
+            val rows = mutableListOf<Map<String, String>>()
+            var trapMessage: String? = null
+            var wasCancelled = false
+            val startedAtMs = System.currentTimeMillis()
+            var cancelIssuedAtMs = 0L
+            val maxSingleShotWaitMs = 25_000L
+            val maxCollectedRows = 800
+
+            while (true) {
+                if (!currentCoroutineContext().isActive && !cancelRequested.get()) {
+                    sendCancelNow()
+                    cancelIssuedAtMs = System.currentTimeMillis()
+                }
+                if (cancelRequested.get() && cancelIssuedAtMs == 0L) {
+                    cancelIssuedAtMs = System.currentTimeMillis()
+                }
+
+                val sentence = try {
+                    readSentence(inStream)
+                } catch (_: java.net.SocketTimeoutException) {
+                    val now = System.currentTimeMillis()
+                    if (cancelRequested.get()) {
+                        if (now - cancelIssuedAtMs >= 1_500L) {
+                            wasCancelled = true
+                            break
+                        }
+                        continue
+                    }
+                    if (!parsed.isContinuousCommand && now - startedAtMs >= maxSingleShotWaitMs) {
+                        sendCancelNow()
+                        val timeoutMsg = "انتهت مهلة انتظار استجابة الراوتر للأمر (${maxSingleShotWaitMs / 1000} ثانية)."
+                        trapMessage = timeoutMsg
+                        onTrap(timeoutMsg)
+                        break
+                    }
+                    continue
+                } catch (e: EOFException) {
+                    if (cancelRequested.get()) {
+                        wasCancelled = true
+                        break
+                    }
+                    if (parsed.apiPath == "/system/reboot" || parsed.apiPath == "/system/shutdown") {
+                        onInfo("أغلق الراوتر الاتصال أثناء تنفيذ ${parsed.apiPath}.")
+                        break
+                    }
+                    throw e
+                } catch (e: java.net.SocketException) {
+                    if (cancelRequested.get()) {
+                        wasCancelled = true
+                        break
+                    }
+                    if (parsed.apiPath == "/system/reboot" || parsed.apiPath == "/system/shutdown") {
+                        onInfo("أغلق الراوتر الاتصال أثناء تنفيذ ${parsed.apiPath}.")
+                        break
+                    }
+                    throw e
+                }
+
+                if (sentence.isEmpty()) continue
+                val type = sentence.firstOrNull().orEmpty()
+                val sentenceTag = sentence.firstOrNull { it.startsWith(".tag=") }?.removePrefix(".tag=")
+
+                when (type) {
+                    "!re" -> {
+                        val map = linkedMapOf<String, String>()
+                        for (w in sentence.drop(1)) {
+                            if (w.startsWith("=")) {
+                                val eqIdx = w.indexOf('=', 1)
+                                if (eqIdx > 1) {
+                                    map[w.substring(1, eqIdx)] = w.substring(eqIdx + 1)
+                                }
+                            }
+                        }
+                        if (rows.size < maxCollectedRows) {
+                            rows.add(map)
+                        }
+                        onRow(map)
+                    }
+                    "!trap" -> {
+                        val msg = sentence.firstOrNull { it.startsWith("=message=") }
+                            ?.removePrefix("=message=")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "API Trap Error"
+                        if (cancelRequested.get() && msg.contains("interrupted", ignoreCase = true)) {
+                            wasCancelled = true
+                        } else {
+                            trapMessage = msg
+                            onTrap(msg)
+                        }
+                    }
+                    "!fatal" -> {
+                        val msg = sentence.drop(1).joinToString(" ").ifBlank { "أغلق الراوتر الجلسة (!fatal)" }
+                        trapMessage = msg
+                        onTrap(msg)
+                        break
+                    }
+                    "!done" -> {
+                        if (sentenceTag == null || sentenceTag == tag) {
+                            val retVal = sentence.firstOrNull { it.startsWith("=ret=") }?.removePrefix("=ret=")
+                            if (!retVal.isNullOrBlank()) {
+                                onInfo("تم التنفيذ بنجاح (ret=$retVal).")
+                            }
+                            if (cancelRequested.get()) {
+                                wasCancelled = true
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            Result.success(
+                TerminalCommandExecutionSummary(
+                    rows = rows,
+                    trapError = trapMessage,
+                    wasCancelled = wasCancelled,
+                    affectedCount = rows.size
+                )
+            )
+        } catch (e: Exception) {
+            if (cancelRequested.get()) {
+                Result.success(
+                    TerminalCommandExecutionSummary(
+                        rows = emptyList(),
+                        trapError = null,
+                        wasCancelled = true,
+                        affectedCount = 0
+                    )
+                )
+            } else {
+                Result.failure(e)
+            }
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
 }
 
 object RouterBackupScriptBuilder {
@@ -1947,6 +2212,21 @@ object RouterBackupScriptBuilder {
         return sb.toString()
     }
 }
+
+/**
+ * Thread-safe handle allowing the Terminal UI (`Ctrl+C`) to send RouterOS API `/cancel`
+ * to an actively streaming command (e.g., `ping` or `monitor-traffic`).
+ */
+fun interface TerminalExecutionHandle {
+    fun cancel()
+}
+
+data class TerminalCommandExecutionSummary(
+    val rows: List<Map<String, String>>,
+    val trapError: String?,
+    val wasCancelled: Boolean,
+    val affectedCount: Int
+)
 
 /**
  * Snapshot of a MikroTik RouterOS configuration and Hotspot vouchers `.rsc` export.

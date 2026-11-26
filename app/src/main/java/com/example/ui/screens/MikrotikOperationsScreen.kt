@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
@@ -115,12 +116,14 @@ fun MikrotikOperationsScreen(
     onNavigateToRouterLogin: () -> Unit = {},
     onNavigateToHotspotUsers: () -> Unit = {},
     onNavigateToSmartEngineer: () -> Unit = {},
+    onNavigateToTerminal: () -> Unit = {},
     onNavigateToSubscription: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val telemetry by networkRepository.telemetry.collectAsState()
     val devices by networkRepository.devices.collectAsState()
     val activeRouter by viewModel.activeRouterProfile.collectAsState()
+    val activeRole by viewModel.activeRole.collectAsState()
     val liveInterfaces by viewModel.liveInterfaces.collectAsState()
     val selectedIface by viewModel.selectedInterfaceTraffic.collectAsState()
     val cardQuota by viewModel.cardQuotaTelemetry.collectAsState()
@@ -143,96 +146,130 @@ fun MikrotikOperationsScreen(
         }
     }
 
-    val services = listOf(
-        ServiceGridItem(
-            title = "بوابة تسجيل ودخول الراوترات",
-            icon = Icons.Default.VpnKey,
-            iconColor = SemanticWarningAmber,
-            iconBgColor = SemanticWarningAmber.copy(alpha = 0.14f),
-            tag = "service_router_login",
-            onClick = onNavigateToRouterLogin
-        ),
-        ServiceGridItem(
-            title = "مراقبة الأجهزة والـ ARP",
-            icon = Icons.Default.Router,
-            iconColor = MikroTikCyan,
-            iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
-            tag = "service_device_monitor",
-            onClick = onNavigateToDeviceMonitor
-        ),
-        ServiceGridItem(
-            title = "تصاميم واستوديو الكروت",
-            icon = Icons.Default.Style,
-            iconColor = SamSecondaryBlue,
-            iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
-            tag = "service_card_studio",
-            onClick = onNavigateToCardStudio
-        ),
-        ServiceGridItem(
-            title = "طيف وقنوات WiFi الميداني",
-            icon = Icons.Default.WifiTethering,
-            iconColor = Color(0xFF6366F1),
-            iconBgColor = Color(0xFF6366F1).copy(alpha = 0.14f),
-            tag = "service_wifi_spectrum",
-            onClick = onNavigateToWifiSpectrum
-        ),
-        ServiceGridItem(
-            title = "مساعد سام الذكي",
-            icon = Icons.Default.AutoAwesome,
-            iconColor = AiGeminiPurple,
-            iconBgColor = AiGeminiPurple.copy(alpha = 0.14f),
-            tag = "service_ai_assistant",
-            onClick = onNavigateToAiAssistant
-        ),
-        ServiceGridItem(
-            title = "توليد الكروت ⚡",
-            icon = Icons.Default.Bolt,
-            iconColor = MikroTikCyan,
-            iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
-            tag = "service_card_generator",
-            onClick = onNavigateToQuickCardGenerator
-        ),
-        ServiceGridItem(
-            title = "نظام اليوزرمجر (UserManager)",
-            icon = Icons.Default.People,
-            iconColor = SamSecondaryBlue,
-            iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
-            tag = "service_user_manager",
-            onClick = onNavigateToCardStudio
-        ),
-        ServiceGridItem(
-            title = "مهندس سام الذكي",
-            icon = Icons.Rounded.Engineering,
-            iconColor = StatusOnline,
-            iconBgColor = StatusOnline.copy(alpha = 0.14f),
-            tag = "service_smart_engineer",
-            onClick = onNavigateToSmartEngineer
-        ),
-        ServiceGridItem(
-            title = "النسخ الاحتياطي السحابي",
-            icon = Icons.Default.CloudUpload,
-            iconColor = Color(0xFF0D9488),
-            iconBgColor = Color(0xFF0D9488).copy(alpha = 0.14f),
-            tag = "service_backup",
-            onClick = onNavigateToCloudSync
-        ),
-        ServiceGridItem(
-            title = "سجل الأنشطة الحديثة",
-            icon = Icons.Default.History,
-            iconColor = Color(0xFFEC4899),
-            iconBgColor = Color(0xFFEC4899).copy(alpha = 0.14f),
-            tag = "service_activity_log",
-            onClick = onNavigateToDeviceMonitor
-        ),
-        ServiceGridItem(
-            title = "الاشتراك والباقات",
-            icon = Icons.Default.WorkspacePremium,
-            iconColor = Color(0xFFFFD700),
-            iconBgColor = Color(0xFFFFD700).copy(alpha = 0.16f),
-            tag = "service_subscription_plans",
-            onClick = onNavigateToSubscription
+    val services = buildList {
+        add(
+            ServiceGridItem(
+                title = "بوابة تسجيل ودخول الراوترات",
+                icon = Icons.Default.VpnKey,
+                iconColor = SemanticWarningAmber,
+                iconBgColor = SemanticWarningAmber.copy(alpha = 0.14f),
+                tag = "service_router_login",
+                onClick = onNavigateToRouterLogin
+            )
         )
-    )
+        if (com.example.data.auth.RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
+            add(
+                ServiceGridItem(
+                    title = "تيرمينال RouterOS",
+                    icon = Icons.Default.Terminal,
+                    iconColor = Color(0xFF34D399),
+                    iconBgColor = Color(0xFF34D399).copy(alpha = 0.14f),
+                    tag = "service_router_terminal",
+                    onClick = onNavigateToTerminal
+                )
+            )
+        }
+        add(
+            ServiceGridItem(
+                title = "مراقبة الأجهزة والـ ARP",
+                icon = Icons.Default.Router,
+                iconColor = MikroTikCyan,
+                iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
+                tag = "service_device_monitor",
+                onClick = onNavigateToDeviceMonitor
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "تصاميم واستوديو الكروت",
+                icon = Icons.Default.Style,
+                iconColor = SamSecondaryBlue,
+                iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
+                tag = "service_card_studio",
+                onClick = onNavigateToCardStudio
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "طيف وقنوات WiFi الميداني",
+                icon = Icons.Default.WifiTethering,
+                iconColor = Color(0xFF6366F1),
+                iconBgColor = Color(0xFF6366F1).copy(alpha = 0.14f),
+                tag = "service_wifi_spectrum",
+                onClick = onNavigateToWifiSpectrum
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "مساعد سام الذكي",
+                icon = Icons.Default.AutoAwesome,
+                iconColor = AiGeminiPurple,
+                iconBgColor = AiGeminiPurple.copy(alpha = 0.14f),
+                tag = "service_ai_assistant",
+                onClick = onNavigateToAiAssistant
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "توليد الكروت ⚡",
+                icon = Icons.Default.Bolt,
+                iconColor = MikroTikCyan,
+                iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
+                tag = "service_card_generator",
+                onClick = onNavigateToQuickCardGenerator
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "نظام اليوزرمجر (UserManager)",
+                icon = Icons.Default.People,
+                iconColor = SamSecondaryBlue,
+                iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
+                tag = "service_user_manager",
+                onClick = onNavigateToCardStudio
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "مهندس سام الذكي",
+                icon = Icons.Rounded.Engineering,
+                iconColor = StatusOnline,
+                iconBgColor = StatusOnline.copy(alpha = 0.14f),
+                tag = "service_smart_engineer",
+                onClick = onNavigateToSmartEngineer
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "النسخ الاحتياطي السحابي",
+                icon = Icons.Default.CloudUpload,
+                iconColor = Color(0xFF0D9488),
+                iconBgColor = Color(0xFF0D9488).copy(alpha = 0.14f),
+                tag = "service_backup",
+                onClick = onNavigateToCloudSync
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "سجل الأنشطة الحديثة",
+                icon = Icons.Default.History,
+                iconColor = Color(0xFFEC4899),
+                iconBgColor = Color(0xFFEC4899).copy(alpha = 0.14f),
+                tag = "service_activity_log",
+                onClick = onNavigateToDeviceMonitor
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "الاشتراك والباقات",
+                icon = Icons.Default.WorkspacePremium,
+                iconColor = Color(0xFFFFD700),
+                iconBgColor = Color(0xFFFFD700).copy(alpha = 0.16f),
+                tag = "service_subscription_plans",
+                onClick = onNavigateToSubscription
+            )
+        )
+    }
 
     LazyColumn(
         modifier = modifier
