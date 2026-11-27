@@ -124,6 +124,11 @@ fun NetworkDevicesScreen(
     val devices by networkRepository.devices.collectAsState()
     val arpDevices by networkRepository.arpDiscoveredDevices.collectAsState()
     val neighbors by networkRepository.neighbors.collectAsState()
+    val deepDiscoverySnapshot by networkRepository.deepDiscoverySnapshot.collectAsState()
+    val pingSweepProgress by networkRepository.pingSweepProgress.collectAsState()
+    val cloudSyncState by networkRepository.cloudSyncState.collectAsState()
+    val configuredSubnets by networkRepository.subnets.collectAsState()
+    val networkConfig by networkRepository.config.collectAsState()
     val activeRouterHost by networkRepository.activeRouterHost.collectAsState()
     val isRouterReachable by networkRepository.isRouterReachable.collectAsState()
     val lastSyncTimeText by networkRepository.lastSyncTimeText.collectAsState()
@@ -131,11 +136,11 @@ fun NetworkDevicesScreen(
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedStatusFilter by remember { mutableStateOf<DeviceStatus?>(null) }
-    var activeSubTab by remember { mutableIntStateOf(0) } // 0: Monitored, 1: ARP, 2: Neighbors, 3: VLANs
+    var activeSubTab by remember { mutableIntStateOf(0) } // 0: Monitored, 1: Deep Discovery, 2: Neighbors, 3: VLANs
     var isPingingAll by remember { mutableStateOf(false) }
 
-    var isLoadingArp by remember { mutableStateOf(false) }
-    var arpErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isLoadingDeep by remember { mutableStateOf(false) }
+    var deepErrorMessage by remember { mutableStateOf<String?>(null) }
     var isLoadingNeighbors by remember { mutableStateOf(false) }
     var neighborsErrorMessage by remember { mutableStateOf<String?>(null) }
     var vlanSnapshot by remember { mutableStateOf<VlanTelemetrySnapshot?>(networkRepository.getCachedVlanTelemetryIfFresh()) }
@@ -145,6 +150,7 @@ fun NetworkDevicesScreen(
     var isAddingDevice by remember { mutableStateOf(false) }
     var deviceToEdit by remember { mutableStateOf<NetworkDevice?>(null) }
     var isCloningDevice by remember { mutableStateOf(false) }
+    var isPreFilledNewDevice by remember { mutableStateOf(false) }
     var deviceToDelete by remember { mutableStateOf<NetworkDevice?>(null) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showLimitDialog by remember { mutableStateOf(false) }
@@ -176,16 +182,21 @@ fun NetworkDevicesScreen(
         }
     }
 
-    fun triggerRefreshArp() {
-        if (isLoadingArp) return
+    fun triggerRefreshDeepDiscovery() {
+        if (isLoadingDeep) return
         scope.launch {
-            isLoadingArp = true
-            arpErrorMessage = null
-            val res = networkRepository.refreshArpFromRouter()
+            isLoadingDeep = true
+            isLoadingNeighbors = true
+            deepErrorMessage = null
+            neighborsErrorMessage = null
+            val res = networkRepository.refreshDeepDiscovery()
             res.onFailure { err ->
-                arpErrorMessage = err.localizedMessage ?: "تعذر جلب جدول ARP من الراوتر"
+                val msg = err.localizedMessage ?: "تعذر تنفيذ الاكتشاف العميق من الراوتر"
+                deepErrorMessage = msg
+                neighborsErrorMessage = msg
             }
-            isLoadingArp = false
+            isLoadingDeep = false
+            isLoadingNeighbors = false
         }
     }
 
@@ -206,36 +217,19 @@ fun NetworkDevicesScreen(
     }
 
     fun triggerRefreshDiscovery() {
-        scope.launch {
-            isLoadingArp = true
-            isLoadingNeighbors = true
-            arpErrorMessage = null
-            neighborsErrorMessage = null
-            val arpDeferred = async { networkRepository.refreshArpFromRouter() }
-            val neighborsDeferred = async { networkRepository.refreshNeighborsFromRouter() }
-            arpDeferred.await().onFailure { err ->
-                arpErrorMessage = err.localizedMessage ?: "تعذر جلب جدول ARP"
-            }
-            neighborsDeferred.await().onFailure { err ->
-                neighborsErrorMessage = err.localizedMessage ?: "تعذر جلب الجيران"
-            }
-            isLoadingArp = false
-            isLoadingNeighbors = false
-            if (activeSubTab == 3) {
-                triggerRefreshVlans(forceRefresh = true)
-            }
+        triggerRefreshDeepDiscovery()
+        if (activeSubTab == 3) {
+            triggerRefreshVlans(forceRefresh = true)
         }
     }
 
     LaunchedEffect(Unit) {
-        triggerRefreshDiscovery()
+        triggerRefreshDeepDiscovery()
     }
 
     LaunchedEffect(activeSubTab) {
-        if (activeSubTab == 1 && arpDevices.isEmpty() && !isLoadingArp) {
-            triggerRefreshArp()
-        } else if (activeSubTab == 2 && neighbors.isEmpty() && !isLoadingNeighbors) {
-            triggerRefreshNeighbors()
+        if ((activeSubTab == 1 || activeSubTab == 2) && deepDiscoverySnapshot == null && !isLoadingDeep) {
+            triggerRefreshDeepDiscovery()
         } else if (activeSubTab == 3) {
             triggerRefreshVlans(forceRefresh = false)
         }
@@ -369,6 +363,40 @@ fun NetworkDevicesScreen(
                         tint = MikroTikCyan
                     )
                 }
+
+                val syncColor = when {
+                    cloudSyncState.isSyncing -> MikroTikCyan
+                    cloudSyncState.isCloudSynced -> StatusOnline
+                    else -> TextSecondaryDark
+                }
+                Surface(
+                    color = Color(0xFF0C243C),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, syncColor.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .clickable(enabled = !cloudSyncState.isSyncing) {
+                            scope.launch {
+                                networkRepository.syncDevicesToCloudNow()
+                                    .onSuccess { msg ->
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(context, err.localizedMessage ?: "تعذرت المزامنة السحابية", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                        }
+                        .testTag("btn_cloud_sync_devices")
+                ) {
+                    Text(
+                        text = if (cloudSyncState.isSyncing) "مزامنة..." else if (cloudSyncState.isCloudSynced) "سحابي ✓" else "مزامنة",
+                        color = syncColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
 
                 val pillColor = when (isRouterReachable) {
                     true -> StatusOnline
@@ -525,10 +553,11 @@ fun NetworkDevicesScreen(
             Tab(
                 selected = activeSubTab == 1,
                 onClick = { activeSubTab = 1 },
-                modifier = Modifier.testTag("tab_arp_table"),
+                modifier = Modifier.testTag("tab_deep_discovery"),
                 text = {
+                    val badgeCount = deepDiscoverySnapshot?.infraCandidateCount ?: arpDevices.size
                     Text(
-                        "ARP\n(${arpDevices.size})",
+                        "اكتشاف عميق\n($badgeCount)",
                         fontWeight = if (activeSubTab == 1) FontWeight.Bold else FontWeight.Medium,
                         color = if (activeSubTab == 1) MikroTikCyan else TextSecondaryDark,
                         fontSize = 10.sp,
@@ -573,7 +602,7 @@ fun NetworkDevicesScreen(
         }
 
         if (isPingingAll ||
-            (activeSubTab == 1 && isLoadingArp) ||
+            (activeSubTab == 1 && isLoadingDeep) ||
             (activeSubTab == 2 && isLoadingNeighbors) ||
             (activeSubTab == 3 && isLoadingVlans)
         ) {
@@ -652,71 +681,53 @@ fun NetworkDevicesScreen(
                 }
 
                 1 -> {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        DiscoveryHeaderBar(
-                            icon = Icons.Default.Lan,
-                            text = if (isLoadingArp) {
-                                "جاري جلب جدول ARP من الراوتر (/ip/arp/print)..."
-                            } else {
-                                "${filteredArp.size} عنوان مكتشف في جدول ARP الحقيقي"
-                            },
-                            onRefresh = { triggerRefreshArp() }
-                        )
-
-                        if (arpErrorMessage != null) {
-                            DiscoveryErrorBanner(
-                                message = arpErrorMessage.orEmpty(),
-                                onRetry = { triggerRefreshArp() }
-                            )
-                        }
-
-                        if (filteredArp.isEmpty() && !isLoadingArp) {
-                            EmptyDevicesPlaceholder(
-                                icon = Icons.Default.Lan,
-                                message = "لا توجد سجلات ARP مكتشفة حالياً. اضغط تحديث للاتصال بالراوتر."
-                            )
-                        } else {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                contentPadding = PaddingValues(bottom = 8.dp)
-                            ) {
-                                items(filteredArp, key = { it.id }) { arp ->
-                                    ArpDiscoveredCard(
-                                        device = arp,
-                                        isAlreadyMonitored = arp.ipAddress.trim() in monitoredIps,
-                                        onAddToList = {
-                                            scope.launch {
-                                                when (val result = networkRepository.importFromArp(arp)) {
-                                                    is DeviceSaveResult.Success -> {
-                                                        Toast.makeText(context, "تمت إضافة ${arp.name} للمراقبة بنجاح", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                    is DeviceSaveResult.IpConflict -> {
-                                                        Toast.makeText(
-                                                            context,
-                                                            "تنبيه تضارب IP: العنوان مستخدم مسبقاً بواسطة (${result.conflictingDevice.name})",
-                                                            Toast.LENGTH_LONG
-                                                        ).show()
-                                                    }
-                                                    is DeviceSaveResult.LimitReached -> {
-                                                        showLimitDialog = true
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        onOpenInBrowser = {
-                                            val url = "http://${arp.ipAddress}"
-                                            runCatching {
-                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                            }.onFailure {
-                                                Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    )
+                    DeepDiscoveryTabSection(
+                        snapshot = deepDiscoverySnapshot,
+                        isLoading = isLoadingDeep,
+                        errorMessage = deepErrorMessage,
+                        searchQuery = searchQuery,
+                        configuredSubnets = configuredSubnets,
+                        approvedSubnet = networkConfig.approvedSubnet,
+                        pingSweepProgress = pingSweepProgress,
+                        onRefresh = { triggerRefreshDeepDiscovery() },
+                        onStartPingSweep = { cidr ->
+                            scope.launch {
+                                val res = networkRepository.runManagementSubnetPingSweep(cidr)
+                                res.onSuccess { snap ->
+                                    Toast.makeText(
+                                        context,
+                                        "اكتمل مسح الرنج: ${snap.infraCandidateCount} جهاز بنية تحتية • ${snap.hiddenBehindNanoCount} خلف نانو",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        err.localizedMessage ?: "تعذر تنفيذ مسح الرنج",
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 }
                             }
+                        },
+                        onCancelPingSweep = { networkRepository.cancelPingSweep() },
+                        onDocumentCandidate = { candidate ->
+                            if (!licenseManager.canCreateDevice(devices.size)) {
+                                showLimitDialog = true
+                            } else {
+                                deviceToEdit = candidate.toPreFilledNetworkDevice()
+                                isCloningDevice = false
+                                isPreFilledNewDevice = true
+                                isAddingDevice = true
+                            }
+                        },
+                        onOpenInBrowser = { ip ->
+                            val url = "http://$ip"
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }.onFailure {
+                                Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
+                            }
                         }
-                    }
+                    )
                 }
 
                 2 -> {
@@ -934,14 +945,25 @@ fun NetworkDevicesScreen(
 
     // Dialogs
     if (isAddingDevice || deviceToEdit != null) {
+        val availableSubnetCidrs = remember(deepDiscoverySnapshot, configuredSubnets, networkConfig) {
+            buildList {
+                deepDiscoverySnapshot?.routerSubnets?.forEach { add(it) }
+                configuredSubnets.map { it.cidr.trim() }.filter { it.contains("/") }.forEach { add(it) }
+                if (networkConfig.approvedSubnet.contains("/")) add(networkConfig.approvedSubnet.trim())
+            }.distinct()
+        }
         AddEditDeviceDialog(
             device = deviceToEdit,
             isCloning = isCloningDevice,
+            isPreFilledNew = isPreFilledNewDevice,
             existingDevices = devices,
+            liveRouterOccupancy = deepDiscoverySnapshot?.liveOccupancyByIp.orEmpty(),
+            availableSubnets = availableSubnetCidrs,
             onDismiss = {
                 isAddingDevice = false
                 deviceToEdit = null
                 isCloningDevice = false
+                isPreFilledNewDevice = false
             },
             onSave = { updated ->
                 scope.launch {
@@ -950,7 +972,8 @@ fun NetworkDevicesScreen(
                             isAddingDevice = false
                             deviceToEdit = null
                             isCloningDevice = false
-                            Toast.makeText(context, "تم حفظ بيانات الجهاز بحالة (لم يُفحص بعد)", Toast.LENGTH_SHORT).show()
+                            isPreFilledNewDevice = false
+                            Toast.makeText(context, "تم حفظ وتوثيق الجهاز (${updated.name}) بنجاح", Toast.LENGTH_SHORT).show()
                         }
                         is DeviceSaveResult.IpConflict -> {
                             Toast.makeText(context, "خطأ: عنوان الـ IP مستخدم مسبقاً (${result.conflictingDevice.name})", Toast.LENGTH_LONG).show()
@@ -998,6 +1021,9 @@ fun NetworkDevicesScreen(
                 scope.launch {
                     networkRepository.importDevicesFromJson(json)
                 }
+            },
+            onImportWithReport = { json ->
+                networkRepository.importDevicesFromJsonWithReport(json)
             },
             onDismissRequest = { showBackupDialog = false }
         )

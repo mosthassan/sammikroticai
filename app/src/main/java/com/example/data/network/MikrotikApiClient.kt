@@ -1,8 +1,12 @@
 package com.example.data.network
 
 import android.util.Base64
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -896,6 +900,170 @@ class MikrotikApiClient(
                 )
                 parsePingSentences(cleanIp, rows, probeCount)
             }
+        }
+    }
+
+    /**
+     * Fetches all discovery tables in a SINGLE authenticated MikroTik API session
+     * (with RouterOS v7 REST API fallback) to uncover hidden Access Points behind
+     * non-WDS Ubiquiti NanoStation bridges and provide live IP occupancy protection.
+     */
+    suspend fun fetchDeepDiscoveryBundle(): Result<com.example.domain.network.RawRouterDiscoveryBundle> =
+        withContext(Dispatchers.IO) {
+            val socketResult = runCatching {
+                withAuthenticatedApiSocket(readTimeoutMs = 12_000) { inStream, outStream ->
+                    val neighbors = runCatching {
+                        executeCommand(inStream, outStream, listOf("/ip/neighbor/print"))
+                    }.getOrDefault(emptyList())
+                    val arp = runCatching {
+                        executeCommand(inStream, outStream, listOf("/ip/arp/print"))
+                    }.getOrDefault(emptyList())
+                    val dhcp = runCatching {
+                        executeCommand(inStream, outStream, listOf("/ip/dhcp-server/lease/print"))
+                    }.getOrDefault(emptyList())
+                    val bindings = runCatching {
+                        executeCommand(inStream, outStream, listOf("/ip/hotspot/ip-binding/print"))
+                    }.getOrDefault(emptyList())
+                    val addresses = runCatching {
+                        executeCommand(inStream, outStream, listOf("/ip/address/print"))
+                    }.getOrDefault(emptyList())
+                    val hotspotActive = runCatching {
+                        executeCommand(inStream, outStream, listOf("/ip/hotspot/active/print"))
+                    }.getOrDefault(emptyList())
+                    val cpuLoad = runCatching {
+                        executeCommand(inStream, outStream, listOf("/system/resource/print"))
+                            .firstOrNull()?.get("cpu-load")?.trim()?.toIntOrNull()
+                    }.getOrNull()
+
+                    com.example.domain.network.RawRouterDiscoveryBundle(
+                        neighborRows = neighbors,
+                        arpRows = arp,
+                        dhcpLeaseRows = dhcp,
+                        hotspotBindingRows = bindings,
+                        ipAddressRows = addresses,
+                        hotspotActiveRows = hotspotActive,
+                        routerCpuLoad = cpuLoad,
+                        fetchedAtMs = System.currentTimeMillis()
+                    )
+                }
+            }
+            if (socketResult.isSuccess) return@withContext socketResult
+
+            val restResult = runCatching {
+                val authHeader = basicAuthHeader()
+                fun getRestRows(path: String): List<Map<String, String>> {
+                    val arr = httpGetJsonArray(path, authHeader)
+                    val rows = ArrayList<Map<String, String>>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val map = HashMap<String, String>()
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            map[key] = obj.optString(key, "")
+                        }
+                        rows.add(map)
+                    }
+                    return rows
+                }
+
+                val arp = getRestRows("/rest/ip/arp")
+                val neighbors = runCatching { getRestRows("/rest/ip/neighbor") }.getOrDefault(emptyList())
+                val dhcp = runCatching { getRestRows("/rest/ip/dhcp-server/lease") }.getOrDefault(emptyList())
+                val bindings = runCatching { getRestRows("/rest/ip/hotspot/ip-binding") }.getOrDefault(emptyList())
+                val addresses = runCatching { getRestRows("/rest/ip/address") }.getOrDefault(emptyList())
+                val hotspotActive = runCatching { getRestRows("/rest/ip/hotspot/active") }.getOrDefault(emptyList())
+
+                com.example.domain.network.RawRouterDiscoveryBundle(
+                    neighborRows = neighbors,
+                    arpRows = arp,
+                    dhcpLeaseRows = dhcp,
+                    hotspotBindingRows = bindings,
+                    ipAddressRows = addresses,
+                    hotspotActiveRows = hotspotActive,
+                    routerCpuLoad = null,
+                    fetchedAtMs = System.currentTimeMillis()
+                )
+            }
+            if (restResult.isSuccess) return@withContext restResult
+
+            Result.failure(
+                Exception(
+                    "تعذر تنفيذ الاكتشاف العميق من الراوتر: " +
+                        (socketResult.exceptionOrNull()?.message ?: restResult.exceptionOrNull()?.message ?: "فشل الاتصال بالراوتر")
+                )
+            )
+        }
+
+    /**
+     * Safely probes a capped list of management-subnet host IPs (<= 254) directly from the router
+     * to wake up silent static-IP Access Points behind non-WDS bridges so they populate ARP.
+     * Guards router health by aborting if CPU load exceeds 80% and honors coroutine cancellation.
+     */
+    suspend fun pingSubnetSweepFromRouter(
+        targetIps: List<String>,
+        onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> }
+    ): Result<Set<String>> = withContext(Dispatchers.IO) {
+        val safeTargets = targetIps
+            .map { it.trim() }
+            .filter { com.example.domain.network.IpConflictGuard.isValidIpv4(it) }
+            .distinct()
+            .take(254)
+        if (safeTargets.isEmpty()) return@withContext Result.success(emptySet())
+
+        // Pre-flight CPU safety check
+        val cpuCheck = runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 6_000) { inStream, outStream ->
+                executeCommand(inStream, outStream, listOf("/system/resource/print"))
+                    .firstOrNull()?.get("cpu-load")?.trim()?.toIntOrNull()
+            }
+        }
+        val cpuLoad = cpuCheck.getOrNull()
+        if (cpuLoad != null && cpuLoad > 80) {
+            return@withContext Result.failure(
+                IllegalStateException("حمل المعالج مرتفع حالياً ($cpuLoad%) — تم إيقاف مسح الرنج لحماية استقرار الراوتر.")
+            )
+        }
+
+        val responsive = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val completed = java.util.concurrent.atomic.AtomicInteger(0)
+        val semaphore = kotlinx.coroutines.sync.Semaphore(permits = 6)
+
+        try {
+            coroutineScope {
+                val jobs = safeTargets.map { ip ->
+                    async {
+                        currentCoroutineContext().ensureActive()
+                        semaphore.acquire()
+                        try {
+                            currentCoroutineContext().ensureActive()
+                            val pingRes = runCatching {
+                                withAuthenticatedApiSocket(readTimeoutMs = 4_500) { inStream, outStream ->
+                                    val rows = executeCommand(
+                                        inStream,
+                                        outStream,
+                                        listOf("/ping", "=address=$ip", "=count=1")
+                                    )
+                                    parsePingSentences(ip, rows, 1)
+                                }
+                            }.getOrNull()
+                            if (pingRes != null && pingRes.receivedCount > 0) {
+                                responsive.add(ip)
+                            }
+                        } finally {
+                            semaphore.release()
+                            val done = completed.incrementAndGet()
+                            onProgress(done, safeTargets.size)
+                        }
+                    }
+                }
+                jobs.forEach { it.await() }
+            }
+            Result.success(responsive.toSet())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 

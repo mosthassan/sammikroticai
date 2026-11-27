@@ -166,117 +166,15 @@ object DataJsonHelper {
     )
 
     fun exportDevicesToJson(devices: List<NetworkDevice>, networkName: String = "شبكة سام ميكروتك"): String {
-        val root = JSONObject()
-        root.put("format", "MIKROTIK_DEVICE_BACKUP")
-        root.put("version", 1)
-        root.put("networkName", networkName)
-        root.put("deviceCount", devices.size)
-
-        val array = JSONArray()
-        for (d in devices) {
-            val obj = JSONObject().apply {
-                put("name", d.name)
-                put("ipAddress", d.ipAddress)
-                put("deviceType", d.deviceType.name)
-                put("macAddress", d.macAddress)
-                put("locationArea", d.towerLocation)
-                put("frequencyOrSsid", d.frequency)
-                put("channelWidth", d.channelWidth)
-                put("status", d.status.name)
-                put("notes", d.notes)
-            }
-            array.put(obj)
-        }
-        root.put("devices", array)
-        return root.toString(2)
+        return com.example.domain.network.DeviceBackupMerger.exportBackupJson(devices, networkName)
     }
 
     fun parseDevicesFromJson(jsonString: String): ParsedDevicesResult {
-        val trimmed = jsonString.trim()
-        var extractedNetworkName: String? = null
-        val array: JSONArray = if (trimmed.startsWith("{")) {
-            val root = JSONObject(trimmed)
-            if (root.has("networkName")) {
-                extractedNetworkName = root.optString("networkName").takeIf { it.isNotBlank() }
-            }
-            when {
-                root.has("devices") -> root.getJSONArray("devices")
-                root.has("deviceList") -> root.getJSONArray("deviceList")
-                else -> JSONArray()
-            }
-        } else {
-            JSONArray(trimmed)
-        }
-
-        val list = mutableListOf<NetworkDevice>()
-        for (i in 0 until array.length()) {
-            val obj = array.getJSONObject(i)
-            val name = obj.optString("name", "جهاز ${i + 1}").trim()
-            val ipAddress = obj.optString("ipAddress", "").trim()
-            if (ipAddress.isEmpty()) continue
-
-            val rawType = obj.optString("deviceType", "").trim().lowercase()
-            val mappedType = when {
-                rawType.contains("مرسل") || rawType.contains("access") || rawType.contains("ap") || rawType.contains("sector") -> DeviceType.ACCESS_POINT
-                rawType.contains("لاقط") || rawType.contains("مستقبل") || rawType.contains("station") -> DeviceType.STATION
-                rawType.contains("سويتش") || rawType.contains("switch") -> DeviceType.SWITCH
-                rawType.contains("راوتر") || rawType.contains("router") || rawType.contains("mikrotik") || rawType.contains("ccr") -> DeviceType.ROUTER
-                rawType.contains("هوائي") || rawType.contains("باوربيم") || rawType.contains("antenna") || rawType.contains("dish") -> DeviceType.ANTENNA
-                else -> DeviceType.ACCESS_POINT
-            }
-
-            val rawStatus = obj.optString("status", "ONLINE").trim().uppercase()
-            val mappedStatus = when {
-                rawStatus.contains("OFFLINE") || rawStatus.contains("مفصول") || rawStatus.contains("معطل") -> DeviceStatus.OFFLINE
-                rawStatus.contains("WARN") || rawStatus.contains("ضعيف") -> DeviceStatus.WARNING
-                else -> DeviceStatus.ONLINE
-            }
-
-            val location = when {
-                obj.has("locationArea") && obj.getString("locationArea").isNotBlank() -> obj.getString("locationArea").trim()
-                obj.has("towerLocation") && obj.getString("towerLocation").isNotBlank() -> obj.getString("towerLocation").trim()
-                obj.has("location") && obj.getString("location").isNotBlank() -> obj.getString("location").trim()
-                else -> "البرج الرئيسي"
-            }
-
-            val freq = when {
-                obj.has("frequencyOrSsid") && obj.getString("frequencyOrSsid").isNotBlank() -> obj.getString("frequencyOrSsid").trim()
-                obj.has("frequency") && obj.getString("frequency").isNotBlank() -> obj.getString("frequency").trim()
-                obj.has("model") && obj.getString("model").isNotBlank() -> obj.getString("model").trim()
-                else -> "5500 MHz"
-            }
-
-            val model = obj.optString("model", "").trim()
-            val port = obj.optString("portOrInterface", "").trim()
-            val rawNotes = obj.optString("notes", "").trim()
-            val combinedNotes = buildString {
-                if (rawNotes.isNotEmpty()) append(rawNotes)
-                if (model.isNotEmpty() && !freq.contains(model)) {
-                    if (isNotEmpty()) append(" • ")
-                    append("الموديل: $model")
-                }
-                if (port.isNotEmpty()) {
-                    if (isNotEmpty()) append(" • ")
-                    append("المنفذ: $port")
-                }
-            }
-
-            list.add(
-                NetworkDevice(
-                    id = UUID.randomUUID().toString(),
-                    name = name,
-                    ipAddress = ipAddress,
-                    deviceType = mappedType,
-                    macAddress = obj.optString("macAddress", ""),
-                    towerLocation = location,
-                    frequency = freq,
-                    channelWidth = obj.optString("channelWidth", "20/40 MHz"),
-                    status = mappedStatus,
-                    notes = combinedNotes
-                )
-            )
-        }
-        return ParsedDevicesResult(extractedNetworkName, list)
+        val parsed = com.example.domain.network.DeviceBackupMerger.parseBackupJson(jsonString)
+        return ParsedDevicesResult(
+            networkName = parsed.networkName,
+            devices = parsed.devices
+        )
     }
 
     // ==========================================

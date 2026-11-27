@@ -2,17 +2,30 @@ package com.example.data.network
 
 import android.content.Context
 import androidx.annotation.Keep
+import androidx.core.util.AtomicFile
 import com.example.core.model.RateZone
+import com.example.domain.network.DeepDeviceDiscoveryEngine
+import com.example.domain.network.DeepDiscoverySnapshot
+import com.example.domain.network.DeviceBackupMerger
+import com.example.domain.network.DeviceMergeResult
+import com.example.domain.network.IpConflictGuard
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 @Keep
@@ -192,6 +205,14 @@ data class SubnetRange(
 
 typealias DeviceEntity = NetworkDevice
 
+@Keep
+data class DeviceCloudSyncState(
+    val statusLabel: String = "محلي",
+    val isSyncing: Boolean = false,
+    val isCloudSynced: Boolean = false,
+    val lastError: String? = null
+)
+
 sealed interface DeviceSaveResult {
     data class Success(val device: NetworkDevice) : DeviceSaveResult
     data class IpConflict(val conflictingDevice: NetworkDevice) : DeviceSaveResult
@@ -204,6 +225,9 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
     private val devicesFile = File(context.filesDir, "network_devices.json")
     private val subnetsFile = File(context.filesDir, "network_subnets.json")
     private val networkPrefs = context.getSharedPreferences("sammikrotik_network_prefs", Context.MODE_PRIVATE)
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var autoSyncJob: Job? = null
+    private var pingSweepJob: Job? = null
 
     private val _config = MutableStateFlow(loadConfig())
     val config: StateFlow<NetworkConfig> = _config.asStateFlow()
@@ -219,6 +243,15 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
 
     private val _neighbors = MutableStateFlow<List<RouterNeighborDevice>>(emptyList())
     val neighbors: StateFlow<List<RouterNeighborDevice>> = _neighbors.asStateFlow()
+
+    private val _deepDiscoverySnapshot = MutableStateFlow<DeepDiscoverySnapshot?>(null)
+    val deepDiscoverySnapshot: StateFlow<DeepDiscoverySnapshot?> = _deepDiscoverySnapshot.asStateFlow()
+
+    private val _pingSweepProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val pingSweepProgress: StateFlow<Pair<Int, Int>?> = _pingSweepProgress.asStateFlow()
+
+    private val _cloudSyncState = MutableStateFlow(DeviceCloudSyncState())
+    val cloudSyncState: StateFlow<DeviceCloudSyncState> = _cloudSyncState.asStateFlow()
 
     private val _activeRouterHost = MutableStateFlow(resolveActiveRouterProfile()?.host.orEmpty())
     val activeRouterHost: StateFlow<String> = _activeRouterHost.asStateFlow()
@@ -375,8 +408,11 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
 
     private fun loadDevices(): List<NetworkDevice> {
         return try {
-            if (devicesFile.exists()) {
-                val array = JSONArray(devicesFile.readText())
+            val atomic = AtomicFile(devicesFile)
+            val backupFile = File(devicesFile.parentFile, "${devicesFile.name}.bak")
+            if (devicesFile.exists() || backupFile.exists()) {
+                val rawText = String(atomic.readFully(), StandardCharsets.UTF_8)
+                val array = JSONArray(rawText)
                 val list = mutableListOf<NetworkDevice>()
                 var needsMigration = false
                 for (i in 0 until array.length()) {
@@ -426,12 +462,10 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                         )
                     )
                 }
-                if (list.isNotEmpty()) {
-                    if (needsMigration) {
-                        runCatching { saveDevicesInternal(list) }
-                    }
-                    list
-                } else seedInitialDevices()
+                if (list.isNotEmpty() && needsMigration) {
+                    runCatching { saveDevicesInternal(list) }
+                }
+                list
             } else {
                 seedInitialDevices()
             }
@@ -516,6 +550,8 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
         }
         saveDevicesInternal(current)
         _devices.value = current
+        refreshDiscoveryRegistrationFlags(current)
+        scheduleAutoCloudSync()
         DeviceSaveResult.Success(device)
     }
 
@@ -523,6 +559,8 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
         val current = _devices.value.filter { it.id != deviceId }
         saveDevicesInternal(current)
         _devices.value = current
+        refreshDiscoveryRegistrationFlags(current)
+        scheduleAutoCloudSync()
     }
 
     override suspend fun insertAll(devices: List<NetworkDevice>) = withContext(Dispatchers.IO) {
@@ -530,54 +568,101 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             saveDevicesInternal(devices)
             _devices.value = devices
         } else {
-            val currentMap = _devices.value.associateBy { it.id }.toMutableMap()
-            devices.forEach { currentMap[it.id] = it }
-            val list = currentMap.values.toList()
-            saveDevicesInternal(list)
-            _devices.value = list
+            val merged = DeviceBackupMerger.smartMerge(
+                existing = _devices.value,
+                incoming = devices,
+                replaceExisting = false
+            )
+            saveDevicesInternal(merged.mergedDevices)
+            _devices.value = merged.mergedDevices
         }
+        refreshDiscoveryRegistrationFlags(_devices.value)
     }
 
     override suspend fun deleteAllDevices() = withContext(Dispatchers.IO) {
         saveDevicesInternal(emptyList())
         _devices.value = emptyList()
+        refreshDiscoveryRegistrationFlags(emptyList())
     }
 
     suspend fun overwriteAllDevices(devices: List<NetworkDevice>) = withContext(Dispatchers.IO) {
         saveDevicesInternal(devices)
         _devices.value = devices
+        refreshDiscoveryRegistrationFlags(devices)
     }
 
-    suspend fun importDevicesFromJson(jsonString: String, replaceExisting: Boolean = false): Int = withContext(Dispatchers.IO) {
-        val result = com.example.util.DataJsonHelper.parseDevicesFromJson(jsonString)
-        val imported = result.devices
-
-        if (!result.networkName.isNullOrBlank() && _config.value.networkName == "شبكة سام ميكروتك الذكية") {
-            saveConfig(_config.value.copy(networkName = result.networkName))
-        }
-
-        val updated = if (replaceExisting) {
-            imported
+    suspend fun mergeDevicesFromCloud(remoteDevices: List<NetworkDevice>): DeviceMergeResult = withContext(Dispatchers.IO) {
+        val mergeResult = DeviceBackupMerger.smartMerge(
+            existing = _devices.value,
+            incoming = remoteDevices,
+            replaceExisting = false
+        )
+        val lm = runCatching { com.example.util.LicenseManager.getInstance(context) }.getOrNull()
+        val finalDevices = if (lm != null && !lm.isPro() && mergeResult.mergedDevices.size > com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES) {
+            mergeResult.mergedDevices.take(com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES)
         } else {
-            val existingIps = _devices.value.map { it.ipAddress.trim() }.toSet()
-            val filtered = imported.filter { it.ipAddress.trim() !in existingIps }
-            filtered + _devices.value
+            mergeResult.mergedDevices
         }
+        saveDevicesInternal(finalDevices)
+        _devices.value = finalDevices
+        refreshDiscoveryRegistrationFlags(finalDevices)
+        mergeResult.copy(mergedDevices = finalDevices)
+    }
+
+    suspend fun importDevicesFromJsonWithReport(
+        jsonString: String,
+        replaceExisting: Boolean = false
+    ): DeviceMergeResult = withContext(Dispatchers.IO) {
+        val parsed = DeviceBackupMerger.parseBackupJson(jsonString)
+
+        if (!parsed.networkName.isNullOrBlank() && _config.value.networkName == "شبكة سام ميكروتك الذكية") {
+            saveConfig(_config.value.copy(networkName = parsed.networkName))
+        }
+
+        val mergeResult = DeviceBackupMerger.smartMerge(
+            existing = _devices.value,
+            incoming = parsed.devices,
+            replaceExisting = replaceExisting,
+            invalidCount = parsed.invalidCount,
+            duplicateInFileCount = parsed.duplicateInFileCount,
+            networkName = parsed.networkName
+        )
 
         val lm = runCatching { com.example.util.LicenseManager.getInstance(context) }.getOrNull()
-        val finalDevices = if (lm != null && !lm.isPro() && updated.size > com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES) {
-            updated.take(com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES)
+        val finalDevices = if (lm != null && !lm.isPro() && mergeResult.mergedDevices.size > com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES) {
+            mergeResult.mergedDevices.take(com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES)
         } else {
-            updated
+            mergeResult.mergedDevices
         }
 
         saveDevicesInternal(finalDevices)
         _devices.value = finalDevices
-        finalDevices.size
+        refreshDiscoveryRegistrationFlags(finalDevices)
+        if (mergeResult.totalChangedCount > 0 || replaceExisting) {
+            scheduleAutoCloudSync()
+        }
+        mergeResult.copy(mergedDevices = finalDevices)
+    }
+
+    suspend fun importDevicesFromJson(jsonString: String, replaceExisting: Boolean = false): Int {
+        return importDevicesFromJsonWithReport(jsonString, replaceExisting).mergedDevices.size
     }
 
     fun exportDevicesToJson(): String {
         return com.example.util.DataJsonHelper.exportDevicesToJson(_devices.value, _config.value.networkName)
+    }
+
+    private fun refreshDiscoveryRegistrationFlags(currentDevices: List<NetworkDevice>) {
+        val snap = _deepDiscoverySnapshot.value ?: return
+        val regByIp = currentDevices.filter { it.ipAddress.isNotBlank() }.associateBy { it.ipAddress.trim() }
+        val updatedCandidates = snap.candidates.map { c ->
+            val reg = regByIp[c.ipAddress.trim()]
+            c.copy(
+                isAlreadyRegistered = reg != null,
+                registeredDeviceName = reg?.name
+            )
+        }
+        _deepDiscoverySnapshot.value = snap.copy(candidates = updatedCandidates)
     }
 
     private fun saveDevicesInternal(devicesList: List<NetworkDevice>) {
@@ -612,7 +697,174 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             }
             array.put(obj)
         }
-        devicesFile.writeText(array.toString(2))
+        val atomic = AtomicFile(devicesFile)
+        var fos: java.io.FileOutputStream? = null
+        try {
+            fos = atomic.startWrite()
+            fos.write(array.toString(2).toByteArray(StandardCharsets.UTF_8))
+            fos.flush()
+            atomic.finishWrite(fos)
+        } catch (e: Exception) {
+            if (fos != null) atomic.failWrite(fos)
+            throw e
+        }
+    }
+
+    private fun resolveOwnerUidForAutoSync(): String? {
+        return runCatching {
+            if (com.google.firebase.FirebaseApp.getApps(context).isEmpty()) return null
+            val user = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser ?: return null
+            val authPrefs = context.getSharedPreferences("sammikrotik_auth_prefs", Context.MODE_PRIVATE)
+            val role = com.example.data.auth.AppUserRole.fromNameOrDefault(
+                authPrefs.getString("user_role", com.example.data.auth.AppUserRole.NETWORK_OWNER.name)
+            )
+            if (role != com.example.data.auth.AppUserRole.NETWORK_OWNER) return null
+            user.uid.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private fun serializeDevicesForFirestore(devicesList: List<NetworkDevice>): Map<String, Any> {
+        val listMap = devicesList.map { d ->
+            mapOf(
+                "id" to d.id,
+                "name" to d.name,
+                "ipAddress" to d.ipAddress,
+                "deviceType" to d.deviceType.name,
+                "vendor" to d.vendor.name,
+                "macAddress" to d.macAddress,
+                "towerLocation" to d.towerLocation,
+                "interfaceName" to d.interfaceName,
+                "frequency" to d.frequency,
+                "channelWidth" to d.channelWidth,
+                "status" to d.status.name,
+                "notes" to d.notes,
+                "model" to d.model,
+                "managementPort" to d.managementPort,
+                "webManagementPort" to d.webManagementPort,
+                "subnet" to d.subnet,
+                "source" to d.source,
+                "credentials" to d.credentials
+            )
+        }
+        return hashMapOf(
+            "devices" to listMap,
+            "count" to devicesList.size,
+            "schemaVersion" to 2,
+            "updatedAt" to System.currentTimeMillis()
+        )
+    }
+
+    private fun scheduleAutoCloudSync() {
+        autoSyncJob?.cancel()
+        autoSyncJob = repoScope.launch {
+            delay(2_000L)
+            val uid = resolveOwnerUidForAutoSync() ?: return@launch
+            _cloudSyncState.value = DeviceCloudSyncState(
+                statusLabel = "جاري الحفظ سحابياً...",
+                isSyncing = true,
+                isCloudSynced = false
+            )
+            runCatching {
+                val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                val payload = serializeDevicesForFirestore(_devices.value)
+                db.document("users/$uid/network_devices/devices_data")
+                    .set(payload, com.google.firebase.firestore.SetOptions.merge())
+                    .await()
+            }.onSuccess {
+                _cloudSyncState.value = DeviceCloudSyncState(
+                    statusLabel = "متزامن سحابياً",
+                    isSyncing = false,
+                    isCloudSynced = true
+                )
+            }.onFailure { err ->
+                _cloudSyncState.value = DeviceCloudSyncState(
+                    statusLabel = "محفوظ محلياً",
+                    isSyncing = false,
+                    isCloudSynced = false,
+                    lastError = err.localizedMessage
+                )
+            }
+        }
+    }
+
+    /**
+     * Explicit bidirectional non-destructive cloud sync for Network Devices:
+     * 1) Pulls remote snapshot from `users/{uid}/network_devices/devices_data` and smart-merges locally.
+     * 2) Pushes unified lossless device registry back to Firestore.
+     */
+    suspend fun syncDevicesToCloudNow(): Result<String> = withContext(Dispatchers.IO) {
+        val uid = resolveOwnerUidForAutoSync()
+            ?: return@withContext Result.failure(
+                IllegalStateException("يرجى تسجيل الدخول بحساب مالك الشبكة لتفعيل المزامنة السحابية.")
+            )
+        _cloudSyncState.value = DeviceCloudSyncState(
+            statusLabel = "جاري المزامنة السحابية...",
+            isSyncing = true,
+            isCloudSynced = false
+        )
+        runCatching {
+            val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
+            val docRef = db.document("users/$uid/network_devices/devices_data")
+            val remoteSnap = docRef.get().await()
+            @Suppress("UNCHECKED_CAST")
+            val remoteList = remoteSnap.get("devices") as? List<Map<String, Any?>> ?: emptyList()
+            val remoteDevices = remoteList.mapNotNull { m ->
+                val ip = m["ipAddress"]?.toString()?.trim().orEmpty()
+                if (!IpConflictGuard.isValidIpv4(ip)) return@mapNotNull null
+                val typeStr = m["deviceType"]?.toString() ?: DeviceType.ACCESS_POINT.name
+                val statusStr = m["status"]?.toString() ?: DeviceStatus.UNCHECKED.name
+                val vendorStr = m["vendor"]?.toString() ?: DeviceVendorProtocol.MIKROTIK_ROUTEROS.name
+                val parsedVendor = runCatching { DeviceVendorProtocol.valueOf(vendorStr) }
+                    .getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
+                NetworkDevice(
+                    id = m["id"]?.toString()?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
+                    name = m["name"]?.toString()?.takeIf { it.isNotBlank() } ?: ip,
+                    ipAddress = ip,
+                    deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
+                    vendor = parsedVendor,
+                    macAddress = m["macAddress"]?.toString().orEmpty(),
+                    towerLocation = m["towerLocation"]?.toString()?.takeIf { it.isNotBlank() } ?: "البرج الرئيسي",
+                    interfaceName = m["interfaceName"]?.toString()?.takeIf { it.isNotBlank() } ?: "bridge-LAN",
+                    frequency = m["frequency"]?.toString()?.takeIf { it.isNotBlank() } ?: "5500 MHz",
+                    channelWidth = m["channelWidth"]?.toString()?.takeIf { it.isNotBlank() } ?: "20/40 MHz",
+                    status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.UNCHECKED),
+                    notes = m["notes"]?.toString().orEmpty(),
+                    model = m["model"]?.toString()?.takeIf { it.isNotBlank() } ?: "MikroTik RouterBOARD",
+                    managementPort = (m["managementPort"] as? Number)?.toInt() ?: parsedVendor.defaultPort,
+                    webManagementPort = (m["webManagementPort"] as? Number)?.toInt() ?: 80,
+                    subnet = m["subnet"]?.toString()?.takeIf { it.isNotBlank() } ?: "10.10.1.0/24",
+                    source = m["source"]?.toString()?.takeIf { it.isNotBlank() } ?: "مزامنة سحابية",
+                    credentials = m["credentials"]?.toString()?.takeIf { it.isNotBlank() } ?: "admin"
+                )
+            }
+            val mergeReport = if (remoteDevices.isNotEmpty()) {
+                mergeDevicesFromCloud(remoteDevices)
+            } else {
+                DeviceMergeResult(mergedDevices = _devices.value)
+            }
+            val payload = serializeDevicesForFirestore(_devices.value)
+            docRef.set(payload, com.google.firebase.firestore.SetOptions.merge()).await()
+            val summary = buildString {
+                append("تمت المزامنة السحابية (${_devices.value.size} جهاز)")
+                if (mergeReport.addedCount > 0 || mergeReport.enrichedCount > 0) {
+                    append(" • ")
+                    append(mergeReport.toArabicSummary())
+                }
+            }
+            _cloudSyncState.value = DeviceCloudSyncState(
+                statusLabel = "متزامن سحابياً",
+                isSyncing = false,
+                isCloudSynced = true
+            )
+            summary
+        }.onFailure { err ->
+            _cloudSyncState.value = DeviceCloudSyncState(
+                statusLabel = "تعذرت المزامنة",
+                isSyncing = false,
+                isCloudSynced = false,
+                lastError = err.localizedMessage
+            )
+        }
     }
 
     fun updateRealTelemetry(realTelemetry: RouterTelemetry) {
@@ -686,6 +938,106 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             _isRouterReachable.value = false
         }
         result
+    }
+
+    /**
+     * Executes multi-source Deep Discovery (Neighbors + ARP + DHCP Leases + Hotspot IP-Bindings +
+     * Router IPs + Hotspot Active exclusion) in a single authenticated router session,
+     * also updating Neighbors and ARP StateFlows cleanly.
+     */
+    suspend fun refreshDeepDiscovery(
+        extraPingResponsiveIps: Set<String> = emptySet()
+    ): Result<DeepDiscoverySnapshot> = withContext(Dispatchers.IO) {
+        val profile = resolveActiveRouterProfile()
+        if (profile == null || profile.host.isBlank()) {
+            _isRouterReachable.value = false
+            return@withContext Result.failure(
+                IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر في بوابة الراوترات.")
+            )
+        }
+        _activeRouterHost.value = profile.host
+        val client = createApiClient(profile)
+        val bundleRes = client.fetchDeepDiscoveryBundle()
+        bundleRes.map { rawBundle ->
+            val bundle = if (extraPingResponsiveIps.isNotEmpty()) {
+                rawBundle.copy(pingResponsiveIps = extraPingResponsiveIps)
+            } else {
+                rawBundle
+            }
+            _neighbors.value = client.parseNeighborRows(bundle.neighborRows)
+            _arpDiscoveredDevices.value = client.parseArpRows(bundle.arpRows)
+            val snapshot = DeepDeviceDiscoveryEngine.correlate(
+                bundle = bundle,
+                registeredDevices = _devices.value,
+                configuredSubnets = _subnets.value,
+                approvedSubnet = _config.value.approvedSubnet
+            )
+            _deepDiscoverySnapshot.value = snapshot
+            _isRouterReachable.value = true
+            _lastSyncTimeText.value = currentArabicTimestamp()
+            snapshot
+        }.onFailure {
+            _isRouterReachable.value = false
+        }
+    }
+
+    /**
+     * Runs an optional, user-triggered, router-CPU-guarded Ping sweep over a management subnet (<= 254 IPs)
+     * to wake up silent static-IP Access Points behind non-WDS NanoStation links, then immediately
+     * refreshes Deep Discovery so newly populated ARP entries appear with full metadata.
+     */
+    suspend fun runManagementSubnetPingSweep(cidr: String): Result<DeepDiscoverySnapshot> = withContext(Dispatchers.IO) {
+        val profile = resolveActiveRouterProfile()
+        if (profile == null || profile.host.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر أولاً.")
+            )
+        }
+        val selfIps = _deepDiscoverySnapshot.value?.routerSelfIps.orEmpty()
+        val hostTargets = IpConflictGuard.enumerateCidrHosts(
+            subnetCidr = cidr,
+            maxHosts = 254,
+            excludeIps = selfIps
+        )
+        if (hostTargets.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("صيغة رنج الإدارة غير صالحة (مثال: 10.0.0.0/24).")
+            )
+        }
+        pingSweepJob?.cancel()
+        val deferred = kotlinx.coroutines.CompletableDeferred<Result<DeepDiscoverySnapshot>>()
+        pingSweepJob = repoScope.launch {
+            try {
+                _pingSweepProgress.value = 0 to hostTargets.size
+                val sweepRes = createApiClient(profile).pingSubnetSweepFromRouter(
+                    targetIps = hostTargets,
+                    onProgress = { done, total ->
+                        _pingSweepProgress.value = done to total
+                    }
+                )
+                sweepRes.fold(
+                    onSuccess = { responsiveIps ->
+                        val refreshed = refreshDeepDiscovery(extraPingResponsiveIps = responsiveIps)
+                        deferred.complete(refreshed)
+                    },
+                    onFailure = { err ->
+                        deferred.complete(Result.failure(err))
+                    }
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                deferred.complete(Result.failure(IllegalStateException("تم إيقاف مسح الرنج بناءً على طلبك.")))
+                throw e
+            } finally {
+                _pingSweepProgress.value = null
+            }
+        }
+        deferred.await()
+    }
+
+    fun cancelPingSweep() {
+        pingSweepJob?.cancel()
+        pingSweepJob = null
+        _pingSweepProgress.value = null
     }
 
     fun getCachedVlanTelemetryIfFresh(): VlanTelemetrySnapshot? {

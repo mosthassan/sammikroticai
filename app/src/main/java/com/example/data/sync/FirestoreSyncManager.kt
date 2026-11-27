@@ -1309,21 +1309,26 @@ class FirestoreSyncManager(
                     "name" to d.name,
                     "ipAddress" to d.ipAddress,
                     "deviceType" to d.deviceType.name,
+                    "vendor" to d.vendor.name,
                     "macAddress" to d.macAddress,
                     "towerLocation" to d.towerLocation,
+                    "interfaceName" to d.interfaceName,
                     "frequency" to d.frequency,
                     "channelWidth" to d.channelWidth,
                     "status" to d.status.name,
                     "notes" to d.notes,
                     "model" to d.model,
                     "managementPort" to d.managementPort,
+                    "webManagementPort" to d.webManagementPort,
                     "subnet" to d.subnet,
+                    "source" to d.source,
                     "credentials" to d.credentials
                 )
             }
             val payload = hashMapOf(
                 "devices" to listMap,
                 "count" to devices.size,
+                "schemaVersion" to 2,
                 "updatedAt" to System.currentTimeMillis()
             )
             adapter.set("users/$safeUid/network_devices/devices_data", payload, true)
@@ -1340,30 +1345,51 @@ class FirestoreSyncManager(
         if (!adapter.isAvailable()) return@withContext Result.failure(IllegalStateException("Firebase غير مهيأ"))
         try {
             val doc = adapter.get("users/$safeUid/network_devices/devices_data")
+            @Suppress("UNCHECKED_CAST")
             val list = doc?.get("devices") as? List<Map<String, Any?>> ?: emptyList()
-            val restored = list.map { m ->
+            val restored = list.mapNotNull { m ->
+                val ip = m["ipAddress"]?.toString()?.trim().orEmpty()
+                if (ip.isBlank()) return@mapNotNull null
                 val typeStr = m["deviceType"]?.toString() ?: DeviceType.ACCESS_POINT.name
-                val statusStr = m["status"]?.toString() ?: DeviceStatus.ONLINE.name
+                val statusStr = m["status"]?.toString() ?: DeviceStatus.UNCHECKED.name
+                val vendorStr = m["vendor"]?.toString() ?: com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS.name
+                val parsedVendor = runCatching {
+                    com.example.data.network.DeviceVendorProtocol.valueOf(vendorStr)
+                }.getOrDefault(com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS)
                 NetworkDevice(
-                    id = m["id"]?.toString() ?: UUID.randomUUID().toString(),
-                    name = m["name"]?.toString() ?: "جهاز",
-                    ipAddress = m["ipAddress"]?.toString() ?: "",
+                    id = m["id"]?.toString()?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
+                    name = m["name"]?.toString()?.takeIf { it.isNotBlank() } ?: ip,
+                    ipAddress = ip,
                     deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
-                    macAddress = m["macAddress"]?.toString() ?: "",
-                    towerLocation = m["towerLocation"]?.toString() ?: "البرج الرئيسي",
-                    frequency = m["frequency"]?.toString() ?: "5500 MHz",
-                    channelWidth = m["channelWidth"]?.toString() ?: "20/40 MHz",
-                    status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.ONLINE),
-                    notes = m["notes"]?.toString() ?: "",
-                    model = m["model"]?.toString() ?: "MikroTik RouterBOARD",
-                    managementPort = (m["managementPort"] as? Number)?.toInt() ?: 8728,
-                    subnet = m["subnet"]?.toString() ?: "10.10.1.0/24",
-                    credentials = m["credentials"]?.toString() ?: "admin"
+                    vendor = parsedVendor,
+                    macAddress = m["macAddress"]?.toString().orEmpty(),
+                    towerLocation = m["towerLocation"]?.toString()?.takeIf { it.isNotBlank() } ?: "البرج الرئيسي",
+                    interfaceName = m["interfaceName"]?.toString()?.takeIf { it.isNotBlank() } ?: "bridge-LAN",
+                    frequency = m["frequency"]?.toString()?.takeIf { it.isNotBlank() } ?: "5500 MHz",
+                    channelWidth = m["channelWidth"]?.toString()?.takeIf { it.isNotBlank() } ?: "20/40 MHz",
+                    status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.UNCHECKED),
+                    notes = m["notes"]?.toString().orEmpty(),
+                    model = m["model"]?.toString()?.takeIf { it.isNotBlank() } ?: "MikroTik RouterBOARD",
+                    managementPort = (m["managementPort"] as? Number)?.toInt() ?: parsedVendor.defaultPort,
+                    webManagementPort = (m["webManagementPort"] as? Number)?.toInt() ?: 80,
+                    subnet = m["subnet"]?.toString()?.takeIf { it.isNotBlank() } ?: "10.10.1.0/24",
+                    source = m["source"]?.toString()?.takeIf { it.isNotBlank() } ?: "مزامنة سحابية",
+                    credentials = m["credentials"]?.toString()?.takeIf { it.isNotBlank() } ?: "admin"
                 )
             }
             if (restored.isNotEmpty()) {
-                effectiveDeviceDao?.deleteAllDevices()
-                effectiveDeviceDao?.insertAll(restored)
+                val repo = networkRepository
+                if (repo != null) {
+                    repo.mergeDevicesFromCloud(restored)
+                } else {
+                    val existing = effectiveDeviceDao?.getAllDevices() ?: emptyList()
+                    val merged = com.example.domain.network.DeviceBackupMerger.smartMerge(
+                        existing = existing,
+                        incoming = restored,
+                        replaceExisting = false
+                    )
+                    effectiveDeviceDao?.insertAll(merged.mergedDevices)
+                }
             }
             Result.success(restored.size)
         } catch (e: Exception) {

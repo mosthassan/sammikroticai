@@ -323,15 +323,27 @@ fun NetworkHubScreen(
                     networkRepository.importDevicesFromJson(json)
                 }
             },
+            onImportWithReport = { json ->
+                networkRepository.importDevicesFromJsonWithReport(json)
+            },
             onDismissRequest = { showDeviceBackupDialog = false }
         )
     }
 
     if (isAddingDevice || deviceToEdit != null) {
+        val hubDeepSnapshot by networkRepository.deepDiscoverySnapshot.collectAsState()
+        val hubSubnets = remember(hubDeepSnapshot, subnets) {
+            buildList {
+                hubDeepSnapshot?.routerSubnets?.forEach { add(it) }
+                subnets.map { it.cidr.trim() }.filter { it.contains("/") }.forEach { add(it) }
+            }.distinct()
+        }
         AddEditDeviceDialog(
             device = deviceToEdit,
             isCloning = isCloningDevice,
             existingDevices = devices,
+            liveRouterOccupancy = hubDeepSnapshot?.liveOccupancyByIp.orEmpty(),
+            availableSubnets = hubSubnets,
             onSave = { savedDevice ->
                 scope.launch {
                     val result = networkRepository.addOrUpdateDevice(savedDevice)

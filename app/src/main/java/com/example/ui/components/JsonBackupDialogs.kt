@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -95,6 +97,7 @@ import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
 import kotlin.math.roundToLong
+import kotlinx.coroutines.launch
 import com.example.util.DataJsonHelper
 
 @Composable
@@ -303,17 +306,75 @@ fun PartyJsonBackupDialog(
 fun DeviceJsonBackupDialog(
     devices: List<NetworkDevice>,
     onImport: (String) -> Unit,
+    onImportWithReport: (suspend (String) -> com.example.domain.network.DeviceMergeResult)? = null,
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var activeTab by remember { mutableStateOf(0) }
     var inputJson by remember { mutableStateOf("") }
-    var parsedCount by remember { mutableStateOf<Int?>(null) }
-    var detectedNetworkName by remember { mutableStateOf<String?>(null) }
+    var mergePreview by remember { mutableStateOf<com.example.domain.network.DeviceMergeResult?>(null) }
     var parseError by remember { mutableStateOf<String?>(null) }
+    var isImporting by remember { mutableStateOf(false) }
 
     val exportedJson = remember(devices) {
         DataJsonHelper.exportDevicesToJson(devices)
+    }
+
+    fun analyzeInputJson(raw: String) {
+        inputJson = raw
+        parseError = null
+        mergePreview = null
+        if (raw.isNotBlank()) {
+            try {
+                val preview = com.example.domain.network.DeviceBackupMerger.previewImport(
+                    existing = devices,
+                    jsonString = raw
+                )
+                if (preview.addedCount == 0 && preview.enrichedCount == 0 && preview.skippedDuplicateCount == 0 && preview.invalidCount > 0) {
+                    parseError = "لم يتم العثور على أجهزة صالحة بعناوين IPv4 صحيحة داخل الملف."
+                } else {
+                    mergePreview = preview
+                }
+            } catch (e: Exception) {
+                parseError = "صيغة JSON غير صحيحة: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    val openJsonFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            }.onSuccess { content ->
+                if (content.isBlank()) {
+                    parseError = "الملف المختار فارغ."
+                } else {
+                    analyzeInputJson(content)
+                }
+            }.onFailure { err ->
+                parseError = "تعذر قراءة الملف: ${err.localizedMessage}"
+            }
+        }
+    }
+
+    val saveJsonFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(exportedJson.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+            }.onSuccess {
+                Toast.makeText(context, "تم حفظ ملف النسخة الاحتياطية (${devices.size} جهاز) بنجاح", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "تعذر حفظ الملف: ${err.localizedMessage}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     Dialog(
@@ -322,8 +383,8 @@ fun DeviceJsonBackupDialog(
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .heightIn(max = 680.dp)
+                .fillMaxWidth(0.93f)
+                .heightIn(max = 700.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .border(BorderStroke(1.dp, CyberBorder), RoundedCornerShape(20.dp)),
             color = CyberDarkSurface
@@ -341,12 +402,12 @@ fun DeviceJsonBackupDialog(
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
-                        Text("تصدير واستيراد أجهزة الشبكة", color = TextPrimaryDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                        Text("حفظ ونقل بيانات السيكتورات والروابط اللاسلكية", color = TextSecondaryDark, fontSize = 12.sp)
+                        Text("نسخ واستعادة أجهزة الشبكة (v2)", color = TextPrimaryDark, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("تصدير كامل ودمج ذكي لملفات MIKROTIK_DEVICE_BACKUP دون تكرار IP", color = TextSecondaryDark, fontSize = 11.sp)
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TabPill(
@@ -357,7 +418,7 @@ fun DeviceJsonBackupDialog(
                         modifier = Modifier.weight(1f)
                     )
                     TabPill(
-                        label = "استيراد JSON",
+                        label = "استيراد ودمج",
                         icon = Icons.Default.FileDownload,
                         isSelected = activeTab == 1,
                         onClick = { activeTab = 1 },
@@ -365,7 +426,7 @@ fun DeviceJsonBackupDialog(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 if (activeTab == 0) {
                     Card(
@@ -381,7 +442,20 @@ fun DeviceJsonBackupDialog(
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())
+                            saveJsonFileLauncher.launch("sammikrotik_devices_$stamp.json")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusOnline)
+                    ) {
+                        Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("حفظ كملف JSON في الجهاز", fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
@@ -414,27 +488,25 @@ fun DeviceJsonBackupDialog(
                         }
                     }
                 } else {
+                    OutlinedButton(
+                        onClick = { openJsonFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                        modifier = Modifier.fillMaxWidth(),
+                        border = BorderStroke(1.dp, MikroTikCyan)
+                    ) {
+                        Icon(Icons.Default.FileUpload, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("اختيار ملف JSON من الجهاز (MIKROTIK_DEVICE_BACKUP)", color = MikroTikCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
                     OutlinedTextField(
                         value = inputJson,
-                        onValueChange = {
-                            inputJson = it
-                            parseError = null
-                            parsedCount = null
-                            detectedNetworkName = null
-                            if (it.isNotBlank()) {
-                                try {
-                                    val res = DataJsonHelper.parseDevicesFromJson(it)
-                                    parsedCount = res.devices.size
-                                    detectedNetworkName = res.networkName
-                                } catch (e: Exception) {
-                                    parseError = "صيغة JSON غير صحيحة: ${e.localizedMessage}"
-                                }
-                            }
-                        },
+                        onValueChange = { analyzeInputJson(it) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
-                        placeholder = { Text("الصق كود JSON لأجهزة الشبكة هنا...", color = TextMutedDark, fontSize = 12.sp) },
+                        placeholder = { Text("أو الصق كود JSON لأجهزة الشبكة هنا (يدعم النسخ القديمة والحديثة)...", color = TextMutedDark, fontSize = 12.sp) },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = MikroTikCyan,
                             unfocusedBorderColor = CyberBorder,
@@ -451,32 +523,61 @@ fun DeviceJsonBackupDialog(
                         Text(it, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                     }
 
-                    parsedCount?.let { count ->
+                    mergePreview?.let { preview ->
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            "تم التعرف على ($count) جهاز بث ومحطة${if (detectedNetworkName != null) " تابعة لـ [$detectedNetworkName]" else ""}",
-                            color = StatusOnline,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = StatusOnline.copy(alpha = 0.12f)),
+                            border = BorderStroke(1.dp, StatusOnline.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                val netPart = preview.networkName?.let { " • [$it]" }.orEmpty()
+                                Text(
+                                    text = "معاينة الدمج الذكي (بدون مسح بياناتك)$netPart:",
+                                    color = StatusOnline,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = preview.toArabicSummary(),
+                                    color = TextPrimaryDark,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     Button(
                         onClick = {
-                            if (!inputJson.isBlank() && parsedCount != null) {
-                                onImport(inputJson)
-                                Toast.makeText(context, "تم استيراد الأجهزة بنجاح!", Toast.LENGTH_SHORT).show()
-                                onDismissRequest()
+                            if (inputJson.isNotBlank() && mergePreview != null && !isImporting) {
+                                if (onImportWithReport != null) {
+                                    isImporting = true
+                                    scope.launch {
+                                        val report = onImportWithReport(inputJson)
+                                        isImporting = false
+                                        Toast.makeText(context, "اكتمل الدمج: ${report.toArabicSummary()}", Toast.LENGTH_LONG).show()
+                                        onDismissRequest()
+                                    }
+                                } else {
+                                    onImport(inputJson)
+                                    Toast.makeText(context, "اكتمل الدمج: ${mergePreview?.toArabicSummary()}", Toast.LENGTH_LONG).show()
+                                    onDismissRequest()
+                                }
                             }
                         },
-                        enabled = (parsedCount ?: 0) > 0,
+                        enabled = !isImporting && mergePreview != null && (mergePreview!!.addedCount > 0 || mergePreview!!.enrichedCount > 0),
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = StatusOnline)
                     ) {
                         Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("اعتماد وإضافة الأجهزة")
+                        Text(
+                            text = if (isImporting) "جاري الدمج..." else "اعتماد الدمج الذكي للأجهزة",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
 
