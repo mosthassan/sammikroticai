@@ -45,7 +45,8 @@ object TenantIsolationManager {
         "google_auth_prefs",
         "sam_router_terminal_prefs",
         "sam_pos_wallet_pending_dispatch",
-        "sammikrotik_outage_watchdog_prefs"
+        "sammikrotik_outage_watchdog_prefs",
+        "sammikrotik_card_template_sync_prefs"
     )
 
     private val TENANT_JSON_FILES = listOf(
@@ -55,6 +56,7 @@ object TenantIsolationManager {
         "network_subnets.json",
         "router_connection_profiles.json",
         "card_templates.json",
+        "card_templates.json.bak",
         "card_batches.json",
         "card_batches.json.bak",
         "card_batch_injection_state.log"
@@ -224,7 +226,7 @@ object TenantIsolationManager {
                 if (d.exists()) d.deleteRecursively()
             }
         }
-        listOf("docs", "exports").forEach { cacheSubDir ->
+        listOf("docs", "exports", "cards_pdf").forEach { cacheSubDir ->
             runCatching {
                 val d = File(appCtx.cacheDir, cacheSubDir)
                 if (d.exists()) d.deleteRecursively()

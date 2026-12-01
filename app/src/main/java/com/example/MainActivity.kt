@@ -591,7 +591,11 @@ class MainActivity : FragmentActivity() {
                     )
                 } else if (showCardStudio && RoleAccessPolicy.canAccessCardStudioGeneration(activeRole)) {
                     com.example.ui.cardstudio.CardStudioScreen(
-                        onNavigateBack = { showCardStudio = false }
+                        onNavigateBack = { showCardStudio = false },
+                        onGenerateWithTemplate = {
+                            showCardStudio = false
+                            showQuickCardGeneratorScreen = true
+                        }
                     )
                 } else if (showQuickCardGeneratorScreen && RoleAccessPolicy.canAccessCardStudioGeneration(activeRole)) {
                     val cardStudioViewModel: com.example.ui.cardstudio.CardStudioViewModel = androidx.lifecycle.viewmodel.compose.viewModel()

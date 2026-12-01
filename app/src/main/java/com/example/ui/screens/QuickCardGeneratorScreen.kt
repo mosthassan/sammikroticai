@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.Preview
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Router
@@ -299,6 +300,7 @@ fun QuickCardGeneratorScreen(
         selectedPackage?.wholesalePriceMinor?.takeIf { it > 0L } ?: effectiveRetailMinor
     }
     val totalWholesaleMinor = effectiveWholesaleMinor * uiState.batchCountInput.toLong()
+    var showFullSheetPreview by remember { mutableStateOf(false) }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -337,6 +339,20 @@ fun QuickCardGeneratorScreen(
                     }
                 },
                 actions = {
+                    if (uiState.completedBatchSummary == null && !isDigitalWalletMode && !isExternalWalletMode) {
+                        IconButton(
+                            onClick = { showFullSheetPreview = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("btn_quick_gen_sheet_preview")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Preview,
+                                contentDescription = "معاينة ورقة الطباعة",
+                                tint = BrandCyanPrimary
+                            )
+                        }
+                    }
                     Surface(
                         color = Color(0xFF1E293B),
                         shape = RoundedCornerShape(8.dp),
@@ -352,12 +368,21 @@ fun QuickCardGeneratorScreen(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(Icons.Default.Palette, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(15.dp))
-                            Text("استوديو التصاميم 🎨", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("استوديو التصاميم", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold)
                         }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0F172A))
             )
+            if (showFullSheetPreview) {
+                com.example.ui.cardstudio.FullSheetPreviewDialog(
+                    template = uiState.editingTemplate,
+                    pageFormat = uiState.selectedPrintFormat,
+                    onDismiss = { showFullSheetPreview = false },
+                    onExportSamplePdf = { viewModel.previewAndSaveSamplePdf(context) },
+                    isExportingPdf = uiState.isGeneratingPdf
+                )
+            }
         }
     ) { innerPadding ->
         val completedSummary = uiState.completedBatchSummary

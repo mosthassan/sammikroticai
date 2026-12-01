@@ -39,7 +39,8 @@ data class BatchStockInResult(
  */
 class CardStudioRepository(
     private val context: Context,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val cloudSyncManager: CardTemplateCloudSyncManager = CardTemplateCloudSyncManager(context)
 ) {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val templatesFile = File(context.filesDir, "card_templates.json")
@@ -51,6 +52,9 @@ class CardStudioRepository(
 
     private val _templates = MutableStateFlow<List<CardTemplate>>(emptyList())
     val templates: Flow<List<CardTemplate>> = _templates.asStateFlow()
+
+    val templateSyncStatus: kotlinx.coroutines.flow.StateFlow<TemplateCloudSyncStatus> =
+        cloudSyncManager.syncStatus
 
     private val _batches = MutableStateFlow<List<CardBatch>>(emptyList())
     val batches: Flow<List<CardBatch>> = _batches.asStateFlow()
@@ -67,7 +71,9 @@ class CardStudioRepository(
      * Clears all tenant templates, custom backgrounds, and voucher batches when switching accounts or signing out.
      */
     fun resetForNewTenant() {
+        runCatching { cloudSyncManager.resetStateForTenantSwitch() }
         runCatching { if (templatesFile.exists()) templatesFile.delete() }
+        runCatching { File(templatesFile.parentFile, "${templatesFile.name}.bak").delete() }
         runCatching { if (batchesFile.exists()) batchesFile.delete() }
         runCatching { File(batchesFile.parentFile, "${batchesFile.name}.bak").delete() }
         runCatching { if (injectionJournalFile.exists()) injectionJournalFile.delete() }
@@ -145,25 +151,21 @@ class CardStudioRepository(
     private fun materializeCustomBgFile(template: CardTemplate): CardTemplate {
         val b64 = template.customBackgroundImageBase64
         val dir = File(context.filesDir, "card_templates").apply { mkdirs() }
-        val expectedFile = File(dir, "template_${template.id}_bg.png")
+        val safeId = CardTemplateImageCodec.sanitizeId(template.id)
+        val expectedWebpBg = File(dir, "template_${safeId}_bg.webp")
+        val expectedLegacyPngBg = File(dir, "template_${template.id}_bg.png")
 
+        var resolved = template
         if (!b64.isNullOrBlank()) {
-            val currentPath = template.customBackgroundImagePath
-            val currentFile = currentPath?.let { File(it) }
+            val currentFile = template.customBackgroundImagePath?.let { File(it) }
             val targetFile = if (currentFile != null && currentFile.exists() && currentFile.length() > 0L) {
                 currentFile
             } else {
-                runCatching {
-                    val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                    if (bytes.isNotEmpty()) {
-                        expectedFile.writeBytes(bytes)
-                    }
-                }
-                expectedFile
+                CardTemplateImageCodec.materializeBase64ToFile(b64, expectedWebpBg) ?: expectedLegacyPngBg
             }
             if (targetFile.exists() && targetFile.length() > 0L) {
                 val keepInline = if (targetFile.length() <= MAX_INLINE_BACKUP_BG_BYTES.toLong()) b64 else null
-                return template.copy(
+                resolved = resolved.copy(
                     customBackgroundImagePath = targetFile.absolutePath,
                     customBackgroundImageBase64 = keepInline
                 )
@@ -171,25 +173,55 @@ class CardStudioRepository(
         } else if (!template.customBackgroundImagePath.isNullOrBlank()) {
             val currentFile = File(template.customBackgroundImagePath)
             if (!currentFile.exists()) {
-                if (expectedFile.exists() && expectedFile.length() > 0L) {
-                    val recB64 = if (expectedFile.length() <= MAX_INLINE_BACKUP_BG_BYTES.toLong()) {
+                val fallback = listOf(expectedWebpBg, expectedLegacyPngBg).firstOrNull { it.exists() && it.length() > 0L }
+                resolved = if (fallback != null) {
+                    val recB64 = if (fallback.length() <= MAX_INLINE_BACKUP_BG_BYTES.toLong()) {
                         runCatching {
-                            android.util.Base64.encodeToString(expectedFile.readBytes(), android.util.Base64.NO_WRAP)
+                            android.util.Base64.encodeToString(fallback.readBytes(), android.util.Base64.NO_WRAP)
                         }.getOrNull()
                     } else null
-                    return template.copy(
-                        customBackgroundImagePath = expectedFile.absolutePath,
-                        customBackgroundImageBase64 = recB64
-                    )
+                    resolved.copy(customBackgroundImagePath = fallback.absolutePath, customBackgroundImageBase64 = recB64)
                 } else {
-                    return template.copy(customBackgroundImagePath = null)
+                    resolved.copy(customBackgroundImagePath = null)
                 }
             }
-        } else if (expectedFile.exists() && expectedFile.length() > 0L) {
-            // Preserve local studio background file already present on this device even if backup omitted heavy image
-            return template.copy(customBackgroundImagePath = expectedFile.absolutePath)
+        } else {
+            val existingBg = listOf(expectedWebpBg, expectedLegacyPngBg).firstOrNull { it.exists() && it.length() > 0L }
+            if (existingBg != null) {
+                resolved = resolved.copy(customBackgroundImagePath = existingBg.absolutePath)
+            }
         }
-        return template
+
+        // Materialize or verify optional tenant logo asset
+        val expectedLogoFile = File(dir, "template_${safeId}_logo.webp")
+        val logoB64 = resolved.logoImageBase64
+        if (!logoB64.isNullOrBlank()) {
+            val currentLogo = resolved.logoImagePath?.let { File(it) }
+            val targetLogo = if (currentLogo != null && currentLogo.exists() && currentLogo.length() > 0L) {
+                currentLogo
+            } else {
+                CardTemplateImageCodec.materializeBase64ToFile(logoB64, expectedLogoFile)
+            }
+            if (targetLogo != null && targetLogo.exists() && targetLogo.length() > 0L) {
+                resolved = resolved.copy(
+                    logoImagePath = targetLogo.absolutePath,
+                    logoImageBase64 = null
+                )
+            }
+        } else if (!resolved.logoImagePath.isNullOrBlank()) {
+            val currentLogo = File(resolved.logoImagePath!!)
+            if (!currentLogo.exists()) {
+                resolved = if (expectedLogoFile.exists() && expectedLogoFile.length() > 0L) {
+                    resolved.copy(logoImagePath = expectedLogoFile.absolutePath)
+                } else {
+                    resolved.copy(logoImagePath = null)
+                }
+            }
+        } else if (expectedLogoFile.exists() && expectedLogoFile.length() > 0L) {
+            resolved = resolved.copy(logoImagePath = expectedLogoFile.absolutePath)
+        }
+
+        return resolved
     }
 
     fun exportTemplatesJsonArray(includeHeavyBackgrounds: Boolean = false): org.json.JSONArray {
@@ -264,15 +296,16 @@ class CardStudioRepository(
 
     private fun loadData() {
         try {
-            if (templatesFile.exists()) {
-                val json = templatesFile.readText()
+            val templatesBak = File(templatesFile.parentFile, "${templatesFile.name}.bak")
+            if (templatesFile.exists() || templatesBak.exists()) {
+                val json = AtomicFile(templatesFile).openRead().bufferedReader().use { it.readText() }
                 val type = Types.newParameterizedType(List::class.java, CardTemplate::class.java)
                 val adapter = moshi.adapter<List<CardTemplate>>(type)
                 val loaded = adapter.fromJson(json) ?: getInitialTemplates()
-                val resolved = (if (loaded.isEmpty()) getInitialTemplates() else loaded).map {
-                    materializeCustomBgFile(it)
-                }
-                _templates.value = resolved
+                val resolved = (if (loaded.isEmpty()) getInitialTemplates() else loaded)
+                    .filterNot { it.isDeleted }
+                    .map { materializeCustomBgFile(it) }
+                _templates.value = resolved.ifEmpty { getInitialTemplates() }
             } else {
                 _templates.value = getInitialTemplates()
                 saveTemplatesSync(_templates.value)
@@ -315,8 +348,12 @@ class CardStudioRepository(
         }
     }
 
-    suspend fun saveTemplate(template: CardTemplate) = withContext(ioDispatcher) {
-        val lightweight = ensureCustomBgBase64Populated(template, MAX_INLINE_BACKUP_BG_BYTES)
+    suspend fun saveTemplate(template: CardTemplate, syncToCloud: Boolean = true) = withContext(ioDispatcher) {
+        val stamped = template.copy(
+            updatedAtMillis = System.currentTimeMillis(),
+            isDeleted = false
+        )
+        val lightweight = ensureCustomBgBase64Populated(stamped, MAX_INLINE_BACKUP_BG_BYTES)
         val current = _templates.value.toMutableList()
         val index = current.indexOfFirst { it.id == lightweight.id }
         if (index >= 0) {
@@ -326,6 +363,9 @@ class CardStudioRepository(
         }
         _templates.value = current
         saveTemplatesSync(current)
+        if (syncToCloud) {
+            cloudSyncManager.scheduleDebouncedUpload(lightweight)
+        }
     }
 
     suspend fun resetToDefaultTemplates() = withContext(ioDispatcher) {
@@ -334,10 +374,31 @@ class CardStudioRepository(
         saveTemplatesSync(defaults)
     }
 
-    suspend fun deleteTemplate(templateId: String) = withContext(ioDispatcher) {
+    suspend fun deleteTemplate(templateId: String, syncToCloud: Boolean = true) = withContext(ioDispatcher) {
+        val existing = _templates.value.firstOrNull { it.id == templateId }
         val current = _templates.value.filterNot { it.id == templateId }
         _templates.value = current
         saveTemplatesSync(current)
+        // Clean local asset files for the deleted template
+        existing?.customBackgroundImagePath?.let { path -> runCatching { File(path).delete() } }
+        existing?.logoImagePath?.let { path -> runCatching { File(path).delete() } }
+        if (syncToCloud) {
+            cloudSyncManager.uploadSoftDelete(templateId)
+        }
+    }
+
+    /**
+     * Performs bidirectional non-destructive cloud sync under `users/{uid}/card_templates/{templateId}`
+     * and persists the merged template list atomically to local offline storage.
+     */
+    suspend fun syncTemplatesWithCloud(): List<CardTemplate> = withContext(ioDispatcher) {
+        val merged = cloudSyncManager.syncBidirectional(_templates.value)
+        val materialized = merged.map { materializeCustomBgFile(it) }
+        if (materialized.isNotEmpty()) {
+            _templates.value = materialized
+            saveTemplatesSync(materialized)
+        }
+        _templates.value
     }
 
     suspend fun generateBatch(
@@ -653,7 +714,15 @@ class CardStudioRepository(
         try {
             val type = Types.newParameterizedType(List::class.java, CardTemplate::class.java)
             val adapter = moshi.adapter<List<CardTemplate>>(type)
-            templatesFile.writeText(adapter.toJson(list))
+            val atomicFile = AtomicFile(templatesFile)
+            val output = atomicFile.startWrite()
+            try {
+                output.write(adapter.toJson(list).toByteArray(Charsets.UTF_8))
+                atomicFile.finishWrite(output)
+            } catch (e: Exception) {
+                atomicFile.failWrite(output)
+                throw e
+            }
         } catch (_: Exception) {}
     }
 

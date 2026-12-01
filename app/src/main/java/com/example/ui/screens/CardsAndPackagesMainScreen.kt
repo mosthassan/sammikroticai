@@ -263,7 +263,8 @@ fun CardsAndPackagesMainScreen(
                 else -> {
                     CardStudioScreen(
                         onNavigateBack = { subTab = 0 },
-                        viewModel = cardStudioViewModel
+                        viewModel = cardStudioViewModel,
+                        onGenerateWithTemplate = { subTab = 4 }
                     )
                 }
             }

@@ -76,20 +76,35 @@ enum class CardBatchExportDestination(val labelAr: String) {
 }
 
 /**
- * Printable page format for A4 sheets and POS thermal rolls
+ * Printable page format for A4 sheets (7 standard presets) and POS thermal rolls (58mm & 80mm).
  */
 @Keep
 enum class PrintPageFormat(
     val displayNameAr: String,
     val cardsPerPage: Int,
     val cols: Int,
-    val rows: Int
+    val rows: Int,
+    val nominalCardWidthMm: Float = 63f,
+    val nominalCardHeightMm: Float = 33f,
+    val isThermal: Boolean = false,
+    val rollWidthMm: Float = 210f
 ) {
-    A4_GRID_24("ورقة A4 (24 كرت - 3×8 اقتصادي ومرن 63×33 مم)", 24, 3, 8),
-    A4_GRID_42("ورقة A4 (42 كرت - 3×14 شريط اقتصادي 63×19 مم)", 42, 3, 14),
-    A4_GRID_18("ورقة A4 (18 كرت - 3×6 مقاس وسطي)", 18, 3, 6),
-    A4_GRID_10("ورقة A4 (10 كروت - 2×5 مقاس بطاقة كبير)", 10, 2, 5),
-    THERMAL_ROLL_80MM("رول فواتير حراري (80 مم)", 1, 1, 1)
+    A4_GRID_42("ورقة A4 (42 كرت • 63×19 مم • 3×14)", 42, 3, 14, 63f, 19f, false, 210f),
+    A4_GRID_24("ورقة A4 (24 كرت • 63×33 مم • 3×8)", 24, 3, 8, 63f, 33f, false, 210f),
+    A4_GRID_30("ورقة A4 (30 كرت • 63×27 مم • 3×10)", 30, 3, 10, 63f, 27f, false, 210f),
+    A4_GRID_40("ورقة A4 (40 كرت • 48×27 مم • 4×10)", 40, 4, 10, 48f, 27f, false, 210f),
+    A4_GRID_50("ورقة A4 (50 كرت • 38×27 مم • 5×10)", 50, 5, 10, 38f, 27f, false, 210f),
+    A4_GRID_18("ورقة A4 (18 كرت • 63×45 مم • 3×6)", 18, 3, 6, 63f, 45f, false, 210f),
+    A4_GRID_10("ورقة A4 (10 كروت VIP • 90×54 مم • 2×5)", 10, 2, 5, 90f, 54f, false, 210f),
+    THERMAL_ROLL_58MM("رول حراري (58 مم)", 1, 1, 1, 52f, 64f, true, 58f),
+    THERMAL_ROLL_80MM("رول فواتير حراري (80 مم)", 1, 1, 1, 72f, 76f, true, 80f)
+}
+
+@Keep
+enum class GridSizingMode(val labelAr: String) {
+    PRESET("مقاس قياسي جاهز"),
+    CUSTOM_GRID("مخصص (أعمدة × صفوف)"),
+    CUSTOM_MM("مخصص (بالمليمتر مم)")
 }
 
 @Keep
@@ -109,11 +124,25 @@ data class CardPrintGridSettings(
     val horizontalMarginMm: Float = 6.5f,
     val verticalMarginMm: Float = 6f,
     val autoFitCard: Boolean = true,
-    val cutLineStyle: CardCutLineStyle = CardCutLineStyle.CONTINUOUS
+    val cutLineStyle: CardCutLineStyle = CardCutLineStyle.CONTINUOUS,
+    val sizingMode: GridSizingMode = GridSizingMode.PRESET,
+    val customCardWidthMm: Float = 63f,
+    val customCardHeightMm: Float = 33f
 ) {
+    /**
+     * Resolves legacy saved templates cleanly: if [sizingMode] is explicit CUSTOM_*, use it;
+     * otherwise honor legacy [isCustom] flag as CUSTOM_GRID, or PRESET when false.
+     */
+    fun effectiveSizingMode(): GridSizingMode = when {
+        sizingMode == GridSizingMode.CUSTOM_MM -> GridSizingMode.CUSTOM_MM
+        sizingMode == GridSizingMode.CUSTOM_GRID -> GridSizingMode.CUSTOM_GRID
+        isCustom -> GridSizingMode.CUSTOM_GRID
+        else -> GridSizingMode.PRESET
+    }
+
     fun normalized(): CardPrintGridSettings {
-        val safeColumns = columns.coerceIn(1, 5)
-        val safeRows = rows.coerceIn(1, 16)
+        val safeColumns = columns.coerceIn(1, 8)
+        val safeRows = rows.coerceIn(1, 20)
         val safeGapX = horizontalGapMm.coerceIn(0f, 20f)
             .coerceAtMost(210f / (safeColumns - 1).coerceAtLeast(1))
         val safeGapY = verticalGapMm.coerceIn(0f, 20f)
@@ -122,13 +151,17 @@ data class CardPrintGridSettings(
             .coerceAtMost((210f - (safeColumns - 1) * safeGapX).coerceAtLeast(0f) / 2f)
         val safeMarginY = verticalMarginMm.coerceIn(0f, 40f)
             .coerceAtMost((297f - (safeRows - 1) * safeGapY).coerceAtLeast(0f) / 2f)
+        val safeCardW = customCardWidthMm.coerceIn(18f, 200f)
+        val safeCardH = customCardHeightMm.coerceIn(12f, 280f)
         return copy(
             columns = safeColumns,
             rows = safeRows,
             horizontalGapMm = safeGapX,
             verticalGapMm = safeGapY,
             horizontalMarginMm = safeMarginX,
-            verticalMarginMm = safeMarginY
+            verticalMarginMm = safeMarginY,
+            customCardWidthMm = safeCardW,
+            customCardHeightMm = safeCardH
         )
     }
 
@@ -193,7 +226,7 @@ data class ElementLayout(
 }
 
 /**
- * Card Template Definition with rich styling attributes
+ * Card Template Definition with rich styling attributes, optional Logo, and Cloud Sync metadata.
  */
 @Keep
 data class CardTemplate(
@@ -215,13 +248,16 @@ data class CardTemplate(
     val gradientEndColorHex: Long = 0xFF12062B,
     val textColorHex: Long = 0xFFFFFFFF,
     val accentColorHex: Long = 0xFFFF007F, // Neon Pink
-    val badgeBgColorHex: Long = 0xFFEAB308, // Gold/Yellow badge matching sammikroticnew
+    val badgeBgColorHex: Long = 0xFFEAB308, // Gold/Yellow badge
     val badgeTextColorHex: Long = 0xFF000000,
     val themePreset: CardThemePreset = CardThemePreset.CYBER_NEON,
     val codeBoxStyle: CodeBoxStyle = CodeBoxStyle.MODERN_BOX,
     val customBackgroundImagePath: String? = null,
     val customBackgroundImageUri: String? = null,
     val customBackgroundImageBase64: String? = null,
+    val logoImagePath: String? = null,
+    val logoImageBase64: String? = null,
+    val showLogo: Boolean = false,
     val overlayAlpha: Float = 0.12f,
     val showNetworkName: Boolean = true,
     val showCreationDate: Boolean = true,
@@ -248,7 +284,11 @@ data class CardTemplate(
     val supportPhoneLayout: ElementLayout = ElementLayout(xRatio = 0.25f, yRatio = 0.91f, widthRatio = 0.38f, heightRatio = 0.14f, textColorHex = 0xFFE2E8F0),
     val creationDateLayout: ElementLayout = ElementLayout(xRatio = 0.80f, yRatio = 0.12f, widthRatio = 0.30f, heightRatio = 0.15f),
     val serialLayout: ElementLayout = ElementLayout(xRatio = 0.80f, yRatio = 0.91f, widthRatio = 0.30f, heightRatio = 0.15f, textColorHex = 0xFFCBD5E1),
-    val createdAt: Long = System.currentTimeMillis()
+    val logoLayout: ElementLayout = ElementLayout(xRatio = 0.90f, yRatio = 0.18f, widthRatio = 0.16f, heightRatio = 0.26f, isVisible = true),
+    val templateCategory: String = "CUSTOM",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = createdAt,
+    val isDeleted: Boolean = false
 )
 
 fun defaultElementLayout(elementKey: String): ElementLayout {
@@ -262,6 +302,7 @@ fun defaultElementLayout(elementKey: String): ElementLayout {
         "phone" -> defaults.supportPhoneLayout
         "date" -> defaults.creationDateLayout
         "serial" -> defaults.serialLayout
+        "logo" -> defaults.logoLayout
         else -> defaults.codeBoxLayout
     }
 }

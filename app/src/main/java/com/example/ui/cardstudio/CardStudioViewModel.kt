@@ -19,8 +19,12 @@ import com.example.data.card.ElementLayout
 import com.example.data.card.defaultElementLayout
 import com.example.data.card.GeneratedCard
 import com.example.data.card.CardCharacterSet
+import com.example.data.card.CardPrintGridSettings
+import com.example.data.card.CardTemplateImageCodec
 import com.example.data.card.PasswordPattern
 import com.example.data.card.PrintPageFormat
+import com.example.data.card.TemplateCloudSyncStatus
+import com.example.data.card.TemplateImageKind
 import com.example.data.card.quotaMb
 import com.example.data.card.uptimeHours
 import com.example.data.card.profileName
@@ -33,6 +37,7 @@ import com.example.util.CardPdfDocumentGenerator
 import com.example.util.ExternalWalletExportFormat
 import com.example.util.ExternalWalletFileExporter
 import com.example.util.MikroTikCardProvisioner
+import com.example.util.PrintGridCalculator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -115,27 +120,30 @@ data class CompletedBatchSummary(
 )
 
 data class CardStudioUiState(
-    val activeTab: CardStudioTab = CardStudioTab.GENERATOR,
+    val activeTab: CardStudioTab = CardStudioTab.DESIGNER,
     val selectedSystemTarget: CardSystemTarget = CardSystemTarget.HOTSPOT,
     val generationDestinationMode: CardGenerationDestinationMode = CardGenerationDestinationMode.PRINT_PDF,
     val externalWalletExecutionMode: ExternalWalletExecutionMode = ExternalWalletExecutionMode.INJECT_AND_EXPORT,
     val editingTemplate: CardTemplate = CardTemplate(),
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
     val previewMode: CardPreviewMode = CardPreviewMode.A4_FULL_SHEET,
     val isGenerating: Boolean = false,
     val isSubmissionLocked: Boolean = false,
     val completedBatchSummary: CompletedBatchSummary? = null,
     val selectedBatchForPreview: CardBatch? = null,
-    val batchTitleInput: String = "كرت 500 - باقة 2700 ميجا",
+    val batchTitleInput: String = "",
     val mikrotikCommentPreview: String = "",
     val internalNoteInput: String = "",
     val batchCountInput: Int = 24,
-    val batchProfileInput: String = "2700M_35H",
+    val batchProfileInput: String = "",
     val batchPrefixInput: String = "",
     val batchUserLengthInput: Int = CryptographicCardCodeEngine.DEFAULT_NUMERIC_LENGTH,
     val batchCharacterSet: CardCharacterSet = CardCharacterSet.NUMBERS_ONLY,
     val batchPasswordPattern: PasswordPattern = PasswordPattern.SAME_AS_USERNAME,
     val selectedPrintFormat: PrintPageFormat = PrintPageFormat.A4_GRID_24,
     val generatedPdfFile: File? = null,
+    val generatedPdfParts: List<File> = emptyList(),
     val isGeneratingPdf: Boolean = false,
     val pdfProgress: Pair<Int, Int>? = null,
     val isInjectingToRouter: Boolean = false,
@@ -157,6 +165,8 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     val templates: StateFlow<List<CardTemplate>> = repository.templates
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val templateSyncStatus: StateFlow<TemplateCloudSyncStatus> = repository.templateSyncStatus
+
     val batches: StateFlow<List<CardBatch>> = repository.batches
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -174,6 +184,7 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     private val activeInjectionIds = ConcurrentHashMap.newKeySet<String>()
     private val pendingPostInjectionCallbacks = ConcurrentHashMap<String, (CardBatch, com.example.data.card.BatchStockInResult) -> Unit>()
     private val pendingSummaryConfigs = ConcurrentHashMap<String, Pair<CardGenerationDestinationMode, ExternalWalletExecutionMode?>>()
+    private val undoStack = CardStudioUndoStack(maxSteps = CardStudioUndoStack.DEFAULT_MAX_STEPS)
     private var initialTemplateLoaded = false
 
     fun selectGenerationDestinationMode(mode: CardGenerationDestinationMode) {
@@ -355,6 +366,9 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
         }
+        viewModelScope.launch {
+            runCatching { repository.syncTemplatesWithCloud() }
+        }
     }
 
     fun selectTab(tab: CardStudioTab) {
@@ -366,26 +380,125 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun selectTemplate(template: CardTemplate) {
-        _uiState.update { it.copy(editingTemplate = template, batchProfileInput = template.targetPackageProfile)
-            .withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber()) }
-    }
-
-    fun setEditingTemplate(template: CardTemplate) {
+        undoStack.clear()
         _uiState.update {
-            it.copy(editingTemplate = template, activeTab = CardStudioTab.DESIGNER, batchProfileInput = template.targetPackageProfile)
-                .withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber())
+            it.copy(
+                editingTemplate = template,
+                batchProfileInput = template.targetPackageProfile,
+                canUndo = false,
+                canRedo = false
+            ).withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber())
         }
     }
 
-    fun updateEditingTemplate(updated: CardTemplate) {
+    fun setEditingTemplate(template: CardTemplate) {
+        undoStack.clear()
+        _uiState.update {
+            it.copy(
+                editingTemplate = template,
+                activeTab = CardStudioTab.DESIGNER,
+                batchProfileInput = template.targetPackageProfile,
+                canUndo = false,
+                canRedo = false
+            ).withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber())
+        }
+    }
+
+    fun beginCanvasElementDrag() {
+        undoStack.recordBeforeChange(_uiState.value.editingTemplate)
+        _uiState.update { it.copy(canUndo = undoStack.canUndo, canRedo = undoStack.canRedo) }
+    }
+
+    fun undoTemplateEdit() {
+        val current = _uiState.value.editingTemplate
+        val previous = undoStack.undo(current) ?: return
+        _uiState.update {
+            it.copy(
+                editingTemplate = previous,
+                canUndo = undoStack.canUndo,
+                canRedo = undoStack.canRedo
+            )
+        }
+    }
+
+    fun redoTemplateEdit() {
+        val current = _uiState.value.editingTemplate
+        val next = undoStack.redo(current) ?: return
+        _uiState.update {
+            it.copy(
+                editingTemplate = next,
+                canUndo = undoStack.canUndo,
+                canRedo = undoStack.canRedo
+            )
+        }
+    }
+
+    private fun applyTemplateMutation(
+        updated: CardTemplate,
+        recordUndo: Boolean = true
+    ) {
         _uiState.update { current ->
-            val next = current.copy(editingTemplate = updated)
+            if (updated == current.editingTemplate) return@update current
+            if (recordUndo) {
+                undoStack.recordBeforeChange(current.editingTemplate)
+            }
+            val next = current.copy(
+                editingTemplate = updated,
+                canUndo = undoStack.canUndo,
+                canRedo = undoStack.canRedo
+            )
             if (updated.targetPackageProfile != current.editingTemplate.targetPackageProfile ||
                 updated.targetPackageName != current.editingTemplate.targetPackageName
             ) {
                 next.copy(batchProfileInput = updated.targetPackageProfile)
                     .withBatchIdentity(updated, updated.targetPackageProfile, nextBatchNumber())
-            } else next
+            } else {
+                next
+            }
+        }
+    }
+
+    fun updateEditingTemplate(updated: CardTemplate, recordUndo: Boolean = true) {
+        applyTemplateMutation(updated, recordUndo = recordUndo)
+    }
+
+    fun createStarterTemplate(starter: CardTemplate) {
+        viewModelScope.launch {
+            val current = _uiState.value.editingTemplate
+            val fresh = starter.copy(
+                id = java.util.UUID.randomUUID().toString(),
+                networkName = current.networkName.ifBlank { starter.networkName },
+                supportPhone = current.supportPhone.ifBlank { starter.supportPhone },
+                priceText = current.priceText.ifBlank { starter.priceText },
+                quotaText = current.quotaText.ifBlank { starter.quotaText },
+                validityText = current.validityText.ifBlank { starter.validityText },
+                targetPackageProfile = current.targetPackageProfile.ifBlank { starter.targetPackageProfile },
+                targetPackageName = current.targetPackageName.ifBlank { starter.targetPackageName },
+                createdAt = System.currentTimeMillis(),
+                updatedAtMillis = System.currentTimeMillis()
+            )
+            repository.saveTemplate(fresh)
+            selectTemplate(fresh)
+            _userMessage.emit("تم تطبيق القالب '${fresh.name}' وحفظه في مكتبتك")
+        }
+    }
+
+    fun applyPhotoshopOverlayMode() {
+        val current = _uiState.value.editingTemplate
+        val updated = current.copy(
+            templateCategory = "PHOTOSHOP",
+            showNetworkName = false,
+            showPrice = false,
+            showValidity = false,
+            showCreationDate = false,
+            showSupportPhone = false,
+            showSerialNumber = false,
+            showCredentials = true,
+            overlayAlpha = 0f
+        )
+        applyTemplateMutation(updated, recordUndo = true)
+        viewModelScope.launch {
+            _userMessage.emit("تم تفعيل وضع فوتوشوب: طباعة الكود ورمز QR مباشرة فوق تصميمك")
         }
     }
 
@@ -476,12 +589,12 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 codeBoxStyle = CodeBoxStyle.SCRATCH_FOIL
             )
         }
-        _uiState.value = _uiState.value.copy(editingTemplate = updated)
+        applyTemplateMutation(updated, recordUndo = true)
     }
 
     fun applyCodeBoxStyle(style: CodeBoxStyle) {
         val updated = _uiState.value.editingTemplate.copy(codeBoxStyle = style)
-        _uiState.value = _uiState.value.copy(editingTemplate = updated)
+        applyTemplateMutation(updated, recordUndo = true)
     }
 
     fun saveEditingTemplate() {
@@ -508,17 +621,20 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun setCustomBackgroundImage(uri: Uri, context: Context) {
         viewModelScope.launch {
             try {
-                val targetFile = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    val dir = File(context.filesDir, "card_templates").apply { mkdirs() }
-                    val file = File(dir, "template_${_uiState.value.editingTemplate.id}_bg.png")
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(file).use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    file
+                val templateId = _uiState.value.editingTemplate.id
+                val targetFile = withContext(Dispatchers.IO) {
+                    CardTemplateImageCodec.savePickedImageLocally(
+                        context = context,
+                        uri = uri,
+                        templateId = templateId,
+                        kind = TemplateImageKind.BACKGROUND
+                    )
                 }
-                val encodedB64 = if (targetFile.exists() && targetFile.length() <= com.example.data.card.CardStudioRepository.MAX_INLINE_BACKUP_BG_BYTES.toLong()) {
+                if (targetFile == null || !targetFile.exists()) {
+                    _userMessage.emit("تعذر قراءة أو ضغط الصورة المختارة")
+                    return@launch
+                }
+                val encodedB64 = if (targetFile.length() <= CardStudioRepository.MAX_INLINE_BACKUP_BG_BYTES.toLong()) {
                     runCatching {
                         android.util.Base64.encodeToString(targetFile.readBytes(), android.util.Base64.NO_WRAP)
                     }.getOrNull()
@@ -530,7 +646,7 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 )
                 _uiState.value = _uiState.value.copy(editingTemplate = updated)
                 repository.saveTemplate(updated)
-                _userMessage.emit("تم بنجاح جلب صورة القالب من الاستديو واستخدامها كخلفية للكرت 🖼️✨")
+                _userMessage.emit("تم استيراد وضغط خلفية القالب (WebP) وحفظها للمزامنة السحابية")
             } catch (e: Exception) {
                 _userMessage.emit("تعذر استيراد الصورة: ${e.message}")
             }
@@ -550,7 +666,70 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
             )
             _uiState.value = _uiState.value.copy(editingTemplate = updated)
             repository.saveTemplate(updated)
-            _userMessage.emit("تمت إزالة صورة القالب والرجوع للثيم الرقمي 🎨")
+            _userMessage.emit("تمت إزالة صورة القالب والرجوع للثيم الرقمي")
+        }
+    }
+
+    fun setLogoImage(uri: Uri, context: Context) {
+        viewModelScope.launch {
+            try {
+                val templateId = _uiState.value.editingTemplate.id
+                val logoFile = withContext(Dispatchers.IO) {
+                    CardTemplateImageCodec.savePickedImageLocally(
+                        context = context,
+                        uri = uri,
+                        templateId = templateId,
+                        kind = TemplateImageKind.LOGO
+                    )
+                }
+                if (logoFile == null || !logoFile.exists()) {
+                    _userMessage.emit("تعذر استيراد الشعار المختار")
+                    return@launch
+                }
+                val updated = _uiState.value.editingTemplate.copy(
+                    logoImagePath = logoFile.absolutePath,
+                    logoImageBase64 = null,
+                    showLogo = true
+                )
+                _uiState.value = _uiState.value.copy(editingTemplate = updated)
+                repository.saveTemplate(updated)
+                _userMessage.emit("تم إضافة شعار الشبكة وضغطه بنجاح")
+            } catch (e: Exception) {
+                _userMessage.emit("تعذر استيراد الشعار: ${e.message}")
+            }
+        }
+    }
+
+    fun removeLogoImage() {
+        viewModelScope.launch {
+            val current = _uiState.value.editingTemplate
+            if (!current.logoImagePath.isNullOrBlank()) {
+                try { File(current.logoImagePath).delete() } catch (_: Exception) {}
+            }
+            val updated = current.copy(
+                logoImagePath = null,
+                logoImageBase64 = null,
+                showLogo = false
+            )
+            _uiState.value = _uiState.value.copy(editingTemplate = updated)
+            repository.saveTemplate(updated)
+            _userMessage.emit("تمت إزالة الشعار من القالب")
+        }
+    }
+
+    fun syncTemplatesWithCloud(showFeedback: Boolean = true) {
+        viewModelScope.launch {
+            val merged = repository.syncTemplatesWithCloud()
+            val activeId = _uiState.value.editingTemplate.id
+            merged.firstOrNull { it.id == activeId }?.let { latest ->
+                _uiState.update { it.copy(editingTemplate = latest) }
+            }
+            if (showFeedback) {
+                val msg = repository.templateSyncStatus.value.messageAr.ifBlank {
+                    "تمت مزامنة القوالب (${merged.size})"
+                }
+                _userMessage.emit(msg)
+            }
         }
     }
 
@@ -560,7 +739,7 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun toggleCutLines(enabled: Boolean) {
         val updated = _uiState.value.editingTemplate.copy(showCutLines = enabled)
-        _uiState.value = _uiState.value.copy(editingTemplate = updated)
+        applyTemplateMutation(updated, recordUndo = true)
     }
 
     fun updateBatchConfig(
@@ -730,14 +909,26 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(isGeneratingPdf = true, pdfProgress = null) }
         viewModelScope.launch {
             try {
-                val file = withContext(Dispatchers.IO) {
-                    CardPdfDocumentGenerator.generateBatchPdf(context, batch, format) { page, total ->
+                val result = withContext(Dispatchers.IO) {
+                    CardPdfDocumentGenerator.generateBatchPdfParts(context, batch, format) { page, total ->
                         _uiState.update { it.copy(pdfProgress = page to total) }
                     }
                 }
-                _uiState.value = _uiState.value.copy(generatedPdfFile = file, isGeneratingPdf = false, pdfProgress = null)
-                CardPdfDocumentGenerator.sharePdfFile(context, file, "كروت الميكروتك - دفعة #${batch.batchNumber}")
+                _uiState.value = _uiState.value.copy(
+                    generatedPdfFile = result.primaryFile,
+                    generatedPdfParts = result.files,
+                    isGeneratingPdf = false,
+                    pdfProgress = null
+                )
+                CardPdfDocumentGenerator.sharePdfFiles(
+                    context = context,
+                    files = result.files,
+                    title = "كروت الميكروتك - دفعة #${batch.batchNumber}"
+                )
                 repository.markBatchPrinted(batch.id)
+                if (result.isMultiPart) {
+                    _userMessage.emit("تم تقسيم الدفعة تلقائياً إلى ${result.files.size} ملفات PDF (حتى 20 صفحة لكل ملف) لضمان طباعة سريعة وآمنة.")
+                }
             } catch (e: Exception) {
                 _uiState.value = _uiState.value.copy(isGeneratingPdf = false, pdfProgress = null)
                 _userMessage.emit("خطأ أثناء إنشاء ملف PDF: ${e.message}")
@@ -758,7 +949,11 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun updateElementLayout(elementKey: String, layout: ElementLayout) {
+    fun updateElementLayout(
+        elementKey: String,
+        layout: ElementLayout,
+        recordUndo: Boolean = true
+    ) {
         val current = _uiState.value.editingTemplate
         val updated = when (elementKey) {
             "price" -> current.copy(priceLayout = layout)
@@ -769,9 +964,10 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
             "phone" -> current.copy(supportPhoneLayout = layout)
             "date" -> current.copy(creationDateLayout = layout)
             "serial" -> current.copy(serialLayout = layout)
+            "logo" -> current.copy(logoLayout = layout)
             else -> current
         }
-        _uiState.value = _uiState.value.copy(editingTemplate = updated)
+        applyTemplateMutation(updated, recordUndo = recordUndo)
     }
 
     fun resetAllElementPositions() {
@@ -784,11 +980,12 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
             metaLayout = defaultElementLayout("meta"),
             supportPhoneLayout = defaultElementLayout("phone"),
             creationDateLayout = defaultElementLayout("date"),
-            serialLayout = defaultElementLayout("serial")
+            serialLayout = defaultElementLayout("serial"),
+            logoLayout = defaultElementLayout("logo")
         )
-        _uiState.value = _uiState.value.copy(editingTemplate = updated)
+        applyTemplateMutation(updated, recordUndo = true)
         viewModelScope.launch {
-            _userMessage.emit("تمت إعادة ضبط مواقع جميع العناصر للمواضع القياسية 🔄")
+            _userMessage.emit("تمت إعادة ضبط مواقع جميع العناصر للمواضع القياسية")
         }
     }
 
@@ -814,12 +1011,12 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 showSerialNumber = false
             )
         }
-        _uiState.value = _uiState.value.copy(editingTemplate = updated)
+        applyTemplateMutation(updated, recordUndo = true)
         viewModelScope.launch {
             if (isCurrentlyCodeOnly) {
-                _userMessage.emit("تم إظهار كافة نصوص وبيانات الكرت 🔤")
+                _userMessage.emit("تم إظهار كافة نصوص وبيانات الكرت")
             } else {
-                _userMessage.emit("تم تفعيل نمط الاستديو: طباعة صندوق الكود فقط وإخفاء النصوص المكررة 🎯")
+                _userMessage.emit("تم تفعيل نمط طباعة الكود فقط وإخفاء النصوص المكررة")
             }
         }
     }
@@ -840,17 +1037,60 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 priceText = priceText.ifBlank { current.priceText },
                 quotaText = quotaText.ifBlank { current.quotaText }
             )
-            _uiState.value = _uiState.value.copy(editingTemplate = updated)
+            applyTemplateMutation(updated, recordUndo = true)
             repository.saveTemplate(updated)
-            _userMessage.emit("تم حفظ القالب '${updated.name}' وربطه بـ '${targetPackageName}' 💾✨")
+            _userMessage.emit("تم حفظ القالب '${updated.name}' وربطه بـ '${targetPackageName}'")
         }
     }
 
     fun selectPrintFormat(format: PrintPageFormat) {
-        _uiState.value = _uiState.value.copy(
-            selectedPrintFormat = format,
-            batchCountInput = format.cardsPerPage
-        )
+        _uiState.update { state ->
+            val resetGrid = PrintGridCalculator.applyPreset(state.editingTemplate.printGridSettings, format)
+            val updatedTemplate = state.editingTemplate.copy(
+                printGridSettings = resetGrid,
+                cardsPerRow = format.cols,
+                cardsPerCol = format.rows,
+                cardWidthMm = format.nominalCardWidthMm.toInt(),
+                cardHeightMm = format.nominalCardHeightMm.toInt()
+            )
+            if (updatedTemplate != state.editingTemplate) {
+                undoStack.recordBeforeChange(state.editingTemplate)
+            }
+            state.copy(
+                selectedPrintFormat = format,
+                batchCountInput = format.cardsPerPage,
+                editingTemplate = updatedTemplate,
+                canUndo = undoStack.canUndo,
+                canRedo = undoStack.canRedo
+            )
+        }
+    }
+
+    fun updatePrintGridSettings(settings: CardPrintGridSettings, recordUndo: Boolean = true) {
+        _uiState.update { state ->
+            val normalized = settings.normalized()
+            val resolved = PrintGridCalculator.resolve(
+                format = state.selectedPrintFormat,
+                settings = normalized,
+                showCutLines = state.editingTemplate.showCutLines
+            )
+            val updatedTemplate = state.editingTemplate.copy(
+                printGridSettings = normalized,
+                cardsPerRow = resolved.columns,
+                cardsPerCol = resolved.rows,
+                cardWidthMm = resolved.cardWidthMm.toInt(),
+                cardHeightMm = resolved.cardHeightMm.toInt()
+            )
+            if (recordUndo && updatedTemplate != state.editingTemplate) {
+                undoStack.recordBeforeChange(state.editingTemplate)
+            }
+            state.copy(
+                editingTemplate = updatedTemplate,
+                batchCountInput = if (resolved.isThermal) state.batchCountInput else resolved.cardsPerPage,
+                canUndo = undoStack.canUndo,
+                canRedo = undoStack.canRedo
+            )
+        }
     }
 
     fun selectPackageProfile(profile: String, packageName: String, price: String, quota: String) {
@@ -889,12 +1129,12 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 val template = _uiState.value.editingTemplate
                 val format = _uiState.value.selectedPrintFormat
                 val file = withContext(Dispatchers.IO) {
-                    val grid = template.printGridSettings.normalized()
-                    val sampleCount = if (grid.isCustom && format != PrintPageFormat.THERMAL_ROLL_80MM) {
-                        grid.columns * grid.rows
-                    } else {
-                        format.cardsPerPage
-                    }
+                    val resolved = PrintGridCalculator.resolve(
+                        format = format,
+                        settings = template.printGridSettings,
+                        showCutLines = template.showCutLines
+                    )
+                    val sampleCount = if (resolved.isThermal) 2 else resolved.cardsPerPage
                     val sampleCards = (1..sampleCount).map { i ->
                         val code = String.format(java.util.Locale.US, "%06d", 820000 + i)
                         GeneratedCard(
