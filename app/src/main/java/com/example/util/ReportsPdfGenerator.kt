@@ -59,15 +59,30 @@ object ReportsPdfGenerator {
         return dir
     }
 
+    private fun resolveReportIdentity(
+        context: Context,
+        organizationName: String,
+        organizationContact: String
+    ): Pair<String, String> {
+        val (savedName, savedPhone) = com.example.data.network.NetworkRepository.readSavedNetworkIdentity(context)
+        val effectiveName = organizationName.trim()
+            .ifBlank { savedName.trim() }
+            .ifBlank { "منظومة إدارة الشبكة" }
+        val effectiveContact = organizationContact.trim()
+            .ifBlank { if (savedPhone.isNotBlank()) "هاتف: $savedPhone" else "" }
+        return effectiveName to effectiveContact
+    }
+
     // =========================================================================
     // 1. MONTHLY PROFIT REPORT PDF
     // =========================================================================
     fun generateMonthlyProfitPdf(
         context: Context,
         report: MonthlyProfitReport,
-        organizationName: String = "شبكة طلقة نت - SamMikrotik",
-        organizationContact: String = "هاتف: 777000000 - 733000000"
+        organizationName: String = "",
+        organizationContact: String = ""
     ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolveReportIdentity(context, organizationName, organizationContact)
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "monthly_profit_${report.fiscalYear}_${System.currentTimeMillis()}.pdf")
@@ -78,7 +93,7 @@ object ReportsPdfGenerator {
         var page = document.startPage(pageInfo)
         var canvas = page.canvas
 
-        drawHeaderBanner(canvas, organizationName, "تقرير الأرباح والخسائر الشهرية", "MONTHLY PROFIT & LOSS STATEMENT", organizationContact)
+        drawHeaderBanner(canvas, resolvedOrgName, "تقرير الأرباح والخسائر الشهرية", "MONTHLY PROFIT & LOSS STATEMENT", resolvedOrgContact)
 
         var currentY = 94f
 
@@ -125,7 +140,7 @@ object ReportsPdfGenerator {
                 pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
                 page = document.startPage(pageInfo)
                 canvas = page.canvas
-                drawHeaderBanner(canvas, organizationName, "تقرير الأرباح والخسائر الشهرية (تابع)", "MONTHLY PROFIT (CONT.)", organizationContact)
+                drawHeaderBanner(canvas, resolvedOrgName, "تقرير الأرباح والخسائر الشهرية (تابع)", "MONTHLY PROFIT (CONT.)", resolvedOrgContact)
                 currentY = 94f
                 currentY = drawTableHeader(
                     canvas = canvas,
@@ -209,9 +224,10 @@ object ReportsPdfGenerator {
     fun generateChangesInEquityPdf(
         context: Context,
         report: StatementOfChangesInEquityReport,
-        organizationName: String = "شبكة طلقة نت - SamMikrotik",
-        organizationContact: String = "هاتف: 777000000 - 733000000"
+        organizationName: String = "",
+        organizationContact: String = ""
     ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolveReportIdentity(context, organizationName, organizationContact)
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "changes_in_equity_${System.currentTimeMillis()}.pdf")
@@ -222,7 +238,7 @@ object ReportsPdfGenerator {
         var page = document.startPage(pageInfo)
         var canvas = page.canvas
 
-        drawHeaderBanner(canvas, organizationName, "قائمة التغيرات في حقوق الملكية", "STATEMENT OF CHANGES IN EQUITY", organizationContact)
+        drawHeaderBanner(canvas, resolvedOrgName, "قائمة التغيرات في حقوق الملكية", "STATEMENT OF CHANGES IN EQUITY", resolvedOrgContact)
 
         var currentY = 94f
 
@@ -323,9 +339,10 @@ object ReportsPdfGenerator {
     fun generateCashFlowStatementPdf(
         context: Context,
         report: CashFlowStatement,
-        organizationName: String = "شبكة طلقة نت - SamMikrotik",
-        organizationContact: String = "هاتف: 777000000 - 733000000"
+        organizationName: String = "",
+        organizationContact: String = ""
     ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolveReportIdentity(context, organizationName, organizationContact)
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "cash_flow_statement_${System.currentTimeMillis()}.pdf")
@@ -336,7 +353,7 @@ object ReportsPdfGenerator {
         var page = document.startPage(pageInfo)
         var canvas = page.canvas
 
-        drawHeaderBanner(canvas, organizationName, "قائمة التدفقات النقدية (IAS 7)", "STATEMENT OF CASH FLOWS", organizationContact)
+        drawHeaderBanner(canvas, resolvedOrgName, "قائمة التدفقات النقدية (IAS 7)", "STATEMENT OF CASH FLOWS", resolvedOrgContact)
 
         var currentY = 94f
 
@@ -447,9 +464,10 @@ object ReportsPdfGenerator {
     fun generateDailyCashRegisterPdf(
         context: Context,
         report: DailyCashRegisterStatement,
-        organizationName: String = "شبكة طلقة نت - SamMikrotik",
-        organizationContact: String = "هاتف: 777000000 - 733000000"
+        organizationName: String = "",
+        organizationContact: String = ""
     ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolveReportIdentity(context, organizationName, organizationContact)
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "daily_cash_register_${report.treasuryId}_${System.currentTimeMillis()}.pdf")
@@ -460,7 +478,7 @@ object ReportsPdfGenerator {
         var page = document.startPage(pageInfo)
         var canvas = page.canvas
 
-        drawHeaderBanner(canvas, organizationName, "سجل الصندوق اليومي", "DAILY CASH REGISTER", organizationContact)
+        drawHeaderBanner(canvas, resolvedOrgName, "سجل الصندوق اليومي", "DAILY CASH REGISTER", resolvedOrgContact)
 
         var currentY = 94f
 

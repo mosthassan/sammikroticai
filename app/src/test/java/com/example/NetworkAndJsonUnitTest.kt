@@ -245,11 +245,18 @@ class NetworkAndJsonUnitTest {
     fun testUniqueIpAddressConflictDetection() = kotlinx.coroutines.runBlocking {
         val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         val repo = com.example.data.network.NetworkRepository(context)
+        repo.resetForNewTenant()
 
-        // Seeded devices include 10.10.1.11 (سيكتور شمالي BaseBox 5)
-        val initialDevices = repo.devices.value
-        val existingAp = initialDevices.first { it.ipAddress == "10.10.1.11" }
-        assertNotNull(existingAp)
+        // Fresh multi-tenant install starts with zero demo devices
+        assertTrue(repo.devices.value.isEmpty())
+
+        val existingAp = com.example.data.network.NetworkDevice(
+            name = "سيكتور شمالي BaseBox 5",
+            ipAddress = "10.10.1.11",
+            towerLocation = "الموقع الشمالي",
+            deviceType = com.example.data.network.DeviceType.ACCESS_POINT
+        )
+        assertTrue(repo.addOrUpdateDevice(existingAp) is com.example.data.network.DeviceSaveResult.Success)
 
         // 1. Attempt to add a new device with the same IP: 10.10.1.11
         val conflictingNewDevice = com.example.data.network.NetworkDevice(

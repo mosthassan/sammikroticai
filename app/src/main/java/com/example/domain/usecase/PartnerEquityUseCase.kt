@@ -64,7 +64,7 @@ class PartnerEquityUseCase(
             db.organizationDao().insertOrganization(
                 OrganizationEntity(
                     id = "DEFAULT_ORG",
-                    name = "شبكة سام اللاسلكية",
+                    name = "",
                     equityShareMode = mode.name
                 )
             )

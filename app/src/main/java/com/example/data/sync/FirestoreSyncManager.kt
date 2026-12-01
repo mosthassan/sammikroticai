@@ -697,7 +697,8 @@ class FirestoreSyncManager(
         uid: String,
         currentPlan: String,
         appVersion: String,
-        deviceModel: String
+        deviceModel: String,
+        email: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) {
@@ -707,13 +708,24 @@ class FirestoreSyncManager(
         if (effectiveUid.isBlank()) {
             return@withContext Result.success(Unit)
         }
+        val effectiveEmail = email?.trim()?.lowercase(java.util.Locale.US)?.takeIf { it.contains("@") }
+            ?: runCatching {
+                if (FirebaseApp.getApps(context).isNotEmpty()) {
+                    FirebaseAuth.getInstance().currentUser?.email?.trim()?.lowercase(java.util.Locale.US)
+                } else {
+                    null
+                }
+            }.getOrNull()?.takeIf { it.contains("@") }
         return@withContext try {
-            val payload = mapOf(
+            val payload = mutableMapOf<String, Any?>(
                 "lastActiveAt" to System.currentTimeMillis(),
                 "appVersion" to appVersion.trim().ifBlank { "unknown" },
                 "deviceModel" to deviceModel.trim().ifBlank { "Android Device" },
                 "currentPlan" to com.example.data.analytics.AnalyticsTracker.normalizePlanName(currentPlan)
             )
+            if (!effectiveEmail.isNullOrBlank()) {
+                payload["email"] = effectiveEmail
+            }
             adapter.set("users/$effectiveUid", payload, true)
             Result.success(Unit)
         } catch (e: Exception) {
@@ -1533,20 +1545,20 @@ class FirestoreSyncManager(
             if (netMap != null) {
                 val zoneStr = netMap["rateZone"]?.toString() ?: "SANAA"
                 val restoredConfig = NetworkConfig(
-                    networkName = netMap["networkName"]?.toString() ?: "شبكة توزيع الإنترنت",
-                    ownerName = netMap["ownerName"]?.toString() ?: "مدير الشبكة",
-                    location = netMap["location"]?.toString() ?: "المركز الرئيسي",
-                    welcomeMessage = netMap["welcomeMessage"]?.toString() ?: "أهلاً بكم في شبكتنا - إنترنت فائق السرعة",
-                    supportPhone = netMap["supportPhone"]?.toString() ?: "770000000",
-                    supportWhatsapp = netMap["supportWhatsapp"]?.toString() ?: "967770000000",
-                    mainRouterModel = netMap["mainRouterModel"]?.toString() ?: "MikroTik CCR2004-16G-2S+",
-                    routerOsVersion = netMap["routerOsVersion"]?.toString() ?: "v7.16",
-                    hotspotDomain = netMap["hotspotDomain"]?.toString() ?: "login.net",
-                    hotspotServerName = netMap["hotspotServerName"]?.toString() ?: "hotspot1",
+                    networkName = netMap["networkName"]?.toString() ?: "",
+                    ownerName = netMap["ownerName"]?.toString() ?: "",
+                    location = netMap["location"]?.toString() ?: "",
+                    welcomeMessage = netMap["welcomeMessage"]?.toString() ?: "",
+                    supportPhone = netMap["supportPhone"]?.toString() ?: "",
+                    supportWhatsapp = netMap["supportWhatsapp"]?.toString() ?: "",
+                    mainRouterModel = netMap["mainRouterModel"]?.toString() ?: "",
+                    routerOsVersion = netMap["routerOsVersion"]?.toString() ?: "",
+                    hotspotDomain = netMap["hotspotDomain"]?.toString() ?: "",
+                    hotspotServerName = netMap["hotspotServerName"]?.toString() ?: "",
                     adminPort = (netMap["adminPort"] as? Number)?.toInt() ?: 8728,
                     primaryDns = netMap["primaryDns"]?.toString() ?: "8.8.8.8",
                     secondaryDns = netMap["secondaryDns"]?.toString() ?: "1.1.1.1",
-                    approvedSubnet = netMap["approvedSubnet"]?.toString() ?: "10.10.0.0/16",
+                    approvedSubnet = netMap["approvedSubnet"]?.toString() ?: "",
                     rateZone = runCatching { RateZone.valueOf(zoneStr) }.getOrDefault(RateZone.SANAA),
                     defaultUsdRateMicros = (netMap["defaultUsdRateMicros"] as? Number)?.toLong() ?: 535_000_000L,
                     defaultSarRateMicros = (netMap["defaultSarRateMicros"] as? Number)?.toLong() ?: 140_500_000L,
@@ -1558,8 +1570,8 @@ class FirestoreSyncManager(
             val orgMap = doc?.get("organization") as? Map<String, Any?>
             if (orgMap != null) {
                 val orgEntity = OrganizationEntity(
-                    id = orgMap["id"]?.toString() ?: "ORG_MAIN",
-                    name = orgMap["name"]?.toString() ?: "الشبكة الرئيسية",
+                    id = orgMap["id"]?.toString() ?: "DEFAULT_ORG",
+                    name = orgMap["name"]?.toString() ?: "",
                     taxNumber = orgMap["taxNumber"]?.toString() ?: "",
                     functionalCurrency = orgMap["functionalCurrency"]?.toString() ?: "YER",
                     fiscalYearStartMonth = (orgMap["fiscalYearStartMonth"] as? Number)?.toInt() ?: 1,

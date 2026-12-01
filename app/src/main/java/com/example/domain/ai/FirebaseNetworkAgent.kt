@@ -17,11 +17,21 @@ import org.json.JSONObject
 
 /**
  * Firebase AI Logic Network Copilot powered by Gemini 3.8 Flash (Google AI backend) + App Check,
- * with selective automatic fallback to Gemini 3.5 Flash-Lite on model unavailability or overload.
- * Injects Firestore `ai_knowledge_rules` and sanitized live RouterOS context into `systemInstruction`,
- * and produces structured, allowlisted RouterOS actions only (never arbitrary CLI injection).
+ * with fast staged timeout fallback to Gemini 3.5 Flash-Lite on slow links, model unavailability,
+ * or overload. Injects Firestore `ai_knowledge_rules` and sanitized live RouterOS context into
+ * `systemInstruction`, and produces structured, allowlisted RouterOS actions only.
  */
-open class FirebaseNetworkAgent {
+open class FirebaseNetworkAgent internal constructor(
+    private val primaryTimeoutMs: Long = PRIMARY_MODEL_TIMEOUT_MS,
+    private val liteFallbackTimeoutMs: Long = LITE_FALLBACK_TIMEOUT_MS,
+    private val modelInvoker: (suspend (modelName: String, systemInstruction: String, history: List<Content>, prompt: String) -> String?)? = null
+) {
+
+    constructor() : this(
+        primaryTimeoutMs = PRIMARY_MODEL_TIMEOUT_MS,
+        liteFallbackTimeoutMs = LITE_FALLBACK_TIMEOUT_MS,
+        modelInvoker = null
+    )
 
     private val responseSchema = Schema.obj(
         properties = mapOf(
@@ -87,11 +97,58 @@ open class FirebaseNetworkAgent {
         }
     }
 
+    private suspend fun invokeSingleModel(
+        modelName: String,
+        systemInstructionText: String,
+        sanitizedHistory: List<Content>,
+        trimmedPrompt: String
+    ): String? {
+        val customInvoker = modelInvoker
+        if (customInvoker != null) {
+            return customInvoker(modelName, systemInstructionText, sanitizedHistory, trimmedPrompt)
+        }
+        val activeModel = getOrBuildModel(modelName, systemInstructionText)
+        val response = if (sanitizedHistory.isNotEmpty()) {
+            activeModel.startChat(history = sanitizedHistory).sendMessage(trimmedPrompt)
+        } else {
+            activeModel.generateContent(trimmedPrompt)
+        }
+        return response.text
+    }
+
     open suspend fun resolveQuery(
         userPrompt: String,
         history: List<AiChatTurn>,
         routerContext: LiveRouterContextSnapshot?,
         curatedKnowledge: List<AiKnowledgeRule>
+    ): Result<CopilotParseOutcome> = resolveQueryInternal(
+        userPrompt = userPrompt,
+        history = history,
+        routerContext = routerContext,
+        curatedKnowledge = curatedKnowledge,
+        onStatusUpdate = null
+    )
+
+    open suspend fun resolveQueryWithStatus(
+        userPrompt: String,
+        history: List<AiChatTurn>,
+        routerContext: LiveRouterContextSnapshot?,
+        curatedKnowledge: List<AiKnowledgeRule>,
+        onStatusUpdate: ((String) -> Unit)? = null
+    ): Result<CopilotParseOutcome> {
+        return if (this::class.java == FirebaseNetworkAgent::class.java) {
+            resolveQueryInternal(userPrompt, history, routerContext, curatedKnowledge, onStatusUpdate)
+        } else {
+            resolveQuery(userPrompt, history, routerContext, curatedKnowledge)
+        }
+    }
+
+    private suspend fun resolveQueryInternal(
+        userPrompt: String,
+        history: List<AiChatTurn>,
+        routerContext: LiveRouterContextSnapshot?,
+        curatedKnowledge: List<AiKnowledgeRule>,
+        onStatusUpdate: ((String) -> Unit)?
     ): Result<CopilotParseOutcome> {
         val trimmed = userPrompt.trim()
         if (trimmed.isBlank()) {
@@ -99,25 +156,15 @@ open class FirebaseNetworkAgent {
         }
 
         val systemInstructionText = buildSystemPrompt(routerContext, curatedKnowledge)
+        val sanitizedHistory = buildAlternatingHistory(history)
 
         return try {
-            val sanitizedHistory = buildAlternatingHistory(history)
-            val response = withTimeout(45_000L) {
-                FirebaseAiModelPolicy.executeWithFallback(
-                    tag = TAG,
-                    primaryModel = DEFAULT_MODEL_NAME,
-                    fallbackModel = FALLBACK_MODEL_NAME
-                ) { modelName ->
-                    val activeModel = getOrBuildModel(modelName, systemInstructionText)
-                    if (sanitizedHistory.isNotEmpty()) {
-                        activeModel.startChat(history = sanitizedHistory).sendMessage(trimmed)
-                    } else {
-                        activeModel.generateContent(trimmed)
-                    }
-                }
-            }
-
-            val rawJson = response.text?.takeIf { it.isNotBlank() }
+            val rawJson = executeWithStagedLiteFallback(
+                systemInstructionText = systemInstructionText,
+                sanitizedHistory = sanitizedHistory,
+                trimmedPrompt = trimmed,
+                onStatusUpdate = onStatusUpdate
+            )?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("استجاب النموذج السحابي بنتيجة فارغة.")
 
             val json = JSONObject(rawJson)
@@ -179,8 +226,11 @@ open class FirebaseNetworkAgent {
                 }
             }
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Firebase AI network copilot timed out", e)
-            Result.failure(IllegalStateException("انتهت مهلة الاتصال بالذكاء السحابي (45 ثانية).", e))
+            Log.e(TAG, "Firebase AI network copilot timed out on both primary and Lite fallback", e)
+            val totalSeconds = ((primaryTimeoutMs + liteFallbackTimeoutMs) / 1000L).coerceAtLeast(1L)
+            Result.failure(
+                IllegalStateException("انتهت مهلة الاتصال بالذكاء السحابي ($totalSeconds ثانية بعد تجربة نموذج Lite).", e)
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -190,17 +240,75 @@ open class FirebaseNetworkAgent {
     }
 
     /**
+     * Stage 1: Try primary `gemini-3.8-flash` with a tight responsive window ([primaryTimeoutMs]).
+     * Stage 2: On slowness/timeout OR eligible model unavailability/overload (404/429/503),
+     * automatically switch to ultra-fast `gemini-3.5-flash-lite` ([liteFallbackTimeoutMs]).
+     * App Check (403), geo-block, DNS/offline, and user cancellations fail fast immediately.
+     */
+    private suspend fun executeWithStagedLiteFallback(
+        systemInstructionText: String,
+        sanitizedHistory: List<Content>,
+        trimmedPrompt: String,
+        onStatusUpdate: ((String) -> Unit)?
+    ): String? {
+        return try {
+            withTimeout(primaryTimeoutMs) {
+                invokeSingleModel(
+                    modelName = DEFAULT_MODEL_NAME,
+                    systemInstructionText = systemInstructionText,
+                    sanitizedHistory = sanitizedHistory,
+                    trimmedPrompt = trimmedPrompt
+                )
+            }
+        } catch (timeoutErr: TimeoutCancellationException) {
+            Log.w(
+                TAG,
+                "Primary model '$DEFAULT_MODEL_NAME' timed out after ${primaryTimeoutMs}ms; switching quickly to '$FALLBACK_MODEL_NAME'."
+            )
+            onStatusUpdate?.invoke("الإنترنت بطيء — جاري التحويل السريع لنموذج Lite...")
+            withTimeout(liteFallbackTimeoutMs) {
+                invokeSingleModel(
+                    modelName = FALLBACK_MODEL_NAME,
+                    systemInstructionText = systemInstructionText,
+                    sanitizedHistory = sanitizedHistory,
+                    trimmedPrompt = trimmedPrompt
+                )
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (primaryErr: Exception) {
+            if (!FirebaseAiModelPolicy.shouldFallbackToSecondaryModel(primaryErr)) {
+                throw primaryErr
+            }
+            Log.w(
+                TAG,
+                "Primary model '$DEFAULT_MODEL_NAME' unavailable/overloaded (${primaryErr::class.java.simpleName}); switching to '$FALLBACK_MODEL_NAME'."
+            )
+            onStatusUpdate?.invoke("جاري التحويل التلقائي لنموذج Lite السريع...")
+            withTimeout(liteFallbackTimeoutMs) {
+                invokeSingleModel(
+                    modelName = FALLBACK_MODEL_NAME,
+                    systemInstructionText = systemInstructionText,
+                    sanitizedHistory = sanitizedHistory,
+                    trimmedPrompt = trimmedPrompt
+                )
+            }
+        }
+    }
+
+    /**
      * Gemini startChat(history) requires strictly alternating user/model turns starting with "user"
      * and ending with "model" before sending the next "user" message.
+     * Kept compact (last 4 turns, 400 chars max each) to minimize latency on slow ISP links.
      */
     private fun buildAlternatingHistory(history: List<AiChatTurn>): List<Content> {
-        val recent = history.takeLast(8)
+        val recent = history.takeLast(4)
         val result = mutableListOf<Content>()
         var expectUser = true
         for (turn in recent) {
             val sanitized = when (turn) {
-                is AiChatTurn.User -> AiPiiSanitizer.sanitize(turn.text).trim()
-                is AiChatTurn.Assistant -> AiPiiSanitizer.sanitize(turn.text).trim()
+                is AiChatTurn.User -> AiPiiSanitizer.sanitize(turn.text).trim().take(400)
+                is AiChatTurn.Assistant -> AiPiiSanitizer.sanitize(turn.text).trim().take(400)
             }
             if (sanitized.isBlank()) continue
             if (expectUser && turn is AiChatTurn.User) {
@@ -211,7 +319,6 @@ open class FirebaseNetworkAgent {
                 expectUser = true
             }
         }
-        // History sent to startChat must end with a "model" turn so sendMessage("user") alternates cleanly
         if (result.isNotEmpty() && !expectUser) {
             result.removeAt(result.lastIndex)
         }
@@ -273,5 +380,7 @@ open class FirebaseNetworkAgent {
         private const val TAG = "FirebaseNetworkAgent"
         const val DEFAULT_MODEL_NAME = FirebaseAiModelPolicy.PRIMARY_MODEL
         const val FALLBACK_MODEL_NAME = FirebaseAiModelPolicy.FALLBACK_MODEL
+        const val PRIMARY_MODEL_TIMEOUT_MS = 12_000L
+        const val LITE_FALLBACK_TIMEOUT_MS = 12_000L
     }
 }

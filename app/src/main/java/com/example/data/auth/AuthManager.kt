@@ -1828,16 +1828,15 @@ class AuthManager(private val context: Context) {
     }
 
     /**
-     * Sign out current user and clear credential manager state, while preserving generated access codes,
-     * verifications, restock orders, support tickets, and cloud email bindings.
-     * Resets [isOnboardingComplete] to `false` so the Splash Role Selection Gateway is shown.
+     * Sign out current user, clear credential manager state, and wipe all tenant-scoped auth caches
+     * (access codes, document verifications, POS restock orders, support tickets, email bindings)
+     * so another user signing in on this device can never see the previous account's data.
+     *
+     * @param preserveLocalRoleCodesForSameDeviceSwitch Internal flag exclusively for legacy offline
+     * same-device role-switch tests; production sign-outs always pass `false` (strict wipe).
      */
-    suspend fun signOut() = withContext(Dispatchers.IO) {
-        val preservedCodesJson = prefs.getString(KEY_ACCESS_CODES_JSON, null)
-        val preservedVerificationsJson = prefs.getString(KEY_DOC_VERIFICATIONS_JSON, null)
-        val preservedOrdersJson = prefs.getString(KEY_POS_RESTOCK_ORDERS_JSON, null)
-        val preservedTicketsJson = prefs.getString(KEY_POS_SUPPORT_TICKETS_JSON, null)
-        val preservedEmailBindingsJson = prefs.getString(KEY_EMAIL_BINDINGS_JSON, null)
+    suspend fun signOut(preserveLocalRoleCodesForSameDeviceSwitch: Boolean = false) = withContext(Dispatchers.IO) {
+        val preservedCodesJson = if (preserveLocalRoleCodesForSameDeviceSwitch) prefs.getString(KEY_ACCESS_CODES_JSON, null) else null
         try {
             CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
             if (FirebaseApp.getApps(context).isNotEmpty()) {
@@ -1846,28 +1845,23 @@ class AuthManager(private val context: Context) {
         } catch (e: Exception) {
             Log.w("AuthManager", "Error clearing credentials: ${e.message}")
         }
-        prefs.edit().clear().apply()
+        prefs.edit().clear().commit()
         val editor = prefs.edit()
             .putBoolean(KEY_ONBOARDING_COMPLETE, false)
             .putBoolean(KEY_EXPLICIT_LOGGED_OUT, true)
         if (!preservedCodesJson.isNullOrBlank()) {
             editor.putString(KEY_ACCESS_CODES_JSON, preservedCodesJson)
         }
-        if (!preservedVerificationsJson.isNullOrBlank()) {
-            editor.putString(KEY_DOC_VERIFICATIONS_JSON, preservedVerificationsJson)
-        }
-        if (!preservedOrdersJson.isNullOrBlank()) {
-            editor.putString(KEY_POS_RESTOCK_ORDERS_JSON, preservedOrdersJson)
-        }
-        if (!preservedTicketsJson.isNullOrBlank()) {
-            editor.putString(KEY_POS_SUPPORT_TICKETS_JSON, preservedTicketsJson)
-        }
-        if (!preservedEmailBindingsJson.isNullOrBlank()) {
-            editor.putString(KEY_EMAIL_BINDINGS_JSON, preservedEmailBindingsJson)
-        }
-        editor.apply()
+        editor.commit()
         pendingOnboardingEmail = null
         pendingOnboardingName = null
+        if (!preserveLocalRoleCodesForSameDeviceSwitch) {
+            _accessCodes.value = emptyList()
+        }
+        _documentVerifications.value = emptyMap()
+        _posRestockOrders.value = emptyList()
+        _posSupportTickets.value = emptyList()
+        _emailIdentityBindings.value = emptyMap()
         _linkedPosNetworks.value = emptyList()
         _currentUser.value = null
         _isOnboardingComplete.value = false

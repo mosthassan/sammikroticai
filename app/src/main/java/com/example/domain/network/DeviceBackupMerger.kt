@@ -61,7 +61,7 @@ object DeviceBackupMerger {
 
     fun exportBackupJson(
         devices: List<NetworkDevice>,
-        networkName: String = "شبكة سام ميكروتك"
+        networkName: String = ""
     ): String {
         val root = JSONObject()
         val exportedAt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())

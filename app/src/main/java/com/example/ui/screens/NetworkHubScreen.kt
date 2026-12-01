@@ -614,7 +614,7 @@ private fun HubTabItem(
 // ==========================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NetworkConfigTab(
+internal fun NetworkConfigTab(
     config: NetworkConfig,
     currentThemeMode: AppThemeMode,
     onSelectThemeMode: (AppThemeMode) -> Unit,
@@ -867,7 +867,7 @@ private fun NetworkConfigTab(
 // Tab 2: Network Security & Hardening
 // ==========================================
 @Composable
-private fun NetworkSecurityTab(config: NetworkConfig) {
+internal fun NetworkSecurityTab(config: NetworkConfig) {
     val context = LocalContext.current
     var options by remember { mutableStateOf(NetworkSecurityHelper.SecurityOptions()) }
     val generatedScript = remember(config, options) {
@@ -1020,7 +1020,7 @@ private fun SecurityToggle(
 // Tab 3: Network Devices & Antennas
 // ==========================================
 @Composable
-private fun NetworkDevicesTab(
+internal fun NetworkDevicesTab(
     devices: List<NetworkDevice>,
     isPro: Boolean = false,
     onAddDevice: () -> Unit,
@@ -1245,7 +1245,7 @@ private fun DeviceCard(
 // Tab 4: Subnets & IP Ranges
 // ==========================================
 @Composable
-private fun NetworkSubnetsTab(
+internal fun NetworkSubnetsTab(
     subnets: List<SubnetRange>,
     onAddSubnet: () -> Unit,
     onEditSubnet: (SubnetRange) -> Unit,
@@ -1512,7 +1512,7 @@ private fun DeviceEditDialog(
 
 // Dialog for Add/Edit Subnet
 @Composable
-private fun SubnetEditDialog(
+internal fun SubnetEditDialog(
     subnet: SubnetRange?,
     onSave: (SubnetRange) -> Unit,
     onDismiss: () -> Unit
@@ -1567,7 +1567,7 @@ private fun SubnetEditDialog(
 }
 
 @Composable
-private fun RatesHubTab(
+internal fun RatesHubTab(
     viewModel: AppViewModel?,
     modifier: Modifier = Modifier
 ) {

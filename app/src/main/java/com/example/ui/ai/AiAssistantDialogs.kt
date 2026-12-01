@@ -16,6 +16,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
@@ -65,13 +67,16 @@ fun LiveRouterContextBanner(
     onSyncTrainingBatch: () -> Unit,
     modifier: Modifier = Modifier,
     offlineFallbackError: String? = null,
-    showTechnicalError: Boolean = false
+    showTechnicalError: Boolean = false,
+    preferLocalOnlyMode: Boolean = false,
+    onToggleLocalOnlyMode: (() -> Unit)? = null
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
         border = BorderStroke(
             1.dp,
             if (snapshot?.isHighLoad == true) SemanticWarningAmber.copy(alpha = 0.6f)
+            else if (preferLocalOnlyMode) SamAccentGreen.copy(alpha = 0.45f)
             else SamAccentCyan.copy(alpha = 0.35f)
         ),
         shape = RoundedCornerShape(12.dp),
@@ -79,7 +84,7 @@ fun LiveRouterContextBanner(
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -118,64 +123,98 @@ fun LiveRouterContextBanner(
                 }
             }
 
-            if (usingOfflineFallback || pendingSyncCount > 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (usingOfflineFallback) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "الوضع المحلي النشط (بدون إنترنت)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SemanticWarningAmber,
-                                fontWeight = FontWeight.Medium
-                            )
-                            if (showTechnicalError && !offlineFallbackError.isNullOrBlank()) {
-                                Text(
-                                    text = "السبب التقني: $offlineFallbackError",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SemanticExpenseRed,
-                                    fontSize = 10.sp,
-                                    lineHeight = 14.sp,
-                                    modifier = Modifier
-                                        .padding(top = 2.dp)
-                                        .testTag("ai_offline_technical_error_text")
-                                )
-                            }
-                        }
-                    } else {
-                        Spacer(modifier = Modifier.width(1.dp))
-                    }
-
-                    if (pendingSyncCount > 0) {
-                        Surface(
-                            onClick = { if (!isSyncingTraining) onSyncTrainingBatch() },
-                            shape = RoundedCornerShape(8.dp),
-                            color = SamAccentGreen.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, SamAccentGreen.copy(alpha = 0.45f)),
-                            modifier = Modifier.testTag("ai_sync_training_batch_btn")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (onToggleLocalOnlyMode != null) {
+                    val modeColor = if (preferLocalOnlyMode) SamAccentGreen else SamAccentCyan
+                    Surface(
+                        onClick = onToggleLocalOnlyMode,
+                        shape = RoundedCornerShape(10.dp),
+                        color = modeColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, modeColor.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .testTag("ai_toggle_local_mode_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CloudSync,
-                                    contentDescription = "مزامنة أمثلة التدريب",
-                                    tint = SamAccentGreen,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (isSyncingTraining) "جاري المزامنة..." else "مزامنة $pendingSyncCount تقييم",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SamAccentGreen,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
+                            Icon(
+                                imageVector = if (preferLocalOnlyMode) Icons.Default.Bolt else Icons.Default.Cloud,
+                                contentDescription = "تبديل وضع الذكاء المحلي والسحابي",
+                                tint = modeColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (preferLocalOnlyMode) {
+                                    "محلي فوري (الأوامر بدون إنترنت)"
+                                } else {
+                                    "تلقائي: أوامر فورية + سحابي ذكي"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = modeColor,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
+                }
+
+                if (pendingSyncCount > 0) {
+                    Surface(
+                        onClick = { if (!isSyncingTraining) onSyncTrainingBatch() },
+                        shape = RoundedCornerShape(8.dp),
+                        color = SamAccentGreen.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, SamAccentGreen.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("ai_sync_training_batch_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudSync,
+                                contentDescription = "مزامنة أمثلة التدريب",
+                                tint = SamAccentGreen,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isSyncingTraining) "جاري المزامنة..." else "مزامنة $pendingSyncCount تقييم",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SamAccentGreen,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (usingOfflineFallback && !preferLocalOnlyMode) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "تعذر الاتصال بالسحابة — تم التحويل للمحرك المحلي السريع",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SemanticWarningAmber,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (showTechnicalError && !offlineFallbackError.isNullOrBlank()) {
+                        Text(
+                            text = "السبب التقني: $offlineFallbackError",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SemanticExpenseRed,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .testTag("ai_offline_technical_error_text")
+                        )
                     }
                 }
             }

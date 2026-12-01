@@ -62,6 +62,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -71,14 +74,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -86,6 +92,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.example.core.model.CurrencyCode
 import com.example.core.model.ExchangeRate
 import com.example.core.model.Money
@@ -120,6 +127,12 @@ import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
 import com.example.ui.viewmodel.AppViewModel
+import com.example.util.PdfDocumentGenerator
+import com.example.util.WhatsAppDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -128,6 +141,9 @@ fun VouchersScreen(
     initialTab: Int = 0,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     val documents by viewModel.allDocuments.collectAsState()
     val parties by viewModel.allParties.collectAsState()
     val treasuries by viewModel.allTreasuries.collectAsState()
@@ -135,6 +151,16 @@ fun VouchersScreen(
     val journalLines by viewModel.repository.allLines.collectAsState(initial = emptyList())
     val activeRole by viewModel.activeRole.collectAsState()
     val agentPermissions by viewModel.activeAgentPermissions.collectAsState()
+    val networkConfig by viewModel.networkRepository.config.collectAsState()
+    val organization by viewModel.organization.collectAsState()
+
+    val networkIdentity = remember(networkConfig, organization) {
+        resolveVoucherNetworkIdentity(
+            context = context,
+            networkConfig = networkConfig,
+            organization = organization
+        )
+    }
 
     val canCollectReceipts = com.example.data.auth.RoleAccessPolicy.canCollectReceipts(activeRole, agentPermissions)
     val canCreateDisbursements = com.example.data.auth.RoleAccessPolicy.canCreateDisbursements(activeRole, agentPermissions)
@@ -162,6 +188,16 @@ fun VouchersScreen(
     var voucherToVoid by remember { mutableStateOf<DocumentEntity?>(null) }
     var voidReason by remember { mutableStateOf("") }
 
+    // Expandable card & Sales-style PDF / WhatsApp dispatch state
+    val expandedVoucherIds = remember { mutableStateMapOf<String, Boolean>() }
+    val recentIssuedTreasuryMap = remember { mutableStateMapOf<String, String>() }
+    var voucherForWhatsApp by remember { mutableStateOf<DocumentEntity?>(null) }
+    var isVoucherJustIssued by remember { mutableStateOf(false) }
+    var previewPdfFile by remember { mutableStateOf<File?>(null) }
+    var previewPdfTitle by remember { mutableStateOf("") }
+    var previewPdfRecipientPhone by remember { mutableStateOf("") }
+    var isGeneratingPdf by remember { mutableStateOf(false) }
+
     var treasuryBalances by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     LaunchedEffect(treasuries, documents, journalLines) {
         treasuryBalances = treasuries.associate { tr ->
@@ -178,6 +214,77 @@ fun VouchersScreen(
             lines = journalLines,
             treasuryMap = treasuryMap
         )
+    }
+    val voucherTreasuryNameMap = remember(documents, journalEntries, journalLines, treasuryMap) {
+        resolveVoucherTreasuryNameMap(
+            documents = documents,
+            entries = journalEntries,
+            lines = journalLines,
+            treasuryMap = treasuryMap
+        )
+    }
+
+    fun resolveTreasuryNameFor(docId: String): String? {
+        return voucherTreasuryNameMap[docId] ?: recentIssuedTreasuryMap[docId]
+    }
+
+    fun launchVoucherPdfPreview(voucher: DocumentEntity, recipientPhone: String) {
+        val party = partyMap[voucher.partyId]
+        val treasuryName = resolveTreasuryNameFor(voucher.id)
+        val formattedCode = WhatsAppDispatcher.formatVoucherCode(voucher)
+        val titlePrefix = if (voucher.type == "RECEIPT_VOUCHER") "سند قبض" else "سند صرف"
+        isGeneratingPdf = true
+        scope.launch(Dispatchers.IO) {
+            val pdfFile = PdfDocumentGenerator.generateVoucherPdf(
+                context = context,
+                voucher = voucher,
+                party = party,
+                treasuryName = treasuryName,
+                organizationName = networkIdentity.networkName,
+                organizationContact = networkIdentity.contactLine
+            )
+            withContext(Dispatchers.Main) {
+                isGeneratingPdf = false
+                previewPdfFile = pdfFile
+                previewPdfTitle = "$titlePrefix $formattedCode"
+                previewPdfRecipientPhone = recipientPhone
+            }
+        }
+    }
+
+    fun launchVoucherPdfWhatsApp(voucher: DocumentEntity, targetPhone: String) {
+        val party = partyMap[voucher.partyId]
+        val treasuryName = resolveTreasuryNameFor(voucher.id)
+        val formattedCode = WhatsAppDispatcher.formatVoucherCode(voucher)
+        val titlePrefix = if (voucher.type == "RECEIPT_VOUCHER") "سند قبض" else "سند صرف"
+        val caption = buildString {
+            append("مرفق $titlePrefix $formattedCode")
+            if (networkIdentity.networkName.isNotBlank()) {
+                append(" - ${networkIdentity.networkName}")
+            }
+        }
+        isGeneratingPdf = true
+        scope.launch(Dispatchers.IO) {
+            val pdfFile = PdfDocumentGenerator.generateVoucherPdf(
+                context = context,
+                voucher = voucher,
+                party = party,
+                treasuryName = treasuryName,
+                organizationName = networkIdentity.networkName,
+                organizationContact = networkIdentity.contactLine
+            )
+            withContext(Dispatchers.Main) {
+                isGeneratingPdf = false
+                WhatsAppDispatcher.sendDocument(
+                    context = context,
+                    phoneNumber = targetPhone,
+                    file = pdfFile,
+                    caption = caption,
+                    pickerTitleAr = "إرسال مستند $titlePrefix $formattedCode",
+                    pickerSubtitleAr = "${party?.name ?: "طرف عام"} • $formattedCode"
+                )
+            }
+        }
     }
 
     val filteredVouchers = remember(documents, selectedTab) {
@@ -591,89 +698,38 @@ fun VouchersScreen(
                             onClick = { selectedVoucherForDetail = voucher }
                         )
                     } else {
-                        val partyName = partyMap[voucher.partyId]?.name ?: "طرف عام"
-                        val isReceipt = voucher.type == "RECEIPT_VOUCHER"
+                        val party = partyMap[voucher.partyId]
+                        val partyName = party?.name ?: "طرف عام"
+                        val isExpanded = expandedVoucherIds[voucher.id] == true
+                        val treasuryName = resolveTreasuryNameFor(voucher.id)
 
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(BorderStroke(1.dp, CyberBorder), RoundedCornerShape(14.dp))
-                                .clickable { selectedVoucherForDetail = voucher }
-                                .testTag("voucher_item_${voucher.docNumber}")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = if (isReceipt) SemanticIncomeGreen.copy(alpha = 0.18f) else SemanticExpenseRed.copy(alpha = 0.18f)
-                                        ) {
-                                            Text(
-                                                text = if (isReceipt) "قبض" else "صرف",
-                                                color = if (isReceipt) SemanticIncomeGreen else SemanticExpenseRed,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 11.sp,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "سند #${voucher.docNumber}",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 14.sp,
-                                            color = TextPrimaryDark
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        StatusChip(status = voucher.status)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = com.example.util.TransactionDateUtils.formatEpochDay(voucher.dateEpochDay),
-                                            fontSize = 11.sp,
-                                            color = TextSecondaryDark,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "الطرف: $partyName",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = TextSecondaryDark
-                                    )
-                                    if (voucher.notes.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            voucher.notes,
-                                            fontSize = 11.sp,
-                                            color = TextMutedDark,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-
-                                AmountText(
-                                    money = Money(voucher.totalMinor, CurrencyCode.fromString(voucher.currency)),
-                                    semanticType = if (isReceipt) AmountSemanticType.INCOME else AmountSemanticType.EXPENSE,
-                                    fontSize = 15,
-                                    fontWeight = FontWeight.Bold
-                                )
+                        ExpandableVoucherItemCard(
+                            voucher = voucher,
+                            partyName = partyName,
+                            treasuryName = treasuryName,
+                            isExpanded = isExpanded,
+                            onToggleExpand = {
+                                expandedVoucherIds[voucher.id] = !isExpanded
+                            },
+                            onViewClick = {
+                                selectedVoucherForDetail = voucher
+                            },
+                            onPdfClick = {
+                                launchVoucherPdfPreview(voucher, party?.phone.orEmpty())
+                            },
+                            onWhatsAppClick = {
+                                isVoucherJustIssued = false
+                                voucherForWhatsApp = voucher
+                            },
+                            onVoidClick = {
+                                voucherToVoid = voucher
                             }
-                        }
+                        )
                     }
                 }
             }
         }
     }
-
-    val networkConfig by viewModel.networkRepository.config.collectAsState()
 
     // Modern Full-Experience Modal Bottom Sheet for Voucher Creation
     if (showVoucherCreationSheet) {
@@ -697,6 +753,12 @@ fun VouchersScreen(
                     allocations = emptyList(),
                     notes = notes,
                     rateZone = rateZone,
+                    onDocumentCreated = { createdDoc ->
+                        treasuryMap[treasuryId]?.name?.let { recentIssuedTreasuryMap[createdDoc.id] = it }
+                        showVoucherCreationSheet = false
+                        isVoucherJustIssued = true
+                        voucherForWhatsApp = createdDoc
+                    },
                     onSuccess = { showVoucherCreationSheet = false }
                 )
             },
@@ -712,6 +774,12 @@ fun VouchersScreen(
                     invoiceAllocations = emptyList(),
                     notes = notes,
                     rateZone = rateZone,
+                    onDocumentCreated = { createdDoc ->
+                        treasuryMap[treasuryId]?.name?.let { recentIssuedTreasuryMap[createdDoc.id] = it }
+                        showVoucherCreationSheet = false
+                        isVoucherJustIssued = true
+                        voucherForWhatsApp = createdDoc
+                    },
                     onSuccess = { showVoucherCreationSheet = false }
                 )
             },
@@ -841,8 +909,48 @@ fun VouchersScreen(
                         Text("البيان: ${voucher.notes}", fontSize = 12.sp, color = TextSecondaryDark)
                     }
 
+                    // Instant PDF & WhatsApp Share Row (matches Sales Invoices)
+                    HorizontalDivider(color = CyberBorder)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val targetParty = partyMap[voucher.partyId]
+                                selectedVoucherForDetail = null
+                                launchVoucherPdfPreview(voucher, targetParty?.phone.orEmpty())
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF5252)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("btn_detail_voucher_pdf")
+                        ) {
+                            Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("معاينة PDF", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+
+                        Button(
+                            onClick = {
+                                selectedVoucherForDetail = null
+                                isVoucherJustIssued = false
+                                voucherForWhatsApp = voucher
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF25D366)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("btn_detail_voucher_whatsapp")
+                        ) {
+                            Icon(Icons.Default.Send, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("إرسال واتساب", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+
                     if (voucher.status != "VOIDED") {
-                        HorizontalDivider(color = CyberBorder)
                         OutlinedButton(
                             onClick = {
                                 voucherToVoid = voucher
@@ -923,6 +1031,78 @@ fun VouchersScreen(
             },
             containerColor = CyberDarkSurface
         )
+    }
+
+    // Unified Voucher WhatsApp / PDF Dispatch Dialog (both immediately upon issuance & from card/detail)
+    voucherForWhatsApp?.let { doc ->
+        val party = partyMap[doc.partyId]
+        val treasuryName = resolveTreasuryNameFor(doc.id)
+        VoucherWhatsAppDispatchDialog(
+            voucher = doc,
+            party = party,
+            treasuryName = treasuryName,
+            identity = networkIdentity,
+            isJustIssued = isVoucherJustIssued,
+            onSendText = { targetPhone ->
+                WhatsAppDispatcher.dispatchVoucherReceipt(
+                    context = context,
+                    voucher = doc,
+                    party = party,
+                    targetPhone = targetPhone,
+                    treasuryName = treasuryName,
+                    networkName = networkIdentity.networkName,
+                    supportPhone = networkIdentity.supportPhone,
+                    location = networkIdentity.location
+                )
+                voucherForWhatsApp = null
+                isVoucherJustIssued = false
+            },
+            onSendPdfViaWhatsApp = { targetPhone ->
+                voucherForWhatsApp = null
+                isVoucherJustIssued = false
+                launchVoucherPdfWhatsApp(doc, targetPhone)
+            },
+            onPreviewPdf = { targetPhone ->
+                voucherForWhatsApp = null
+                isVoucherJustIssued = false
+                launchVoucherPdfPreview(doc, targetPhone)
+            },
+            onDismiss = {
+                voucherForWhatsApp = null
+                isVoucherJustIssued = false
+            }
+        )
+    }
+
+    // Pixel-Perfect In-App PDF Preview Dialog (shared with Sales Invoices)
+    previewPdfFile?.let { pdfFile ->
+        PdfPreviewDialog(
+            pdfFile = pdfFile,
+            title = previewPdfTitle,
+            recipientPhone = previewPdfRecipientPhone,
+            onDismiss = { previewPdfFile = null }
+        )
+    }
+
+    // PDF Generation Loading Indicator
+    if (isGeneratingPdf) {
+        Dialog(onDismissRequest = {}) {
+            Surface(
+                color = CyberDarkCardElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, CyberBorder),
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(color = MikroTikCyan, modifier = Modifier.size(24.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("جاري توليد مستند السند (PDF)...", fontSize = 13.sp, color = TextPrimaryDark)
+                }
+            }
+        }
     }
 }
 

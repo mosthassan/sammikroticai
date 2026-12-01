@@ -186,6 +186,9 @@ class AppResellerRepository(context: Context) {
         const val COLLECTION_VOUCHERS = "activation_vouchers"
         const val COLLECTION_LEDGER = "reseller_sales_ledger"
         private const val COLLECTION_USERS_BY_EMAIL = "users_by_email"
+        private const val COLLECTION_GLOBAL_ROLE_DIRECTORY = "global_role_directory"
+        private const val COLLECTION_USERS = "users"
+        private const val COLLECTION_SUBSCRIPTION_REQUESTS = "subscription_requests"
     }
 
     private val appContext = context.applicationContext
@@ -245,7 +248,141 @@ class AppResellerRepository(context: Context) {
     }
 
     /**
-     * Resolves an email (via `users_by_email/{emailLower}`) or direct UID and creates/updates the reseller profile.
+     * Resolves an email across all authoritative cloud directories (`users_by_email/{sanitizedEmail}`,
+     * `global_role_directory/{emailLower}`, legacy `users_by_email/{emailLower}`, `users`,
+     * `subscription_requests`, and existing `app_resellers`) or uses a direct UID.
+     */
+    private suspend fun resolveUserUidByEmail(
+        db: FirebaseFirestore,
+        resolvedEmail: String
+    ): ResellerEmailUidResolver.UidCandidate {
+        var foundLocalPlaceholder: ResellerEmailUidResolver.UidCandidate.LocalPlaceholderOnly? = null
+
+        fun inspectCandidate(candidate: ResellerEmailUidResolver.UidCandidate): String? {
+            return when (candidate) {
+                is ResellerEmailUidResolver.UidCandidate.Valid -> candidate.uid
+                is ResellerEmailUidResolver.UidCandidate.LocalPlaceholderOnly -> {
+                    if (foundLocalPlaceholder == null) foundLocalPlaceholder = candidate
+                    null
+                }
+                ResellerEmailUidResolver.UidCandidate.None -> null
+            }
+        }
+
+        // 1. Primary sanitized key in `users_by_email/{sanitizedEmail}` (e.g. a_at_gmail_com)
+        val sanitizedKey = ResellerEmailUidResolver.sanitizeEmailDocId(resolvedEmail)
+        if (sanitizedKey.isNotBlank()) {
+            try {
+                val doc = db.collection(COLLECTION_USERS_BY_EMAIL).document(sanitizedKey).get().await()
+                if (doc.exists()) {
+                    inspectCandidate(ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc.data))
+                        ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Lookup users_by_email/$sanitizedKey failed: ${e.message}")
+            }
+        }
+
+        // 2. Authoritative role directory `global_role_directory/{emailLower}`
+        try {
+            val globalDoc = db.collection(COLLECTION_GLOBAL_ROLE_DIRECTORY).document(resolvedEmail).get().await()
+            if (globalDoc.exists()) {
+                inspectCandidate(ResellerEmailUidResolver.extractUidFromGlobalRoleDirectoryDoc(globalDoc.data))
+                    ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Lookup global_role_directory/$resolvedEmail failed: ${e.message}")
+        }
+
+        // 3. Legacy raw-email document in `users_by_email/{emailLower}` (if manually created)
+        if (sanitizedKey != resolvedEmail) {
+            try {
+                val legacyDoc = db.collection(COLLECTION_USERS_BY_EMAIL).document(resolvedEmail).get().await()
+                if (legacyDoc.exists()) {
+                    inspectCandidate(ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(legacyDoc.data))
+                        ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Lookup legacy users_by_email/$resolvedEmail failed: ${e.message}")
+            }
+        }
+
+        // 4. Registered `users` collection (readable by System Admin)
+        try {
+            val exactUsers = db.collection(COLLECTION_USERS)
+                .whereEqualTo("email", resolvedEmail)
+                .limit(5)
+                .get()
+                .await()
+            for (doc in exactUsers.documents) {
+                inspectCandidate(ResellerEmailUidResolver.extractUidFromUsersDoc(doc.id, doc.data, resolvedEmail))
+                    ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+            }
+            if (exactUsers.isEmpty) {
+                val allUsers = db.collection(COLLECTION_USERS).get().await()
+                for (doc in allUsers.documents) {
+                    inspectCandidate(ResellerEmailUidResolver.extractUidFromUsersDoc(doc.id, doc.data, resolvedEmail))
+                        ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Lookup users by email failed: ${e.message}")
+        }
+
+        // 5. Existing `subscription_requests` (readable by System Admin; captures users who requested activation)
+        try {
+            val reqSnap = db.collection(COLLECTION_SUBSCRIPTION_REQUESTS)
+                .whereEqualTo("userEmail", resolvedEmail)
+                .limit(5)
+                .get()
+                .await()
+            for (doc in reqSnap.documents) {
+                inspectCandidate(ResellerEmailUidResolver.extractUidFromSubscriptionRequestDoc(doc.data, resolvedEmail))
+                    ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+            }
+            if (reqSnap.isEmpty) {
+                val allReqs = db.collection(COLLECTION_SUBSCRIPTION_REQUESTS).get().await()
+                for (doc in allReqs.documents) {
+                    inspectCandidate(ResellerEmailUidResolver.extractUidFromSubscriptionRequestDoc(doc.data, resolvedEmail))
+                        ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Lookup subscription_requests by email failed: ${e.message}")
+        }
+
+        // 6. Existing `app_resellers` record (allows updating/recharging an already-approved reseller by email)
+        try {
+            val resellerSnap = db.collection(COLLECTION_RESELLERS)
+                .whereEqualTo("email", resolvedEmail)
+                .limit(3)
+                .get()
+                .await()
+            for (doc in resellerSnap.documents) {
+                inspectCandidate(ResellerEmailUidResolver.extractUidFromResellerDoc(doc.id, doc.data, resolvedEmail))
+                    ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Lookup app_resellers by email failed: ${e.message}")
+        }
+
+        return foundLocalPlaceholder ?: ResellerEmailUidResolver.UidCandidate.None
+    }
+
+    /**
+     * Resolves an email across cloud user directories or a direct UID and creates/updates the reseller profile.
      */
     suspend fun upsertResellerByEmailOrUid(
         emailOrUid: String,
@@ -257,24 +394,44 @@ class AppResellerRepository(context: Context) {
         isActive: Boolean = true
     ): Result<AppResellerProfile> = withContext(Dispatchers.IO) {
         val db = firestore ?: return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
-        val rawInput = emailOrUid.trim()
+        val rawInput = ResellerEmailUidResolver.normalizeInput(emailOrUid)
         if (rawInput.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("يرجى إدخال البريد الإلكتروني أو معرف UID للوكيل."))
         }
         return@withContext try {
             var resolvedUid = rawInput
             var resolvedEmail = ""
-            if (rawInput.contains("@")) {
-                resolvedEmail = rawInput.lowercase(Locale.US)
-                val emailDoc = db.collection(COLLECTION_USERS_BY_EMAIL).document(resolvedEmail).get().await()
-                val mappedUid = emailDoc.data?.get("uid")?.toString()?.trim()
-                    ?: emailDoc.data?.get("userId")?.toString()?.trim()
-                if (mappedUid.isNullOrBlank()) {
-                    return@withContext Result.failure(
-                        IllegalArgumentException("لم يتم العثور على مستخدم مسجل بهذا البريد الإلكتروني. اطلب منه تسجيل الدخول أولاً أو استخدم UID مباشرة.")
-                    )
+            if (ResellerEmailUidResolver.isEmail(rawInput)) {
+                resolvedEmail = ResellerEmailUidResolver.normalizeEmail(rawInput)
+                when (val candidate = resolveUserUidByEmail(db, resolvedEmail)) {
+                    is ResellerEmailUidResolver.UidCandidate.Valid -> {
+                        resolvedUid = candidate.uid
+                    }
+                    is ResellerEmailUidResolver.UidCandidate.LocalPlaceholderOnly -> {
+                        return@withContext Result.failure(
+                            IllegalArgumentException(
+                                "تم العثور على البريد الإلكتروني بجلسة محلية قديمة فقط بدون معرّف Google سحابي. اطلب من الوكيل تسجيل الدخول بحساب Google داخل التطبيق أولاً ثم أعد المحاولة، أو أدخل UID مباشرة."
+                            )
+                        )
+                    }
+                    ResellerEmailUidResolver.UidCandidate.None -> {
+                        return@withContext Result.failure(
+                            IllegalArgumentException(
+                                "لم يتم العثور على حساب مسجل بهذا البريد الإلكتروني ($resolvedEmail). اطلب من الوكيل تسجيل الدخول بحساب Google داخل التطبيق أولاً أو استخدم UID مباشرة."
+                            )
+                        )
+                    }
                 }
-                resolvedUid = mappedUid
+            } else {
+                // Direct UID path: enrich email automatically from users/{uid} if available
+                runCatching {
+                    val userDoc = db.collection(COLLECTION_USERS).document(resolvedUid).get().await()
+                    val docEmail = userDoc.data?.get("email")?.toString()
+                        ?: userDoc.data?.get("userEmail")?.toString()
+                    if (!docEmail.isNullOrBlank() && docEmail.contains("@")) {
+                        resolvedEmail = ResellerEmailUidResolver.normalizeEmail(docEmail)
+                    }
+                }
             }
 
             val ref = db.collection(COLLECTION_RESELLERS).document(resolvedUid)

@@ -246,6 +246,7 @@ fun SalesInvoicesContent(
     // PDF Preview dialog
     var previewPdfFile by remember { mutableStateOf<File?>(null) }
     var previewPdfTitle by remember { mutableStateOf("") }
+    var previewPdfRecipientPhone by remember { mutableStateOf("") }
     var isGeneratingPdf by remember { mutableStateOf(false) }
 
     // WhatsApp Direct Send Dialog
@@ -638,6 +639,7 @@ fun SalesInvoicesContent(
                                     isGeneratingPdf = false
                                     previewPdfFile = pdfFile
                                     previewPdfTitle = "فاتورة مبيعات $formattedDocNum"
+                                    previewPdfRecipientPhone = party?.phone.orEmpty()
                                 }
                             }
                         }
@@ -906,7 +908,13 @@ fun SalesInvoicesContent(
                     // Send Formatted Receipt Text
                     Button(
                         onClick = {
+                            val (savedNetName, savedNetPhone) = runCatching {
+                                com.example.data.network.NetworkRepository.readSavedNetworkIdentity(context)
+                            }.getOrDefault("" to "")
                             val summary = buildString {
+                                if (savedNetName.isNotBlank()) {
+                                    append("🌐 *${savedNetName.trim()}*\n")
+                                }
                                 append("📄 *فاتورة مبيعات كروت #${inv.docNumber}*\n")
                                 append("العميل: ${party?.name ?: "عميل نقدي"}\n")
                                 append("إجمالي الفاتورة: ${Money(inv.totalMinor, curr).format()}\n")
@@ -914,7 +922,14 @@ fun SalesInvoicesContent(
                                 if (remainingMinor > 0L) {
                                     append("المتبقي: ${Money(remainingMinor, curr).format()}\n")
                                 }
-                                append("شكراً لتعاملكم معنا - شبكة SamMikrotik")
+                                if (savedNetName.isNotBlank()) {
+                                    append("شكراً لتعاملكم مع ${savedNetName.trim()}")
+                                } else {
+                                    append("شكراً لتعاملكم معنا")
+                                }
+                                if (savedNetPhone.isNotBlank()) {
+                                    append("\n📞 للتواصل: ${savedNetPhone.trim()}")
+                                }
                             }
                             WhatsAppDispatcher.sendTextMessage(context, targetPhone, summary)
                             invoiceForWhatsApp = null
@@ -969,6 +984,7 @@ fun SalesInvoicesContent(
         PdfPreviewDialog(
             pdfFile = pdfFile,
             title = previewPdfTitle,
+            recipientPhone = previewPdfRecipientPhone,
             onDismiss = { previewPdfFile = null }
         )
     }
@@ -1386,6 +1402,7 @@ private fun ActionButtonChip(
 fun PdfPreviewDialog(
     pdfFile: File,
     title: String,
+    recipientPhone: String = "",
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1458,7 +1475,7 @@ fun PdfPreviewDialog(
                             onClick = {
                                 WhatsAppDispatcher.sendDocument(
                                     context = context,
-                                    phoneNumber = "",
+                                    phoneNumber = recipientPhone,
                                     file = pdfFile,
                                     caption = title
                                 )

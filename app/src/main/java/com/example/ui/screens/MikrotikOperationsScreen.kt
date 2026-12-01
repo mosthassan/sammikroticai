@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -7,41 +9,36 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeviceThermostat
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.rounded.Engineering
+import androidx.compose.material.icons.filled.Lan
+import androidx.compose.material.icons.filled.ListAlt
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VpnKey
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
-import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material.icons.rounded.Engineering
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -52,8 +49,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,8 +62,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.NetworkRepository
@@ -77,12 +78,10 @@ import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.MikroTikCyan
-import com.example.ui.theme.MikroTikPrimary
 import com.example.ui.theme.SamAccentCyan
 import com.example.ui.theme.SamAccentGreen
 import com.example.ui.theme.SamPrimaryBlue
 import com.example.ui.theme.SamSecondaryBlue
-import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.StatusOnline
 import com.example.ui.theme.TextMutedDark
@@ -100,8 +99,12 @@ data class ServiceGridItem(
 )
 
 /**
- * Dedicated MikroTik Telecom Operations Hub (Matching MkCards Screenshot 4).
- * Separates MikroTik field engineering and network operations from the accounting ledger.
+ * Unified MikroTik & Network Operations Workspace with 3 clean top sub-tabs:
+ * 0 -> العمليات والأدوات (Live router telemetry, traffic, hotspot quota, 8 compact MikroTik tools)
+ * 1 -> الشبكة والأجهزة (Network devices, subnets/ranges, JSON backup, live monitoring)
+ * 2 -> الطيف والحماية (2.4G/5G WiFi Spectrum inspector + MikroTik hardening scripts)
+ *
+ * Cloud backups (.rsc / Firebase) and subscription cards live cleanly in AppSettingsScreen.
  */
 @Composable
 fun MikrotikOperationsScreen(
@@ -110,33 +113,26 @@ fun MikrotikOperationsScreen(
     onNavigateToDeviceMonitor: () -> Unit,
     onNavigateToCardStudio: () -> Unit,
     onNavigateToQuickCardGenerator: () -> Unit = onNavigateToCardStudio,
-    onNavigateToWifiSpectrum: () -> Unit,
+    onNavigateToWifiSpectrum: () -> Unit = {},
     onNavigateToAiAssistant: () -> Unit,
-    onNavigateToCloudSync: () -> Unit,
+    onNavigateToCloudSync: () -> Unit = {},
     onNavigateToRouterLogin: () -> Unit = {},
     onNavigateToHotspotUsers: () -> Unit = {},
     onNavigateToSmartEngineer: () -> Unit = {},
     onNavigateToTerminal: () -> Unit = {},
+    onNavigateToRouterLogs: () -> Unit = {},
     onNavigateToSubscription: () -> Unit = {},
+    initialSubTab: Int = 0,
+    onSubTabChanged: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val telemetry by networkRepository.telemetry.collectAsState()
-    val devices by networkRepository.devices.collectAsState()
-    val activeRouter by viewModel.activeRouterProfile.collectAsState()
-    val activeRole by viewModel.activeRole.collectAsState()
-    val liveInterfaces by viewModel.liveInterfaces.collectAsState()
-    val selectedIface by viewModel.selectedInterfaceTraffic.collectAsState()
-    val cardQuota by viewModel.cardQuotaTelemetry.collectAsState()
-    val isLiveConnected by viewModel.isRouterLiveConnected.collectAsState()
-    val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
-    val routerCloudBackupMeta by viewModel.routerCloudBackupMeta.collectAsState()
-    val isRouterCloudBackupBusy by viewModel.isRouterCloudBackupBusy.collectAsState()
-    val routerCloudBackupStatus by viewModel.routerCloudBackupStatus.collectAsState()
-    val routerCloudBackupError by viewModel.routerCloudBackupError.collectAsState()
-    val context = androidx.compose.ui.platform.LocalContext.current
+    var activeSubTab by rememberSaveable { mutableIntStateOf(initialSubTab.coerceIn(0, 2)) }
 
-    androidx.compose.runtime.LaunchedEffect(activeRouter?.id) {
-        viewModel.refreshRouterCloudBackupMeta()
+    LaunchedEffect(initialSubTab) {
+        val coerced = initialSubTab.coerceIn(0, 2)
+        if (coerced != activeSubTab) {
+            activeSubTab = coerced
+        }
     }
 
     DisposableEffect(Unit) {
@@ -146,10 +142,170 @@ fun MikrotikOperationsScreen(
         }
     }
 
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(CyberDarkCanvas)
+    ) {
+        // 3-Segment Top Sub-Tab Bar inside MikroTik Workspace
+        Surface(
+            color = CyberDarkSurface,
+            border = BorderStroke(1.dp, CyberBorder.copy(alpha = 0.65f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MikrotikTopSubTabChip(
+                    label = "العمليات",
+                    icon = Icons.Default.Router,
+                    selected = activeSubTab == 0,
+                    onClick = {
+                        activeSubTab = 0
+                        onSubTabChanged(0)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("mikrotik_subtab_operations")
+                )
+                MikrotikTopSubTabChip(
+                    label = "الشبكة والأجهزة",
+                    icon = Icons.Default.Lan,
+                    selected = activeSubTab == 1,
+                    onClick = {
+                        activeSubTab = 1
+                        onSubTabChanged(1)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("mikrotik_subtab_network")
+                )
+                MikrotikTopSubTabChip(
+                    label = "الطيف والحماية",
+                    icon = Icons.Default.WifiTethering,
+                    selected = activeSubTab == 2,
+                    onClick = {
+                        activeSubTab = 2
+                        onSubTabChanged(2)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("mikrotik_subtab_spectrum")
+                )
+            }
+        }
+
+        Crossfade(
+            targetState = activeSubTab,
+            animationSpec = tween(durationMillis = 200),
+            label = "mikrotik_subtab_crossfade",
+            modifier = Modifier.weight(1f)
+        ) { tab ->
+            when (tab) {
+                0 -> MikrotikOperationsOverviewContent(
+                    networkRepository = networkRepository,
+                    viewModel = viewModel,
+                    onNavigateToDeviceMonitor = onNavigateToDeviceMonitor,
+                    onNavigateToCardStudio = onNavigateToCardStudio,
+                    onNavigateToQuickCardGenerator = onNavigateToQuickCardGenerator,
+                    onNavigateToAiAssistant = onNavigateToAiAssistant,
+                    onNavigateToRouterLogin = onNavigateToRouterLogin,
+                    onNavigateToHotspotUsers = onNavigateToHotspotUsers,
+                    onNavigateToSmartEngineer = onNavigateToSmartEngineer,
+                    onNavigateToTerminal = onNavigateToTerminal,
+                    onNavigateToRouterLogs = onNavigateToRouterLogs
+                )
+                1 -> MikrotikNetworkAndDevicesTab(
+                    networkRepository = networkRepository,
+                    viewModel = viewModel,
+                    onNavigateToDeviceMonitor = onNavigateToDeviceMonitor
+                )
+                else -> MikrotikSpectrumAndSecurityTab(
+                    networkRepository = networkRepository,
+                    onNavigateToSubscription = onNavigateToSubscription
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MikrotikTopSubTabChip(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) BrandCyanPrimary.copy(alpha = 0.16f) else CyberDarkCardElevated,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) BrandCyanPrimary.copy(alpha = 0.7f) else CyberBorder
+        ),
+        modifier = modifier
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (selected) BrandCyanPrimary else TextSecondaryDark,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = label,
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) BrandCyanPrimary else TextSecondaryDark,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun MikrotikOperationsOverviewContent(
+    networkRepository: NetworkRepository,
+    viewModel: AppViewModel,
+    onNavigateToDeviceMonitor: () -> Unit,
+    onNavigateToCardStudio: () -> Unit,
+    onNavigateToQuickCardGenerator: () -> Unit,
+    onNavigateToAiAssistant: () -> Unit,
+    onNavigateToRouterLogin: () -> Unit,
+    onNavigateToHotspotUsers: () -> Unit,
+    onNavigateToSmartEngineer: () -> Unit,
+    onNavigateToTerminal: () -> Unit,
+    onNavigateToRouterLogs: () -> Unit
+) {
+    val telemetry by networkRepository.telemetry.collectAsState()
+    val activeRouter by viewModel.activeRouterProfile.collectAsState()
+    val activeRole by viewModel.activeRole.collectAsState()
+    val liveInterfaces by viewModel.liveInterfaces.collectAsState()
+    val selectedIface by viewModel.selectedInterfaceTraffic.collectAsState()
+    val cardQuota by viewModel.cardQuotaTelemetry.collectAsState()
+    val isLiveConnected by viewModel.isRouterLiveConnected.collectAsState()
+
+    // Focused 8 MikroTik operational tools in a compact 2-column grid (zero non-MikroTik clutter)
     val services = buildList {
         add(
             ServiceGridItem(
-                title = "بوابة تسجيل ودخول الراوترات",
+                title = "بوابة الراوترات",
                 icon = Icons.Default.VpnKey,
                 iconColor = SemanticWarningAmber,
                 iconBgColor = SemanticWarningAmber.copy(alpha = 0.14f),
@@ -169,19 +325,31 @@ fun MikrotikOperationsScreen(
                 )
             )
         }
+        if (com.example.data.auth.RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+            add(
+                ServiceGridItem(
+                    title = "سجلات الميكروتك",
+                    icon = Icons.Default.ListAlt,
+                    iconColor = Color(0xFF60A5FA),
+                    iconBgColor = Color(0xFF60A5FA).copy(alpha = 0.14f),
+                    tag = "service_router_logs",
+                    onClick = onNavigateToRouterLogs
+                )
+            )
+        }
         add(
             ServiceGridItem(
-                title = "مراقبة الأجهزة والـ ARP",
-                icon = Icons.Default.Router,
+                title = "توليد كروت سريع",
+                icon = Icons.Default.Bolt,
                 iconColor = MikroTikCyan,
                 iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
-                tag = "service_device_monitor",
-                onClick = onNavigateToDeviceMonitor
+                tag = "service_card_generator",
+                onClick = onNavigateToQuickCardGenerator
             )
         )
         add(
             ServiceGridItem(
-                title = "تصاميم واستوديو الكروت",
+                title = "استوديو الكروت",
                 icon = Icons.Default.Style,
                 iconColor = SamSecondaryBlue,
                 iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
@@ -191,12 +359,22 @@ fun MikrotikOperationsScreen(
         )
         add(
             ServiceGridItem(
-                title = "طيف وقنوات WiFi الميداني",
-                icon = Icons.Default.WifiTethering,
-                iconColor = Color(0xFF6366F1),
-                iconBgColor = Color(0xFF6366F1).copy(alpha = 0.14f),
-                tag = "service_wifi_spectrum",
-                onClick = onNavigateToWifiSpectrum
+                title = "مستخدمو الهوتسبوت",
+                icon = Icons.Default.People,
+                iconColor = Color(0xFF38BDF8),
+                iconBgColor = Color(0xFF38BDF8).copy(alpha = 0.14f),
+                tag = "service_user_manager",
+                onClick = onNavigateToHotspotUsers
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "مراقبة الأجهزة",
+                icon = Icons.Default.Router,
+                iconColor = MikroTikCyan,
+                iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
+                tag = "service_device_monitor",
+                onClick = onNavigateToDeviceMonitor
             )
         )
         add(
@@ -211,26 +389,6 @@ fun MikrotikOperationsScreen(
         )
         add(
             ServiceGridItem(
-                title = "توليد الكروت ⚡",
-                icon = Icons.Default.Bolt,
-                iconColor = MikroTikCyan,
-                iconBgColor = MikroTikCyan.copy(alpha = 0.14f),
-                tag = "service_card_generator",
-                onClick = onNavigateToQuickCardGenerator
-            )
-        )
-        add(
-            ServiceGridItem(
-                title = "نظام اليوزرمجر (UserManager)",
-                icon = Icons.Default.People,
-                iconColor = SamSecondaryBlue,
-                iconBgColor = SamSecondaryBlue.copy(alpha = 0.14f),
-                tag = "service_user_manager",
-                onClick = onNavigateToCardStudio
-            )
-        )
-        add(
-            ServiceGridItem(
                 title = "مهندس سام الذكي",
                 icon = Icons.Rounded.Engineering,
                 iconColor = StatusOnline,
@@ -239,47 +397,19 @@ fun MikrotikOperationsScreen(
                 onClick = onNavigateToSmartEngineer
             )
         )
-        add(
-            ServiceGridItem(
-                title = "النسخ الاحتياطي السحابي",
-                icon = Icons.Default.CloudUpload,
-                iconColor = Color(0xFF0D9488),
-                iconBgColor = Color(0xFF0D9488).copy(alpha = 0.14f),
-                tag = "service_backup",
-                onClick = onNavigateToCloudSync
-            )
-        )
-        add(
-            ServiceGridItem(
-                title = "سجل الأنشطة الحديثة",
-                icon = Icons.Default.History,
-                iconColor = Color(0xFFEC4899),
-                iconBgColor = Color(0xFFEC4899).copy(alpha = 0.14f),
-                tag = "service_activity_log",
-                onClick = onNavigateToDeviceMonitor
-            )
-        )
-        add(
-            ServiceGridItem(
-                title = "الاشتراك والباقات",
-                icon = Icons.Default.WorkspacePremium,
-                iconColor = Color(0xFFFFD700),
-                iconBgColor = Color(0xFFFFD700).copy(alpha = 0.16f),
-                tag = "service_subscription_plans",
-                onClick = onNavigateToSubscription
-            )
-        )
     }
 
     LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .background(CyberDarkCanvas)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Unified Executive Router Telemetry Card (Merging Screenshot 1 hardware card into the upper section of Screenshot 2)
+        // 1. Unified Executive Router Telemetry Card
         item {
+            val routerHostLabel = activeRouter?.host?.takeIf { it.isNotBlank() }
+                ?: activeRouter?.name?.takeIf { it.isNotBlank() }
+                ?: "غير مربوط"
+
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -293,10 +423,7 @@ fun MikrotikOperationsScreen(
                         .fillMaxWidth()
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(
-                                    SamPrimaryBlue,
-                                    Color(0xFF0A1F44)
-                                )
+                                colors = listOf(SamPrimaryBlue, Color(0xFF0A1F44))
                             )
                         )
                         .padding(12.dp)
@@ -305,13 +432,11 @@ fun MikrotikOperationsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // ROW 1: Router IP & Icon | Live Status / Devices Badge | Refresh ↻ | Switch Router Button (NO Cloud)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Router IP and Icon
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -332,14 +457,16 @@ fun MikrotikOperationsScreen(
                                 }
                                 Column {
                                     Text(
-                                        text = if (activeRouter != null) activeRouter?.host ?: "10.0.0.1" else "10.0.0.1",
+                                        text = routerHostLabel,
                                         color = Color.White,
                                         fontFamily = InterFontFamily,
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 15.sp
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = if (isLiveConnected) "قراءة حية (API 8728)" else "غير متصل",
+                                        text = if (isLiveConnected) "قراءة حية (API 8728)" else "غير متصل بالراوتر",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (isLiveConnected) StatusOnline else SemanticWarningAmber,
                                         fontWeight = FontWeight.SemiBold
@@ -347,14 +474,13 @@ fun MikrotikOperationsScreen(
                                 }
                             }
 
-                            // Connected devices badge
                             Surface(
                                 color = Color(0xFF123166),
                                 shape = RoundedCornerShape(8.dp),
                                 border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.45f))
                             ) {
                                 Text(
-                                    text = "${telemetry.totalDiscoveredDevices} الأجهزة المتصلة",
+                                    text = "${telemetry.totalDiscoveredDevices} أجهزة",
                                     color = Color(0xFFE0F2FE),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
@@ -362,14 +488,13 @@ fun MikrotikOperationsScreen(
                                 )
                             }
 
-                            // Actions: Refresh + Switch Router (NO Cloud Icon)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 IconButton(
                                     onClick = { viewModel.refreshRealRouterData() },
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.size(36.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Refresh,
@@ -382,20 +507,21 @@ fun MikrotikOperationsScreen(
                                     shape = RoundedCornerShape(8.dp),
                                     color = Color(0xFF123166),
                                     border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.4f)),
-                                    modifier = Modifier.clickable { onNavigateToRouterLogin() }
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onNavigateToRouterLogin() }
                                 ) {
                                     Text(
                                         text = "تبديل ▾",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color(0xFFE0F2FE),
                                         fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                                     )
                                 }
                             }
                         }
 
-                        // ROW 2: Uptime (مدة التشغيل) & RouterOS Version (إصدار الراوتر)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -413,10 +539,12 @@ fun MikrotikOperationsScreen(
                                     Icon(Icons.Default.Schedule, contentDescription = null, tint = SamAccentCyan, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "مدة التشغيل ${telemetry.uptime}",
+                                        text = "التشغيل ${telemetry.uptime}",
                                         color = Color(0xFFF1F5F9),
                                         fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -434,16 +562,17 @@ fun MikrotikOperationsScreen(
                                     Icon(Icons.Default.Speed, contentDescription = null, tint = SamAccentCyan, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "إصدار الراوتر ${telemetry.routerOsVersion}",
+                                        text = "الإصدار ${telemetry.routerOsVersion}",
                                         color = Color(0xFFF1F5F9),
                                         fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                         }
 
-                        // ROW 3: CPU Load % & Temperature with Cooling Fan Warning
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -498,7 +627,7 @@ fun MikrotikOperationsScreen(
                                             border = BorderStroke(0.5.dp, SamAccentCyan.copy(alpha = 0.6f))
                                         ) {
                                             Text(
-                                                text = "تفعيل مروحة التبريد",
+                                                text = "تفعيل التبريد",
                                                 color = SamAccentCyan,
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.Bold,
@@ -510,13 +639,11 @@ fun MikrotikOperationsScreen(
                             }
                         }
 
-                        // ROW 4: Memory (RAM) Progress Bar & Active Users (المستخدمون النشطون - Pointed by red arrow in Screenshot 1!)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Active Users Count (المستخدمون النشطون)
                             Surface(
                                 color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
@@ -530,7 +657,7 @@ fun MikrotikOperationsScreen(
                                     Icon(Icons.Default.People, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "المستخدمون النشطون ${telemetry.activeUsersCount}",
+                                        text = "النشطون ${telemetry.activeUsersCount}",
                                         color = Color(0xFFF1F5F9),
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold
@@ -538,7 +665,6 @@ fun MikrotikOperationsScreen(
                                 }
                             }
 
-                            // RAM usage progress bar with clean MB formatting
                             Surface(
                                 color = Color(0xFF0E2654),
                                 shape = RoundedCornerShape(8.dp),
@@ -551,7 +677,7 @@ fun MikrotikOperationsScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text("الذاكرة", fontSize = 10.sp, color = Color(0xFFCBD5E1))
-                                        val formattedRam = String.format(java.util.Locale.US, "%.1f MB / 1 GB", telemetry.memoryUsedMb)
+                                        val formattedRam = String.format(java.util.Locale.US, "%.1f MB", telemetry.memoryUsedMb)
                                         Text(
                                             text = formattedRam,
                                             fontSize = 10.sp,
@@ -567,7 +693,7 @@ fun MikrotikOperationsScreen(
                                             .height(4.dp)
                                             .clip(RoundedCornerShape(2.dp)),
                                         color = SamAccentGreen,
-                                        trackColor = Color(0xFF1E3A6E),
+                                        trackColor = Color(0xFF1E3A6E)
                                     )
                                 }
                             }
@@ -577,7 +703,36 @@ fun MikrotikOperationsScreen(
             }
         }
 
-        // 1. Live Internet Speedometer & Traffic Waveform Cards (Matching MkCards Screenshot 2)
+        // 2. Compact 2-Column Operational Tools Grid (placed prominently for fast access & low scrolling)
+        item {
+            Text(
+                text = "أدوات الميكروتك السريعة",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.ExtraBold,
+                color = TextPrimaryDark
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                services.chunked(2).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowItems.forEach { item ->
+                            CompactServiceGridTile(
+                                item = item,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (rowItems.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Live Internet Speedometer & Traffic Waveform Card
         item {
             LiveInternetTrafficCard(
                 interfaceTraffic = selectedIface,
@@ -588,7 +743,7 @@ fun MikrotikOperationsScreen(
             )
         }
 
-        // 2. MkCards Live Telemetry Quad Row (المتصلين الآن, البروباند, يوزرات الهوتسبوت, والمانجر)
+        // 4. Live Telemetry Quad Row (المتصلين الآن, البرودباند, يوزرات الهوتسبوت, والمانجر)
         item {
             MkCardsLiveTelemetryQuadRow(
                 telemetry = cardQuota,
@@ -596,185 +751,67 @@ fun MikrotikOperationsScreen(
             )
         }
 
-        // 3. Card Quota Telemetry & Expired Cards Breakdown (الكروت المنتهية الصلاحية والميجا بدقة)
+        // 5. Card Quota Telemetry & Expired Cards Breakdown
         item {
             CardQuotaAndExpiredDetailsCard(
                 telemetry = cardQuota
             )
         }
+    }
+}
 
-        // 3.2. Encrypted MikroTik RouterOS Configuration & Vouchers Cloud Backup (Overwrite Latest)
-        item {
-            com.example.ui.components.RouterCloudBackupCard(
-                backupMeta = routerCloudBackupMeta,
-                activeRouterName = activeRouter?.let { it.name.ifBlank { it.host } },
-                isBusy = isRouterCloudBackupBusy,
-                statusMessage = routerCloudBackupStatus,
-                errorMessage = routerCloudBackupError,
-                onBackupNow = { viewModel.backupActiveRouterToCloud() },
-                onExportRsc = { viewModel.exportDecryptedRouterBackupRsc(context) },
-                darkSurfaceStyle = true
-            )
-        }
-
-        // 3. Live Announcement Banner
-        item {
-            Surface(
-                color = Color(0xFF1E293B),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, Color(0xFF334155)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("📢🔥", fontSize = 14.sp)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "استوديو الكروت الذكي ومساعد الذكاء الاصطناعي مفعّلان وجاهزان",
-                            color = TextPrimaryDark,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-
-                    Surface(
-                        color = Color(0xFF92400E),
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.clickable { onNavigateToCardStudio() }
-                    ) {
-                        Text(
-                            text = "عرض",
-                            color = Color(0xFFFEF3C7),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // 3.5. Featured Subscription & Plans Highlight Card
-        item {
-            val isPaidActive = subscriptionStatus.isPro && !subscriptionStatus.isExpired
-            val badgeText = subscriptionStatus.badgeLabelAr
-            val badgeColor = when {
-                subscriptionStatus.isGracePeriod -> SemanticWarningAmber
-                isPaidActive -> Color(0xFFFFD700)
-                else -> BrandCyanPrimary
-            }
-            Card(
+@Composable
+private fun CompactServiceGridTile(
+    item: ServiceGridItem,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = CyberDarkCardElevated,
+        border = BorderStroke(1.dp, CyberBorder),
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { item.onClick() }
+            .testTag(item.tag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onNavigateToSubscription() }
-                    .testTag("card_hub_subscription_plans"),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isPaidActive) Color(0xFF192218) else Color(0xFF161E2E)
-                ),
-                border = BorderStroke(1.2.dp, badgeColor.copy(alpha = 0.7f))
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(item.iconBgColor)
+                    .border(BorderStroke(1.dp, item.iconColor.copy(alpha = 0.35f)), RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(badgeColor.copy(alpha = 0.18f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.WorkspacePremium,
-                                contentDescription = "الاشتراك والباقات",
-                                tint = badgeColor,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = "الاشتراك والباقات",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp
-                            )
-                            Text(
-                                text = if (isPaidActive) {
-                                    "${subscriptionStatus.tier.titleAr} مفعّلة"
-                                } else {
-                                    "ابدأ تجربة Pro المجانية 7 أيام أو اختر باقتك"
-                                },
-                                color = TextSecondaryDark,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-
-                    Surface(
-                        color = badgeColor.copy(alpha = 0.2f),
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.75f))
-                    ) {
-                        Text(
-                            text = badgeText,
-                            color = badgeColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-                }
+                Icon(
+                    imageVector = item.icon,
+                    contentDescription = item.title,
+                    tint = item.iconColor,
+                    modifier = Modifier.size(19.dp)
+                )
             }
-        }
-
-        // 4. Section Title: "الخدمات"
-        item {
             Text(
-                text = "الخدمات الميدانية والتشغيلية",
-                style = MaterialTheme.typography.titleMedium,
+                text = item.title,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                color = TextPrimaryDark
+                color = TextPrimaryDark,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
-        }
-
-        // 5. Services Grid (MkCards Services Grid with clean icons)
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val chunked = services.chunked(3)
-                chunked.forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        rowItems.forEach { item ->
-                            ServiceGridCard(
-                                item = item,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (rowItems.size < 3) {
-                            repeat(3 - rowItems.size) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
-                        }
-                    }
-                }
-            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = TextMutedDark,
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }
@@ -813,48 +850,5 @@ fun ServiceGridCard(
     item: ServiceGridItem,
     modifier: Modifier = Modifier
 ) {
-    Card(
-        modifier = modifier
-            .testTag(item.tag)
-            .clickable { item.onClick() },
-        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, CyberBorder)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 16.dp, horizontal = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(item.iconBgColor)
-                    .border(BorderStroke(1.dp, item.iconColor.copy(alpha = 0.4f)), RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = item.icon,
-                    contentDescription = item.title,
-                    tint = item.iconColor,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = item.title,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = TextPrimaryDark,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                maxLines = 2,
-                lineHeight = 15.sp
-            )
-        }
-    }
+    CompactServiceGridTile(item = item, modifier = modifier)
 }

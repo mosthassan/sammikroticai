@@ -30,20 +30,20 @@ import java.util.UUID
 
 @Keep
 data class NetworkConfig(
-    val networkName: String = "شبكة توزيع الإنترنت",
-    val ownerName: String = "مدير الشبكة",
-    val location: String = "المركز الرئيسي",
-    val welcomeMessage: String = "أهلاً بكم في شبكتنا - إنترنت فائق السرعة",
-    val supportPhone: String = "770000000",
-    val supportWhatsapp: String = "967770000000",
-    val mainRouterModel: String = "MikroTik CCR2004-16G-2S+",
-    val routerOsVersion: String = "v7.16",
-    val hotspotDomain: String = "login.net",
-    val hotspotServerName: String = "hotspot1",
+    val networkName: String = "",
+    val ownerName: String = "",
+    val location: String = "",
+    val welcomeMessage: String = "",
+    val supportPhone: String = "",
+    val supportWhatsapp: String = "",
+    val mainRouterModel: String = "",
+    val routerOsVersion: String = "",
+    val hotspotDomain: String = "",
+    val hotspotServerName: String = "",
     val adminPort: Int = 8728,
     val primaryDns: String = "8.8.8.8",
     val secondaryDns: String = "1.1.1.1",
-    val approvedSubnet: String = "10.10.0.0/16",
+    val approvedSubnet: String = "",
     val baseCurrency: com.example.core.model.CurrencyCode = com.example.core.model.CurrencyCode.YER,
     val rateZone: RateZone = RateZone.SANAA,
     val defaultUsdRateMicros: Long = 535_000_000L,
@@ -159,21 +159,21 @@ data class NetworkDevice(
     val deviceType: DeviceType = DeviceType.ACCESS_POINT,
     val vendor: DeviceVendorProtocol = DeviceVendorProtocol.MIKROTIK_ROUTEROS,
     val macAddress: String = "",
-    val towerLocation: String = "البرج الرئيسي",
-    val frequency: String = "5500 MHz",
-    val channelWidth: String = "20/40 MHz",
+    val towerLocation: String = "",
+    val frequency: String = "",
+    val channelWidth: String = "",
     val status: DeviceStatus = DeviceStatus.UNCHECKED,
     val notes: String = "",
-    val model: String = "MikroTik RouterBOARD",
+    val model: String = "",
     val managementPort: Int = 8728,
-    val subnet: String = "10.10.1.0/24",
-    val credentials: String = "admin",
+    val subnet: String = "",
+    val credentials: String = "",
     val password: String = "",
     val pingLatencyMs: Double? = null,
     val lastCheckedTime: String = "لم يُفحص بعد",
     val webManagementPort: Int = 80,
     val isArpDiscovered: Boolean = false,
-    val interfaceName: String = "bridge-LAN",
+    val interfaceName: String = "",
     val source: String = "يدوي",
     val arpStatusText: String = ""
 ) {
@@ -280,46 +280,47 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 val sarMicros = json.optLong("defaultSarRateMicros", 140_500_000L)
                 val updatedAt = json.optLong("updatedAt", System.currentTimeMillis())
                 NetworkConfig(
-                    networkName = json.optString("networkName", "شبكة توزيع الإنترنت"),
-                    ownerName = json.optString("ownerName", "مدير الشبكة"),
-                    location = json.optString("location", "المركز الرئيسي"),
-                    welcomeMessage = json.optString("welcomeMessage", "أهلاً بكم في شبكتنا - إنترنت فائق السرعة"),
-                    supportPhone = json.optString("supportPhone", "770000000"),
-                    supportWhatsapp = json.optString("supportWhatsapp", "967770000000"),
-                    mainRouterModel = json.optString("mainRouterModel", "MikroTik CCR2004-16G-2S+"),
-                    routerOsVersion = json.optString("routerOsVersion", "v7.16"),
-                    hotspotDomain = json.optString("hotspotDomain", "login.net"),
-                    hotspotServerName = json.optString("hotspotServerName", "hotspot1"),
+                    networkName = json.optString("networkName", ""),
+                    ownerName = json.optString("ownerName", ""),
+                    location = json.optString("location", ""),
+                    welcomeMessage = json.optString("welcomeMessage", ""),
+                    supportPhone = json.optString("supportPhone", ""),
+                    supportWhatsapp = json.optString("supportWhatsapp", ""),
+                    mainRouterModel = json.optString("mainRouterModel", ""),
+                    routerOsVersion = json.optString("routerOsVersion", ""),
+                    hotspotDomain = json.optString("hotspotDomain", ""),
+                    hotspotServerName = json.optString("hotspotServerName", ""),
                     adminPort = json.optInt("adminPort", 8728),
                     primaryDns = json.optString("primaryDns", "8.8.8.8"),
                     secondaryDns = json.optString("secondaryDns", "1.1.1.1"),
-                    approvedSubnet = json.optString("approvedSubnet", "10.10.0.0/16"),
+                    approvedSubnet = json.optString("approvedSubnet", ""),
+                    baseCurrency = baseCurrency,
                     rateZone = zone,
                     defaultUsdRateMicros = usdMicros,
                     defaultSarRateMicros = sarMicros,
                     updatedAt = updatedAt
                 )
             } else if (networkPrefs.contains("network_name") || networkPrefs.contains("networkName")) {
-                val name = networkPrefs.getString("network_name", null) ?: networkPrefs.getString("networkName", "شبكة توزيع الإنترنت") ?: "شبكة توزيع الإنترنت"
+                val name = networkPrefs.getString("network_name", null) ?: networkPrefs.getString("networkName", "") ?: ""
                 val zoneStr = networkPrefs.getString("rate_zone", null) ?: networkPrefs.getString("rateZone", RateZone.SANAA.name) ?: RateZone.SANAA.name
                 val zone = runCatching { RateZone.valueOf(zoneStr) }.getOrDefault(RateZone.SANAA)
                 val currStr = networkPrefs.getString("base_currency", null) ?: networkPrefs.getString("baseCurrency", com.example.core.model.CurrencyCode.YER.name) ?: com.example.core.model.CurrencyCode.YER.name
                 val curr = runCatching { com.example.core.model.CurrencyCode.valueOf(currStr) }.getOrDefault(com.example.core.model.CurrencyCode.YER)
                 NetworkConfig(
                     networkName = name,
-                    ownerName = networkPrefs.getString("owner_name", null) ?: networkPrefs.getString("ownerName", "مدير الشبكة") ?: "مدير الشبكة",
-                    location = networkPrefs.getString("location", "المركز الرئيسي") ?: "المركز الرئيسي",
-                    welcomeMessage = networkPrefs.getString("welcome_message", null) ?: networkPrefs.getString("welcomeMessage", "أهلاً بكم في شبكتنا - إنترنت فائق السرعة") ?: "أهلاً بكم في شبكتنا - إنترنت فائق السرعة",
-                    supportPhone = networkPrefs.getString("support_phone", null) ?: networkPrefs.getString("supportPhone", "770000000") ?: "770000000",
-                    supportWhatsapp = networkPrefs.getString("support_whatsapp", null) ?: networkPrefs.getString("supportWhatsapp", "967770000000") ?: "967770000000",
-                    mainRouterModel = networkPrefs.getString("main_router_model", null) ?: networkPrefs.getString("mainRouterModel", "MikroTik CCR2004-16G-2S+") ?: "MikroTik CCR2004-16G-2S+",
-                    routerOsVersion = networkPrefs.getString("router_os_version", null) ?: networkPrefs.getString("routerOsVersion", "v7.16") ?: "v7.16",
-                    hotspotDomain = networkPrefs.getString("hotspot_domain", null) ?: networkPrefs.getString("hotspotDomain", "login.net") ?: "login.net",
-                    hotspotServerName = networkPrefs.getString("hotspot_server_name", null) ?: networkPrefs.getString("hotspotServerName", "hotspot1") ?: "hotspot1",
+                    ownerName = networkPrefs.getString("owner_name", null) ?: networkPrefs.getString("ownerName", "") ?: "",
+                    location = networkPrefs.getString("location", "") ?: "",
+                    welcomeMessage = networkPrefs.getString("welcome_message", null) ?: networkPrefs.getString("welcomeMessage", "") ?: "",
+                    supportPhone = networkPrefs.getString("support_phone", null) ?: networkPrefs.getString("supportPhone", "") ?: "",
+                    supportWhatsapp = networkPrefs.getString("support_whatsapp", null) ?: networkPrefs.getString("supportWhatsapp", "") ?: "",
+                    mainRouterModel = networkPrefs.getString("main_router_model", null) ?: networkPrefs.getString("mainRouterModel", "") ?: "",
+                    routerOsVersion = networkPrefs.getString("router_os_version", null) ?: networkPrefs.getString("routerOsVersion", "") ?: "",
+                    hotspotDomain = networkPrefs.getString("hotspot_domain", null) ?: networkPrefs.getString("hotspotDomain", "") ?: "",
+                    hotspotServerName = networkPrefs.getString("hotspot_server_name", null) ?: networkPrefs.getString("hotspotServerName", "") ?: "",
                     adminPort = networkPrefs.getInt("admin_port", networkPrefs.getInt("adminPort", 8728)),
                     primaryDns = networkPrefs.getString("primary_dns", null) ?: networkPrefs.getString("primaryDns", "8.8.8.8") ?: "8.8.8.8",
                     secondaryDns = networkPrefs.getString("secondary_dns", null) ?: networkPrefs.getString("secondaryDns", "1.1.1.1") ?: "1.1.1.1",
-                    approvedSubnet = networkPrefs.getString("approved_subnet", null) ?: networkPrefs.getString("approvedSubnet", "10.10.0.0/16") ?: "10.10.0.0/16",
+                    approvedSubnet = networkPrefs.getString("approved_subnet", null) ?: networkPrefs.getString("approvedSubnet", "") ?: "",
                     baseCurrency = curr,
                     rateZone = zone,
                     defaultUsdRateMicros = networkPrefs.getLong("default_usd_rate_micros", networkPrefs.getLong("defaultUsdRateMicros", 535_000_000L)),
@@ -417,11 +418,13 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 var needsMigration = false
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
-                    val rawCreds = obj.optString("credentials", "admin")
+                    val rawCreds = obj.optString("credentials", "")
                     if (rawCreds.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawCreds)) {
                         needsMigration = true
                     }
-                    val decryptedCreds = com.example.util.RouterCredentialsCryptoHelper.decrypt(rawCreds)
+                    val decryptedCreds = if (rawCreds.isNotBlank()) {
+                        com.example.util.RouterCredentialsCryptoHelper.decrypt(rawCreds)
+                    } else ""
                     val rawPassword = obj.optString("password", "")
                     if (rawPassword.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawPassword)) {
                         needsMigration = true
@@ -442,21 +445,21 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                             deviceType = runCatching { DeviceType.valueOf(obj.getString("deviceType")) }.getOrDefault(DeviceType.ACCESS_POINT),
                             vendor = parsedVendor,
                             macAddress = obj.optString("macAddress", ""),
-                            towerLocation = obj.optString("towerLocation", "البرج الرئيسي"),
-                            frequency = obj.optString("frequency", "5500 MHz"),
-                            channelWidth = obj.optString("channelWidth", "20/40 MHz"),
+                            towerLocation = obj.optString("towerLocation", ""),
+                            frequency = obj.optString("frequency", ""),
+                            channelWidth = obj.optString("channelWidth", ""),
                             status = runCatching { DeviceStatus.valueOf(obj.getString("status")) }.getOrDefault(DeviceStatus.UNCHECKED),
                             notes = obj.optString("notes", ""),
-                            model = obj.optString("model", "MikroTik RouterBOARD"),
+                            model = obj.optString("model", ""),
                             managementPort = obj.optInt("managementPort", parsedVendor.defaultPort),
-                            subnet = obj.optString("subnet", "10.10.1.0/24"),
+                            subnet = obj.optString("subnet", ""),
                             credentials = decryptedCreds,
                             password = decryptedPassword,
                             pingLatencyMs = if (obj.has("pingLatencyMs") && !obj.isNull("pingLatencyMs")) obj.getDouble("pingLatencyMs") else null,
                             lastCheckedTime = obj.optString("lastCheckedTime", "لم يُفحص بعد"),
                             webManagementPort = obj.optInt("webManagementPort", 80),
                             isArpDiscovered = obj.optBoolean("isArpDiscovered", false),
-                            interfaceName = obj.optString("interfaceName", "bridge-LAN"),
+                            interfaceName = obj.optString("interfaceName", ""),
                             source = obj.optString("source", "يدوي"),
                             arpStatusText = obj.optString("arpStatusText", "")
                         )
@@ -467,31 +470,11 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 }
                 list
             } else {
-                seedInitialDevices()
+                emptyList()
             }
         } catch (_: Exception) {
-            seedInitialDevices()
+            emptyList()
         }
-    }
-
-    private fun seedInitialDevices(): List<NetworkDevice> {
-        val initial = listOf(
-            NetworkDevice(
-                name = "سيكتور شمالي BaseBox 5 (برج السبعين)",
-                ipAddress = "10.10.1.11",
-                deviceType = DeviceType.ACCESS_POINT,
-                macAddress = "6C:3B:6B:44:55:66",
-                towerLocation = "برج السبعين - الدور 12",
-                frequency = "5500 MHz (Ch 100)",
-                status = DeviceStatus.UNCHECKED,
-                pingLatencyMs = null,
-                lastCheckedTime = "لم يُفحص بعد",
-                source = "يدوي",
-                notes = "يغطي مربع بقالات الحي الشمالي"
-            )
-        )
-        saveDevicesInternal(initial)
-        return initial
     }
 
     override suspend fun findDeviceByIp(ip: String, currentDeviceId: Long): NetworkDevice? {
@@ -615,7 +598,7 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
     ): DeviceMergeResult = withContext(Dispatchers.IO) {
         val parsed = DeviceBackupMerger.parseBackupJson(jsonString)
 
-        if (!parsed.networkName.isNullOrBlank() && _config.value.networkName == "شبكة سام ميكروتك الذكية") {
+        if (!parsed.networkName.isNullOrBlank() && _config.value.networkName.isBlank()) {
             saveConfig(_config.value.copy(networkName = parsed.networkName))
         }
 
@@ -1308,42 +1291,11 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
                 }
                 list
             } else {
-                seedInitialSubnets()
+                emptyList()
             }
         } catch (_: Exception) {
-            seedInitialSubnets()
+            emptyList()
         }
-    }
-
-    private fun seedInitialSubnets(): List<SubnetRange> {
-        val initial = listOf(
-            SubnetRange(
-                name = "رينج إدارة أجهزة البث والأبراج",
-                cidr = "10.10.0.0/16",
-                gateway = "10.10.0.1",
-                dhcpRangeStart = "10.10.1.1",
-                dhcpRangeEnd = "10.10.254.254",
-                purpose = "Management / APs / Stations"
-            ),
-            SubnetRange(
-                name = "رينج خادم الهوتسبوت والمشتركين",
-                cidr = "10.20.0.0/16",
-                gateway = "10.20.0.1",
-                dhcpRangeStart = "10.20.2.1",
-                dhcpRangeEnd = "10.20.254.254",
-                purpose = "Hotspot Users / Captive Portal"
-            ),
-            SubnetRange(
-                name = "رينج خطوط الروابط اللاسلكية PTP",
-                cidr = "172.16.10.0/24",
-                gateway = "172.16.10.1",
-                dhcpRangeStart = "172.16.10.2",
-                dhcpRangeEnd = "172.16.10.30",
-                purpose = "PTP Backhauls / Fiber Gateways"
-            )
-        )
-        saveSubnetsInternal(initial)
-        return initial
     }
 
     suspend fun addOrUpdateSubnet(subnet: SubnetRange) = withContext(Dispatchers.IO) {
@@ -1364,6 +1316,33 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
         _subnets.value = current
     }
 
+    /**
+     * Wipes all local tenant network identity, devices, subnets, and telemetry caches
+     * when signing out or switching to a different tenant account.
+     */
+    fun resetForNewTenant() {
+        autoSyncJob?.cancel()
+        pingSweepJob?.cancel()
+        runCatching { if (configFile.exists()) configFile.delete() }
+        runCatching { if (devicesFile.exists()) devicesFile.delete() }
+        runCatching { File(devicesFile.parentFile, "${devicesFile.name}.bak").delete() }
+        runCatching { if (subnetsFile.exists()) subnetsFile.delete() }
+        runCatching { networkPrefs.edit().clear().commit() }
+        _config.value = NetworkConfig()
+        _devices.value = emptyList()
+        _arpDiscoveredDevices.value = emptyList()
+        _neighbors.value = emptyList()
+        _deepDiscoverySnapshot.value = null
+        _pingSweepProgress.value = null
+        _cloudSyncState.value = DeviceCloudSyncState()
+        _telemetry.value = RouterTelemetry()
+        _activeRouterHost.value = ""
+        _isRouterReachable.value = null
+        _lastSyncTimeText.value = "لم يتم الفحص بعد"
+        _pingProgress.value = null
+        _subnets.value = emptyList()
+    }
+
     private fun saveSubnetsInternal(subnetsList: List<SubnetRange>) {
         val array = JSONArray()
         for (s in subnetsList) {
@@ -1379,6 +1358,29 @@ class NetworkRepository(private val context: Context) : com.example.data.local.d
             array.put(obj)
         }
         subnetsFile.writeText(array.toString(2))
+    }
+
+    companion object {
+        /**
+         * Reads the currently configured tenant's network name and support phone cleanly
+         * without falling back to any hardcoded developer identity.
+         */
+        fun readSavedNetworkIdentity(context: Context): Pair<String, String> {
+            return runCatching {
+                val appCtx = context.applicationContext ?: context
+                val cfgFile = File(appCtx.filesDir, "network_config.json")
+                if (cfgFile.exists()) {
+                    val json = JSONObject(cfgFile.readText())
+                    val name = json.optString("networkName", "").trim()
+                    val phone = json.optString("supportPhone", "").trim()
+                    return name to phone
+                }
+                val prefs = appCtx.getSharedPreferences("sammikrotik_network_prefs", Context.MODE_PRIVATE)
+                val name = (prefs.getString("network_name", null) ?: prefs.getString("networkName", "") ?: "").trim()
+                val phone = (prefs.getString("support_phone", null) ?: prefs.getString("supportPhone", "") ?: "").trim()
+                name to phone
+            }.getOrDefault("" to "")
+        }
     }
 }
 

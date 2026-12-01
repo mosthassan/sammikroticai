@@ -313,10 +313,10 @@ service cloud.firestore {
             || ownerOf(resource.data)
             || isAuthorizedAgentOfNetwork(networkId)
             || isLinkedPosForParty(networkId, partyId));
-      allow write: if signedIn()
-        && (request.auth.uid == networkId
-            || request.resource.data.get('ownerUid', '') == request.auth.uid
+      allow create, update: if signedIn()
+        && ((!isCallerSubordinateRole() && request.auth.uid == networkId)
             || isAuthorizedAgentOfNetwork(networkId));
+      allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
     }
 
     match /networks/{networkId}/parties/{partyId}/portal_snapshot/{docId} {
@@ -326,12 +326,10 @@ service cloud.firestore {
             || isAuthorizedAgentOfNetwork(networkId)
             || isLinkedPosForParty(networkId, partyId));
       allow create: if signedIn()
-        && (request.auth.uid == networkId
-            || request.resource.data.get('ownerUid', '') == request.auth.uid
+        && ((!isCallerSubordinateRole() && request.auth.uid == networkId)
             || isAuthorizedAgentOfNetwork(networkId));
       allow update: if signedIn()
-        && (request.auth.uid == networkId
-            || request.resource.data.get('ownerUid', '') == request.auth.uid
+        && ((!isCallerSubordinateRole() && request.auth.uid == networkId)
             || (isAuthorizedAgentOfNetwork(networkId)
                 && resource.data.get('publishedByRole', '') != 'NETWORK_OWNER'));
       allow delete: if signedIn() && !isCallerSubordinateRole() && request.auth.uid == networkId;
@@ -499,7 +497,7 @@ service cloud.firestore {
         || isLinkedPosForParty(resource.data.networkId, resource.data.holderId)
       );
       allow create: if signedIn() && (
-        (!isCallerSubordinateRole() && (request.resource.data.get('networkId', '') == request.auth.uid || request.resource.data.get('holderId', '') == 'ADMIN'))
+        (!isCallerSubordinateRole() && request.resource.data.get('networkId', '') == request.auth.uid)
         || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
       );
       allow update: if signedIn() && (
@@ -538,7 +536,7 @@ service cloud.firestore {
         || isLinkedPosForParty(resource.data.networkId, resource.data.toHolderId)
       );
       allow create: if signedIn() && (
-        (!isCallerSubordinateRole() && (request.resource.data.get('networkId', '') == request.auth.uid || request.resource.data.get('fromHolderId', '') == 'ADMIN'))
+        (!isCallerSubordinateRole() && request.resource.data.get('networkId', '') == request.auth.uid)
         || (isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
             && (request.resource.data.get('fromHolderId', '') == callerAgentId(request.resource.data.get('networkId', ''))
                 || request.resource.data.get('issuedByUid', '') == request.auth.uid))

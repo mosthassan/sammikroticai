@@ -1,0 +1,248 @@
+package com.example.data.auth
+
+import android.content.Context
+import android.util.Log
+import androidx.room.withTransaction
+import com.example.data.card.CardStudioRepository
+import com.example.data.local.AppDatabase
+import com.example.data.network.NetworkRepository
+import com.example.data.network.RouterProfilesRepository
+import com.example.data.notifications.NotificationRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Enforces strict local multi-tenant workspace isolation across:
+ * 1. Room SQLite accounting database (wipes all tenant ledger/document/party/package records while
+ *    preserving the IFRS immutable trigger framework and clean empty Chart of Accounts).
+ * 2. Local JSON repositories (`NetworkRepository`, `RouterProfilesRepository`, `CardStudioRepository`).
+ * 3. Tenant-scoped SharedPreferences (sync state, backup passphrase, terminal history, pending POS
+ *    wallet dispatches, notifications cache, outage watchdog state).
+ * 4. Cached exported PDFs/CSVs and diagnostic files.
+ *
+ * Whenever a user signs out OR signs in under a different Firebase Auth UID (`storedUid != newUid`),
+ * the local workspace is atomically wiped before any screen renders the new tenant's session.
+ */
+object TenantIsolationManager {
+
+    private const val TAG = "TenantIsolationManager"
+    private const val PREFS_NAME = "sammikrotik_tenant_isolation_prefs"
+    private const val KEY_ACTIVE_TENANT_UID = "active_tenant_uid"
+
+    private val isolationMutex = Mutex()
+
+    private val TENANT_PREFS_FILES = listOf(
+        "sammikrotik_network_prefs",
+        "sammikrotik_router_profiles_prefs",
+        "sammikrotik_notifications_prefs",
+        "sammikrotik_sync_prefs",
+        "firebase_sync_prefs",
+        "sammikrotik_secure_passphrase_prefs",
+        "local_backup_prefs",
+        "google_auth_prefs",
+        "sam_router_terminal_prefs",
+        "sam_pos_wallet_pending_dispatch",
+        "sammikrotik_outage_watchdog_prefs"
+    )
+
+    private val TENANT_JSON_FILES = listOf(
+        "network_config.json",
+        "network_devices.json",
+        "network_devices.json.bak",
+        "network_subnets.json",
+        "router_connection_profiles.json",
+        "card_templates.json",
+        "card_batches.json",
+        "card_batches.json.bak",
+        "card_batch_injection_state.log"
+    )
+
+    private val TENANT_DIRS = listOf(
+        "card_templates",
+        "network_diagnostics",
+        "backups"
+    )
+
+    fun getActiveTenantUid(context: Context): String? {
+        val appCtx = context.applicationContext ?: context
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_ACTIVE_TENANT_UID, null)?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    fun setActiveTenantUid(context: Context, uid: String) {
+        val clean = uid.trim()
+        if (clean.isBlank()) return
+        val appCtx = context.applicationContext ?: context
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ACTIVE_TENANT_UID, clean)
+            .commit()
+    }
+
+    fun clearActiveTenantUid(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_ACTIVE_TENANT_UID)
+            .commit()
+    }
+
+    /**
+     * Checks if the local workspace currently belongs to a different tenant UID.
+     * - If `storedUid` exists and differs from `newUid`, atomically wipes the previous tenant's
+     *   local workspace before binding `newUid` and returns `true`.
+     * - If no tenant UID was recorded yet (first launch or upgrade from legacy single-user install),
+     *   binds `newUid` without wiping local data and returns `false`.
+     * - If `storedUid == newUid`, keeps the workspace intact and returns `false`.
+     */
+    suspend fun ensureWorkspaceBoundToTenant(
+        context: Context,
+        newUid: String,
+        db: AppDatabase,
+        networkRepository: NetworkRepository? = null,
+        routerProfilesRepository: RouterProfilesRepository? = null,
+        cardStudioRepository: CardStudioRepository? = null,
+        notificationRepository: NotificationRepository? = null
+    ): Boolean = isolationMutex.withLock {
+        val cleanUid = newUid.trim()
+        if (cleanUid.isBlank() || cleanUid.startsWith("LOCAL_", ignoreCase = true)) {
+            return@withLock false
+        }
+        val storedUid = getActiveTenantUid(context)
+        if (!storedUid.isNullOrBlank() && storedUid != cleanUid) {
+            Log.i(TAG, "Cross-tenant login detected; wiping local workspace before switching tenant.")
+            wipeLocalTenantWorkspaceLocked(
+                context = context,
+                db = db,
+                networkRepository = networkRepository,
+                routerProfilesRepository = routerProfilesRepository,
+                cardStudioRepository = cardStudioRepository,
+                notificationRepository = notificationRepository,
+                clearActiveBinding = false
+            )
+            setActiveTenantUid(context, cleanUid)
+            return@withLock true
+        }
+        if (storedUid.isNullOrBlank()) {
+            setActiveTenantUid(context, cleanUid)
+        }
+        false
+    }
+
+    /**
+     * Atomically wipes all local tenant financial records, network devices/configs, router profiles,
+     * card templates/batches, notifications, exported cache files, and tenant SharedPreferences.
+     * Re-installs IFRS SQLite immutability triggers and re-seeds ONLY the clean standard IFRS
+     * Chart of Accounts, zero-balance treasuries, and an uninitialized blank organization.
+     */
+    suspend fun wipeLocalTenantWorkspace(
+        context: Context,
+        db: AppDatabase,
+        networkRepository: NetworkRepository? = null,
+        routerProfilesRepository: RouterProfilesRepository? = null,
+        cardStudioRepository: CardStudioRepository? = null,
+        notificationRepository: NotificationRepository? = null,
+        clearActiveBinding: Boolean = true
+    ) = isolationMutex.withLock {
+        wipeLocalTenantWorkspaceLocked(
+            context = context,
+            db = db,
+            networkRepository = networkRepository,
+            routerProfilesRepository = routerProfilesRepository,
+            cardStudioRepository = cardStudioRepository,
+            notificationRepository = notificationRepository,
+            clearActiveBinding = clearActiveBinding
+        )
+    }
+
+    private suspend fun wipeLocalTenantWorkspaceLocked(
+        context: Context,
+        db: AppDatabase,
+        networkRepository: NetworkRepository?,
+        routerProfilesRepository: RouterProfilesRepository?,
+        cardStudioRepository: CardStudioRepository?,
+        notificationRepository: NotificationRepository?,
+        clearActiveBinding: Boolean
+    ) = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext ?: context
+
+        // 1. Stop realtime listeners & clear notification cache
+        runCatching { notificationRepository?.clearLocalCacheAndStop() }
+
+        // 2. Atomically reset Room database to a pristine IFRS empty state
+        db.withTransaction {
+            val sdb = db.openHelper.writableDatabase
+            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_update")
+            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_delete")
+            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_lines_update")
+            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_lines_delete")
+            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_update")
+            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_delete")
+
+            sdb.execSQL("DELETE FROM journal_lines")
+            sdb.execSQL("DELETE FROM journal_entries")
+            sdb.execSQL("DELETE FROM document_items")
+            sdb.execSQL("DELETE FROM allocations")
+            sdb.execSQL("DELETE FROM documents")
+            sdb.execSQL("DELETE FROM depreciation_runs")
+            sdb.execSQL("DELETE FROM assets")
+            sdb.execSQL("DELETE FROM stock_movements")
+            sdb.execSQL("DELETE FROM card_packages")
+            sdb.execSQL("DELETE FROM parties")
+            sdb.execSQL("DELETE FROM treasury_accounts")
+            sdb.execSQL("DELETE FROM fiscal_periods")
+            sdb.execSQL("DELETE FROM currency_rates")
+            sdb.execSQL("DELETE FROM number_sequences")
+            sdb.execSQL("DELETE FROM audit_logs")
+            sdb.execSQL("DELETE FROM idempotency_keys")
+            sdb.execSQL("DELETE FROM ai_training_examples")
+            sdb.execSQL("DELETE FROM organizations")
+            sdb.execSQL("DELETE FROM accounts")
+
+            AppDatabase.installTriggers(sdb)
+            AppDatabase.seedDefaultData(sdb)
+        }
+
+        // 3. Reset in-memory repositories & their disk files
+        runCatching { networkRepository?.resetForNewTenant() }
+        runCatching { routerProfilesRepository?.resetForNewTenant() }
+        runCatching { cardStudioRepository?.resetForNewTenant() }
+
+        // 4. Delete any leftover tenant JSON files and directories
+        TENANT_JSON_FILES.forEach { fileName ->
+            runCatching {
+                val f = File(appCtx.filesDir, fileName)
+                if (f.exists()) f.delete()
+            }
+        }
+        TENANT_DIRS.forEach { dirName ->
+            runCatching {
+                val d = File(appCtx.filesDir, dirName)
+                if (d.exists()) d.deleteRecursively()
+            }
+        }
+        listOf("docs", "exports").forEach { cacheSubDir ->
+            runCatching {
+                val d = File(appCtx.cacheDir, cacheSubDir)
+                if (d.exists()) d.deleteRecursively()
+            }
+        }
+
+        // 5. Clear all tenant-scoped SharedPreferences
+        TENANT_PREFS_FILES.forEach { prefsName ->
+            runCatching {
+                appCtx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .commit()
+            }
+        }
+
+        if (clearActiveBinding) {
+            clearActiveTenantUid(appCtx)
+        }
+    }
+}

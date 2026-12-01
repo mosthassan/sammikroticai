@@ -132,9 +132,17 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import com.example.data.auth.AgentPermissions
 import com.example.data.auth.AppUserRole
 import com.example.data.auth.RoleAccessPolicy
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.ui.ai.AIAssistantScreen
+import com.example.ui.ai.AssistantMode
+import com.example.ui.components.NavigationMoreSheet
+import com.example.ui.screens.AppSettingsScreen
 import com.example.ui.screens.PosMerchantPortalScreen
 import com.example.ui.screens.TeamAccessCodesScreen
+import com.example.ui.theme.AiGeminiPurple
+import com.example.ui.theme.SemanticWarningAmber
+import com.example.ui.theme.StatusOnline
 import com.example.ui.viewmodel.AppViewModel
 
 object AppBrand {
@@ -279,7 +287,7 @@ class MainActivity : FragmentActivity() {
 
                 var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
                 var vouchersInitialTab by rememberSaveable { mutableIntStateOf(0) }
-                var networkHubInitialTab by rememberSaveable { mutableIntStateOf(0) }
+                var mikrotikSubTab by rememberSaveable { mutableIntStateOf(0) }
                 val invariantResult by appViewModel.invariantResult.collectAsState()
                 val syncState by appViewModel.syncState.collectAsState()
                 val currentUser by appViewModel.currentUser.collectAsState()
@@ -295,7 +303,10 @@ class MainActivity : FragmentActivity() {
                 }
 
                 var showCloudSyncSheet by rememberSaveable { mutableStateOf(false) }
+                var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
+                var showMoreMenuSheet by rememberSaveable { mutableStateOf(false) }
                 var showAiAssistant by rememberSaveable { mutableStateOf(false) }
+                var aiAssistantInitialMode by rememberSaveable { mutableStateOf(AssistantMode.NETWORK_COPILOT) }
                 var pendingAiAssistantPrompt by rememberSaveable { mutableStateOf<String?>(null) }
                 var showSubscriptionScreen by rememberSaveable { mutableStateOf(false) }
                 var showAdminDashboard by rememberSaveable { mutableStateOf(false) }
@@ -311,6 +322,8 @@ class MainActivity : FragmentActivity() {
                 var showHotspotUsersScreen by rememberSaveable { mutableStateOf(false) }
                 var showSmartEngineerScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterTerminalScreen by rememberSaveable { mutableStateOf(false) }
+                var showRouterBackupManagerScreen by rememberSaveable { mutableStateOf(false) }
+                var showRouterLogsScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterLoginScreen by rememberSaveable { mutableStateOf(false) }
                 var isRouterSessionLoggedIn by rememberSaveable {
                     mutableStateOf(appViewModel.isOnboardingComplete.value && appViewModel.currentUser.value != null)
@@ -358,7 +371,33 @@ class MainActivity : FragmentActivity() {
                 }
                 var skipSplashAnimation by rememberSaveable { mutableStateOf(false) }
                 var showCloudAccountMenuDialog by rememberSaveable { mutableStateOf(false) }
+                var showNetworkIdentitySetupDialog by rememberSaveable { mutableStateOf(false) }
+                var dismissedIdentitySetupForUid by rememberSaveable { mutableStateOf<String?>(null) }
                 val syncSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                val onboardingNetworkConfig by appViewModel.networkRepository.config.collectAsState()
+                val onboardingOrganization by appViewModel.organization.collectAsState()
+                val onboardingPendingRestore by appViewModel.pendingCloudRestorePrompt.collectAsState()
+
+                LaunchedEffect(
+                    showSplashScreen,
+                    currentUser?.uid,
+                    activeRole,
+                    onboardingNetworkConfig.networkName,
+                    onboardingOrganization?.name,
+                    onboardingPendingRestore
+                ) {
+                    val uid = currentUser?.uid
+                    if (!showSplashScreen &&
+                        !uid.isNullOrBlank() &&
+                        activeRole == AppUserRole.NETWORK_OWNER &&
+                        onboardingNetworkConfig.networkName.isBlank() &&
+                        onboardingOrganization?.name.isNullOrBlank() &&
+                        onboardingPendingRestore == null &&
+                        dismissedIdentitySetupForUid != uid
+                    ) {
+                        showNetworkIdentitySetupDialog = true
+                    }
+                }
 
                 val appLockManager = remember {
                     com.example.util.AppLockManager.getInstance(this@MainActivity).also {
@@ -379,9 +418,15 @@ class MainActivity : FragmentActivity() {
                 val triggerAccountSwitchToSplash: () -> Unit = {
                     appViewModel.logoutAndReturnToRoleGateway {
                         showCloudAccountMenuDialog = false
+                        showSettingsScreen = false
+                        showMoreMenuSheet = false
+                        showNetworkIdentitySetupDialog = false
+                        dismissedIdentitySetupForUid = null
                         showRouterLoginScreen = false
                         showSmartEngineerScreen = false
                         showRouterTerminalScreen = false
+                        showRouterBackupManagerScreen = false
+                        showRouterLogsScreen = false
                         pendingAiAssistantPrompt = null
                         isRouterSessionLoggedIn = false
                         skipSplashAnimation = true
@@ -389,10 +434,14 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                // Ensure selectedTabIndex is always valid for the current role & revoke owner-only terminal
+                // Ensure selectedTabIndex is always valid for the current role & revoke owner-only tools
                 LaunchedEffect(activeRole, visibleTabs) {
                     if (!RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
                         showRouterTerminalScreen = false
+                    }
+                    if (!RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                        showRouterBackupManagerScreen = false
+                        showRouterLogsScreen = false
                     }
                     if (activeRole == AppUserRole.DISTRIBUTOR_AGENT) {
                         val allowedIndices = visibleTabs.map { it.first }
@@ -526,6 +575,7 @@ class MainActivity : FragmentActivity() {
                 } else if (showAiAssistant && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                     AIAssistantScreen(
                         onNavigateBack = { showAiAssistant = false },
+                        initialMode = aiAssistantInitialMode,
                         initialPrompt = pendingAiAssistantPrompt,
                         onInitialPromptConsumed = { pendingAiAssistantPrompt = null }
                     )
@@ -534,6 +584,7 @@ class MainActivity : FragmentActivity() {
                         onNavigateBack = { showRouterTerminalScreen = false },
                         onAnalyzeErrorWithSamAi = { sanitizedPrompt ->
                             showRouterTerminalScreen = false
+                            aiAssistantInitialMode = AssistantMode.NETWORK_COPILOT
                             pendingAiAssistantPrompt = sanitizedPrompt
                             showAiAssistant = true
                         }
@@ -568,11 +619,56 @@ class MainActivity : FragmentActivity() {
                         viewModel = appViewModel,
                         onNavigateBack = { showSmartEngineerScreen = false }
                     )
+                } else if (showRouterBackupManagerScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    com.example.ui.screens.RouterBackupManagerScreen(
+                        onNavigateBack = { showRouterBackupManagerScreen = false },
+                        onOpenRouterLogin = {
+                            showRouterBackupManagerScreen = false
+                            showRouterLoginScreen = true
+                        },
+                        networkNameHint = onboardingNetworkConfig.networkName.ifBlank { onboardingOrganization?.name }
+                    )
+                } else if (showRouterLogsScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    com.example.ui.screens.RouterLogsScreen(
+                        onNavigateBack = { showRouterLogsScreen = false },
+                        onOpenRouterLogin = {
+                            showRouterLogsScreen = false
+                            showRouterLoginScreen = true
+                        },
+                        onAnalyzeLogWithSamAi = { sanitizedPrompt ->
+                            showRouterLogsScreen = false
+                            aiAssistantInitialMode = AssistantMode.NETWORK_COPILOT
+                            pendingAiAssistantPrompt = sanitizedPrompt
+                            showAiAssistant = true
+                        }
+                    )
+                } else if (showSettingsScreen) {
+                    AppSettingsScreen(
+                        viewModel = appViewModel,
+                        appLockManager = appLockManager,
+                        onNavigateBack = { showSettingsScreen = false },
+                        onOpenCloudSyncSheet = { showCloudSyncSheet = true },
+                        onOpenSubscription = { showSubscriptionScreen = true },
+                        onOpenTeamAccessCodes = {
+                            teamAccessCodesInitialTab = 0
+                            showTeamAccessCodesScreen = true
+                        },
+                        onOpenAdminDashboard = { showAdminDashboard = true },
+                        onOpenResellerPortal = { showResellerPortal = true },
+                        onSwitchAccountOrLogout = { showCloudAccountMenuDialog = true },
+                        onOpenRouterBackupManager = {
+                            if (RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                                showRouterBackupManagerScreen = true
+                            }
+                        }
+                    )
                 } else {
                     Scaffold(
                         modifier = Modifier.fillMaxSize(),
                         snackbarHost = { SnackbarHost(snackbarHostState) },
                         topBar = {
+                            val activeTabObj = MainTab.all[selectedTabIndex.coerceIn(0, MainTab.all.lastIndex)]
+                            val totalAlertBadge = unreadNotificationsCount + pendingPosInboxCount
                             TopAppBar(
                                 title = {
                                     Row(
@@ -590,49 +686,179 @@ class MainActivity : FragmentActivity() {
                                         Column {
                                             Text(
                                                 text = AppBrand.NAME,
-                                                style = MaterialTheme.typography.titleMedium.copy(
+                                                style = MaterialTheme.typography.titleSmall.copy(
                                                     fontFamily = InterFontFamily
                                                 ),
                                                 fontWeight = FontWeight.ExtraBold,
-                                                color = TextPrimaryDark
+                                                color = TextPrimaryDark,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                text = "${AppBrand.NAME_AR} • ${MainTab.displayTitleForRole(MainTab.all[selectedTabIndex.coerceIn(0, MainTab.all.lastIndex)], activeRole)}",
+                                                text = MainTab.displayTitleForRole(activeTabObj, activeRole),
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = BrandCyanPrimary
+                                                color = BrandCyanPrimary,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
                                 },
                                 actions = {
-                                    // Notification Center Bell Badge
+                                    if (activeRole == AppUserRole.DISTRIBUTOR_AGENT) {
+                                        val agentLabel = currentUser?.agentName?.takeIf { it.isNotBlank() }
+                                            ?: currentUser?.displayName?.takeIf { it.isNotBlank() }
+                                            ?: "الموزع"
+                                        Surface(
+                                            color = BrandCyanPrimary.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.5f)),
+                                            modifier = Modifier
+                                                .padding(end = 4.dp)
+                                                .testTag("top_bar_agent_mode_badge")
+                                        ) {
+                                            Text(
+                                                text = agentLabel,
+                                                color = BrandCyanPrimary,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    } else {
+                                        // Calm Top Bar: show IFRS alert badge ONLY if an actual imbalance is detected
+                                        val isBalanced = invariantResult?.isValid ?: true
+                                        if (!isBalanced) {
+                                            Surface(
+                                                color = SemanticExpenseRed.copy(alpha = 0.14f),
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.6f)),
+                                                modifier = Modifier
+                                                    .padding(end = 4.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable { selectedTabIndex = MainTab.all.indexOf(MainTab.Audit) }
+                                                    .testTag("top_bar_invariant_badge")
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Warning,
+                                                        contentDescription = "تنبيه اتزان محاسبي",
+                                                        tint = SemanticExpenseRed,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Text(
+                                                        text = "خلل",
+                                                        color = SemanticExpenseRed,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.5.sp
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        // 1) Compact Active Router Status Pill
+                                        val activeRouter by appViewModel.activeRouterProfile.collectAsState()
+                                        val isRouterLive by appViewModel.isRouterLiveConnected.collectAsState()
+                                        Surface(
+                                            color = BrandCyanContainer,
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .padding(end = 4.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { showRouterLoginScreen = true }
+                                                .testTag("top_bar_router_pill")
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (isRouterLive) StatusOnline else SemanticWarningAmber)
+                                                )
+                                                Text(
+                                                    text = activeRouter?.name?.takeIf { it.isNotBlank() }
+                                                        ?: activeRouter?.host?.takeIf { it.isNotBlank() }
+                                                        ?: "ربط راوتر",
+                                                    color = TextPrimaryDark,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 10.5.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+
+                                        // 2) Contextual Sam AI Button (Accounting mode on Finance tabs, Network mode on MikroTik tab)
+                                        val targetAiMode = if (selectedTabIndex == 0) {
+                                            AssistantMode.NETWORK_COPILOT
+                                        } else {
+                                            AssistantMode.ERP_ACCOUNTING
+                                        }
+                                        val aiAccent = if (targetAiMode == AssistantMode.ERP_ACCOUNTING) {
+                                            AiGeminiPurple
+                                        } else {
+                                            BrandCyanPrimary
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                aiAssistantInitialMode = targetAiMode
+                                                showAiAssistant = true
+                                            },
+                                            modifier = Modifier.testTag("top_bar_ai_assistant_btn")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AutoAwesome,
+                                                contentDescription = if (targetAiMode == AssistantMode.ERP_ACCOUNTING) {
+                                                    "مساعد سام المحاسبي"
+                                                } else {
+                                                    "مساعد سام لمهندس الشبكة"
+                                                },
+                                                tint = aiAccent,
+                                                modifier = Modifier.size(21.dp)
+                                            )
+                                        }
+                                    }
+
+                                    // 3) Unified Notification Center Bell (alerts + POS orders indicator)
                                     Surface(
-                                        color = if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.16f) else CyberDarkCardElevated,
+                                        color = if (totalAlertBadge > 0) BrandCyanPrimary.copy(alpha = 0.14f) else CyberDarkCardElevated,
                                         shape = RoundedCornerShape(10.dp),
                                         border = BorderStroke(
                                             1.dp,
-                                            if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.65f) else CyberBorder
+                                            if (totalAlertBadge > 0) BrandCyanPrimary.copy(alpha = 0.55f) else CyberBorder
                                         ),
                                         modifier = Modifier
-                                            .padding(end = 4.dp)
+                                            .padding(end = 2.dp)
                                             .clip(RoundedCornerShape(10.dp))
                                             .clickable { showNotificationCenter = true }
                                             .testTag("top_bar_notifications_btn")
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.Notifications,
-                                                contentDescription = "مركز الإشعارات",
-                                                tint = if (unreadNotificationsCount > 0) BrandCyanPrimary else TextPrimaryDark,
-                                                modifier = Modifier.size(15.dp)
+                                                contentDescription = "مركز الإشعارات والطلبات",
+                                                tint = if (totalAlertBadge > 0) BrandCyanPrimary else TextPrimaryDark,
+                                                modifier = Modifier.size(16.dp)
                                             )
-                                            if (unreadNotificationsCount > 0) {
+                                            if (totalAlertBadge > 0) {
                                                 Text(
-                                                    text = if (unreadNotificationsCount > 99) "99+" else "$unreadNotificationsCount",
+                                                    text = if (totalAlertBadge > 99) "99+" else "$totalAlertBadge",
                                                     color = SemanticExpenseRed,
                                                     fontWeight = FontWeight.ExtraBold,
                                                     fontSize = 11.sp
@@ -641,237 +867,17 @@ class MainActivity : FragmentActivity() {
                                         }
                                     }
 
-                                    // POS Orders & Support Inbox Notification Badge (Owner & Distributor)
-                                    Surface(
-                                        color = if (pendingPosInboxCount > 0) SemanticIncomeGreen.copy(alpha = 0.16f) else CyberDarkCardElevated,
-                                        shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (pendingPosInboxCount > 0) SemanticIncomeGreen.copy(alpha = 0.6f) else CyberBorder
-                                        ),
-                                        modifier = Modifier
-                                            .padding(end = 4.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable {
-                                                posInboxInitialTab = 0
-                                                showPosInboxScreen = true
-                                            }
-                                            .testTag("top_bar_pos_inbox_btn")
+                                    // 4) Dedicated App Settings Gear Icon
+                                    IconButton(
+                                        onClick = { showSettingsScreen = true },
+                                        modifier = Modifier.testTag("top_bar_settings_btn")
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Inbox,
-                                                contentDescription = "صندوق طلبات الكروت وبلاغات النقاط",
-                                                tint = if (pendingPosInboxCount > 0) SemanticIncomeGreen else BrandCyanPrimary,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            if (pendingPosInboxCount > 0) {
-                                                Text(
-                                                    text = "$pendingPosInboxCount",
-                                                    color = SemanticIncomeGreen,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    TopBarThemePickerButton(
-                                        currentMode = currentThemeMode,
-                                        onSelectMode = { appViewModel.setThemeMode(it) }
-                                    )
-
-                                    if (activeRole == AppUserRole.DISTRIBUTOR_AGENT) {
-                                        val agentLabel = currentUser?.agentName?.takeIf { it.isNotBlank() }
-                                            ?: currentUser?.displayName?.takeIf { it.isNotBlank() }
-                                            ?: "الموزع"
-                                        Surface(
-                                            color = BrandCyanPrimary.copy(alpha = 0.16f),
-                                            shape = RoundedCornerShape(12.dp),
-                                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.6f)),
-                                            modifier = Modifier
-                                                .padding(end = 6.dp)
-                                                .testTag("top_bar_agent_mode_badge")
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                Text(
-                                                    text = "وضع الوكيل الميداني: $agentLabel",
-                                                    color = BrandCyanPrimary,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                        }
-                                        Surface(
-                                            color = CyberDarkCardElevated,
-                                            shape = RoundedCornerShape(10.dp),
-                                            border = BorderStroke(1.dp, CyberBorder),
-                                            modifier = Modifier
-                                                .padding(end = 6.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable {
-                                                    showCloudAccountMenuDialog = true
-                                                }
-                                                .testTag("top_bar_switch_role_btn")
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.SwapHoriz,
-                                                    contentDescription = "تبديل الحساب أو تسجيل الخروج",
-                                                    tint = TextPrimaryDark,
-                                                    modifier = Modifier.size(15.dp)
-                                                )
-                                                Text(
-                                                    text = "تبديل الحساب / خروج",
-                                                    color = TextPrimaryDark,
-                                                    fontSize = 10.5.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        val isBalanced = invariantResult?.isValid ?: true
-                                        val badgeColor = if (isBalanced) SemanticIncomeGreen else SemanticExpenseRed
-                                        Surface(
-                                            color = badgeColor.copy(alpha = 0.12f),
-                                            shape = RoundedCornerShape(12.dp),
-                                            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.5f)),
-                                            modifier = Modifier
-                                                .padding(end = 4.dp)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .clickable { selectedTabIndex = MainTab.all.indexOf(MainTab.Audit) /* Jump to Audit tab */ }
-                                                .testTag("top_bar_invariant_badge")
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (isBalanced) Icons.Default.CheckCircle else Icons.Default.Warning,
-                                                    contentDescription = null,
-                                                    tint = badgeColor,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text(
-                                                    text = if (isBalanced) "IFRS متزن" else "خلل",
-                                                    color = badgeColor,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 10.5.sp
-                                                )
-                                            }
-                                        }
-
-                                        val activeRouter by appViewModel.activeRouterProfile.collectAsState()
-                                        Surface(
-                                            color = BrandCyanContainer,
-                                            shape = RoundedCornerShape(12.dp),
-                                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.5f)),
-                                            modifier = Modifier
-                                                .padding(end = 4.dp)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .clickable { showRouterLoginScreen = true }
-                                                .testTag("top_bar_router_pill")
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Router,
-                                                    contentDescription = "Router",
-                                                    tint = BrandCyanPrimary,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
-                                                Text(
-                                                    text = activeRouter?.name ?: "10.0.0.1",
-                                                    color = TextPrimaryDark,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 10.5.sp
-                                                )
-                                            }
-                                        }
-
-                                        IconButton(
-                                            onClick = {
-                                                teamAccessCodesInitialTab = 0
-                                                showTeamAccessCodesScreen = true
-                                            },
-                                            modifier = Modifier.testTag("top_bar_team_codes_btn")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Groups,
-                                                contentDescription = "إدارة الوكلاء وأكواد نقاط البيع",
-                                                tint = BrandCyanPrimary,
-                                                modifier = Modifier.size(22.dp)
-                                            )
-                                        }
-
-                                        val isAdmin by appViewModel.isAdmin.collectAsState()
-                                        if (isAdmin) {
-                                            IconButton(
-                                                onClick = { showAdminDashboard = true },
-                                                modifier = Modifier.testTag("top_bar_admin_dashboard_btn")
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.AdminPanelSettings,
-                                                    contentDescription = "لوحة تحكم المسؤول",
-                                                    tint = Color(0xFFFFD700),
-                                                    modifier = Modifier.size(22.dp)
-                                                )
-                                            }
-                                        }
-
-                                        val subStatus by appViewModel.subscriptionStatus.collectAsState()
-                                        val isProActive = subStatus.isPro && !subStatus.isExpired
-                                        IconButton(
-                                            onClick = { showSubscriptionScreen = true },
-                                            modifier = Modifier.testTag("top_bar_subscription_btn")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.WorkspacePremium,
-                                                contentDescription = "الاشتراك والتفعيل",
-                                                tint = if (isProActive) Color(0xFFFFD700) else BrandCyanPrimary,
-                                                modifier = Modifier.size(22.dp)
-                                            )
-                                        }
-
-                                        IconButton(
-                                            onClick = { showAiAssistant = true },
-                                            modifier = Modifier.testTag("top_bar_ai_assistant_btn")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.AutoAwesome,
-                                                contentDescription = "مساعد سام الذكي",
-                                                tint = BrandCyanPrimary,
-                                                modifier = Modifier.size(22.dp)
-                                            )
-                                        }
-
-                                        IconButton(
-                                            onClick = { showCloudAccountMenuDialog = true },
-                                            modifier = Modifier.testTag("top_bar_cloud_account_btn")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.SwapHoriz,
-                                                contentDescription = "الحساب السحابي النشط وتبديل الحساب",
-                                                tint = BrandCyanPrimary,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.Settings,
+                                            contentDescription = "إعدادات التطبيق",
+                                            tint = TextPrimaryDark,
+                                            modifier = Modifier.size(22.dp)
+                                        )
                                     }
                                 },
                                 colors = TopAppBarDefaults.topAppBarColors(
@@ -887,45 +893,67 @@ class MainActivity : FragmentActivity() {
                                 border = BorderStroke(1.dp, CyberBorder.copy(alpha = 0.7f)),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .windowInsetsPadding(WindowInsets.navigationBars)
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(horizontal = 8.dp, vertical = 7.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    visibleTabs.forEach { (index, tab) ->
-                                        val isSelected = selectedTabIndex == index
-                                        val tabTitle = MainTab.displayTitleForRole(tab, activeRole)
-                                        Surface(
-                                            onClick = { selectedTabIndex = index },
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = if (isSelected) BrandCyanPrimary.copy(alpha = 0.15f) else Color.Transparent,
-                                            border = if (isSelected) BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.6f)) else null,
+                                if (activeRole == AppUserRole.NETWORK_OWNER) {
+                                    // Market-Grade Fixed 5-Tab Bottom Navigation Bar + "المزيد"
+                                    val isMoreSelected = selectedTabIndex in setOf(4, 5, 6, 8, 9)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .windowInsetsPadding(WindowInsets.navigationBars)
+                                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        val primaryTabs = listOf(
+                                            0 to MainTab.Operations,
+                                            1 to MainTab.Dashboard,
+                                            2 to MainTab.Sales,
+                                            3 to MainTab.Vouchers
+                                        )
+                                        primaryTabs.forEach { (index, tab) ->
+                                            val isSelected = selectedTabIndex == index
+                                            BottomNavCompactItem(
+                                                title = tab.title,
+                                                icon = tab.icon,
+                                                selected = isSelected,
+                                                onClick = { selectedTabIndex = index },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag(tab.tag)
+                                            )
+                                        }
+                                        BottomNavCompactItem(
+                                            title = "المزيد",
+                                            icon = Icons.Default.GridView,
+                                            selected = isMoreSelected,
+                                            onClick = { showMoreMenuSheet = true },
                                             modifier = Modifier
-                                                .minimumInteractiveComponentSize()
-                                                .testTag(tab.tag)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = tab.icon,
-                                                    contentDescription = tabTitle,
-                                                    tint = if (isSelected) BrandCyanPrimary else TextSecondaryDark,
-                                                    modifier = Modifier.size(19.dp)
-                                                )
-                                                Text(
-                                                    text = tabTitle,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                    color = if (isSelected) BrandCyanPrimary else TextSecondaryDark
-                                                )
-                                            }
+                                                .weight(1f)
+                                                .testTag("tab_more_menu")
+                                        )
+                                    }
+                                } else {
+                                    // Fixed Clean RBAC Bottom Bar for Distributor Agent
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .windowInsetsPadding(WindowInsets.navigationBars)
+                                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        visibleTabs.forEach { (index, tab) ->
+                                            val isSelected = selectedTabIndex == index
+                                            val tabTitle = MainTab.displayTitleForRole(tab, activeRole)
+                                            BottomNavCompactItem(
+                                                title = tabTitle,
+                                                icon = tab.icon,
+                                                selected = isSelected,
+                                                onClick = { selectedTabIndex = index },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag(tab.tag)
+                                            )
                                         }
                                     }
                                 }
@@ -934,17 +962,19 @@ class MainActivity : FragmentActivity() {
                 ) { innerPadding ->
                     val modifier = Modifier.padding(innerPadding)
                     when (selectedTabIndex) {
-                        0 -> com.example.ui.screens.MikrotikOperationsScreen(
+                        0, 7 -> com.example.ui.screens.MikrotikOperationsScreen(
                             networkRepository = appViewModel.networkRepository,
                             viewModel = appViewModel,
+                            initialSubTab = if (selectedTabIndex == 7) 1 else mikrotikSubTab,
+                            onSubTabChanged = { mikrotikSubTab = it },
                             onNavigateToDeviceMonitor = { showDeviceMonitorScreen = true },
                             onNavigateToQuickCardGenerator = { showQuickCardGeneratorScreen = true },
                             onNavigateToCardStudio = { selectedTabIndex = 6 },
-                            onNavigateToWifiSpectrum = {
-                                networkHubInitialTab = 5
-                                selectedTabIndex = 7
+                            onNavigateToWifiSpectrum = { mikrotikSubTab = 2 },
+                            onNavigateToAiAssistant = {
+                                aiAssistantInitialMode = AssistantMode.NETWORK_COPILOT
+                                showAiAssistant = true
                             },
-                            onNavigateToAiAssistant = { showAiAssistant = true },
                             onNavigateToCloudSync = { showCloudSyncSheet = true },
                             onNavigateToRouterLogin = { showRouterLoginScreen = true },
                             onNavigateToHotspotUsers = { showHotspotUsersScreen = true },
@@ -952,6 +982,11 @@ class MainActivity : FragmentActivity() {
                             onNavigateToTerminal = {
                                 if (RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
                                     showRouterTerminalScreen = true
+                                }
+                            },
+                            onNavigateToRouterLogs = {
+                                if (RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                                    showRouterLogsScreen = true
                                 }
                             },
                             onNavigateToSubscription = { showSubscriptionScreen = true },
@@ -971,10 +1006,13 @@ class MainActivity : FragmentActivity() {
                             },
                             onNavigateToReports = { selectedTabIndex = 8 },
                             onNavigateToWifiSpectrum = {
-                                networkHubInitialTab = 5
-                                selectedTabIndex = 7
+                                mikrotikSubTab = 2
+                                selectedTabIndex = 0
                             },
-                            onNavigateToAiAssistant = { showAiAssistant = true },
+                            onNavigateToAiAssistant = {
+                                aiAssistantInitialMode = AssistantMode.ERP_ACCOUNTING
+                                showAiAssistant = true
+                            },
                             onNavigateToTerminal = {
                                 if (RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
                                     showRouterTerminalScreen = true
@@ -988,6 +1026,7 @@ class MainActivity : FragmentActivity() {
                             onNavigateToSubscription = { showSubscriptionScreen = true },
                             onOpenNotifications = { showNotificationCenter = true },
                             onOpenResellerPortal = { showResellerPortal = true },
+                            onOpenNetworkIdentitySetup = { showNetworkIdentitySetupDialog = true },
                             modifier = modifier
                         )
                         2 -> SalesScreen(
@@ -1022,22 +1061,6 @@ class MainActivity : FragmentActivity() {
                             modifier = modifier
                         )
                         6 -> CardsAndPackagesMainScreen(viewModel = appViewModel, modifier = modifier)
-                        7 -> if (RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
-                            NetworkHubScreen(
-                                networkRepository = appViewModel.networkRepository,
-                                viewModel = appViewModel,
-                                initialTab = networkHubInitialTab,
-                                onNavigateToSubscription = { showSubscriptionScreen = true },
-                                onNavigateToCardStudio = { selectedTabIndex = 6 },
-                                modifier = modifier
-                            )
-                        } else {
-                            SalesScreen(
-                                viewModel = appViewModel,
-                                onNavigateToSubscription = { showSubscriptionScreen = true },
-                                modifier = modifier
-                            )
-                        }
                         8 -> if (RoleAccessPolicy.canAccessNetProfitReports(activeRole)) {
                             ReportsScreen(viewModel = appViewModel, modifier = modifier)
                         } else {
@@ -1058,6 +1081,17 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                 }
+
+                if (showMoreMenuSheet && activeRole == AppUserRole.NETWORK_OWNER) {
+                    NavigationMoreSheet(
+                        activeTabIndex = selectedTabIndex,
+                        canAccessPurchases = RoleAccessPolicy.canAccessPurchasesAndAssets(activeRole),
+                        canAccessReports = RoleAccessPolicy.canAccessNetProfitReports(activeRole),
+                        canAccessAudit = RoleAccessPolicy.canAccessAuditAndInspection(activeRole),
+                        onSelectTab = { tabIdx -> selectedTabIndex = tabIdx },
+                        onDismiss = { showMoreMenuSheet = false }
+                    )
+                }
             }
 
                 if (showCloudSyncSheet) {
@@ -1065,6 +1099,31 @@ class MainActivity : FragmentActivity() {
                         viewModel = appViewModel,
                         sheetState = syncSheetState,
                         onDismissRequest = { showCloudSyncSheet = false }
+                    )
+                }
+
+                if (showNetworkIdentitySetupDialog) {
+                    com.example.ui.components.NetworkIdentitySetupDialog(
+                        initialOwnerName = onboardingNetworkConfig.ownerName.ifBlank { currentUser?.displayName.orEmpty() },
+                        initialNetworkName = onboardingNetworkConfig.networkName.ifBlank { onboardingOrganization?.name.orEmpty() },
+                        initialSupportPhone = onboardingNetworkConfig.supportPhone,
+                        initialCurrency = onboardingNetworkConfig.baseCurrency,
+                        initialRateZone = onboardingNetworkConfig.rateZone,
+                        onDismiss = {
+                            dismissedIdentitySetupForUid = currentUser?.uid
+                            showNetworkIdentitySetupDialog = false
+                        },
+                        onSave = { netName, ownerName, phone, currency, zone ->
+                            dismissedIdentitySetupForUid = currentUser?.uid
+                            showNetworkIdentitySetupDialog = false
+                            appViewModel.saveInitialNetworkIdentity(
+                                networkName = netName,
+                                ownerName = ownerName,
+                                supportPhone = phone,
+                                baseCurrency = currency,
+                                rateZone = zone
+                            )
+                        }
                     )
                 }
 
@@ -1391,6 +1450,7 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 }
+                com.example.ui.components.WhatsAppDispatchPickerHost()
                 if (!showSplashScreen && isAppLocked) {
                     com.example.ui.screens.AppLockScreen(
                         appLockManager = appLockManager
@@ -1403,6 +1463,47 @@ class MainActivity : FragmentActivity() {
 }
 
 
+
+@Composable
+private fun BottomNavCompactItem(
+    title: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) BrandCyanPrimary.copy(alpha = 0.14f) else Color.Transparent,
+        border = if (selected) BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.55f)) else null,
+        modifier = modifier.defaultMinSize(minHeight = 52.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = title,
+                tint = if (selected) BrandCyanPrimary else TextSecondaryDark,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = title,
+                fontSize = 10.5.sp,
+                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                color = if (selected) BrandCyanPrimary else TextSecondaryDark,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
 
 /**
  * Audit & Inspector Host screen with direct access to Core Double-Entry accounting verification tools.

@@ -50,6 +50,9 @@ import com.example.data.sync.CloudResult
 import com.example.data.sync.FirestoreSyncManager
 import com.example.data.wallet.DigitalWalletGenerationSummary
 import com.example.data.wallet.ParsedVoucherCandidate
+import com.example.data.wallet.PendingWalletDispatchStore
+import com.example.data.wallet.PendingWalletVoucherDispatch
+import com.example.data.wallet.PosWalletReservationPolicy
 import com.example.data.wallet.SmartVoucherParser
 import com.example.data.wallet.VoucherInspectionReport
 import com.example.data.wallet.VoucherTransferPaymentMode
@@ -59,6 +62,7 @@ import com.example.data.wallet.WalletVoucher
 import com.example.domain.subscription.SubscriptionLimits
 import com.example.domain.usecase.StatementOfAccountUseCase
 import com.example.util.LicenseManager
+import com.example.util.WhatsAppDispatchTarget
 import com.example.util.WhatsAppDispatcher
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -227,9 +231,34 @@ class PosWalletViewModel(
     private val _walletSyncError = MutableStateFlow<String?>(null)
     val walletSyncError: StateFlow<String?> = _walletSyncError.asStateFlow()
 
+    private val pendingDispatchStore = PendingWalletDispatchStore(application)
+    private val _pendingVoucherDispatch = MutableStateFlow<PendingWalletVoucherDispatch?>(
+        pendingDispatchStore.load()
+    )
+    val pendingVoucherDispatch: StateFlow<PendingWalletVoucherDispatch?> = _pendingVoucherDispatch.asStateFlow()
+
+    private val _isConfirmingPendingVoucher = MutableStateFlow(false)
+    val isConfirmingPendingVoucher: StateFlow<Boolean> = _isConfirmingPendingVoucher.asStateFlow()
+
     init {
         syncManager.activeAgentIdProvider = {
             resolveAgentIdsForSession(activeRole.value, currentUser.value).firstOrNull()
+        }
+        // Automatically reconcile any persisted pending reservation against live cloud voucher updates
+        workScope.launch {
+            walletVouchers.collect { latestVouchers ->
+                val currentPending = _pendingVoucherDispatch.value ?: return@collect
+                val reconciled = PosWalletReservationPolicy.reconcilePendingWithCloud(
+                    pending = currentPending,
+                    cloudVouchers = latestVouchers,
+                    activeHolderId = resolveCurrentWalletHolderId(),
+                    activeNetworkId = resolveCurrentNetworkId()
+                )
+                if (reconciled == null) {
+                    _pendingVoucherDispatch.value = null
+                    pendingDispatchStore.clear()
+                }
+            }
         }
     }
 
@@ -1953,6 +1982,270 @@ class PosWalletViewModel(
             val err = res.exceptionOrNull()?.message ?: "فشل سحب الكرت من المحفظة السحابية"
             sharedUserMessage.emit(err)
             onError(err)
+        }
+    }
+
+    /**
+     * Step 1 of Safe 2-Phase POS WhatsApp Sale (Category Auto-Pick):
+     * Locally reserves the next `AVAILABLE` voucher in [profileName] WITHOUT burning it in Firestore yet,
+     * then launches the flexible WhatsApp / Business / Share picker.
+     */
+    fun reserveAndDispatchCategoryVoucher(
+        context: Context,
+        profileName: String,
+        packageId: String = "",
+        customerPhone: String = "",
+        forcePicker: Boolean = false,
+        onReservedAndDispatched: (PendingWalletVoucherDispatch) -> Unit = {},
+        onExistingPendingConflict: (PendingWalletVoucherDispatch) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val sellerId = resolveCurrentWalletHolderId()
+        if (sellerId.isBlank()) {
+            val err = "يرجى ربط حساب نقطة البيع بالشبكة عبر كود الشفافية أولاً لتفعيل المحفظة"
+            workScope.launch { sharedUserMessage.emit(err) }
+            onError(err)
+            return
+        }
+
+        val existingPending = _pendingVoucherDispatch.value
+        if (existingPending != null) {
+            onExistingPendingConflict(existingPending)
+            return
+        }
+
+        val candidate = PosWalletReservationPolicy.selectNextAvailableVoucher(
+            vouchers = walletVouchers.value,
+            holderId = sellerId,
+            activeRole = activeRole.value,
+            profileName = profileName,
+            packageId = packageId,
+            excludedVoucherId = null
+        )
+        if (candidate == null) {
+            val err = "نفد رصيد الكروت المتاحة لهذه الباقة ($profileName) في محفظتك"
+            workScope.launch { sharedUserMessage.emit(err) }
+            onError(err)
+            return
+        }
+
+        beginPendingVoucherDispatch(
+            context = context,
+            voucher = candidate,
+            customerPhone = customerPhone,
+            isSpecificSelection = false,
+            forcePicker = forcePicker,
+            onDispatched = onReservedAndDispatched
+        )
+    }
+
+    /**
+     * Step 1 of Safe 2-Phase POS WhatsApp Sale (Specific Voucher Selection):
+     * Locally reserves [voucherId] WITHOUT burning it in Firestore yet,
+     * then launches the flexible WhatsApp / Business / Share picker.
+     */
+    fun reserveAndDispatchSpecificVoucher(
+        context: Context,
+        voucherId: String,
+        customerPhone: String = "",
+        forcePicker: Boolean = false,
+        onReservedAndDispatched: (PendingWalletVoucherDispatch) -> Unit = {},
+        onExistingPendingConflict: (PendingWalletVoucherDispatch) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val sellerId = resolveCurrentWalletHolderId()
+        if (sellerId.isBlank()) {
+            val err = "يرجى ربط حساب نقطة البيع بالشبكة عبر كود الشفافية أولاً لتفعيل المحفظة"
+            workScope.launch { sharedUserMessage.emit(err) }
+            onError(err)
+            return
+        }
+
+        val existingPending = _pendingVoucherDispatch.value
+        if (existingPending != null) {
+            onExistingPendingConflict(existingPending)
+            return
+        }
+
+        val candidate = walletVouchers.value.firstOrNull { v ->
+            v.id == voucherId.trim() &&
+                PosWalletReservationPolicy.isOwnedAndAvailable(v, sellerId, activeRole.value)
+        }
+        if (candidate == null) {
+            val err = "هذا الكرت لم يعد متاحاً للبيع في محفظتك"
+            workScope.launch { sharedUserMessage.emit(err) }
+            onError(err)
+            return
+        }
+
+        beginPendingVoucherDispatch(
+            context = context,
+            voucher = candidate,
+            customerPhone = customerPhone,
+            isSpecificSelection = true,
+            forcePicker = forcePicker,
+            onDispatched = onReservedAndDispatched
+        )
+    }
+
+    private fun beginPendingVoucherDispatch(
+        context: Context,
+        voucher: WalletVoucher,
+        customerPhone: String,
+        isSpecificSelection: Boolean,
+        forcePicker: Boolean,
+        onDispatched: (PendingWalletVoucherDispatch) -> Unit
+    ) {
+        val netId = resolveCurrentNetworkId()
+        val sellerId = resolveCurrentWalletHolderId()
+        val netConfig = networkRepository.config.value
+        val netName = resolveCurrentNetworkName()
+        val formattedMessage = SmartVoucherParser.buildWhatsAppVoucherMessage(
+            voucher = voucher,
+            networkName = netName,
+            hotspotDomain = netConfig.hotspotDomain,
+            supportPhone = netConfig.supportPhone
+        )
+        val initialPending = PendingWalletVoucherDispatch(
+            voucherId = voucher.id,
+            code = voucher.code,
+            password = voucher.password,
+            profileName = voucher.profileName,
+            packageId = voucher.packageId,
+            price = voucher.price,
+            networkId = netId,
+            holderId = sellerId,
+            customerPhone = customerPhone.trim(),
+            formattedMessage = formattedMessage,
+            reservedAtMillis = System.currentTimeMillis(),
+            dispatchedAtMillis = null,
+            dispatchTargetCode = null,
+            isSpecificSelection = isSpecificSelection
+        )
+        _pendingVoucherDispatch.value = initialPending
+        pendingDispatchStore.save(initialPending)
+
+        WhatsAppDispatcher.sendTextMessage(
+            context = context,
+            phoneNumber = customerPhone,
+            message = formattedMessage,
+            forcePicker = forcePicker,
+            pickerTitleAr = "اختر تطبيق إرسال الكرت",
+            pickerSubtitleAr = "${voucher.profileName} • الكرت ${voucher.code}",
+            onDispatched = { chosenTarget ->
+                val updated = (_pendingVoucherDispatch.value ?: initialPending).copy(
+                    dispatchedAtMillis = System.currentTimeMillis(),
+                    dispatchTargetCode = chosenTarget.code
+                )
+                _pendingVoucherDispatch.value = updated
+                pendingDispatchStore.save(updated)
+                onDispatched(updated)
+            },
+            onCancelled = {
+                // User cancelled the target picker BEFORE launching WhatsApp: release reservation cleanly!
+                val current = _pendingVoucherDispatch.value
+                if (current != null && current.voucherId == voucher.id && !current.hasBeenDispatchedExternally) {
+                    _pendingVoucherDispatch.value = null
+                    pendingDispatchStore.clear()
+                }
+            }
+        )
+    }
+
+    /**
+     * Re-opens the WhatsApp/Business/Share picker for the currently reserved pending voucher
+     * without releasing or duplicating the reservation.
+     */
+    fun resendPendingVoucherViaWhatsApp(
+        context: Context,
+        forcePicker: Boolean = true,
+        onDispatched: (PendingWalletVoucherDispatch) -> Unit = {}
+    ) {
+        val current = _pendingVoucherDispatch.value ?: return
+        WhatsAppDispatcher.sendTextMessage(
+            context = context,
+            phoneNumber = current.customerPhone,
+            message = current.formattedMessage,
+            forcePicker = forcePicker,
+            pickerTitleAr = "إعادة إرسال الكرت المحجوز",
+            pickerSubtitleAr = "${current.profileName} • الكرت ${current.code}",
+            onDispatched = { chosenTarget ->
+                val updated = current.copy(
+                    dispatchedAtMillis = System.currentTimeMillis(),
+                    dispatchTargetCode = chosenTarget.code
+                )
+                _pendingVoucherDispatch.value = updated
+                pendingDispatchStore.save(updated)
+                onDispatched(updated)
+            },
+            onCancelled = {
+                // Keep the reservation intact so the merchant can still confirm or cancel explicitly
+            }
+        )
+    }
+
+    /**
+     * Step 2A (Confirm): Permanently deducts/burns the reserved voucher (`AVAILABLE -> SOLD`)
+     * via the atomic Firestore Transaction only AFTER the merchant confirms delivery.
+     */
+    fun confirmPendingVoucherSale(
+        context: Context,
+        onSold: (WalletVoucher, String) -> Unit = { _, _ -> },
+        onError: (String) -> Unit = {}
+    ) {
+        val pending = _pendingVoucherDispatch.value ?: return
+        if (_isConfirmingPendingVoucher.value) return
+
+        val netId = pending.networkId.ifBlank { resolveCurrentNetworkId() }
+        val sellerId = pending.holderId.ifBlank { resolveCurrentWalletHolderId() }
+        val sellerName = resolveCurrentWalletHolderName()
+
+        workScope.launch {
+            _isConfirmingPendingVoucher.value = true
+            try {
+                val res = syncManager.popAndSellSpecificVoucherAtomically(
+                    networkId = netId,
+                    voucherId = pending.voucherId,
+                    sellerHolderId = sellerId,
+                    sellerName = sellerName,
+                    customerPhone = pending.customerPhone
+                )
+                if (res.isSuccess) {
+                    val soldVoucher = res.getOrThrow()
+                    runCatching {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("Voucher Code", soldVoucher.code))
+                    }
+                    _pendingVoucherDispatch.value = null
+                    pendingDispatchStore.clear()
+                    sharedUserMessage.emit("✅ تم تأكيد بيع الكرت (${soldVoucher.code}) وخصمه من المحفظة بنجاح")
+                    onSold(soldVoucher, pending.formattedMessage)
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "تعذر تأكيد خصم الكرت سحابياً، حاول مرة أخرى"
+                    // If the cloud reports the voucher was already sold/transferred elsewhere, clear stale reservation
+                    if (err.contains("لم يعد متاحاً") || err.contains("غير موجود")) {
+                        _pendingVoucherDispatch.value = null
+                        pendingDispatchStore.clear()
+                    }
+                    sharedUserMessage.emit(err)
+                    onError(err)
+                }
+            } finally {
+                _isConfirmingPendingVoucher.value = false
+            }
+        }
+    }
+
+    /**
+     * Step 2B (Cancel / Rollback): Releases the local temporary reservation with ZERO cloud deduction.
+     * The voucher remains `AVAILABLE` in the merchant's wallet stock immediately.
+     */
+    fun cancelPendingVoucherDispatch() {
+        val current = _pendingVoucherDispatch.value ?: return
+        _pendingVoucherDispatch.value = null
+        pendingDispatchStore.clear()
+        workScope.launch {
+            sharedUserMessage.emit("↩️ تم التراجع وإرجاع الكرت (${current.code}) إلى الرصيد المتاح دون خصم")
         }
     }
 }

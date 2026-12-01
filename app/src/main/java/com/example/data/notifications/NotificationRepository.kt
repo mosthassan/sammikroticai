@@ -129,6 +129,22 @@ class NotificationRepository(private val context: Context) {
         _unreadCount.value = sorted.count { !it.isRead }
     }
 
+    /**
+     * Stops the active Firestore notification listener and wipes all cached local notifications
+     * so a subsequent tenant account never sees notifications from the previous user.
+     */
+    fun clearLocalCacheAndStop() {
+        runCatching {
+            listenerRegistration?.remove()
+            listenerRegistration = null
+            activeListeningUid = null
+            initialSnapshotProcessed = false
+        }
+        runCatching { prefs.edit().clear().commit() }
+        _notifications.value = emptyList()
+        _unreadCount.value = 0
+    }
+
     private fun getDispatchedIds(): MutableSet<String> {
         return prefs.getStringSet(KEY_DISPATCHED_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
     }

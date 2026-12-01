@@ -1215,23 +1215,9 @@ fun copyToClipboard(context: Context, label: String, text: String) {
 }
 
 fun shareViaWhatsApp(context: Context, phone: String, message: String) {
-    val cleanPhone = phone.filter { it.isDigit() }
-    try {
-        val uri = if (cleanPhone.isNotBlank()) {
-            Uri.parse("https://wa.me/$cleanPhone?text=${Uri.encode(message)}")
-        } else {
-            Uri.parse("https://wa.me/?text=${Uri.encode(message)}")
-        }
-        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-    } catch (e: Exception) {
-        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, message)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(Intent.createChooser(sendIntent, "مشاركة الكود"))
-    }
+    com.example.util.WhatsAppDispatcher.sendTextMessage(
+        context = context,
+        phoneNumber = phone,
+        message = message
+    )
 }

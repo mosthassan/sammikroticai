@@ -778,7 +778,7 @@ class SaasRbacAndAccessCodesTest {
         )
 
         // 3. Explicit sign-out resets to SHOW_ROLE_SELECTION_GATEWAY
-        relaunchedOwnerAuth.signOut()
+        relaunchedOwnerAuth.signOut(preserveLocalRoleCodesForSameDeviceSwitch = true)
         assertFalse(relaunchedOwnerAuth.isOnboardingComplete.value)
         assertTrue(relaunchedOwnerAuth.isFirstTimeOrLoggedOut)
         assertEquals(
@@ -823,7 +823,7 @@ class SaasRbacAndAccessCodesTest {
         )
 
         // 5. Switch to POS Merchant with Email -> subsequent app launch auto-routes to AUTO_ROUTE_POS
-        relaunchedAgentAuth.signOut()
+        relaunchedAgentAuth.signOut(preserveLocalRoleCodesForSameDeviceSwitch = true)
         val posLogin = relaunchedAgentAuth.loginWithPosTransparencyCode(
             codeInput = posRecord.code,
             emailInput = "amal.pos@sammikrotik.com"

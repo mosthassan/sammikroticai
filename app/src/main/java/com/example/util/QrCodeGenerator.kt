@@ -63,7 +63,7 @@ object QrCodeGenerator {
      * Implements a robust QR generator supporting standard alphanumeric/byte content.
      */
     fun encodeToMatrix(content: String): Array<BooleanArray> {
-        val safeText = if (content.isBlank()) "http://10.50.7.1" else content
+        val safeText = if (content.isBlank()) "http://hotspot.local" else content
         // Choose appropriate version based on byte length
         val bytes = safeText.toByteArray(Charsets.ISO_8859_1)
         val version = when {

@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,6 +68,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -89,11 +91,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.auth.AppUserRole
+import com.example.data.wallet.PosWalletReservationPolicy
 import com.example.data.wallet.SmartVoucherParser
 import com.example.data.wallet.WalletCategorySummary
 import com.example.data.wallet.WalletVoucher
 import com.example.data.wallet.WalletVoucherStatus
+import com.example.ui.components.WhatsAppPreferenceSelectorDialog
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCanvas
@@ -105,6 +112,7 @@ import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
 import com.example.ui.viewmodel.AppViewModel
+import com.example.util.WhatsAppDispatchTarget
 import com.example.util.WhatsAppDispatcher
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -135,12 +143,20 @@ fun PosWalletScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val walletVouchers by viewModel.walletVouchers.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
     val activeRole by viewModel.activeRole.collectAsState()
     val networkConfig by viewModel.networkRepository.config.collectAsState()
     val isWalletSyncing by viewModel.isWalletSyncing.collectAsState()
     val walletSyncError by viewModel.walletSyncError.collectAsState()
+    val pendingVoucherDispatch by viewModel.pendingVoucherDispatch.collectAsState()
+    val isConfirmingPending by viewModel.isConfirmingPendingVoucher.collectAsState()
+    val preferredWhatsAppTarget by WhatsAppDispatcher.preferredTargetFlow.collectAsState()
+
+    LaunchedEffect(context) {
+        WhatsAppDispatcher.getPreferredTarget(context)
+    }
 
     val holderId = remember(activeRole, currentUser) {
         viewModel.resolveCurrentWalletHolderId()
@@ -161,12 +177,37 @@ fun PosWalletScreen(
     }
 
     var customerPhoneInput by rememberSaveable { mutableStateOf("") }
-    var sellingProfileName by remember { mutableStateOf<String?>(null) }
-    var sellingVoucherId by remember { mutableStateOf<String?>(null) }
     var expandedProfiles by remember { mutableStateOf(setOf<String>()) }
     var lastSoldVoucher by remember { mutableStateOf<WalletVoucher?>(null) }
     var lastWhatsAppMessage by remember { mutableStateOf("") }
     var walletError by remember { mutableStateOf<String?>(null) }
+    var showPendingConfirmationDialog by remember { mutableStateOf(false) }
+    var showWhatsAppPreferenceDialog by remember { mutableStateOf(false) }
+
+    // Automatically prompt the merchant to confirm or rollback upon returning from WhatsApp/Share
+    DisposableEffect(lifecycleOwner, pendingVoucherDispatch, isConfirmingPending) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (PosWalletReservationPolicy.shouldShowReturnConfirmationDialog(pendingVoucherDispatch, isConfirmingPending)) {
+                    showPendingConfirmationDialog = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Close dialog cleanly if pending reservation was cleared externally (e.g. cloud reconciliation)
+    LaunchedEffect(pendingVoucherDispatch) {
+        if (pendingVoucherDispatch == null) {
+            showPendingConfirmationDialog = false
+        } else if (pendingVoucherDispatch?.dispatchTargetCode == WhatsAppDispatchTarget.COPY_ONLY.code &&
+            pendingVoucherDispatch?.hasBeenDispatchedExternally == true
+        ) {
+            // Copy-only stays inside the app so ON_RESUME won't fire; open confirmation dialog immediately
+            showPendingConfirmationDialog = true
+        }
+    }
 
     val isPosUnlinked = activeRole == AppUserRole.POS_MERCHANT && holderId.isBlank()
 
@@ -315,13 +356,13 @@ fun PosWalletScreen(
                                 }
                                 Column {
                                     Text(
-                                        text = "البيع السحابي الذري وإرسال واتساب بنقرة واحدة",
+                                        text = "البيع الآمن وإرسال واتساب المرن",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = TextPrimaryDark
                                     )
                                     Text(
-                                        text = "يتم سحب الكرت وحرقه في السحابة لحظياً لضمان عدم بيعه مرتين",
+                                        text = "يُحجز الكرت مؤقتاً أثناء الإرسال ولا يُخصم إلا بعد تأكيدك عند العودة",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondaryDark
                                     )
@@ -366,6 +407,51 @@ fun PosWalletScreen(
                             )
                         }
 
+                        // WhatsApp / Business / Share target preference selector chip
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CyberDarkSurface,
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { showWhatsAppPreferenceDialog = true }
+                                .testTag("pos_wallet_whatsapp_pref_chip")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Tune,
+                                        contentDescription = null,
+                                        tint = BrandCyanPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "تطبيق الإرسال: ${preferredWhatsAppTarget.shortLabelAr}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = TextPrimaryDark
+                                    )
+                                }
+                                Text(
+                                    text = "تغيير ▾",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = BrandCyanPrimary
+                                )
+                            }
+                        }
+
                         OutlinedTextField(
                             value = customerPhoneInput,
                             onValueChange = {
@@ -390,6 +476,41 @@ fun PosWalletScreen(
                                 .testTag("pos_wallet_customer_phone_input")
                         )
                     }
+                }
+            }
+
+            // 1.5 Sticky Pending Voucher Confirmation Banner (if a voucher is reserved awaiting decision)
+            val activePending = pendingVoucherDispatch
+            if (activePending != null) {
+                item(key = "pos_wallet_pending_banner_item") {
+                    PendingVoucherReservationBanner(
+                        pending = activePending,
+                        isConfirming = isConfirmingPending,
+                        onConfirmSale = {
+                            walletError = null
+                            viewModel.confirmPendingVoucherSale(
+                                context = context,
+                                onSold = { soldVoucher, msg ->
+                                    showPendingConfirmationDialog = false
+                                    lastSoldVoucher = soldVoucher
+                                    lastWhatsAppMessage = msg
+                                },
+                                onError = { err ->
+                                    walletError = err
+                                }
+                            )
+                        },
+                        onCancelRollback = {
+                            showPendingConfirmationDialog = false
+                            viewModel.cancelPendingVoucherDispatch()
+                        },
+                        onResendChangeApp = {
+                            viewModel.resendPendingVoucherViaWhatsApp(
+                                context = context,
+                                forcePicker = true
+                            )
+                        }
+                    )
                 }
             }
 
@@ -535,7 +656,9 @@ fun PosWalletScreen(
                                         WhatsAppDispatcher.sendTextMessage(
                                             context = context,
                                             phoneNumber = customerPhoneInput,
-                                            message = msg
+                                            message = msg,
+                                            pickerTitleAr = "إعادة إرسال الكرت المباع",
+                                            pickerSubtitleAr = "${sold.profileName} • الكرت ${sold.code}"
                                         )
                                     },
                                     colors = ButtonDefaults.buttonColors(
@@ -636,16 +759,19 @@ fun PosWalletScreen(
                     key = { _, item -> item.profileName }
                 ) { index, category ->
                     val palette = WALLET_CARD_PALETTES[index % WALLET_CARD_PALETTES.size]
-                    val isBusy = sellingProfileName == category.profileName
                     val availableForCategory = availableVouchersByProfile[category.profileName].orEmpty()
                     val isExpanded = category.profileName in expandedProfiles
+                    val pendingId = pendingVoucherDispatch?.voucherId
+                    val hasPendingInThisCategory = pendingVoucherDispatch != null &&
+                        pendingVoucherDispatch?.profileName.equals(category.profileName, ignoreCase = true)
                     WalletCategorySaleCard(
                         category = category,
                         availableVouchers = availableForCategory,
                         primaryColor = palette.first,
                         secondaryColor = palette.second,
-                        isSelling = isBusy,
-                        sellingVoucherId = sellingVoucherId,
+                        pendingVoucherId = pendingId,
+                        hasPendingInCategory = hasPendingInThisCategory,
+                        isBusy = isConfirmingPending,
                         isExpanded = isExpanded,
                         onToggleExpand = {
                             expandedProfiles = if (isExpanded) {
@@ -661,18 +787,14 @@ fun PosWalletScreen(
                         },
                         onSellSpecificVoucher = { voucher ->
                             walletError = null
-                            sellingVoucherId = voucher.id
-                            viewModel.sellSpecificVoucherViaWhatsApp(
+                            viewModel.reserveAndDispatchSpecificVoucher(
                                 context = context,
                                 voucherId = voucher.id,
                                 customerPhone = customerPhoneInput,
-                                onSold = { soldVoucher, msg ->
-                                    sellingVoucherId = null
-                                    lastSoldVoucher = soldVoucher
-                                    lastWhatsAppMessage = msg
+                                onExistingPendingConflict = {
+                                    showPendingConfirmationDialog = true
                                 },
                                 onError = { err ->
-                                    sellingVoucherId = null
                                     walletError = err
                                 }
                             )
@@ -683,19 +805,15 @@ fun PosWalletScreen(
                                 return@WalletCategorySaleCard
                             }
                             walletError = null
-                            sellingProfileName = category.profileName
-                            viewModel.sellAndDispatchVoucherViaWhatsApp(
+                            viewModel.reserveAndDispatchCategoryVoucher(
                                 context = context,
                                 profileName = category.profileName,
                                 packageId = category.packageId,
                                 customerPhone = customerPhoneInput,
-                                onSold = { soldVoucher, msg ->
-                                    sellingProfileName = null
-                                    lastSoldVoucher = soldVoucher
-                                    lastWhatsAppMessage = msg
+                                onExistingPendingConflict = {
+                                    showPendingConfirmationDialog = true
                                 },
                                 onError = { err ->
-                                    sellingProfileName = null
                                     walletError = err
                                 }
                             )
@@ -743,13 +861,67 @@ fun PosWalletScreen(
                             WhatsAppDispatcher.sendTextMessage(
                                 context = context,
                                 phoneNumber = soldVoucher.customerPhone ?: customerPhoneInput,
-                                message = msg
+                                message = msg,
+                                pickerTitleAr = "إعادة إرسال كرت مباع",
+                                pickerSubtitleAr = "${soldVoucher.profileName} • الكرت ${soldVoucher.code}"
                             )
                         }
                     )
                 }
             }
         }
+    }
+
+    // Automatic Return-from-WhatsApp Confirmation Dialog
+    val dialogPending = pendingVoucherDispatch
+    if (showPendingConfirmationDialog && dialogPending != null) {
+        PendingVoucherConfirmationDialog(
+            pending = dialogPending,
+            isConfirming = isConfirmingPending,
+            onConfirmSale = {
+                walletError = null
+                viewModel.confirmPendingVoucherSale(
+                    context = context,
+                    onSold = { soldVoucher, msg ->
+                        showPendingConfirmationDialog = false
+                        lastSoldVoucher = soldVoucher
+                        lastWhatsAppMessage = msg
+                    },
+                    onError = { err ->
+                        walletError = err
+                    }
+                )
+            },
+            onCancelRollback = {
+                showPendingConfirmationDialog = false
+                viewModel.cancelPendingVoucherDispatch()
+            },
+            onResendChangeApp = {
+                showPendingConfirmationDialog = false
+                viewModel.resendPendingVoucherViaWhatsApp(
+                    context = context,
+                    forcePicker = true
+                )
+            },
+            onDismissKeepPending = {
+                showPendingConfirmationDialog = false
+            }
+        )
+    }
+
+    // WhatsApp / Business / Share Preferred App Dialog
+    if (showWhatsAppPreferenceDialog) {
+        val installedApps = remember(context, showWhatsAppPreferenceDialog) {
+            WhatsAppDispatcher.detectInstalledWhatsAppApps(context)
+        }
+        WhatsAppPreferenceSelectorDialog(
+            currentPreference = preferredWhatsAppTarget,
+            installedApps = installedApps,
+            onSelectPreference = { target ->
+                WhatsAppDispatcher.setPreferredTarget(context, target)
+            },
+            onDismiss = { showWhatsAppPreferenceDialog = false }
+        )
     }
 }
 
@@ -759,14 +931,20 @@ private fun WalletCategorySaleCard(
     availableVouchers: List<WalletVoucher>,
     primaryColor: Color,
     secondaryColor: Color,
-    isSelling: Boolean,
-    sellingVoucherId: String?,
+    pendingVoucherId: String?,
+    hasPendingInCategory: Boolean,
+    isBusy: Boolean,
     isExpanded: Boolean,
     onToggleExpand: () -> Unit,
     onCopyVoucherCode: (WalletVoucher) -> Unit,
     onSellSpecificVoucher: (WalletVoucher) -> Unit,
     onSellAndDispatchWhatsApp: () -> Unit
 ) {
+    val effectiveFreeCount = if (hasPendingInCategory) {
+        (category.availableCount - 1).coerceAtLeast(0)
+    } else {
+        category.availableCount
+    }
     val isAvailable = category.availableCount > 0
     var codeSearchQuery by remember(category.profileName) { mutableStateOf("") }
     var visibleLimit by remember(category.profileName) { mutableIntStateOf(60) }
@@ -815,18 +993,38 @@ private fun WalletCategorySaleCard(
                             fontWeight = FontWeight.ExtraBold,
                             color = TextPrimaryDark
                         )
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = primaryColor.copy(alpha = 0.2f),
-                            border = BorderStroke(1.dp, primaryColor.copy(alpha = 0.5f))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = "السعر: ${category.price} ريال",
-                                color = primaryColor,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = primaryColor.copy(alpha = 0.2f),
+                                border = BorderStroke(1.dp, primaryColor.copy(alpha = 0.5f))
+                            ) {
+                                Text(
+                                    text = "السعر: ${category.price} ريال",
+                                    color = primaryColor,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            if (hasPendingInCategory) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = SemanticWarningAmber.copy(alpha = 0.2f),
+                                    border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.65f))
+                                ) {
+                                    Text(
+                                        text = "1 قيد التأكيد",
+                                        color = SemanticWarningAmber,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -845,7 +1043,7 @@ private fun WalletCategorySaleCard(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "${category.availableCount}",
+                                text = "$effectiveFreeCount",
                                 style = MaterialTheme.typography.headlineSmall,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = if (isAvailable) Color.White else SemanticExpenseRed
@@ -860,10 +1058,10 @@ private fun WalletCategorySaleCard(
                     }
                 }
 
-                // Prominent 1-Tap Sell & WhatsApp Button
+                // Prominent 1-Tap Reserve & Send via WhatsApp / Business / Share Button
                 Button(
                     onClick = onSellAndDispatchWhatsApp,
-                    enabled = isAvailable && !isSelling && sellingVoucherId == null,
+                    enabled = isAvailable && !isBusy,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isAvailable) SemanticIncomeGreen else CyberBorder,
                         contentColor = Color(0xFF03252E)
@@ -874,7 +1072,7 @@ private fun WalletCategorySaleCard(
                         .height(52.dp)
                         .testTag("pos_wallet_sell_whatsapp_btn_${category.profileName}")
                 ) {
-                    if (isSelling) {
+                    if (isBusy) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             color = Color(0xFF03252E),
@@ -882,7 +1080,7 @@ private fun WalletCategorySaleCard(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "جاري سحب الكرت سحابياً...",
+                            text = "جاري تأكيد الخصم...",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 15.sp
                         )
@@ -894,9 +1092,13 @@ private fun WalletCategorySaleCard(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "بيع وإرسال واتساب ⚡",
+                            text = if (pendingVoucherId != null) {
+                                "حسم الكرت المحجوز أو إرسال جديد"
+                            } else {
+                                "إرسال كرت عبر واتساب ⚡"
+                            },
                             fontWeight = FontWeight.ExtraBold,
-                            fontSize = 15.5.sp
+                            fontSize = 15.sp
                         )
                     }
                 }
@@ -993,8 +1195,8 @@ private fun WalletCategorySaleCard(
                                         index = idx + 1,
                                         voucher = voucher,
                                         accentColor = primaryColor,
-                                        isBusy = sellingVoucherId == voucher.id,
-                                        anySellingInProgress = isSelling || sellingVoucherId != null,
+                                        isReservedPending = pendingVoucherId == voucher.id,
+                                        isBusy = isBusy,
                                         onCopy = { onCopyVoucherCode(voucher) },
                                         onSellWhatsApp = { onSellSpecificVoucher(voucher) }
                                     )
@@ -1027,15 +1229,18 @@ private fun AvailableVoucherCodeRow(
     index: Int,
     voucher: WalletVoucher,
     accentColor: Color,
+    isReservedPending: Boolean,
     isBusy: Boolean,
-    anySellingInProgress: Boolean,
     onCopy: () -> Unit,
     onSellWhatsApp: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = CyberDarkSurface,
-        border = BorderStroke(1.dp, CyberBorder),
+        color = if (isReservedPending) Color(0xFF2B1E05) else CyberDarkSurface,
+        border = BorderStroke(
+            width = if (isReservedPending) 1.3.dp else 1.dp,
+            color = if (isReservedPending) SemanticWarningAmber else CyberBorder
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("pos_wallet_available_code_${voucher.code}")
@@ -1054,11 +1259,11 @@ private fun AvailableVoucherCodeRow(
             ) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = accentColor.copy(alpha = 0.16f)
+                    color = if (isReservedPending) SemanticWarningAmber.copy(alpha = 0.22f) else accentColor.copy(alpha = 0.16f)
                 ) {
                     Text(
                         text = "#$index",
-                        color = accentColor,
+                        color = if (isReservedPending) SemanticWarningAmber else accentColor,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
@@ -1105,29 +1310,38 @@ private fun AvailableVoucherCodeRow(
                     )
                 }
 
-                Button(
-                    onClick = onSellWhatsApp,
-                    enabled = !anySellingInProgress,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SemanticIncomeGreen,
-                        contentColor = Color(0xFF03252E)
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("pos_wallet_sell_specific_btn_${voucher.code}")
-                ) {
-                    if (isBusy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            color = Color(0xFF03252E),
-                            strokeWidth = 2.dp
+                if (isReservedPending) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = SemanticWarningAmber.copy(alpha = 0.22f),
+                        border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.7f)),
+                        modifier = Modifier.testTag("pos_wallet_reserved_badge_${voucher.code}")
+                    ) {
+                        Text(
+                            text = "محجوز قيد التأكيد",
+                            color = SemanticWarningAmber,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                         )
-                    } else {
+                    }
+                } else {
+                    Button(
+                        onClick = onSellWhatsApp,
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SemanticIncomeGreen,
+                            contentColor = Color(0xFF03252E)
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("pos_wallet_sell_specific_btn_${voucher.code}")
+                    ) {
                         Icon(
                             Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "بيع وإرسال الكرت ${voucher.code}",
+                            contentDescription = "إرسال الكرت ${voucher.code}",
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(Modifier.width(4.dp))

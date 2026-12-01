@@ -25,13 +25,13 @@ enum class RouterConnectionType(val labelArabic: String) {
 @Keep
 data class RouterConnectionProfile(
     val id: String = UUID.randomUUID().toString(),
-    val name: String = "10.0.0.1",
+    val name: String = "",
     val connectionType: RouterConnectionType = RouterConnectionType.IP,
-    val host: String = "10.0.0.1",
+    val host: String = "",
     val routerMac: String = "",
     val apiPort: Int = 8728,
     val webPort: Int = 80,
-    val username: String = "admin",
+    val username: String = "",
     val password: String = "",
     val isRememberPassword: Boolean = true,
     val syncDatabaseOnLogin: Boolean = true,
@@ -106,15 +106,15 @@ class RouterProfilesRepository(context: Context) {
                     list.add(
                         RouterConnectionProfile(
                             id = obj.optString("id", UUID.randomUUID().toString()),
-                            name = obj.optString("name", "10.0.0.1"),
+                            name = obj.optString("name", ""),
                             connectionType = runCatching {
                                 RouterConnectionType.valueOf(obj.optString("connectionType", "IP"))
                             }.getOrDefault(RouterConnectionType.IP),
-                            host = obj.optString("host", "10.0.0.1"),
+                            host = obj.optString("host", ""),
                             routerMac = obj.optString("routerMac", ""),
                             apiPort = obj.optInt("apiPort", 8728),
                             webPort = obj.optInt("webPort", 80),
-                            username = obj.optString("username", "admin"),
+                            username = obj.optString("username", ""),
                             password = decrypted,
                             isRememberPassword = obj.optBoolean("isRememberPassword", true),
                             syncDatabaseOnLogin = obj.optBoolean("syncDatabaseOnLogin", true),
@@ -122,10 +122,10 @@ class RouterProfilesRepository(context: Context) {
                             radiusHost = obj.optString("radiusHost", ""),
                             isDefault = obj.optBoolean("isDefault", i == 0),
                             isActive = obj.optBoolean("isActive", i == 0),
-                            lastLatencyMs = if (obj.has("lastLatencyMs")) obj.getLong("lastLatencyMs") else 14L,
+                            lastLatencyMs = if (obj.has("lastLatencyMs")) obj.getLong("lastLatencyMs") else null,
                             status = runCatching {
-                                DeviceStatus.valueOf(obj.optString("status", "ONLINE"))
-                            }.getOrDefault(DeviceStatus.ONLINE),
+                                DeviceStatus.valueOf(obj.optString("status", "UNCHECKED"))
+                            }.getOrDefault(DeviceStatus.UNCHECKED),
                             lastConnectedAt = if (obj.has("lastConnectedAt")) obj.getLong("lastConnectedAt") else null
                         )
                     )
@@ -135,54 +135,23 @@ class RouterProfilesRepository(context: Context) {
                         runCatching { saveProfilesInternal(list) }
                     }
                     list
-                } else createDefaultProfiles()
+                } else emptyList()
             } else {
-                createDefaultProfiles()
+                emptyList()
             }
         } catch (_: Exception) {
-            createDefaultProfiles()
+            emptyList()
         }
     }
 
-    private fun createDefaultProfiles(): List<RouterConnectionProfile> {
-        val defaultList = listOf(
-            RouterConnectionProfile(
-                id = "default-router-1",
-                name = "10.0.0.1",
-                connectionType = RouterConnectionType.IP,
-                host = "10.0.0.1",
-                apiPort = 8728,
-                webPort = 80,
-                username = "admin",
-                password = "",
-                isRememberPassword = true,
-                syncDatabaseOnLogin = true,
-                ignoreSessionsOnSync = false,
-                isDefault = false,
-                isActive = false,
-                lastLatencyMs = null,
-                status = DeviceStatus.UNCHECKED
-            ),
-            RouterConnectionProfile(
-                id = "default-router-2",
-                name = "راوتر الهوتسبوت الفرعي",
-                connectionType = RouterConnectionType.IP,
-                host = "192.168.88.1",
-                apiPort = 8728,
-                webPort = 80,
-                username = "admin",
-                password = "",
-                isRememberPassword = true,
-                syncDatabaseOnLogin = true,
-                ignoreSessionsOnSync = false,
-                isDefault = false,
-                isActive = false,
-                lastLatencyMs = null,
-                status = DeviceStatus.UNCHECKED
-            )
-        )
-        saveProfilesInternal(defaultList)
-        return defaultList
+    /**
+     * Clears all stored router profiles and credentials when switching tenant accounts or signing out.
+     */
+    fun resetForNewTenant() {
+        runCatching { if (profilesFile.exists()) profilesFile.delete() }
+        runCatching { prefs.edit().clear().commit() }
+        _profiles.value = emptyList()
+        _activeProfile.value = null
     }
 
     suspend fun saveProfile(profile: RouterConnectionProfile) = withContext(Dispatchers.IO) {
@@ -290,15 +259,15 @@ class RouterProfilesRepository(context: Context) {
                 list.add(
                     RouterConnectionProfile(
                         id = obj.optString("id", UUID.randomUUID().toString()),
-                        name = obj.optString("name", "10.0.0.1"),
+                        name = obj.optString("name", ""),
                         connectionType = runCatching {
                             RouterConnectionType.valueOf(obj.optString("connectionType", "IP"))
                         }.getOrDefault(RouterConnectionType.IP),
-                        host = obj.optString("host", "10.0.0.1"),
+                        host = obj.optString("host", ""),
                         routerMac = obj.optString("routerMac", ""),
                         apiPort = obj.optInt("apiPort", 8728),
                         webPort = obj.optInt("webPort", 80),
-                        username = obj.optString("username", "admin"),
+                        username = obj.optString("username", ""),
                         password = com.example.util.RouterCredentialsCryptoHelper.decrypt(obj.optString("password", "")),
                         isRememberPassword = obj.optBoolean("isRememberPassword", true),
                         syncDatabaseOnLogin = obj.optBoolean("syncDatabaseOnLogin", true),

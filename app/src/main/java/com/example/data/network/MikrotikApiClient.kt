@@ -2207,6 +2207,254 @@ class MikrotikApiClient(
             runCatching { socket.close() }
         }
     }
+
+    // =========================================================================
+    // On-Router Backup Manager (.backup / User Manager v6+v7 / .rsc) & Disks
+    // =========================================================================
+
+    /**
+     * Fetches on-router backup files (/file/print), mounted disks (/disk/print),
+     * internal free space (/system/resource/print), and router identity.
+     */
+    suspend fun fetchRouterBackupsAndStorage(): Result<com.example.domain.network.RouterBackupInventory> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                withAuthenticatedApiSocket(readTimeoutMs = 12_000) { inStream, outStream ->
+                    val resourceRow = runCatching {
+                        executeCommand(inStream, outStream, listOf("/system/resource/print")).firstOrNull()
+                    }.getOrNull()
+                    val identityRow = runCatching {
+                        executeCommand(inStream, outStream, listOf("/system/identity/print")).firstOrNull()
+                    }.getOrNull()
+                    val fileRows = executeCommand(inStream, outStream, listOf("/file/print"))
+                    val diskRows = runCatching {
+                        executeCommand(inStream, outStream, listOf("/disk/print"))
+                    }.getOrDefault(emptyList())
+
+                    val backups = com.example.domain.network.RouterBackupParser.parseBackupFiles(fileRows)
+                    val disks = com.example.domain.network.RouterBackupParser.parseStorageLocations(
+                        resourceRow = resourceRow,
+                        diskRows = diskRows,
+                        fileRows = fileRows
+                    )
+                    com.example.domain.network.RouterBackupInventory(
+                        routerIdentity = identityRow?.get("name")?.takeIf { it.isNotBlank() } ?: host,
+                        routerOsVersion = resourceRow?.get("version").orEmpty(),
+                        backups = backups,
+                        storageLocations = disks
+                    )
+                }
+            }
+        }
+
+    /**
+     * Creates a native RouterOS system backup (.backup) on the selected storage path.
+     */
+    suspend fun createRouterSystemBackup(
+        targetPathNoExt: String,
+        password: String? = null,
+        dontEncrypt: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 30_000) { inStream, outStream ->
+                val cmd = mutableListOf("/system/backup/save", "=name=$targetPathNoExt")
+                val trimmedPass = password?.trim().orEmpty()
+                if (dontEncrypt || trimmedPass.isEmpty()) {
+                    cmd.add("=dont-encrypt=yes")
+                } else {
+                    cmd.add("=password=$trimmedPass")
+                }
+                executeCommand(inStream, outStream, cmd)
+                "$targetPathNoExt.backup"
+            }
+        }
+    }
+
+    /**
+     * Creates a User Manager database backup (.umb), supporting RouterOS v7 and v6 automatically.
+     */
+    suspend fun createUserManagerBackup(targetPathNoExt: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 35_000) { inStream, outStream ->
+                val v7Result = runCatching {
+                    executeCommand(
+                        inStream,
+                        outStream,
+                        listOf("/user-manager/database/save", "=name=$targetPathNoExt")
+                    )
+                }
+                if (v7Result.isFailure) {
+                    executeCommand(
+                        inStream,
+                        outStream,
+                        listOf("/tool/user-manager/database/save", "=name=$targetPathNoExt")
+                    )
+                }
+                "$targetPathNoExt.umb"
+            }
+        }
+    }
+
+    /**
+     * Exports router configuration as a portable `.rsc` script directly onto router storage.
+     * Supports RouterOS v7 `show-sensitive` toggle with automatic fallback for RouterOS v6.
+     */
+    suspend fun exportRouterRscToFile(
+        targetPathNoExt: String,
+        showSensitive: Boolean
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 35_000) { inStream, outStream ->
+                if (showSensitive) {
+                    val v7Export = runCatching {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/export", "=file=$targetPathNoExt", "=show-sensitive=")
+                        )
+                    }
+                    if (v7Export.isFailure) {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/export", "=file=$targetPathNoExt")
+                        )
+                    }
+                } else {
+                    val v7HideSensitive = runCatching {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/export", "=file=$targetPathNoExt")
+                        )
+                    }
+                    if (v7HideSensitive.isFailure) {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/export", "=file=$targetPathNoExt", "=hide-sensitive=")
+                        )
+                    }
+                }
+                "$targetPathNoExt.rsc"
+            }
+        }
+    }
+
+    /**
+     * Restores a saved router backup (.backup, User Manager DB, or .rsc import).
+     * Gracefully treats immediate socket disconnect during `/system/backup/load` as expected router reboot.
+     */
+    suspend fun restoreRouterBackup(
+        file: com.example.domain.network.RouterBackupFile,
+        password: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 30_000) { inStream, outStream ->
+                when (file.category) {
+                    com.example.domain.network.RouterBackupCategory.SYSTEM_BACKUP -> {
+                        val cmd = mutableListOf("/system/backup/load", "=name=${file.fullName}")
+                        val trimmedPass = password?.trim().orEmpty()
+                        cmd.add("=password=$trimmedPass")
+                        try {
+                            executeCommand(inStream, outStream, cmd)
+                            "تم بدء استعادة نسخة النظام بنجاح؛ سيُعاد تشغيل الراوتر تلقائياً خلال ثوانٍ."
+                        } catch (e: EOFException) {
+                            "تم إرسال أمر الاستعادة وجارٍ إعادة تشغيل الراوتر الآن؛ انتظر 30-60 ثانية ثم أعد الاتصال."
+                        } catch (e: java.net.SocketException) {
+                            "تم إرسال أمر الاستعادة وجارٍ إعادة تشغيل الراوتر الآن؛ انتظر 30-60 ثانية ثم أعد الاتصال."
+                        }
+                    }
+
+                    com.example.domain.network.RouterBackupCategory.USER_MANAGER -> {
+                        val v7Load = runCatching {
+                            executeCommand(
+                                inStream,
+                                outStream,
+                                listOf("/user-manager/database/load", "=name=${file.fullName}")
+                            )
+                        }
+                        if (v7Load.isFailure) {
+                            executeCommand(
+                                inStream,
+                                outStream,
+                                listOf("/tool/user-manager/database/load", "=name=${file.fullName}")
+                            )
+                        }
+                        "تمت استعادة قاعدة بيانات User Manager بنجاح."
+                    }
+
+                    com.example.domain.network.RouterBackupCategory.RSC_SCRIPT -> {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/import", "=file-name=${file.fullName}")
+                        )
+                        "تم تنفيذ استيراد السكربت (${file.displayName}) بنجاح."
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Deletes a backup file from the MikroTik router filesystem (/file/remove).
+     */
+    suspend fun deleteRouterFile(fileId: String, fullName: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 10_000) { inStream, outStream ->
+                val resolvedId = if (fileId.startsWith("*")) {
+                    fileId
+                } else {
+                    executeCommand(inStream, outStream, listOf("/file/print", "?name=$fullName"))
+                        .firstOrNull()
+                        ?.get(".id")
+                        ?: fileId
+                }
+                executeCommand(inStream, outStream, listOf("/file/remove", "=.id=$resolvedId"))
+            }
+            Unit
+        }
+    }
+
+    // =========================================================================
+    // Live System Logs Viewer (/log/print + Live Resource Telemetry)
+    // =========================================================================
+
+    /**
+     * Fetches live RouterOS system logs (/log/print) together with CPU load & uptime
+     * in a single authenticated API socket session. Caps parsed entries to [maxEntries] (default 250).
+     */
+    suspend fun fetchRouterLogsSnapshot(
+        maxEntries: Int = com.example.domain.network.RouterLogsParser.DEFAULT_LIVE_LOG_LIMIT
+    ): Result<com.example.domain.network.RouterLogsSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 12_000) { inStream, outStream ->
+                val resourceRow = runCatching {
+                    executeCommand(inStream, outStream, listOf("/system/resource/print")).firstOrNull()
+                }.getOrNull()
+                val identityRow = runCatching {
+                    executeCommand(inStream, outStream, listOf("/system/identity/print")).firstOrNull()
+                }.getOrNull()
+                val logRows = executeCommand(inStream, outStream, listOf("/log/print"))
+
+                val (entries, hasMore) = com.example.domain.network.RouterLogsParser.parseLogRows(
+                    rows = logRows,
+                    maxEntries = maxEntries
+                )
+                com.example.domain.network.RouterLogsSnapshot(
+                    entries = entries,
+                    totalOnRouter = logRows.size,
+                    cpuLoadPercent = resourceRow?.get("cpu-load")?.trim()?.toIntOrNull() ?: 0,
+                    uptime = resourceRow?.get("uptime")?.trim().orEmpty().ifBlank { "--" },
+                    routerOsVersion = resourceRow?.get("version")?.trim().orEmpty(),
+                    routerIdentity = identityRow?.get("name")?.takeIf { it.isNotBlank() } ?: host,
+                    loadedLimit = maxEntries,
+                    hasMoreOlderLogs = hasMore
+                )
+            }
+        }
+    }
 }
 
 object RouterBackupScriptBuilder {

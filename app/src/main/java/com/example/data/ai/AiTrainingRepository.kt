@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -68,6 +69,17 @@ class AiTrainingRepository(
     private val dao = db.aiTrainingDao()
     private val appContext = context.applicationContext ?: context
     private val cachePrefs = appContext.getSharedPreferences(PREFS_CACHE_NAME, Context.MODE_PRIVATE)
+
+    @Volatile
+    private var inMemoryKnowledgeCache: List<AiKnowledgeRule>? = null
+
+    @Volatile
+    private var lastKnowledgeSyncEpochMs: Long = 0L
+
+    fun getCachedKnowledgeRulesInstant(): List<AiKnowledgeRule> {
+        inMemoryKnowledgeCache?.let { return it }
+        return loadKnowledgeCache().also { inMemoryKnowledgeCache = it }
+    }
 
     fun observeLocalExamples(): Flow<List<AiTrainingExampleEntity>> = dao.observeAll()
 
@@ -183,30 +195,44 @@ class AiTrainingRepository(
         }
     }
 
-    suspend fun fetchActiveKnowledgeRules(): List<AiKnowledgeRule> = withContext(Dispatchers.IO) {
+    suspend fun fetchActiveKnowledgeRules(
+        forceRemote: Boolean = false,
+        timeoutMs: Long = KNOWLEDGE_FETCH_TIMEOUT_MS
+    ): List<AiKnowledgeRule> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val cached = getCachedKnowledgeRulesInstant()
+        if (!forceRemote && lastKnowledgeSyncEpochMs > 0L && (now - lastKnowledgeSyncEpochMs) < KNOWLEDGE_SYNC_TTL_MS) {
+            return@withContext cached
+        }
         val fs = resolveFirestore()
         val signedIn = runCatching { FirebaseAuth.getInstance().currentUser != null }.getOrDefault(false)
         if (fs != null && signedIn) {
-            val remote = runCatching {
-                val snap = fs.collection(COLLECTION_KNOWLEDGE_RULES)
-                    .limit(60)
-                    .get()
-                    .await()
-                snap.documents.mapNotNull { docToKnowledgeRule(it.id, it.data) }
-                    .filter { it.isActive && it.answerOrRuleSanitized.isNotBlank() }
-                    .sortedWith(compareByDescending<AiKnowledgeRule> { it.priority }.thenByDescending { it.updatedAtEpochMs })
-            }.onFailure { err ->
-                Log.w(TAG, "Failed fetching ai_knowledge_rules from Firestore: ${err.message}", err)
-            }.getOrNull()
+            val remote = withTimeoutOrNull(timeoutMs) {
+                runCatching {
+                    val snap = fs.collection(COLLECTION_KNOWLEDGE_RULES)
+                        .limit(60)
+                        .get()
+                        .await()
+                    snap.documents.mapNotNull { docToKnowledgeRule(it.id, it.data) }
+                        .filter { it.isActive && it.answerOrRuleSanitized.isNotBlank() }
+                        .sortedWith(compareByDescending<AiKnowledgeRule> { it.priority }.thenByDescending { it.updatedAtEpochMs })
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed fetching ai_knowledge_rules from Firestore: ${err.message}", err)
+                }.getOrNull()
+            }
             if (remote != null) {
                 Log.d(TAG, "Fetched ${remote.size} active ai_knowledge_rules from Firestore.")
+                inMemoryKnowledgeCache = remote
+                lastKnowledgeSyncEpochMs = System.currentTimeMillis()
                 saveKnowledgeCache(remote)
                 return@withContext remote
+            } else {
+                Log.d(TAG, "ai_knowledge_rules remote fetch timed out after ${timeoutMs}ms; using cached rules (${cached.size}).")
             }
         } else {
             Log.d(TAG, "Skipping remote ai_knowledge_rules fetch (fs=${fs != null}, signedIn=$signedIn); using local cache.")
         }
-        loadKnowledgeCache()
+        cached
     }
 
     suspend fun fetchAdminSubmissions(): Result<List<AiTrainingSubmission>> = withContext(Dispatchers.IO) {
@@ -540,6 +566,7 @@ class AiTrainingRepository(
                 )
             }
             cachePrefs.edit().putString(KEY_CACHED_RULES_JSON, arr.toString()).apply()
+            inMemoryKnowledgeCache = rules
         }
     }
 
@@ -569,6 +596,8 @@ class AiTrainingRepository(
         private const val TAG = "AiTrainingRepository"
         private const val PREFS_CACHE_NAME = "sam_ai_knowledge_cache"
         private const val KEY_CACHED_RULES_JSON = "cached_rules_v1"
+        const val KNOWLEDGE_FETCH_TIMEOUT_MS = 2_500L
+        const val KNOWLEDGE_SYNC_TTL_MS = 5 * 60_000L
         const val COLLECTION_SUBMISSIONS = "ai_training_submissions"
         const val COLLECTION_KNOWLEDGE_RULES = "ai_knowledge_rules"
     }

@@ -668,15 +668,28 @@ fun SalesScreen(
                                             shape = RoundedCornerShape(4.dp),
                                             color = Color(0xFF25D366).copy(alpha = 0.15f),
                                             modifier = Modifier.clickable {
+                                                val (savedNetName, savedNetPhone) = runCatching {
+                                                    com.example.data.network.NetworkRepository.readSavedNetworkIdentity(context)
+                                                }.getOrDefault("" to "")
                                                 val summary = buildString {
-                                                    append("فاتورة مبيعات كروت #${inv.docNumber}\n")
+                                                    if (savedNetName.isNotBlank()) {
+                                                        append("🌐 *${savedNetName.trim()}*\n")
+                                                    }
+                                                    append("📄 *فاتورة مبيعات كروت #${inv.docNumber}*\n")
                                                     append("العميل: ${party.name}\n")
                                                     append("الإجمالي: ${Money(inv.totalMinor, curr).format()}\n")
                                                     append("المدفوع: ${Money(paidMinor, curr).format()}\n")
                                                     if (remainingMinor > 0L) {
                                                         append("المتبقي: ${Money(remainingMinor, curr).format()}\n")
                                                     }
-                                                    append("شكراً لتعاملكم معنا - شبكة SamMikrotik")
+                                                    if (savedNetName.isNotBlank()) {
+                                                        append("شكراً لتعاملكم مع ${savedNetName.trim()}")
+                                                    } else {
+                                                        append("شكراً لتعاملكم معنا")
+                                                    }
+                                                    if (savedNetPhone.isNotBlank()) {
+                                                        append("\n📞 للتواصل: ${savedNetPhone.trim()}")
+                                                    }
                                                 }
                                                 WhatsAppDispatcher.sendTextMessage(context, phoneNum, summary)
                                             }

@@ -160,9 +160,9 @@ fun RouterLoginScreen(
     // Credentials Form State
     var editingProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     var connectionType by rememberSaveable { mutableStateOf(RouterConnectionType.IP) }
-    var hostInput by rememberSaveable { mutableStateOf("10.0.0.1") }
+    var hostInput by rememberSaveable { mutableStateOf("") }
     var portInput by rememberSaveable { mutableStateOf("8728") }
-    var usernameInput by rememberSaveable { mutableStateOf("admin") }
+    var usernameInput by rememberSaveable { mutableStateOf("") }
     var passwordInput by rememberSaveable { mutableStateOf("") }
     var isPasswordVisible by rememberSaveable { mutableStateOf(false) }
     var rememberPassword by rememberSaveable { mutableStateOf(true) }
@@ -220,9 +220,9 @@ fun RouterLoginScreen(
     fun resetForm() {
         editingProfileId = null
         connectionType = RouterConnectionType.IP
-        hostInput = "10.0.0.1"
+        hostInput = ""
         portInput = "8728"
-        usernameInput = "admin"
+        usernameInput = ""
         passwordInput = ""
         rememberPassword = true
         syncDbOnLogin = true

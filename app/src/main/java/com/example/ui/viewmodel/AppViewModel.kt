@@ -289,6 +289,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         onLoadStatementOfAccount = { pid, code, start, end ->
             reportsViewModel.loadStatementOfAccount(pid, code, start, end)
         },
+        onWipeLocalTenantWorkspace = {
+            com.example.data.auth.TenantIsolationManager.wipeLocalTenantWorkspace(
+                context = application,
+                db = db,
+                networkRepository = networkRepository,
+                routerProfilesRepository = routerMonitoringViewModel.routerProfilesRepository,
+                cardStudioRepository = com.example.data.card.CardStudioRepository.getInstance(application),
+                notificationRepository = notificationRepository
+            )
+            routerMonitoringViewModel.release()
+        },
+        onEnsureWorkspaceBoundToTenant = { uid ->
+            val wiped = com.example.data.auth.TenantIsolationManager.ensureWorkspaceBoundToTenant(
+                context = application,
+                newUid = uid,
+                db = db,
+                networkRepository = networkRepository,
+                routerProfilesRepository = routerMonitoringViewModel.routerProfilesRepository,
+                cardStudioRepository = com.example.data.card.CardStudioRepository.getInstance(application),
+                notificationRepository = notificationRepository
+            )
+            if (wiped) {
+                routerMonitoringViewModel.release()
+            }
+            wiped
+        },
         sharedUserMessage = _userMessage,
         externalScope = viewModelScope
     )
@@ -369,6 +395,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val voucherTransfers: StateFlow<List<VoucherTransferRecord>> get() = posWalletViewModel.voucherTransfers
     val isWalletSyncing: StateFlow<Boolean> get() = posWalletViewModel.isWalletSyncing
     val walletSyncError: StateFlow<String?> get() = posWalletViewModel.walletSyncError
+    val pendingVoucherDispatch: StateFlow<com.example.data.wallet.PendingWalletVoucherDispatch?>
+        get() = posWalletViewModel.pendingVoucherDispatch
+    val isConfirmingPendingVoucher: StateFlow<Boolean>
+        get() = posWalletViewModel.isConfirmingPendingVoucher
 
     // Auth, Cloud Sync, Subscription, Reseller & Notification State
     val currentUser: StateFlow<UserSession?> get() = cloudAuthViewModel.currentUser
@@ -481,10 +511,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun postSalesInvoiceWithSettlement(partyId: String, cardItems: List<SalesItemSpec>, serviceItems: List<SalesItemSpec> = emptyList(), currency: CurrencyCode = CurrencyCode.YER, exchangeRate: ExchangeRate = ExchangeRate.parity(CurrencyCode.YER), cashPaidMinor: Long = 0L, treasuryId: String = "TR_MAIN_YER", notes: String = "", idempotencyKey: String? = null, onSuccess: () -> Unit) =
         accountingViewModel.postSalesInvoiceWithSettlement(partyId, cardItems, serviceItems, currency, exchangeRate, cashPaidMinor, treasuryId, notes, idempotencyKey, onSuccess)
     fun getCustomerReceivableBalances(onResult: (Map<String, Long>) -> Unit) = accountingViewModel.getCustomerReceivableBalances(onResult)
-    fun postCustomerReceipt(partyId: String, treasuryId: String, amountOrigMinor: Long, currency: CurrencyCode, exchangeRate: ExchangeRate, allocations: List<InvoiceAllocationSpec>, notes: String, rateZone: RateZone = RateZone.DEFAULT, rateSource: RateSource = RateSource.SYSTEM_DAILY, idempotencyKey: String? = null, onError: (String) -> Unit = {}, onSuccess: () -> Unit) =
-        accountingViewModel.postCustomerReceipt(partyId, treasuryId, amountOrigMinor, currency, exchangeRate, allocations, notes, rateZone, rateSource, idempotencyKey, onError, onSuccess)
-    fun postPaymentVoucher(recipientPartyId: String, treasuryId: String, amountOrigMinor: Long, currency: CurrencyCode, exchangeRate: ExchangeRate, paymentType: PaymentVoucherType, customExpenseCode: String? = null, invoiceAllocations: List<InvoiceAllocationSpec> = emptyList(), notes: String, rateZone: RateZone = RateZone.DEFAULT, rateSource: RateSource = RateSource.SYSTEM_DAILY, idempotencyKey: String? = null, onError: (String) -> Unit = {}, onSuccess: () -> Unit) =
-        accountingViewModel.postPaymentVoucher(recipientPartyId, treasuryId, amountOrigMinor, currency, exchangeRate, paymentType, customExpenseCode, invoiceAllocations, notes, rateZone, rateSource, idempotencyKey, onError, onSuccess)
+    fun postCustomerReceipt(partyId: String, treasuryId: String, amountOrigMinor: Long, currency: CurrencyCode, exchangeRate: ExchangeRate, allocations: List<InvoiceAllocationSpec>, notes: String, rateZone: RateZone = RateZone.DEFAULT, rateSource: RateSource = RateSource.SYSTEM_DAILY, idempotencyKey: String? = null, onError: (String) -> Unit = {}, onDocumentCreated: (DocumentEntity) -> Unit = {}, onSuccess: () -> Unit) =
+        accountingViewModel.postCustomerReceipt(partyId, treasuryId, amountOrigMinor, currency, exchangeRate, allocations, notes, rateZone, rateSource, idempotencyKey, onError, onDocumentCreated, onSuccess)
+    fun postPaymentVoucher(recipientPartyId: String, treasuryId: String, amountOrigMinor: Long, currency: CurrencyCode, exchangeRate: ExchangeRate, paymentType: PaymentVoucherType, customExpenseCode: String? = null, invoiceAllocations: List<InvoiceAllocationSpec> = emptyList(), notes: String, rateZone: RateZone = RateZone.DEFAULT, rateSource: RateSource = RateSource.SYSTEM_DAILY, idempotencyKey: String? = null, onError: (String) -> Unit = {}, onDocumentCreated: (DocumentEntity) -> Unit = {}, onSuccess: () -> Unit) =
+        accountingViewModel.postPaymentVoucher(recipientPartyId, treasuryId, amountOrigMinor, currency, exchangeRate, paymentType, customExpenseCode, invoiceAllocations, notes, rateZone, rateSource, idempotencyKey, onError, onDocumentCreated, onSuccess)
     fun postCurrencyExchange(sourceTreasuryId: String, sourceAmountOrigMinor: Long, destTreasuryId: String, destAmountOrigMinor: Long, notes: String, rateZone: RateZone = RateZone.DEFAULT, rateSource: RateSource = RateSource.SYSTEM_DAILY, idempotencyKey: String? = null, onError: (String) -> Unit = {}, onSuccess: () -> Unit) =
         accountingViewModel.postCurrencyExchange(sourceTreasuryId, sourceAmountOrigMinor, destTreasuryId, destAmountOrigMinor, notes, rateZone, rateSource, idempotencyKey, onError, onSuccess)
     fun postCurrencyExchange(sourceTreasuryId: String, sourceAmountOrigMinor: Long, destTreasuryId: String, destAmountOrigMinor: Long, notes: String, idempotencyKey: String? = null, onSuccess: () -> Unit) =
@@ -646,6 +676,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         posWalletViewModel.sellAndDispatchVoucherViaWhatsApp(context, profileName, packageId, customerPhone, onSold, onError)
     fun sellSpecificVoucherViaWhatsApp(context: Context, voucherId: String, customerPhone: String = "", onSold: (WalletVoucher, String) -> Unit = { _, _ -> }, onError: (String) -> Unit = {}) =
         posWalletViewModel.sellSpecificVoucherViaWhatsApp(context, voucherId, customerPhone, onSold, onError)
+    fun reserveAndDispatchCategoryVoucher(
+        context: Context,
+        profileName: String,
+        packageId: String = "",
+        customerPhone: String = "",
+        forcePicker: Boolean = false,
+        onReservedAndDispatched: (com.example.data.wallet.PendingWalletVoucherDispatch) -> Unit = {},
+        onExistingPendingConflict: (com.example.data.wallet.PendingWalletVoucherDispatch) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) = posWalletViewModel.reserveAndDispatchCategoryVoucher(
+        context, profileName, packageId, customerPhone, forcePicker, onReservedAndDispatched, onExistingPendingConflict, onError
+    )
+    fun reserveAndDispatchSpecificVoucher(
+        context: Context,
+        voucherId: String,
+        customerPhone: String = "",
+        forcePicker: Boolean = false,
+        onReservedAndDispatched: (com.example.data.wallet.PendingWalletVoucherDispatch) -> Unit = {},
+        onExistingPendingConflict: (com.example.data.wallet.PendingWalletVoucherDispatch) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) = posWalletViewModel.reserveAndDispatchSpecificVoucher(
+        context, voucherId, customerPhone, forcePicker, onReservedAndDispatched, onExistingPendingConflict, onError
+    )
+    fun resendPendingVoucherViaWhatsApp(
+        context: Context,
+        forcePicker: Boolean = true,
+        onDispatched: (com.example.data.wallet.PendingWalletVoucherDispatch) -> Unit = {}
+    ) = posWalletViewModel.resendPendingVoucherViaWhatsApp(context, forcePicker, onDispatched)
+    fun confirmPendingVoucherSale(
+        context: Context,
+        onSold: (WalletVoucher, String) -> Unit = { _, _ -> },
+        onError: (String) -> Unit = {}
+    ) = posWalletViewModel.confirmPendingVoucherSale(context, onSold, onError)
+    fun cancelPendingVoucherDispatch() = posWalletViewModel.cancelPendingVoucherDispatch()
 
     // =========================================================================
     // AUTH, CLOUD SYNC, SUBSCRIPTION, RESELLER & NOTIFICATION DELEGATIONS
@@ -920,6 +984,84 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _routerCloudBackupError.value = err
             } finally {
                 _isRouterCloudBackupBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Saves the brand-new tenant's Network Identity during initial onboarding:
+     * updates NetworkRepository, Room OrganizationEntity (`isInitialized = true`),
+     * populates blank CardStudio default templates, and pushes identity to Firestore.
+     */
+    fun saveInitialNetworkIdentity(
+        networkName: String,
+        ownerName: String,
+        supportPhone: String,
+        baseCurrency: CurrencyCode = CurrencyCode.YER,
+        rateZone: RateZone = RateZone.SANAA,
+        onComplete: () -> Unit = {}
+    ) {
+        val cleanNetName = networkName.trim()
+        val cleanOwnerName = ownerName.trim()
+        val cleanPhone = supportPhone.trim()
+        if (cleanNetName.isBlank()) return
+
+        viewModelScope.launch {
+            try {
+                val currentCfg = networkRepository.config.value
+                val updatedCfg = currentCfg.copy(
+                    networkName = cleanNetName,
+                    ownerName = cleanOwnerName.ifBlank { currentUser.value?.displayName.orEmpty() },
+                    supportPhone = cleanPhone,
+                    supportWhatsapp = cleanPhone,
+                    baseCurrency = baseCurrency,
+                    rateZone = rateZone,
+                    updatedAt = System.currentTimeMillis()
+                )
+                networkRepository.saveConfig(updatedCfg)
+
+                val existingOrg = db.organizationDao().getOrganizationSync()
+                val updatedOrg = (existingOrg ?: com.example.data.local.entity.OrganizationEntity(
+                    id = "DEFAULT_ORG",
+                    name = cleanNetName,
+                    functionalCurrency = baseCurrency.name,
+                    primaryRateZone = rateZone.name,
+                    isInitialized = true
+                )).copy(
+                    name = cleanNetName,
+                    functionalCurrency = baseCurrency.name,
+                    primaryRateZone = rateZone.name,
+                    isInitialized = true
+                )
+                if (existingOrg != null) {
+                    db.organizationDao().updateOrganization(updatedOrg)
+                } else {
+                    db.organizationDao().insertOrganization(updatedOrg)
+                }
+
+                runCatching {
+                    com.example.data.card.CardStudioRepository
+                        .getInstance(getApplication())
+                        .applyNetworkIdentityToBlankTemplates(cleanNetName, cleanPhone)
+                }
+
+                val user = currentUser.value
+                val uid = runCatching {
+                    if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                        com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                    } else ""
+                }.getOrDefault("").ifBlank { user?.uid.orEmpty() }
+                if (uid.isNotBlank() && !uid.startsWith("LOCAL_")) {
+                    runCatching {
+                        syncManager.pushNetworkIdentityAndConfig(uid, user?.email.orEmpty())
+                    }
+                }
+
+                reportsViewModel.refreshDashboard()
+                _userMessage.emit("تم حفظ هوية شبكتك ($cleanNetName) بنجاح")
+                onComplete()
+            } catch (e: Exception) {
+                _userMessage.emit("تعذر حفظ هوية الشبكة: ${e.message}")
             }
         }
     }

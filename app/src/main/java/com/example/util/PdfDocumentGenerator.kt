@@ -70,6 +70,20 @@ object PdfDocumentGenerator {
         return dir
     }
 
+    private fun resolvePdfIdentity(
+        context: Context,
+        organizationName: String,
+        organizationContact: String
+    ): Pair<String, String> {
+        val (savedName, savedPhone) = com.example.data.network.NetworkRepository.readSavedNetworkIdentity(context)
+        val effectiveName = organizationName.trim()
+            .ifBlank { savedName.trim() }
+            .ifBlank { "منظومة إدارة الشبكة" }
+        val effectiveContact = organizationContact.trim()
+            .ifBlank { if (savedPhone.isNotBlank()) "هاتف: $savedPhone" else "" }
+        return effectiveName to effectiveContact
+    }
+
     /**
      * Generates a Pixel-Perfect Branded Agent Account Statement PDF.
      */
@@ -77,9 +91,10 @@ object PdfDocumentGenerator {
         context: Context,
         report: StatementOfAccountReport,
         party: PartyEntity?,
-        organizationName: String = "شبكة طلقة نت",
-        organizationContact: String = "هاتف: 777000000 - 733000000"
+        organizationName: String = "",
+        organizationContact: String = ""
     ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolvePdfIdentity(context, organizationName, organizationContact)
         val docsDir = getDocsDirectory(context)
         val sanitizedName = (party?.name ?: report.partyName).replace("\\s+".toRegex(), "_")
         val outputFile = File(docsDir, "statement_${sanitizedName}_${System.currentTimeMillis()}.pdf")
@@ -96,10 +111,10 @@ object PdfDocumentGenerator {
         // 1. Draw Header Bar
         drawHeaderBanner(
             canvas = canvas,
-            orgName = organizationName,
+            orgName = resolvedOrgName,
             titleAr = "كشف حساب وكيل",
             titleEn = "AGENT ACCOUNT STATEMENT",
-            contactInfo = organizationContact
+            contactInfo = resolvedOrgContact
         )
 
         var currentY = 96f
@@ -162,10 +177,10 @@ object PdfDocumentGenerator {
 
                     drawHeaderBanner(
                         canvas = canvas,
-                        orgName = organizationName,
+                        orgName = resolvedOrgName,
                         titleAr = "كشف حساب وكيل (تابع)",
                         titleEn = "AGENT ACCOUNT STATEMENT (CONT.)",
-                        contactInfo = organizationContact
+                        contactInfo = resolvedOrgContact
                     )
                     currentY = 96f
                     currentY = drawStatementTableHeaders(canvas, currentY)
@@ -223,9 +238,10 @@ object PdfDocumentGenerator {
         items: List<DocumentItemEntity>,
         party: PartyEntity?,
         paidAmountMinor: Long,
-        organizationName: String = "شبكة طلقة نت",
-        organizationContact: String = "هاتف: 777000000 - 733000000"
+        organizationName: String = "",
+        organizationContact: String = ""
     ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolvePdfIdentity(context, organizationName, organizationContact)
         val docsDir = getDocsDirectory(context)
         val formattedDocNum = "INV_${invoice.fiscalYear}_${invoice.docNumber}"
         val outputFile = File(docsDir, "${formattedDocNum}_${System.currentTimeMillis()}.pdf")
@@ -243,10 +259,10 @@ object PdfDocumentGenerator {
         // 1. Header Bar
         drawHeaderBanner(
             canvas = canvas,
-            orgName = organizationName,
+            orgName = resolvedOrgName,
             titleAr = "فاتورة مبيعات كروت",
             titleEn = "SALES INVOICE",
-            contactInfo = organizationContact
+            contactInfo = resolvedOrgContact
         )
 
         var currentY = 96f
@@ -329,6 +345,399 @@ object PdfDocumentGenerator {
         document.close()
 
         return outputFile
+    }
+
+    /**
+     * Generates a Pixel-Perfect Branded Receipt or Payment Voucher PDF (سند قبض / سند صرف)
+     * stamped with the active tenant's network identity and support contact.
+     */
+    fun generateVoucherPdf(
+        context: Context,
+        voucher: DocumentEntity,
+        party: PartyEntity?,
+        treasuryName: String? = null,
+        organizationName: String = "",
+        organizationContact: String = ""
+    ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolvePdfIdentity(context, organizationName, organizationContact)
+        val isReceipt = voucher.type == "RECEIPT_VOUCHER"
+        val docPrefix = if (isReceipt) "RV" else "PV"
+        val docsDir = getDocsDirectory(context)
+        val outputFile = File(
+            docsDir,
+            "voucher_${docPrefix}_${voucher.fiscalYear}_${voucher.docNumber}_${System.currentTimeMillis()}.pdf"
+        )
+
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
+        val document = PdfDocument()
+        val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, 1).create()
+        val page = document.startPage(pageInfo)
+        val canvas = page.canvas
+
+        val titleAr = if (isReceipt) "سند قبض نقدي" else "سند صرف نقدي"
+        val titleEn = if (isReceipt) "CASH RECEIPT VOUCHER" else "CASH PAYMENT VOUCHER"
+
+        // 1. Header Bar with Tenant Network Identity
+        drawHeaderBanner(
+            canvas = canvas,
+            orgName = resolvedOrgName,
+            titleAr = titleAr,
+            titleEn = titleEn,
+            contactInfo = resolvedOrgContact
+        )
+
+        var currentY = 98f
+
+        // 2. Highlighted Voucher Summary Box (Amount + Status + Sequential Code)
+        currentY = drawVoucherHeroBox(
+            canvas = canvas,
+            startY = currentY,
+            voucher = voucher,
+            party = party,
+            isReceipt = isReceipt,
+            docPrefix = docPrefix
+        )
+
+        currentY += 16f
+
+        // 3. Structured Official Details Table
+        val currency = CurrencyCode.fromString(voucher.currency)
+        val formattedDocNum = "#$docPrefix-${voucher.fiscalYear}-${voucher.docNumber.toString().padStart(4, '0')}"
+        val formattedDate = TransactionDateUtils.formatEpochDay(voucher.dateEpochDay)
+        val partyLabel = if (isReceipt) "استلمنا من السيد / الجهة" else "صُرف للسيد / الجهة"
+        val partyDisplay = buildString {
+            append(party?.name?.ifBlank { null } ?: "طرف عام")
+            val phone = party?.phone?.trim().orEmpty()
+            if (phone.isNotBlank()) append("  |  هاتف: $phone")
+        }
+        val amountDisplay = Money(voucher.totalMinor, currency).format()
+        val baseEquivalentDisplay = if (currency != CurrencyCode.YER && voucher.totalBaseMinor > 0L) {
+            val rateFormatted = com.example.core.model.ExchangeRate.formatRateMicros(voucher.exchangeRateMicros)
+            "${Money(voucher.totalBaseMinor, CurrencyCode.YER).format()} (بسعر صرف $rateFormatted)"
+        } else {
+            null
+        }
+        val statusDisplay = if (voucher.status == "VOIDED") {
+            "ملغي بقيد عكسي معتمد (VOIDED)"
+        } else {
+            "مرحّل ومعتمد بالأستاذ العام (POSTED)"
+        }
+
+        val detailRows = buildList {
+            add("رقم السند المتسلسل" to formattedDocNum)
+            add("تاريخ السند" to formattedDate)
+            add(partyLabel to partyDisplay)
+            add("المبلغ والعملة" to amountDisplay)
+            if (baseEquivalentDisplay != null) {
+                add("المعادل بالعملة الأساسية" to baseEquivalentDisplay)
+            }
+            if (!treasuryName.isNullOrBlank()) {
+                val treasuryLabel = if (isReceipt) "أُودع في الصندوق / الخزينة" else "صُرف من الصندوق / الخزينة"
+                add(treasuryLabel to treasuryName)
+            }
+            add("حالة الترحيل المحاسبي" to statusDisplay)
+            add(
+                "البيان والتفاصيل" to voucher.notes.trim().ifBlank {
+                    if (isReceipt) "سند قبض نقدي مقابل تسديد حساب" else "سند صرف نقدي"
+                }
+            )
+        }
+
+        currentY = drawVoucherDetailsTable(
+            canvas = canvas,
+            startY = currentY,
+            rows = detailRows,
+            accentColor = if (voucher.status == "VOIDED") COLOR_DANGER else if (isReceipt) COLOR_SUCCESS else COLOR_DANGER
+        )
+
+        currentY += 18f
+
+        // 4. Tenant Verification Note Strip
+        currentY = drawVoucherAuthenticityStrip(
+            canvas = canvas,
+            startY = currentY,
+            orgName = resolvedOrgName,
+            contactInfo = resolvedOrgContact,
+            isVoided = voucher.status == "VOIDED"
+        )
+
+        currentY += 28f
+
+        // 5. Official Dual Sign-Off Footer
+        drawOfficialSignOffFooter(
+            canvas = canvas,
+            startY = currentY,
+            firstPartyLabel = if (isReceipt) "توقيع أمين الصندوق / إدارة الشبكة" else "اعتماد وتوقيع إدارة الشبكة",
+            secondPartyLabel = if (isReceipt) "توقيع المسلّم / العميل" else "توقيع المستلم"
+        )
+
+        drawPageFooter(canvas, 1, showWatermark)
+        document.finishPage(page)
+
+        FileOutputStream(outputFile).use { out ->
+            document.writeTo(out)
+        }
+        document.close()
+
+        return outputFile
+    }
+
+    private fun drawVoucherHeroBox(
+        canvas: Canvas,
+        startY: Float,
+        voucher: DocumentEntity,
+        party: PartyEntity?,
+        isReceipt: Boolean,
+        docPrefix: String
+    ): Float {
+        val boxHeight = 84f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val isVoided = voucher.status == "VOIDED"
+        val accentColor = when {
+            isVoided -> COLOR_DANGER
+            isReceipt -> COLOR_SUCCESS
+            else -> COLOR_DANGER
+        }
+
+        paint.color = 0xFFF1F5F9.toInt()
+        paint.style = Paint.Style.FILL
+        val rect = RectF(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + boxHeight)
+        canvas.drawRoundRect(rect, 8f, 8f, paint)
+
+        paint.color = COLOR_BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(rect, 8f, 8f, paint)
+
+        // Left Amount Highlight Box
+        val leftBoxWidth = 205f
+        val leftRect = RectF(MARGIN_LEFT + 8f, startY + 8f, MARGIN_LEFT + 8f + leftBoxWidth, startY + boxHeight - 8f)
+        paint.style = Paint.Style.FILL
+        paint.color = when {
+            isVoided -> 0xFFFEF2F2.toInt()
+            isReceipt -> 0xFFF0FDF4.toInt()
+            else -> 0xFFFEF2F2.toInt()
+        }
+        canvas.drawRoundRect(leftRect, 6f, 6f, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.color = accentColor
+        paint.strokeWidth = 1.3f
+        canvas.drawRoundRect(leftRect, 6f, 6f, paint)
+
+        val amountLabel = when {
+            isVoided -> "سند ملغي بقيد عكسي"
+            isReceipt -> "المبلغ المقبوض:"
+            else -> "المبلغ المصروف:"
+        }
+        drawText(
+            canvas = canvas,
+            text = amountLabel,
+            x = MARGIN_LEFT + 14f,
+            y = startY + 15f,
+            width = 190,
+            textSize = 10f,
+            textColor = accentColor,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        val curr = CurrencyCode.fromString(voucher.currency)
+        drawText(
+            canvas = canvas,
+            text = Money(voucher.totalMinor, curr).format(),
+            x = MARGIN_LEFT + 14f,
+            y = startY + 35f,
+            width = 190,
+            textSize = 16f,
+            textColor = accentColor,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        if (curr != CurrencyCode.YER && voucher.totalBaseMinor > 0L) {
+            drawText(
+                canvas = canvas,
+                text = "المعادل: ${Money(voucher.totalBaseMinor, CurrencyCode.YER).format()}",
+                x = MARGIN_LEFT + 14f,
+                y = startY + 58f,
+                width = 190,
+                textSize = 8.5f,
+                textColor = COLOR_TEXT_MUTED,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = false
+            )
+        }
+
+        // Right Side: Voucher Code, Party, Date
+        val rightX = MARGIN_LEFT + leftBoxWidth + 18f
+        val rightWidth = MARGIN_RIGHT - rightX.toInt() - 10
+        val formattedDocNum = "#$docPrefix-${voucher.fiscalYear}-${voucher.docNumber.toString().padStart(4, '0')}"
+
+        drawText(
+            canvas = canvas,
+            text = "${if (isReceipt) "المستلم منه" else "المصروف له"}: ${party?.name ?: "طرف عام"}",
+            x = rightX,
+            y = startY + 13f,
+            width = rightWidth,
+            textSize = 13f,
+            textColor = COLOR_TEXT_PRIMARY,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        drawText(
+            canvas = canvas,
+            text = "رقم السند: $formattedDocNum",
+            x = rightX,
+            y = startY + 35f,
+            width = rightWidth,
+            textSize = 10.5f,
+            textColor = COLOR_NAVY_MEDIUM,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        val dateText = "التاريخ: ${TransactionDateUtils.formatEpochDay(voucher.dateEpochDay)}"
+        drawText(
+            canvas = canvas,
+            text = if (party?.phone.isNullOrBlank()) dateText else "$dateText | هاتف: ${party?.phone}",
+            x = rightX,
+            y = startY + 54f,
+            width = rightWidth,
+            textSize = 9.5f,
+            textColor = COLOR_TEXT_MUTED,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = false
+        )
+
+        return startY + boxHeight
+    }
+
+    private fun drawVoucherDetailsTable(
+        canvas: Canvas,
+        startY: Float,
+        rows: List<Pair<String, String>>,
+        accentColor: Int
+    ): Float {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        var currentY = startY
+
+        // Table Header Bar
+        val headerH = 28f
+        paint.color = COLOR_NAVY_MEDIUM
+        paint.style = Paint.Style.FILL
+        canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + headerH, paint)
+
+        drawText(
+            canvas = canvas,
+            text = "تفاصيل السند المحاسبي الرسمي",
+            x = MARGIN_LEFT + 8f,
+            y = currentY + 7f,
+            width = CONTENT_WIDTH - 16,
+            textSize = 11f,
+            textColor = Color.WHITE,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+        currentY += headerH
+
+        val labelColW = 165f
+        val valueColW = CONTENT_WIDTH - labelColW
+
+        rows.forEachIndexed { index, (label, value) ->
+            val isNotesRow = index == rows.lastIndex
+            val rowH = if (isNotesRow && value.length > 55) 48f else 30f
+
+            paint.style = Paint.Style.FILL
+            paint.color = if (index % 2 == 0) Color.WHITE else COLOR_ROW_ALT
+            canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+
+            // Label Cell Background (Right side in RTL)
+            val labelX = MARGIN_RIGHT - labelColW
+            paint.color = 0xFFF1F5F9.toInt()
+            canvas.drawRect(labelX, currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+
+            // Cell Borders
+            paint.style = Paint.Style.STROKE
+            paint.color = COLOR_BORDER
+            paint.strokeWidth = 0.6f
+            canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+            canvas.drawLine(labelX, currentY, labelX, currentY + rowH, paint)
+
+            // Label Text
+            drawText(
+                canvas = canvas,
+                text = label,
+                x = labelX + 6f,
+                y = currentY + 8f,
+                width = (labelColW - 12).toInt(),
+                textSize = 10f,
+                textColor = COLOR_NAVY_DARK,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = true
+            )
+
+            // Value Text
+            val isAmountRow = label.contains("المبلغ")
+            drawText(
+                canvas = canvas,
+                text = value,
+                x = MARGIN_LEFT + 8f,
+                y = currentY + 8f,
+                width = (valueColW - 16).toInt(),
+                textSize = if (isAmountRow) 11.5f else 10f,
+                textColor = if (isAmountRow) accentColor else COLOR_TEXT_PRIMARY,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = isAmountRow
+            )
+
+            currentY += rowH
+        }
+
+        return currentY
+    }
+
+    private fun drawVoucherAuthenticityStrip(
+        canvas: Canvas,
+        startY: Float,
+        orgName: String,
+        contactInfo: String,
+        isVoided: Boolean
+    ): Float {
+        val h = 40f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val rect = RectF(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + h)
+
+        paint.style = Paint.Style.FILL
+        paint.color = if (isVoided) 0xFFFEF2F2.toInt() else 0xFFF8FAFC.toInt()
+        canvas.drawRoundRect(rect, 6f, 6f, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.color = if (isVoided) COLOR_DANGER else COLOR_BORDER
+        paint.strokeWidth = 0.8f
+        canvas.drawRoundRect(rect, 6f, 6f, paint)
+
+        val message = if (isVoided) {
+            "تنبيه: هذا السند ملغي بقيد عكسي رسمي ولا يُعتد به كسند ساري المفعول."
+        } else {
+            buildString {
+                append("صادر رسمياً عن: $orgName")
+                if (contactInfo.isNotBlank()) append("  •  $contactInfo")
+            }
+        }
+        drawText(
+            canvas = canvas,
+            text = message,
+            x = MARGIN_LEFT + 10f,
+            y = startY + 12f,
+            width = CONTENT_WIDTH - 20,
+            textSize = 9.5f,
+            textColor = if (isVoided) COLOR_DANGER else COLOR_NAVY_MEDIUM,
+            align = Layout.Alignment.ALIGN_CENTER,
+            isBold = true
+        )
+        return startY + h
     }
 
     // =========================================================================

@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
-import android.app.Activity
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -9,53 +13,51 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
-import com.example.R
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
 import androidx.compose.material.icons.filled.AccountBalance
-import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CurrencyExchange
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Money
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Receipt
-import androidx.compose.material.icons.filled.Router
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
-import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material.icons.filled.WifiTethering
-import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,62 +66,49 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.core.model.CurrencyCode
 import com.example.core.model.Money
-import com.example.data.sync.SyncState
+import com.example.data.notifications.LocalNotificationDispatcher
 import com.example.ui.components.AmountSemanticType
 import com.example.ui.components.AmountText
 import com.example.ui.components.InvariantBanner
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatCard
-import androidx.compose.ui.graphics.Brush
 import com.example.ui.theme.AiGeminiPurple
-import com.example.ui.theme.CyberBorder
-import com.example.ui.theme.CyberBorderSubtle
-import com.example.ui.theme.CyberDarkCardElevated
-import com.example.ui.theme.CyberDarkSurface
-import com.example.ui.theme.MikroTikCyan
-import com.example.ui.theme.MikroTikPrimary
-import com.example.ui.theme.StatusOnline
-import com.example.ui.theme.TextPrimaryDark
-import androidx.compose.runtime.remember
 import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.BrandCyanPrimary
+import com.example.ui.theme.CyberBorder
+import com.example.ui.theme.CyberDarkCardElevated
+import com.example.ui.theme.MikroTikCyan
+import com.example.ui.theme.MikroTikPrimary
 import com.example.ui.theme.SamPrimaryBlue
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.StatusOfflineBg
+import com.example.ui.theme.StatusOnline
 import com.example.ui.theme.StatusOnlineBg
-import com.example.ui.theme.StatusWarningBg
+import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.viewmodel.AppViewModel
 import com.example.ui.viewmodel.PeriodFilter
-import com.example.util.findActivity
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.SmartToy
-import android.Manifest
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import com.example.data.notifications.LocalNotificationDispatcher
 
+/**
+ * Pure Executive Financial & IFRS Accounting Dashboard.
+ * Strictly dedicated to financial KPIs, quick financial actions (Sale, Receipt, Payment),
+ * multi-currency treasuries, real-time ledger cashflow trend, and accounting health.
+ *
+ * Non-financial tools (Cloud Sync, MikroTik Terminal, WiFi Spectrum, Card Studio, POS Inbox)
+ * now live exclusively in their respective domains (MikroTik Hub, Sales, and App Settings).
+ */
 @Composable
 fun DashboardScreen(
     viewModel: AppViewModel,
@@ -136,22 +125,28 @@ fun DashboardScreen(
     onNavigateToSubscription: () -> Unit = {},
     onOpenNotifications: () -> Unit = {},
     onOpenResellerPortal: () -> Unit = {},
+    onOpenNetworkIdentitySetup: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val summary by viewModel.dashboardSummary.collectAsState()
     val periodFilter by viewModel.selectedPeriodFilter.collectAsState()
     val invariantResult by viewModel.invariantResult.collectAsState()
-    val currentUser by viewModel.currentUser.collectAsState()
     val activeRole by viewModel.activeRole.collectAsState()
-    val syncState by viewModel.syncState.collectAsState()
-    val pendingPosInboxCount by viewModel.pendingPosInboxCount.collectAsState()
-    val unreadNotificationsCount by viewModel.unreadNotificationsCount.collectAsState()
     val currentResellerProfile by viewModel.currentResellerProfile.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
     val monthlyInvoicesCount by viewModel.monthlyActiveInvoicesCount.collectAsState()
     val networkDevices by viewModel.networkRepository.devices.collectAsState()
+    val networkConfig by viewModel.networkRepository.config.collectAsState()
+    val organization by viewModel.organization.collectAsState()
+
+    val resolvedNetworkTitle = networkConfig.networkName.trim()
+        .ifBlank { organization?.name?.trim().orEmpty() }
+        .ifBlank { "اللوحة المالية لشبكتي" }
+    val needsNetworkIdentitySetup = activeRole == com.example.data.auth.AppUserRole.NETWORK_OWNER &&
+        networkConfig.networkName.isBlank() &&
+        organization?.name.isNullOrBlank()
+    val isBalanced = invariantResult?.isValid ?: true
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
 
     var hasNotifPermission by remember {
         mutableStateOf(LocalNotificationDispatcher.hasNotificationPermission(context))
@@ -169,9 +164,50 @@ fun DashboardScreen(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (needsNetworkIdentitySetup) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("card_network_identity_onboarding"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = BrandCyanContainer),
+                    border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.6f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "أكمل إعداد هوية شبكتك",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "أضف اسم شبكتك ورقم الدعم ليظهر في الفواتير وسندات القبض والصرف وكشوفات الحساب.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = onOpenNetworkIdentitySetup,
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_open_network_identity_setup")
+                        ) {
+                            Text("إعداد هوية الشبكة الآن", fontWeight = FontWeight.Bold, color = Color.Black)
+                        }
+                    }
+                }
+            }
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission && !notifPromptDismissed) {
             item {
                 Card(
@@ -180,7 +216,7 @@ fun DashboardScreen(
                         .testTag("card_notification_permission_prompt"),
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f))
+                    border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f))
                 ) {
                     Row(
                         modifier = Modifier
@@ -221,13 +257,17 @@ fun DashboardScreen(
                                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
-                                    modifier = Modifier.testTag("btn_allow_notifications")
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_allow_notifications")
                                 ) {
                                     Text("تفعيل الإشعارات", fontWeight = FontWeight.Bold, color = Color.Black)
                                 }
                                 TextButton(
                                     onClick = { notifPromptDismissed = true },
-                                    modifier = Modifier.testTag("btn_dismiss_notifications_prompt")
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_dismiss_notifications_prompt")
                                 ) {
                                     Text("لاحقاً", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
@@ -237,6 +277,7 @@ fun DashboardScreen(
                 }
             }
         }
+
         item {
             com.example.ui.components.SubscriptionCapacityBanner(
                 subscriptionStatus = subscriptionStatus,
@@ -245,6 +286,7 @@ fun DashboardScreen(
                 onUpgradeClick = onNavigateToSubscription
             )
         }
+
         if (com.example.domain.subscription.AdminAuthPolicy.isActiveReseller(currentResellerProfile)) {
             item {
                 val reseller = currentResellerProfile
@@ -256,7 +298,7 @@ fun DashboardScreen(
                         .testTag("card_dashboard_reseller_portal"),
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-                    border = androidx.compose.foundation.BorderStroke(1.2.dp, Color(0xFFFFD700).copy(alpha = 0.6f))
+                    border = BorderStroke(1.2.dp, Color(0xFFFFD700).copy(alpha = 0.6f))
                 ) {
                     Row(
                         modifier = Modifier
@@ -288,410 +330,172 @@ fun DashboardScreen(
                 }
             }
         }
-        // Executive Station & Financial Overview Card
+
+        // Executive Financial Overview Header Card (100% Pure Accounting Identity)
         item {
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("dashboard_app_title_card"),
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = CyberDarkCardElevated
-                ),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    CyberBorder
-                )
+                colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                border = BorderStroke(1.dp, CyberBorder)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(50.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .border(
-                                    1.dp,
-                                    CyberBorder,
-                                    RoundedCornerShape(14.dp)
-                                )
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(1.dp, CyberBorder, RoundedCornerShape(12.dp))
                                 .background(SamPrimaryBlue),
                             contentAlignment = Alignment.Center
                         ) {
                             Image(
                                 painter = painterResource(id = R.drawable.app_logo),
-                                contentDescription = "شعار SAM MikroTik الرسمي",
+                                contentDescription = "شعار التطبيق",
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .clip(RoundedCornerShape(14.dp)),
+                                    .clip(RoundedCornerShape(12.dp)),
                                 contentScale = ContentScale.Fit
                             )
                         }
-                        Spacer(modifier = Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "محطة شبكة طلقة نت",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(StatusOnline)
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "منظومة إدارة الميكروتك والمحاسبة المزدوجة IFRS",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = resolvedNetworkTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                        IconButton(
-                            onClick = onOpenNotifications,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.16f)
-                                    else CyberDarkSurface
-                                )
-                                .border(
-                                    1.dp,
-                                    if (unreadNotificationsCount > 0) BrandCyanPrimary.copy(alpha = 0.5f) else CyberBorder,
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .testTag("btn_dashboard_notifications")
-                        ) {
-                            BadgedBox(
-                                badge = {
-                                    if (unreadNotificationsCount > 0) {
-                                        Badge(
-                                            containerColor = SemanticExpenseRed,
-                                            contentColor = Color.White
-                                        ) {
-                                            Text(
-                                                text = if (unreadNotificationsCount > 99) "99+" else "$unreadNotificationsCount",
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.ExtraBold
-                                            )
-                                        }
-                                    }
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Notifications,
-                                    contentDescription = "مركز الإشعارات",
-                                    tint = if (unreadNotificationsCount > 0) BrandCyanPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = "المحاسبة المزدوجة وإدارة الخزائن وفق معيار IFRS",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Live Operational Telemetry Badges
+                    // Live Financial Badges + Compact Contextual Accounting AI Trigger
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = BrandCyanPrimary.copy(alpha = 0.12f),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f)),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isBalanced) StatusOnlineBg else StatusOfflineBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isBalanced) StatusOnline.copy(alpha = 0.45f) else SemanticExpenseRed.copy(alpha = 0.55f)
+                            ),
                             modifier = Modifier.weight(1f)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Router,
+                                    imageVector = if (isBalanced) Icons.Default.CheckCircle else Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = if (isBalanced) StatusOnline else SemanticExpenseRed,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (isBalanced) "دفتر IFRS متزن" else "يتطلب مراجعة",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isBalanced) StatusOnline else SemanticExpenseRed,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = BrandCyanPrimary.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f)),
+                            modifier = Modifier.weight(0.85f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CurrencyExchange,
                                     contentDescription = null,
                                     tint = MikroTikCyan,
                                     modifier = Modifier.size(14.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = "CCR2004 متصل",
+                                    text = networkConfig.baseCurrency.name,
                                     fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimaryDark
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimaryDark,
+                                    maxLines = 1
                                 )
                             }
                         }
 
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = StatusOnlineBg,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, StatusOnline.copy(alpha = 0.4f)),
-                            modifier = Modifier.weight(1f)
+                            shape = RoundedCornerShape(10.dp),
+                            color = AiGeminiPurple.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, AiGeminiPurple.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .weight(1.05f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onNavigateToAiAssistant() }
+                                .testTag("dashboard_ask_accounting_ai_chip")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.CheckCircle,
-                                    contentDescription = null,
-                                    tint = StatusOnline,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "دفتر IFRS متزن",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimaryDark
-                                )
-                            }
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = AiGeminiPurple.copy(alpha = 0.12f),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, AiGeminiPurple.copy(alpha = 0.35f)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Dns,
-                                    contentDescription = null,
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = "فتح مساعد سام المحاسبي",
                                     tint = AiGeminiPurple,
                                     modifier = Modifier.size(14.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = "10.10.0.0/16",
+                                    text = "سام المحاسبي",
                                     fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimaryDark
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Invariant Status Banner
-        item {
-            InvariantBanner(
-                isValid = invariantResult?.isValid ?: true,
-                violationsCount = invariantResult?.violations?.size ?: 0,
-                debitTotal = invariantResult?.trialBalanceDebit ?: 0L,
-                creditTotal = invariantResult?.trialBalanceCredit ?: 0L,
-                onRunCheck = { viewModel.runInvariantCheck() }
-            )
-        }
-
-        // Google Account & Cloud Sync Banner
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("dashboard_cloud_sync_card"),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = CyberDarkCardElevated
-                ),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    CyberBorder
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(BrandCyanContainer),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CloudDone,
-                                    contentDescription = null,
-                                    tint = MikroTikCyan,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    text = "مزامنة Firebase السحابية",
-                                    style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                val fbAuthUser = runCatching {
-                                    if (com.google.firebase.FirebaseApp.getApps(context).isNotEmpty()) com.google.firebase.auth.FirebaseAuth.getInstance().currentUser else null
-                                }.getOrNull()
-                                Text(
-                                    text = if (fbAuthUser != null) (fbAuthUser.email ?: currentUser?.email ?: "حساب Google موثق")
-                                           else if (currentUser != null) "${currentUser?.email} (بانتظار توثيق Google)"
-                                           else "غير متصل بحساب Google",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (fbAuthUser != null) MikroTikCyan else if (currentUser != null) SemanticWarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontWeight = FontWeight.Medium
+                                    color = AiGeminiPurple,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-
-                        val isSyncing = syncState is SyncState.InProgress
-                        val fbAuthUser = runCatching {
-                            if (com.google.firebase.FirebaseApp.getApps(context).isNotEmpty()) com.google.firebase.auth.FirebaseAuth.getInstance().currentUser else null
-                        }.getOrNull()
-                        val isOnline = fbAuthUser != null
-                        val hasLocalEmail = currentUser != null
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (isSyncing) BrandCyanContainer
-                                    else if (isOnline) StatusOnlineBg
-                                    else if (hasLocalEmail) StatusWarningBg
-                                    else StatusOfflineBg,
-                            border = androidx.compose.foundation.BorderStroke(
-                                1.dp,
-                                if (isSyncing) MikroTikCyan.copy(alpha = 0.5f)
-                                else if (isOnline) StatusOnline.copy(alpha = 0.5f)
-                                else if (hasLocalEmail) SemanticWarningAmber.copy(alpha = 0.5f)
-                                else SemanticExpenseRed.copy(alpha = 0.5f)
-                            )
-                        ) {
-                            Text(
-                                text = if (isSyncing) "جاري الرفع..."
-                                       else if (isOnline) "سحابة موثقة"
-                                       else if (hasLocalEmail) "توثيق Google مطلوب"
-                                       else "غير متصل",
-                                color = if (isSyncing) MikroTikCyan
-                                        else if (isOnline) StatusOnline
-                                        else if (hasLocalEmail) SemanticWarningAmber
-                                        else SemanticExpenseRed,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                val fbUser = runCatching {
-                                    if (com.google.firebase.FirebaseApp.getApps(context).isNotEmpty()) com.google.firebase.auth.FirebaseAuth.getInstance().currentUser else null
-                                }.getOrNull()
-                                if (fbUser == null) {
-                                    viewModel.signInWithGoogle(activity ?: context)
-                                } else {
-                                    viewModel.syncPushToFirebase()
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MikroTikPrimary,
-                                contentColor = Color.White
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                                .testTag("btn_dashboard_sync_now")
-                        ) {
-                            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("مزامنة الآن", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                viewModel.signInWithGoogle(activity ?: context)
-                            },
-                            border = androidx.compose.foundation.BorderStroke(1.dp, CyberBorder),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                                .testTag("btn_dashboard_google_login")
-                        ) {
-                            Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("دخول Google بنقرة", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
                 }
             }
         }
 
-        // Quick Actions Bar + POS Inbox Shortcut
+        // Quick Financial Actions Row (Fixed padding & single-line text to prevent clipping)
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (pendingPosInboxCount > 0) MikroTikCyan.copy(alpha = 0.14f) else CyberDarkCardElevated,
-                    border = androidx.compose.foundation.BorderStroke(
-                        1.dp,
-                        if (pendingPosInboxCount > 0) MikroTikCyan else CyberBorder
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onOpenPosInbox(0) }
-                        .testTag("dashboard_pos_inbox_btn")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "📦 صندوق طلبات الكروت وبلاغات نقاط البيع",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            color = TextPrimaryDark
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (pendingPosInboxCount > 0) SemanticWarningAmber.copy(alpha = 0.2f) else MikroTikCyan.copy(alpha = 0.15f)
-                        ) {
-                            Text(
-                                text = if (pendingPosInboxCount > 0) "$pendingPosInboxCount قيد المتابعة" else "فتح الصندوق",
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (pendingPosInboxCount > 0) SemanticWarningAmber else MikroTikCyan
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Button(
                     onClick = onNavigateToQuickSale,
                     colors = ButtonDefaults.buttonColors(
@@ -699,14 +503,22 @@ fun DashboardScreen(
                         contentColor = Color.White
                     ),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("action_quick_sale")
                 ) {
-                    Icon(Icons.Default.FlashOn, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("بيع سريع", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Icon(Icons.Default.FlashOn, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "بيع سريع",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 Button(
@@ -716,14 +528,22 @@ fun DashboardScreen(
                         contentColor = Color.White
                     ),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("action_receipt_voucher")
                 ) {
-                    Icon(Icons.Default.TrendingUp, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("سند قبض", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Icon(Icons.Default.TrendingUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "سند قبض",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 Button(
@@ -733,324 +553,21 @@ fun DashboardScreen(
                         contentColor = Color.White
                     ),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("action_payment_voucher")
                 ) {
-                    Icon(Icons.Default.TrendingDown, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("سند صرف", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-                }
-            }
-        }
-
-        // Owner-Only Quick Shortcut: Interactive RouterOS API Terminal
-        if (com.example.data.auth.RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
-            item {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable { onNavigateToTerminal() }
-                        .testTag("dashboard_router_terminal_card"),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = Color(0xFF0A1220)
-                    ),
-                    border = androidx.compose.foundation.BorderStroke(
-                        1.dp,
-                        Color(0xFF34D399).copy(alpha = 0.45f)
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(46.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF34D399).copy(alpha = 0.15f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Terminal,
-                                contentDescription = "فتح تيرمينال RouterOS",
-                                tint = Color(0xFF34D399),
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "تيرمينال RouterOS API",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = Color(0xFF34D399).copy(alpha = 0.14f),
-                                    border = androidx.compose.foundation.BorderStroke(
-                                        1.dp,
-                                        Color(0xFF34D399).copy(alpha = 0.45f)
-                                    )
-                                ) {
-                                    Text(
-                                        text = "لمالك الشبكة",
-                                        fontSize = 10.sp,
-                                        color = Color(0xFF34D399),
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "تنفيذ أوامر CLI مباشرة عبر RouterOS API مع مساعد الأوامر وحماية الأوامر التدميرية.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 12.sp
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
-                            contentDescription = null,
-                            tint = Color(0xFF34D399),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Network Tool Banner: WiFi Spectrum & Channel Inspector
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onNavigateToWifiSpectrum() }
-                    .testTag("dashboard_wifi_inspector_card"),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = CyberDarkCardElevated
-                ),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    CyberBorder
-                )
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MikroTikPrimary.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.WifiTethering,
-                            contentDescription = null,
-                            tint = MikroTikPrimary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "فاحص طيف وقنوات WiFi الميداني",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MikroTikPrimary.copy(alpha = 0.12f),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, MikroTikPrimary.copy(alpha = 0.4f))
-                            ) {
-                                Text(
-                                    text = "2.4G / 5G",
-                                    fontSize = 10.sp,
-                                    color = MikroTikPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "تحليل الازدحام الراديوي، تقييم القنوات بالنجوم، وتوجيه الهوائيات اللحظي.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
-                        contentDescription = null,
-                        tint = MikroTikPrimary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-        }
-
-        // Hotspot Card Studio Banner
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onNavigateToCardStudio() }
-                    .testTag("dashboard_card_studio_card"),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = CyberDarkCardElevated
-                ),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    CyberBorder
-                )
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MikroTikCyan.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Router,
-                            contentDescription = null,
-                            tint = MikroTikCyan,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "استوديو كروت الميكروتك الذكية",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = StatusWarningBg,
-                                border = androidx.compose.foundation.BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.5f))
-                            ) {
-                                Text(
-                                    text = "جديد ⚡",
-                                    fontSize = 10.sp,
-                                    color = SemanticWarningAmber,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "محرر بصري متكامل، توليد بالدفعات، QR تلقائي، وحقن RouterOS فوري.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
-                        contentDescription = null,
-                        tint = MikroTikCyan,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-        }
-
-        // AI Assistant (Copilot) Card
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onNavigateToAiAssistant() }
-                    .testTag("dashboard_ai_assistant_card"),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = CyberDarkCardElevated
-                ),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.dp,
-                    CyberBorder
-                )
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(AiGeminiPurple.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            tint = AiGeminiPurple,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "مساعد سام الذكي",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = AiGeminiPurple.copy(alpha = 0.14f),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, AiGeminiPurple.copy(alpha = 0.5f))
-                            ) {
-                                Text(
-                                    text = "RouterOS Copilot",
-                                    fontSize = 10.sp,
-                                    color = AiGeminiPurple,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "أوامر الميكروتك الفورية بالعربية: إدارة الكروت، المواقع المجانية، وفحص الراوتر بدون مفاتيح.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
-                        contentDescription = null,
-                        tint = AiGeminiPurple,
-                        modifier = Modifier.size(16.dp)
+                    Icon(Icons.Default.TrendingDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "سند صرف",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1173,7 +690,7 @@ fun DashboardScreen(
                         Surface(
                             shape = RoundedCornerShape(6.dp),
                             color = BrandCyanPrimary.copy(alpha = 0.12f),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f))
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f))
                         ) {
                             Text(
                                 text = "مباشر من دفتر الأستاذ",
@@ -1217,6 +734,17 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
+
+        // Invariant Status & Verification Banner (Pure Accounting Control)
+        item {
+            InvariantBanner(
+                isValid = isBalanced,
+                violationsCount = invariantResult?.violations?.size ?: 0,
+                debitTotal = invariantResult?.trialBalanceDebit ?: 0L,
+                creditTotal = invariantResult?.trialBalanceCredit ?: 0L,
+                onRunCheck = { viewModel.runInvariantCheck() }
+            )
         }
     }
 }
@@ -1263,7 +791,6 @@ fun FinancialTrendCanvas(
         val expY = height - (expenses.toFloat() / maxVal * (height * 0.8f))
         val profitY = height - ((profit.toFloat() + maxVal) / (maxVal * 2f) * (height * 0.8f))
 
-        // Draw baseline
         drawLine(
             color = Color.Gray.copy(alpha = 0.3f),
             start = Offset(0f, height - 2f),
@@ -1271,7 +798,6 @@ fun FinancialTrendCanvas(
             strokeWidth = 2f
         )
 
-        // Draw smooth bezier curve between points
         val path = Path().apply {
             moveTo(0f, height * 0.7f)
             cubicTo(
@@ -1287,7 +813,6 @@ fun FinancialTrendCanvas(
             style = Stroke(width = 4f, cap = StrokeCap.Round)
         )
 
-        // Draw indicator points
         drawCircle(color = Color(0xFF10B981), radius = 6f, center = Offset(width * 0.3f, salesY))
         drawCircle(color = Color(0xFFEF4444), radius = 6f, center = Offset(width * 0.6f, expY))
         drawCircle(color = Color(0xFF3B82F6), radius = 6f, center = Offset(width, profitY))

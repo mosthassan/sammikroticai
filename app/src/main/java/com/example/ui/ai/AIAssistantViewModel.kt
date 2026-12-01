@@ -26,6 +26,7 @@ import com.example.domain.subscription.AdminAuthPolicy
 import com.example.domain.usecase.StatementOfAccountUseCase
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -74,10 +75,23 @@ data class ChatMessage(
     val mode: AssistantMode = AssistantMode.NETWORK_COPILOT
 )
 
-class AIAssistantViewModel @JvmOverloads constructor(
+class AIAssistantViewModel internal constructor(
     application: Application,
-    private val networkAgent: FirebaseNetworkAgent = FirebaseNetworkAgent()
+    private val networkAgent: FirebaseNetworkAgent = FirebaseNetworkAgent(),
+    private val commandExecutor: suspend (RouterConnectionProfile, CopilotCommandPlan) -> Result<com.example.data.network.CopilotExecutionReport> = { profile, plan ->
+        RouterOSCopilotExecutor.execute(profile, plan)
+    }
 ) : AndroidViewModel(application) {
+
+    @JvmOverloads
+    constructor(
+        application: Application,
+        networkAgent: FirebaseNetworkAgent = FirebaseNetworkAgent()
+    ) : this(
+        application = application,
+        networkAgent = networkAgent,
+        commandExecutor = { profile, plan -> RouterOSCopilotExecutor.execute(profile, plan) }
+    )
 
     private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
     private val db = AppDatabase.getInstance(application)
@@ -129,6 +143,9 @@ class AIAssistantViewModel @JvmOverloads constructor(
     private val _usingOfflineFallback = MutableStateFlow(false)
     val usingOfflineFallback: StateFlow<Boolean> = _usingOfflineFallback.asStateFlow()
 
+    private val _preferLocalOnlyMode = MutableStateFlow(false)
+    val preferLocalOnlyMode: StateFlow<Boolean> = _preferLocalOnlyMode.asStateFlow()
+
     private val _offlineFallbackReason = MutableStateFlow<String?>(null)
     val offlineFallbackReason: StateFlow<String?> = _offlineFallbackReason.asStateFlow()
 
@@ -146,6 +163,8 @@ class AIAssistantViewModel @JvmOverloads constructor(
 
     private var lastNetworkPrompt: String? = null
     private var lastErpPrompt: String? = null
+    private var activeNetworkQueryJob: Job? = null
+    private var activeNetworkPrompt: String? = null
 
     private fun resolveCurrentRouterProfile(): RouterConnectionProfile? {
         return routerProfilesRepository.activeProfile.value
@@ -187,6 +206,9 @@ class AIAssistantViewModel @JvmOverloads constructor(
 
     fun clearChat() {
         if (_activeMode.value == AssistantMode.NETWORK_COPILOT) {
+            activeNetworkQueryJob?.cancel()
+            activeNetworkQueryJob = null
+            activeNetworkPrompt = null
             _networkMessages.value = getInitialWelcomeMessages(AssistantMode.NETWORK_COPILOT)
             lastNetworkPrompt = null
         } else {
@@ -208,6 +230,38 @@ class AIAssistantViewModel @JvmOverloads constructor(
         }
     }
 
+    fun toggleLocalOnlyMode() {
+        setLocalOnlyMode(!_preferLocalOnlyMode.value)
+    }
+
+    fun setLocalOnlyMode(enabled: Boolean) {
+        _preferLocalOnlyMode.value = enabled
+        if (!enabled) {
+            _usingOfflineFallback.value = false
+            _offlineFallbackReason.value = null
+        }
+    }
+
+    /**
+     * Immediately cancels an in-flight cloud AI request and delivers a fast local answer
+     * grounded in the live RouterOS telemetry snapshot.
+     */
+    fun cancelCloudAndAnswerLocally() {
+        val pendingPrompt = activeNetworkPrompt ?: lastNetworkPrompt
+        activeNetworkQueryJob?.cancel()
+        activeNetworkQueryJob = null
+        activeNetworkPrompt = null
+        if (!_isLoading.value && pendingPrompt.isNullOrBlank()) return
+
+        _isLoading.value = false
+        if (!pendingPrompt.isNullOrBlank() && _activeMode.value == AssistantMode.NETWORK_COPILOT) {
+            val outcome = buildContextAwareLocalOutcome(pendingPrompt, _liveRouterContext.value, cancelledCloud = true)
+            val assistantMessage = outcomeToChatMessage(outcome, pendingPrompt)
+            _networkMessages.value = _networkMessages.value + assistantMessage
+            maybeAutoExecuteReadOnly(assistantMessage)
+        }
+    }
+
     private fun sendNetworkMessage(prompt: String) {
         lastNetworkPrompt = prompt
         refreshActiveRouter()
@@ -219,41 +273,65 @@ class AIAssistantViewModel @JvmOverloads constructor(
             mode = AssistantMode.NETWORK_COPILOT
         )
         _networkMessages.value = _networkMessages.value + userMessage
+
+        // 1. Local-First Fast-Path (< 5ms): deterministic RouterOS commands execute locally with ZERO cloud wait!
+        val fastLocalOutcome = RouterOSCopilotEngine.parse(prompt)
+        if (fastLocalOutcome is CopilotParseOutcome.CommandReady) {
+            val assistantMessage = outcomeToChatMessage(fastLocalOutcome, prompt)
+            _networkMessages.value = _networkMessages.value + assistantMessage
+            _isLoading.value = false
+            maybeAutoExecuteReadOnly(assistantMessage)
+            return
+        }
+
+        // 2. Manual Local-Only Mode: respond instantaneously using live router telemetry without calling cloud
+        if (_preferLocalOnlyMode.value) {
+            val localOutcome = buildContextAwareLocalOutcome(prompt, _liveRouterContext.value, cancelledCloud = false)
+            val assistantMessage = outcomeToChatMessage(localOutcome, prompt)
+            _networkMessages.value = _networkMessages.value + assistantMessage
+            _isLoading.value = false
+            maybeAutoExecuteReadOnly(assistantMessage)
+            return
+        }
+
+        // 3. Open-ended / complex engineering question -> Fast Firebase AI Logic with staged Lite fallback
         _isLoading.value = true
-        _loadingStatusText.value = "جاري تحليل طلب الشبكة بسياق الراوتر..."
+        _loadingStatusText.value = "جاري التحليل بالسحابة بسياق الراوتر..."
+        activeNetworkPrompt = prompt
 
-        viewModelScope.launch {
+        activeNetworkQueryJob?.cancel()
+        activeNetworkQueryJob = viewModelScope.launch {
             try {
-                val profile = _activeRouterProfile.value
-                val routerCtx = _liveRouterContext.value ?: if (profile != null && profile.host.isNotBlank()) {
-                    LiveRouterContextCollector.getOrFetchContext(profile, forceRefresh = false).getOrNull()?.also {
-                        _liveRouterContext.value = it
-                    }
-                } else null
+                // Use cached live router context immediately (never block chat waiting on slow LAN/Firestore)
+                val routerCtx = _liveRouterContext.value
 
-                val curatedKnowledge = runCatching { trainingRepository.fetchActiveKnowledgeRules() }
-                    .getOrDefault(emptyList())
+                // Instant cached knowledge rules + non-blocking background refresh (max 2.5s)
+                val curatedKnowledge = trainingRepository.getCachedKnowledgeRulesInstant()
+                viewModelScope.launch {
+                    runCatching { trainingRepository.fetchActiveKnowledgeRules() }
+                }
 
-                val recentTurns = _networkMessages.value.dropLast(1).takeLast(6).map { msg ->
+                val recentTurns = _networkMessages.value.dropLast(1).takeLast(4).map { msg ->
                     if (msg.role == MessageRole.USER) AiChatTurn.User(msg.content) else AiChatTurn.Assistant(msg.content)
                 }
 
-                val cloudResult = networkAgent.resolveQuery(
+                val cloudResult = networkAgent.resolveQueryWithStatus(
                     userPrompt = prompt,
                     history = recentTurns,
                     routerContext = routerCtx,
-                    curatedKnowledge = curatedKnowledge
+                    curatedKnowledge = curatedKnowledge,
+                    onStatusUpdate = { status -> _loadingStatusText.value = status }
                 )
 
                 _isSuperAdmin.value = isCurrentUserSuperAdmin()
 
                 val outcome = cloudResult.getOrElse { err ->
-                    Log.w(TAG, "Cloud AI network agent failed, using local fallback: ${err.message}", err)
+                    Log.w(TAG, "Cloud AI network agent failed, using local context-aware fallback: ${err.message}", err)
                     _usingOfflineFallback.value = true
                     _offlineFallbackReason.value = if (_isSuperAdmin.value) {
                         formatTechnicalCloudError(err)
                     } else null
-                    RouterOSCopilotEngine.parse(prompt)
+                    buildContextAwareLocalOutcome(prompt, routerCtx, cancelledCloud = false)
                 }
 
                 if (cloudResult.isSuccess) {
@@ -261,25 +339,11 @@ class AIAssistantViewModel @JvmOverloads constructor(
                     _offlineFallbackReason.value = null
                 }
 
-                val assistantMessage = when (outcome) {
-                    is CopilotParseOutcome.CommandReady -> ChatMessage(
-                        role = MessageRole.ASSISTANT,
-                        content = outcome.assistantSummaryArabic,
-                        commandCard = CopilotCommandCardState(plan = outcome.plan),
-                        sourceQuery = prompt,
-                        mode = AssistantMode.NETWORK_COPILOT
-                    )
-                    is CopilotParseOutcome.ClarificationOrHelp -> ChatMessage(
-                        role = MessageRole.ASSISTANT,
-                        content = outcome.messageArabic,
-                        suggestedPrompts = outcome.suggestedPrompts,
-                        sourceQuery = prompt,
-                        mode = AssistantMode.NETWORK_COPILOT
-                    )
-                }
-
+                val assistantMessage = outcomeToChatMessage(outcome, prompt)
                 _networkMessages.value = _networkMessages.value + assistantMessage
                 _isLoading.value = false
+                activeNetworkPrompt = null
+                maybeAutoExecuteReadOnly(assistantMessage)
             } catch (e: CancellationException) {
                 _isLoading.value = false
                 throw e
@@ -292,8 +356,91 @@ class AIAssistantViewModel @JvmOverloads constructor(
                     mode = AssistantMode.NETWORK_COPILOT
                 )
                 _isLoading.value = false
+                activeNetworkPrompt = null
             }
         }
+    }
+
+    private fun outcomeToChatMessage(outcome: CopilotParseOutcome, sourcePrompt: String): ChatMessage {
+        return when (outcome) {
+            is CopilotParseOutcome.CommandReady -> ChatMessage(
+                role = MessageRole.ASSISTANT,
+                content = outcome.assistantSummaryArabic,
+                commandCard = CopilotCommandCardState(plan = outcome.plan),
+                sourceQuery = sourcePrompt,
+                mode = AssistantMode.NETWORK_COPILOT
+            )
+            is CopilotParseOutcome.ClarificationOrHelp -> ChatMessage(
+                role = MessageRole.ASSISTANT,
+                content = outcome.messageArabic,
+                suggestedPrompts = outcome.suggestedPrompts,
+                sourceQuery = sourcePrompt,
+                mode = AssistantMode.NETWORK_COPILOT
+            )
+        }
+    }
+
+    /**
+     * Auto-executes strictly READ_ONLY inspection plans directly against the active LAN router
+     * so users receive immediate results without an extra tap.
+     * STANDARD_WRITE and SENSITIVE_DESTRUCTIVE plans NEVER auto-execute.
+     */
+    private fun maybeAutoExecuteReadOnly(message: ChatMessage) {
+        val plan = message.commandCard?.plan ?: return
+        if (plan.severity != CopilotCommandSeverity.READ_ONLY) return
+        val profile = _activeRouterProfile.value
+        if (profile != null && profile.host.isNotBlank()) {
+            executeCommand(message.id)
+        }
+    }
+
+    internal fun buildContextAwareLocalOutcome(
+        prompt: String,
+        routerCtx: LiveRouterContextSnapshot?,
+        cancelledCloud: Boolean
+    ): CopilotParseOutcome {
+        val localParsed = RouterOSCopilotEngine.parse(prompt)
+        if (localParsed is CopilotParseOutcome.CommandReady) return localParsed
+
+        val intro = if (cancelledCloud) {
+            "تم التحويل للرد المحلي الفوري بدون انتظار السحابة."
+        } else if (_preferLocalOnlyMode.value) {
+            "تعمل الآن على **الوضع المحلي الفوري** (بدون انتظار الإنترنت)."
+        } else {
+            "تعذر الوصول للذكاء السحابي حالياً، لكن المحرك المحلي للراوتر جاهز بالكامل."
+        }
+
+        val liveSummary = if (routerCtx != null) {
+            val healthWord = if (routerCtx.isHighLoad) "⚠️ ضغط مرتفع" else "✅ مستقر"
+            """
+
+**قراءة الراوتر الحية الآن (${routerCtx.boardName}):**
+* **الحالة:** $healthWord • **المعالج:** `${routerCtx.cpuLoadPercent}%` • **الذاكرة:** `${routerCtx.ramUsedPercent}%`
+* **المتصلون النشطون:** `${routerCtx.activeHotspotUsers}` من أصل `${routerCtx.totalHotspotUsers}` • **مدة التشغيل:** `${routerCtx.uptime}`
+            """.trimIndent()
+        } else {
+            ""
+        }
+
+        val body = """
+$intro$liveSummary
+
+يمكنك تنفيذ أي فحص أو إجراء فوري على الراوتر مباشرة بالأوامر التالية (تعمل محلياً خلال ثانية بدون إنترنت):
+* `فحص حالة الراوتر` أو `فحص شامل للأعطال`
+* `حالة الفيلانات وضغط الشبكة` أو `أكثر 5 سحباً للسرعة`
+* `كم باقي رصيد في الكرت 123456` أو `أوقف الكرت 123456`
+* `افتح موقع su.edu.ye مجاناً` أو `مين متصل على الماك AA:BB:CC:DD:EE:FF`
+        """.trimIndent()
+
+        return CopilotParseOutcome.ClarificationOrHelp(
+            messageArabic = body,
+            suggestedPrompts = listOf(
+                "فحص حالة الراوتر",
+                "حالة الفيلانات وضغط الشبكة",
+                "أكثر 5 سحباً للسرعة",
+                "فحص شامل للأعطال"
+            )
+        )
     }
 
     private fun sendErpMessage(prompt: String) {
@@ -382,7 +529,7 @@ class AIAssistantViewModel @JvmOverloads constructor(
 
         viewModelScope.launch {
             try {
-                val result = RouterOSCopilotExecutor.execute(profile, cardState.plan)
+                val result = commandExecutor(profile, cardState.plan)
                 result.onSuccess { report ->
                     updateCommandCard(messageId) { card ->
                         card.copy(

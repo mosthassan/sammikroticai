@@ -92,6 +92,8 @@ class CloudAuthSessionViewModel(
     private val onRefreshActivePosNetworkData: () -> Unit,
     private val onSyncPosOrdersAndTickets: (String?) -> Unit,
     private val onLoadStatementOfAccount: (String, String, Long?, Long?) -> Unit,
+    private val onWipeLocalTenantWorkspace: suspend () -> Unit = {},
+    private val onEnsureWorkspaceBoundToTenant: suspend (String) -> Boolean = { false },
     private val sharedUserMessage: MutableSharedFlow<String>,
     private val externalScope: CoroutineScope? = null
 ) : AndroidViewModel(application) {
@@ -481,10 +483,12 @@ class CloudAuthSessionViewModel(
         }
     }
 
-    fun recordActiveUserHeartbeat(uidOverride: String? = null) {
+    fun recordActiveUserHeartbeat(uidOverride: String? = null, emailOverride: String? = null) {
         val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() }
             ?: currentUser.value?.uid?.trim().orEmpty()
         if (uid.isBlank()) return
+        val email = emailOverride?.trim()?.takeIf { it.contains("@") }
+            ?: currentUser.value?.email?.trim()?.takeIf { it.contains("@") }
         workScope.launch(Dispatchers.IO) {
             runCatching {
                 val planName = runCatching { licenseManager.subscriptionStatus.value.tier.name }.getOrDefault("FREE")
@@ -492,7 +496,8 @@ class CloudAuthSessionViewModel(
                     uid = uid,
                     currentPlan = planName,
                     appVersion = BuildConfig.VERSION_NAME,
-                    deviceModel = AnalyticsTracker.resolveDeviceModel()
+                    deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                    email = email
                 )
             }
         }
@@ -671,11 +676,15 @@ class CloudAuthSessionViewModel(
                 val res = authManager.signInWithGoogleCredentialManager(activityOrContext)
                 if (res.isSuccess) {
                     val user = res.getOrNull()
-                    sharedUserMessage.emit("تم تسجيل الدخول بنجاح بحساب Google: ${user?.email}")
                     if (user != null) {
+                        val switched = onEnsureWorkspaceBoundToTenant(user.uid)
+                        if (switched) {
+                            onRefreshDashboard()
+                        }
                         googleAuthManager.signInDirectWithEmail(user.email, user.displayName, user.uid)
                         triggerInitialCloudSyncOnLogin(user)
                     }
+                    sharedUserMessage.emit("تم تسجيل الدخول بنجاح بحساب Google: ${user?.email}")
                 } else {
                     val err = res.exceptionOrNull()?.localizedMessage ?: "فشل تسجيل الدخول"
                     if (!err.contains("جاري فتح نافذة اختيار حساب Google")) {
@@ -713,6 +722,10 @@ class CloudAuthSessionViewModel(
                     val photoUrl = fbUser.photoUrl?.toString() ?: account.photoUrl?.toString()
                     val uid = fbUser.uid
 
+                    val switched = onEnsureWorkspaceBoundToTenant(uid)
+                    if (switched) {
+                        onRefreshDashboard()
+                    }
                     googleAuthManager.signInDirectWithEmail(email, displayName, uid)
 
                     if (isPendingRoleGatewayGoogleSignIn || !authManager.isOnboardingComplete.value) {
@@ -783,14 +796,27 @@ class CloudAuthSessionViewModel(
         }
     }
 
+    private fun resetInMemoryCloudSessionCaches() {
+        pendingCloudRestorePrompt.value = null
+        pendingSyncOverwriteConflictPrompt.value = null
+        _currentResellerProfile.value = null
+        _userSubscriptionRequests.value = emptyList()
+        _adminSubscriptionRequests.value = emptyList()
+        _adminResellersList.value = emptyList()
+        _resellerVouchers.value = emptyList()
+        _adminTrainingSubmissions.value = emptyList()
+        _adminKnowledgeRules.value = emptyList()
+    }
+
     fun signOut() {
         workScope.launch {
             try {
+                onWipeLocalTenantWorkspace()
                 authManager.signOut()
                 googleAuthManager.signOut()
-                pendingCloudRestorePrompt.value = null
-                pendingSyncOverwriteConflictPrompt.value = null
-                sharedUserMessage.emit("تم تسجيل الخروج")
+                resetInMemoryCloudSessionCaches()
+                onRefreshDashboard()
+                sharedUserMessage.emit("تم تسجيل الخروج ومسح بيانات الجلسة المحلية بأمان")
             } catch (e: Exception) {
                 sharedUserMessage.emit("خطأ أثناء تسجيل الخروج: ${e.message}")
             }
@@ -1030,9 +1056,12 @@ class CloudAuthSessionViewModel(
     fun signOutGoogle() {
         workScope.launch {
             try {
+                onWipeLocalTenantWorkspace()
                 googleAuthManager.signOut()
                 authManager.signOut()
-                sharedUserMessage.emit("تم تسجيل الخروج بنجاح")
+                resetInMemoryCloudSessionCaches()
+                onRefreshDashboard()
+                sharedUserMessage.emit("تم تسجيل الخروج ومسح بيانات الجلسة المحلية بنجاح")
             } catch (e: Exception) {
                 sharedUserMessage.emit("خطأ أثناء تسجيل الخروج: ${e.message}")
             }
@@ -1322,8 +1351,13 @@ class CloudAuthSessionViewModel(
                 val resolution = res.getOrThrow()
                 when (resolution) {
                     is EmailIdentityResolution.RestoredFromCloud -> {
-                        syncManager.bindUserEmailIdentityToCloud(resolution.binding)
                         val s = resolution.session
+                        val tenantUid = firebaseUidHint.ifBlank { s.uid }
+                        val switched = onEnsureWorkspaceBoundToTenant(tenantUid)
+                        if (switched) {
+                            onRefreshDashboard()
+                        }
+                        syncManager.bindUserEmailIdentityToCloud(resolution.binding)
                         if (s.role == AppUserRole.POS_MERCHANT) {
                             onRefreshActivePosNetworkData()
                         } else if (s.role == AppUserRole.NETWORK_OWNER) {
@@ -1335,11 +1369,18 @@ class CloudAuthSessionViewModel(
                         sharedUserMessage.emit("☁️ تم استرجاع هويتك السحابية تلقائياً (${s.role.badgeAr} • ${s.displayName})")
                     }
                     is EmailIdentityResolution.NewOwnerSessionCreated -> {
+                        val tenantUid = firebaseUidHint.ifBlank { resolution.session.uid }
+                        val switched = onEnsureWorkspaceBoundToTenant(tenantUid)
+                        if (switched) {
+                            onRefreshDashboard()
+                        }
                         syncManager.bindUserEmailIdentityToCloud(resolution.binding)
                         triggerInitialCloudSyncOnLogin(resolution.session)
                         sharedUserMessage.emit("👑 تم ربط البريد الإلكتروني (${resolution.session.email}) بحساب مالك الشبكة")
                     }
                     is EmailIdentityResolution.NewPosSessionCreated -> {
+                        val tenantUid = firebaseUidHint.ifBlank { resolution.session.uid }
+                        onEnsureWorkspaceBoundToTenant(tenantUid)
                         onRefreshActivePosNetworkData()
                         sharedUserMessage.emit("🏪 تم تسجيل الدخول بنجاح لبوابة نقطة البيع (${resolution.session.email})")
                     }
@@ -1371,6 +1412,14 @@ class CloudAuthSessionViewModel(
                     isPendingRoleGatewayGoogleSignIn = false
                     val profile = res.getOrNull()
                     if (profile != null && profile.uid.isNotBlank()) {
+                        val switched = onEnsureWorkspaceBoundToTenant(profile.uid)
+                        if (switched) {
+                            onRefreshDashboard()
+                        }
+                        recordActiveUserHeartbeat(
+                            uidOverride = profile.uid,
+                            emailOverride = profile.email
+                        )
                         recoverOrBindEmailIdentity(
                             email = profile.email,
                             displayName = profile.displayName,
@@ -1409,6 +1458,12 @@ class CloudAuthSessionViewModel(
             networkName = resolveCurrentNetworkName()
         )
         workScope.launch {
+            val fbUid = runCatching {
+                if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                    FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                } else ""
+            }.getOrDefault("")
+            onEnsureWorkspaceBoundToTenant(fbUid.ifBlank { session.uid })
             authManager.buildCloudBindingForSession(session)?.let { binding ->
                 syncManager.bindUserEmailIdentityToCloud(binding)
             }
@@ -1419,11 +1474,16 @@ class CloudAuthSessionViewModel(
     fun logoutAndReturnToRoleGateway(onLoggedOut: () -> Unit = {}) {
         workScope.launch {
             try {
+                onWipeLocalTenantWorkspace()
                 googleAuthManager.signOut()
                 authManager.signOut()
-                sharedUserMessage.emit("تم تسجيل الخروج والعودة لبوابة اختيار الدور")
+                resetInMemoryCloudSessionCaches()
+                onRefreshDashboard()
+                sharedUserMessage.emit("تم تسجيل الخروج ومسح بيانات الجلسة المحلية بأمان")
             } catch (_: Exception) {
+                runCatching { onWipeLocalTenantWorkspace() }
                 authManager.signOut()
+                resetInMemoryCloudSessionCaches()
             }
             onLoggedOut()
         }

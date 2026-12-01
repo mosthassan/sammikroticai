@@ -114,6 +114,7 @@ import kotlinx.coroutines.delay
 fun AIAssistantScreen(
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
+    initialMode: AssistantMode? = null,
     initialPrompt: String? = null,
     onInitialPromptConsumed: () -> Unit = {},
     viewModel: AIAssistantViewModel = viewModel()
@@ -128,6 +129,7 @@ fun AIAssistantScreen(
     val liveRouterContext by viewModel.liveRouterContext.collectAsState()
     val isFetchingRouterContext by viewModel.isFetchingRouterContext.collectAsState()
     val usingOfflineFallback by viewModel.usingOfflineFallback.collectAsState()
+    val preferLocalOnlyMode by viewModel.preferLocalOnlyMode.collectAsState()
     val offlineFallbackReason by viewModel.offlineFallbackReason.collectAsState()
     val isSuperAdmin by viewModel.isSuperAdmin.collectAsState()
     val pendingSyncCount by viewModel.pendingSyncCount.collectAsState()
@@ -149,12 +151,14 @@ fun AIAssistantScreen(
         viewModel.refreshLiveRouterContext(forceRefresh = false)
     }
 
-    LaunchedEffect(initialPrompt) {
+    LaunchedEffect(initialMode, initialPrompt) {
         val prompt = initialPrompt?.trim()
         if (!prompt.isNullOrBlank()) {
             viewModel.switchMode(AssistantMode.NETWORK_COPILOT)
             viewModel.sendMessage(prompt)
             onInitialPromptConsumed()
+        } else if (initialMode != null) {
+            viewModel.switchMode(initialMode)
         }
     }
 
@@ -482,6 +486,8 @@ fun AIAssistantScreen(
                         onSyncTrainingBatch = { viewModel.syncPendingTrainingBatch() },
                         offlineFallbackError = offlineFallbackReason,
                         showTechnicalError = isSuperAdmin,
+                        preferLocalOnlyMode = preferLocalOnlyMode,
+                        onToggleLocalOnlyMode = { viewModel.toggleLocalOnlyMode() },
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
                 }
@@ -513,7 +519,12 @@ fun AIAssistantScreen(
 
                     if (isLoading) {
                         item {
-                            ActiveLoadingIndicator(statusText = loadingStatusText)
+                            ActiveLoadingIndicator(
+                                statusText = loadingStatusText,
+                                onSwitchToLocalNow = if (activeMode == AssistantMode.NETWORK_COPILOT) {
+                                    { viewModel.cancelCloudAndAnswerLocally() }
+                                } else null
+                            )
                         }
                     }
                 }
@@ -952,7 +963,7 @@ fun CopilotCommandPreviewCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "جاري التنفيذ...",
+                            text = if (plan.severity == CopilotCommandSeverity.READ_ONLY) "جاري الفحص..." else "جاري التنفيذ...",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -965,6 +976,7 @@ fun CopilotCommandPreviewCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = when {
+                                isSuccess && plan.severity == CopilotCommandSeverity.READ_ONLY -> "تحديث الفحص"
                                 isSuccess -> "تنفيذ مرة أخرى"
                                 isError -> "إعادة التنفيذ"
                                 else -> "تنفيذ في الراوتر"
@@ -1085,7 +1097,10 @@ fun CopilotCommandPreviewCard(
 }
 
 @Composable
-fun ActiveLoadingIndicator(statusText: String = "جاري تحليل الطلب وتجهيز الرد...") {
+fun ActiveLoadingIndicator(
+    statusText: String = "جاري تحليل الطلب وتجهيز الرد...",
+    onSwitchToLocalNow: (() -> Unit)? = null
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1112,23 +1127,46 @@ fun ActiveLoadingIndicator(statusText: String = "جاري تحليل الطلب 
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
             ),
-            modifier = Modifier.widthIn(max = 320.dp)
+            modifier = Modifier.widthIn(max = 330.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = SamAccentCyan
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = SamAccentCyan
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (onSwitchToLocalNow != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = onSwitchToLocalNow,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .testTag("ai_cancel_cloud_local_btn")
+                        ) {
+                            Text(
+                                text = "رد محلي فوري بدون انتظار",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = SamAccentGreen
+                            )
+                        }
+                    }
+                }
             }
         }
     }

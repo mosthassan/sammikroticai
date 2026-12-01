@@ -198,18 +198,18 @@ data class ElementLayout(
 @Keep
 data class CardTemplate(
     val id: String = UUID.randomUUID().toString(),
-    val name: String = "قالب سايبر نيون 2026",
-    val targetPackageProfile: String = "2700M_35H", // e.g. "2700M_35H", "1G_1D", "5G_15D"
-    val targetPackageName: String = "باقة 500 ريال",
-    val networkName: String = "شبكة طلقة نت",
-    val priceText: String = "500 ر.ي",
-    val quotaText: String = "2700 ميجا",
-    val validityText: String = "35 ساعة",
-    val headline: String = "كرت إنترنت فائق السرعة",
-    val footerNote: String = "امسح الرمز أو ادخل الكود للاتصال الفوري",
-    val supportPhone: String = "770446040",
-    val hotspotLoginUrl: String = "http://10.50.7.1/login",
-    val dateText: String = "07/11/26",
+    val name: String = "قالب بطاقة قياسي",
+    val targetPackageProfile: String = "",
+    val targetPackageName: String = "",
+    val networkName: String = "",
+    val priceText: String = "",
+    val quotaText: String = "",
+    val validityText: String = "",
+    val headline: String = "كرت إنترنت لاسلكي",
+    val footerNote: String = "امسح الرمز أو أدخل الكود للاتصال",
+    val supportPhone: String = "",
+    val hotspotLoginUrl: String = "",
+    val dateText: String = "",
     val primaryColorHex: Long = 0xFF00F0FF, // Neon Cyan
     val backgroundColorHex: Long = 0xFF080318, // Deep Cosmic
     val gradientEndColorHex: Long = 0xFF12062B,

@@ -29,20 +29,20 @@ import kotlin.math.roundToLong
 
 @Keep
 data class NetworkProfileBackupDto(
-    @param:Json(name = "networkName") val networkName: String = "شبكة توزيع الإنترنت",
-    @param:Json(name = "ownerName") val ownerName: String = "مدير الشبكة",
-    @param:Json(name = "location") val location: String = "المركز الرئيسي",
-    @param:Json(name = "welcomeMessage") val welcomeMessage: String = "أهلاً بكم في شبكتنا - إنترنت فائق السرعة",
-    @param:Json(name = "supportPhone") val supportPhone: String = "770000000",
-    @param:Json(name = "supportWhatsapp") val supportWhatsapp: String = "967770000000",
-    @param:Json(name = "mainRouterModel") val mainRouterModel: String = "MikroTik CCR2004-16G-2S+",
-    @param:Json(name = "routerOsVersion") val routerOsVersion: String = "v7.16",
-    @param:Json(name = "hotspotDomain") val hotspotDomain: String = "login.net",
-    @param:Json(name = "hotspotServerName") val hotspotServerName: String = "hotspot1",
+    @param:Json(name = "networkName") val networkName: String = "",
+    @param:Json(name = "ownerName") val ownerName: String = "",
+    @param:Json(name = "location") val location: String = "",
+    @param:Json(name = "welcomeMessage") val welcomeMessage: String = "",
+    @param:Json(name = "supportPhone") val supportPhone: String = "",
+    @param:Json(name = "supportWhatsapp") val supportWhatsapp: String = "",
+    @param:Json(name = "mainRouterModel") val mainRouterModel: String = "",
+    @param:Json(name = "routerOsVersion") val routerOsVersion: String = "",
+    @param:Json(name = "hotspotDomain") val hotspotDomain: String = "",
+    @param:Json(name = "hotspotServerName") val hotspotServerName: String = "",
     @param:Json(name = "adminPort") val adminPort: Int = 8728,
     @param:Json(name = "primaryDns") val primaryDns: String = "8.8.8.8",
     @param:Json(name = "secondaryDns") val secondaryDns: String = "1.1.1.1",
-    @param:Json(name = "approvedSubnet") val approvedSubnet: String = "10.10.0.0/16",
+    @param:Json(name = "approvedSubnet") val approvedSubnet: String = "",
     @param:Json(name = "rateZone") val rateZone: String = "SANAA",
     @param:Json(name = "defaultUsdRateMicros") val defaultUsdRateMicros: Long = 535_000_000L,
     @param:Json(name = "defaultSarRateMicros") val defaultSarRateMicros: Long = 140_500_000L,
@@ -80,7 +80,7 @@ object DataJsonHelper {
     // 1. Parties (Customers / Grocery Agents) JSON
     // ==========================================
 
-    fun exportPartiesToJson(parties: List<PartyEntity>, networkName: String = "شبكة سام ميكروتك"): String {
+    fun exportPartiesToJson(parties: List<PartyEntity>, networkName: String = ""): String {
         val root = JSONObject()
         root.put("format", "SAM_CUSTOMER_BACKUP")
         root.put("version", 1)
@@ -165,7 +165,7 @@ object DataJsonHelper {
         @param:Json(name = "devices") val devices: List<NetworkDevice> = emptyList()
     )
 
-    fun exportDevicesToJson(devices: List<NetworkDevice>, networkName: String = "شبكة سام ميكروتك"): String {
+    fun exportDevicesToJson(devices: List<NetworkDevice>, networkName: String = ""): String {
         return com.example.domain.network.DeviceBackupMerger.exportBackupJson(devices, networkName)
     }
 
@@ -193,7 +193,7 @@ object DataJsonHelper {
 
     fun exportPurchasesToJson(
         purchases: List<ImportedPurchaseDraft>,
-        networkName: String = "شبكة سام ميكروتك"
+        networkName: String = ""
     ): String {
         val root = JSONObject()
         root.put("format", "SAM_PURCHASE_INVOICE_BACKUP")
@@ -464,10 +464,10 @@ object DataJsonHelper {
                         channelWidth = obj.optString("channelWidth", "20/40 MHz"),
                         status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.ONLINE),
                         notes = obj.optString("notes", ""),
-                        model = obj.optString("model", "MikroTik RouterBOARD"),
+                        model = obj.optString("model", ""),
                         managementPort = obj.optInt("managementPort", 8728),
-                        subnet = obj.optString("subnet", "10.10.1.0/24"),
-                        credentials = obj.optString("credentials", "admin")
+                        subnet = obj.optString("subnet", ""),
+                        credentials = obj.optString("credentials", "")
                     )
                 )
             }
@@ -477,20 +477,20 @@ object DataJsonHelper {
         val profObj = root.optJSONObject("network_profile") ?: root.optJSONObject("networkProfile")
         val profile = profObj?.let {
             NetworkProfileBackupDto(
-                networkName = it.optString("networkName", "شبكة توزيع الإنترنت"),
-                ownerName = it.optString("ownerName", "مدير الشبكة"),
-                location = it.optString("location", "المركز الرئيسي"),
-                welcomeMessage = it.optString("welcomeMessage", "أهلاً بكم في شبكتنا - إنترنت فائق السرعة"),
-                supportPhone = it.optString("supportPhone", "770000000"),
-                supportWhatsapp = it.optString("supportWhatsapp", "967770000000"),
-                mainRouterModel = it.optString("mainRouterModel", "MikroTik CCR2004-16G-2S+"),
-                routerOsVersion = it.optString("routerOsVersion", "v7.16"),
-                hotspotDomain = it.optString("hotspotDomain", "login.net"),
-                hotspotServerName = it.optString("hotspotServerName", "hotspot1"),
+                networkName = it.optString("networkName", ""),
+                ownerName = it.optString("ownerName", ""),
+                location = it.optString("location", ""),
+                welcomeMessage = it.optString("welcomeMessage", ""),
+                supportPhone = it.optString("supportPhone", ""),
+                supportWhatsapp = it.optString("supportWhatsapp", ""),
+                mainRouterModel = it.optString("mainRouterModel", ""),
+                routerOsVersion = it.optString("routerOsVersion", ""),
+                hotspotDomain = it.optString("hotspotDomain", ""),
+                hotspotServerName = it.optString("hotspotServerName", ""),
                 adminPort = it.optInt("adminPort", 8728),
                 primaryDns = it.optString("primaryDns", "8.8.8.8"),
                 secondaryDns = it.optString("secondaryDns", "1.1.1.1"),
-                approvedSubnet = it.optString("approvedSubnet", "10.10.0.0/16"),
+                approvedSubnet = it.optString("approvedSubnet", ""),
                 rateZone = it.optString("rateZone", "SANAA"),
                 defaultUsdRateMicros = it.optLong("defaultUsdRateMicros", 535_000_000L),
                 defaultSarRateMicros = it.optLong("defaultSarRateMicros", 140_500_000L),

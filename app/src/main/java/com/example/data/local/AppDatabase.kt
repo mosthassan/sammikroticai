@@ -284,12 +284,12 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         fun seedDefaultData(db: SupportSQLiteDatabase) {
-            // Seed Organization
+            // Seed Clean Uninitialized Organization (identity configured by each tenant during onboarding)
             db.execSQL("""
                 INSERT OR IGNORE INTO organizations
                 (id, name, taxNumber, functionalCurrency, fiscalYearStartMonth, isInitialized,
                  primaryRateZone, equityShareMode, allowNegativeStock, timeZone, createdAt)
-                VALUES ('DEFAULT_ORG', 'شبكة سام اللاسلكية', '', 'YER', 1, 1,
+                VALUES ('DEFAULT_ORG', '', '', 'YER', 1, 0,
                         'SANAA', 'DERIVED_FROM_CAPITAL', 0, 'Asia/Aden', strftime('%s','now') * 1000)
             """)
 

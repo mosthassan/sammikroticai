@@ -316,13 +316,14 @@ class AccountingViewModel(
         rateSource: RateSource = RateSource.SYSTEM_DAILY,
         idempotencyKey: String? = null,
         onError: (String) -> Unit = {},
+        onDocumentCreated: (DocumentEntity) -> Unit = {},
         onSuccess: () -> Unit
     ) {
         val opKey = idempotencyKey ?: "vm_rcpt_${UuidUtils.newTimeOrderedId()}"
         workScope.launch {
             try {
                 val now = getLocalNow()
-                writer.postCustomerReceipt(
+                val createdDoc = writer.postCustomerReceipt(
                     partyId = partyId,
                     treasuryId = treasuryId,
                     fiscalYear = now.year,
@@ -339,6 +340,7 @@ class AccountingViewModel(
                 sharedUserMessage.emit("تم ترحيل سند القبض وتخصيصه بنجاح")
                 onRefreshDashboard()
                 onPublishPosPortalSnapshot(partyId)
+                onDocumentCreated(createdDoc)
                 onSuccess()
             } catch (e: Exception) {
                 val msg = e.message ?: "فشل تسجيل سند القبض"
@@ -362,13 +364,14 @@ class AccountingViewModel(
         rateSource: RateSource = RateSource.SYSTEM_DAILY,
         idempotencyKey: String? = null,
         onError: (String) -> Unit = {},
+        onDocumentCreated: (DocumentEntity) -> Unit = {},
         onSuccess: () -> Unit
     ) {
         val opKey = idempotencyKey ?: "vm_pmt_${UuidUtils.newTimeOrderedId()}"
         workScope.launch {
             try {
                 val now = getLocalNow()
-                writer.postPaymentVoucher(
+                val createdDoc = writer.postPaymentVoucher(
                     recipientPartyId = recipientPartyId,
                     treasuryId = treasuryId,
                     fiscalYear = now.year,
@@ -386,6 +389,7 @@ class AccountingViewModel(
                 )
                 sharedUserMessage.emit("تم ترحيل سند الصرف بنجاح")
                 onRefreshDashboard()
+                onDocumentCreated(createdDoc)
                 onSuccess()
             } catch (e: Exception) {
                 val msg = e.message ?: "فشل تسجيل سند الصرف"
