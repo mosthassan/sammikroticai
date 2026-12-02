@@ -23,9 +23,14 @@ enum class CardThemePreset(val displayNameAr: String) {
 enum class CodeBoxStyle(val displayNameAr: String) {
     MODERN_BOX("مربع عصري بإطار ملون"),
     PILL_BADGE("كبسولة نيون مضيئة"),
-    SPLIT_DIGITS("خانات أرقام مقسمة منفصلة"),
-    SCRATCH_FOIL("شريط كشط أمني (امسح برفق)"),
-    TICKET_DASHED("تذكرة مقطعة ومسننة")
+    SPLIT_DIGITS("خانات أرقام مقسمة"),
+    SCRATCH_FOIL("شريط كشط أمني"),
+    TICKET_DASHED("تذكرة مقطعة ومسننة"),
+    SOLID_CONTRAST("ممتلئ عالي التباين"),
+    DOUBLE_FRAME("إطار مزدوج فاخر"),
+    SOFT_GLASS("زجاجي شفاف لفوتوشوب"),
+    UNDERLINE_MINIMAL("خط سفلي أنيق"),
+    RIBBON_BANNER("شريط جانبي مميز")
 }
 
 /**
@@ -252,6 +257,10 @@ data class CardTemplate(
     val badgeTextColorHex: Long = 0xFF000000,
     val themePreset: CardThemePreset = CardThemePreset.CYBER_NEON,
     val codeBoxStyle: CodeBoxStyle = CodeBoxStyle.MODERN_BOX,
+    val codeDigitSpacingEm: Float = 0.06f,
+    val codeBoxBgColorHex: Long? = null,
+    val codeBoxBorderColorHex: Long? = null,
+    val backgroundFitFullImage: Boolean = false,
     val customBackgroundImagePath: String? = null,
     val customBackgroundImageUri: String? = null,
     val customBackgroundImageBase64: String? = null,

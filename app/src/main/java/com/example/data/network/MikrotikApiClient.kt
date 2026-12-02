@@ -1728,6 +1728,185 @@ class MikrotikApiClient(
     }
 
     /**
+     * Passive, non-disruptive wireless RF & Noise Floor telemetry for MikroTik RouterOS.
+     * - Never runs `/interface/wireless/scan` (which disconnects connected stations/clients).
+     * - Legacy `/interface/wireless`: executes `print`, `monitor =once=`, and `frequency-usage`
+     *   for 3–4 seconds (`durationMs.coerceIn(3_000L, 4_000L)`).
+     * - RouterOS v7 `wifiwave2` (`/interface/wifi`): executes `print`, `monitor =once=`,
+     *   and `frequency-monitor` when available.
+     * - ALWAYS sends `/cancel` with the command's `.tag` inside a `finally` block (even on
+     *   coroutine cancellation or timeout) before closing the socket.
+     */
+    suspend fun fetchWirelessSpectrumTelemetry(
+        targetBand: com.example.data.wifi.WifiBand,
+        preferredInterface: String? = null,
+        durationMs: Long = 3_500L
+    ): Result<com.example.data.wifi.remote.RawMikrotikSpectrumPayload> = withContext(Dispatchers.IO) {
+        val safeDurationMs = durationMs.coerceIn(3_000L, 4_000L)
+        runCatching {
+            val socket = Socket()
+            socket.connect(InetSocketAddress(host, apiPort), API_CONNECT_TIMEOUT_MS)
+            socket.soTimeout = 10_000
+            val inStream = socket.getInputStream()
+            val outStream = socket.getOutputStream()
+            var activeStreamTag: String? = null
+            var cancelSent = false
+
+            fun sendCancelLocked() {
+                val tag = activeStreamTag ?: return
+                if (cancelSent) return
+                cancelSent = true
+                runCatching {
+                    if (!socket.isClosed) {
+                        writeSentence(outStream, listOf("/cancel", "=tag=$tag"))
+                    }
+                }
+            }
+
+            try {
+                loginRouterOs(inStream, outStream)
+
+                val legacyInterfaces = runCatching {
+                    runApiCommand(inStream, outStream, listOf("/interface/wireless/print"))
+                }.getOrDefault(emptyList())
+
+                val wifiV7Interfaces = if (legacyInterfaces.isEmpty()) {
+                    runCatching {
+                        runApiCommand(inStream, outStream, listOf("/interface/wifi/print"))
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+
+                val isWifiWave2 = legacyInterfaces.isEmpty() && wifiV7Interfaces.isNotEmpty()
+                val interfaces = if (isWifiWave2) wifiV7Interfaces else legacyInterfaces
+
+                if (interfaces.isEmpty()) {
+                    error("لم يتم العثور على واجهات لاسلكية (wireless / wifi) مفعّلة على جهاز MikroTik.")
+                }
+
+                val selectedInterface = com.example.data.wifi.remote.MikrotikSpectrumParser.selectInterfaceForBand(
+                    interfaces = interfaces,
+                    targetBand = targetBand,
+                    preferredInterface = preferredInterface
+                )
+                val ifaceName = selectedInterface["name"].orEmpty()
+                    .ifBlank { if (isWifiWave2) "wifi1" else "wlan1" }
+
+                val monitorCmd = if (isWifiWave2) {
+                    listOf("/interface/wifi/monitor", "=numbers=$ifaceName", "=once=")
+                } else {
+                    listOf("/interface/wireless/monitor", "=numbers=$ifaceName", "=once=")
+                }
+                val monitorRows = runCatching {
+                    runApiCommand(inStream, outStream, monitorCmd)
+                }.getOrDefault(emptyList())
+
+                // Run bounded 3–4s passive frequency-usage / frequency-monitor with guaranteed /cancel
+                val usageRows = mutableListOf<Map<String, String>>()
+                val usagePath = if (isWifiWave2) {
+                    "/interface/wifi/frequency-monitor"
+                } else {
+                    "/interface/wireless/frequency-usage"
+                }
+                val streamTag = "spec_${System.nanoTime()}"
+                activeStreamTag = streamTag
+                cancelSent = false
+
+                try {
+                    socket.soTimeout = 700
+                    writeSentence(
+                        outStream,
+                        listOf(
+                            usagePath,
+                            "=number=$ifaceName",
+                            ".tag=$streamTag"
+                        )
+                    )
+
+                    val deadlineMs = System.currentTimeMillis() + safeDurationMs
+                    while (System.currentTimeMillis() < deadlineMs) {
+                        if (!currentCoroutineContext().isActive) {
+                            throw CancellationException("تم إلغاء فحص طيف MikroTik من قِبل المستخدم.")
+                        }
+                        val sentence = try {
+                            readSentence(inStream)
+                        } catch (_: java.net.SocketTimeoutException) {
+                            continue
+                        } catch (_: EOFException) {
+                            break
+                        }
+
+                        if (sentence.isEmpty()) continue
+                        when (sentence[0]) {
+                            "!re" -> {
+                                val map = parseApiSentenceAttributes(sentence)
+                                if (map.isNotEmpty()) {
+                                    usageRows.add(map)
+                                }
+                            }
+                            "!done" -> {
+                                activeStreamTag = null
+                                break
+                            }
+                            "!trap", "!fatal" -> {
+                                activeStreamTag = null
+                                break
+                            }
+                        }
+                    }
+                } finally {
+                    // CRITICAL: Always send /cancel so RouterOS stops frequency-usage cleanly
+                    // even when the coroutine is cancelled or times out.
+                    sendCancelLocked()
+                    if (activeStreamTag != null) {
+                        // Brief drain (max ~500ms) for !done acknowledgment
+                        val drainDeadline = System.currentTimeMillis() + 500L
+                        runCatching {
+                            socket.soTimeout = 250
+                            while (System.currentTimeMillis() < drainDeadline) {
+                                val s = readSentence(inStream)
+                                if (s.isNotEmpty() && (s[0] == "!done" || s[0] == "!fatal")) {
+                                    break
+                                }
+                            }
+                        }
+                        activeStreamTag = null
+                    }
+                }
+
+                com.example.data.wifi.remote.RawMikrotikSpectrumPayload(
+                    interfaceName = ifaceName,
+                    isWifiWave2 = isWifiWave2,
+                    allInterfaceNames = interfaces.mapNotNull { it["name"]?.trim()?.takeIf(String::isNotBlank) },
+                    interfaceConfigRow = selectedInterface,
+                    monitorRow = monitorRows.firstOrNull().orEmpty(),
+                    frequencyUsageRows = usageRows
+                )
+            } finally {
+                sendCancelLocked()
+                runCatching { inStream.close() }
+                runCatching { outStream.close() }
+                runCatching { socket.close() }
+            }
+        }
+    }
+
+    private fun parseApiSentenceAttributes(sentence: List<String>): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        for (i in 1 until sentence.size) {
+            val word = sentence[i]
+            if (word.startsWith("=")) {
+                val eq = word.indexOf('=', 1)
+                if (eq > 1) {
+                    map[word.substring(1, eq)] = word.substring(eq + 1)
+                }
+            }
+        }
+        return map
+    }
+
+    /**
      * Executes a remote SSH command through the main MikroTik router using `/system/ssh-exec`.
      * Enables reaching APs (Ubiquiti airOS / OpenWrt) located on isolated management subnets.
      */

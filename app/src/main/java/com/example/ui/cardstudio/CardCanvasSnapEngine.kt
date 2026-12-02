@@ -57,8 +57,49 @@ enum class CardCanvasElement(
         LOGO -> template.copy(showLogo = false)
     }
 
+    fun showOn(template: CardTemplate): CardTemplate = when (this) {
+        PRICE -> template.copy(showPrice = true, priceLayout = template.priceLayout.copy(isVisible = true))
+        NETWORK -> template.copy(showNetworkName = true, networkLayout = template.networkLayout.copy(isVisible = true))
+        CODE_BOX -> template.copy(showCredentials = true, codeBoxLayout = template.codeBoxLayout.copy(isVisible = true))
+        QR -> template.copy(showQrCode = true, qrCodeLayout = template.qrCodeLayout.copy(isVisible = true))
+        META -> template.copy(showValidity = true, metaLayout = template.metaLayout.copy(isVisible = true))
+        PHONE -> template.copy(showSupportPhone = true, supportPhoneLayout = template.supportPhoneLayout.copy(isVisible = true))
+        DATE -> template.copy(showCreationDate = true, creationDateLayout = template.creationDateLayout.copy(isVisible = true))
+        SERIAL -> template.copy(showSerialNumber = true, serialLayout = template.serialLayout.copy(isVisible = true))
+        LOGO -> template.copy(showLogo = true, logoLayout = template.logoLayout.copy(isVisible = true))
+    }
+
     companion object {
         fun fromKey(key: String?): CardCanvasElement? = entries.firstOrNull { it.key == key }
+
+        fun hiddenElementsOn(template: CardTemplate): List<CardCanvasElement> = entries.filter { element ->
+            if (element == LOGO && template.logoImagePath.isNullOrBlank()) {
+                false
+            } else {
+                !element.isEnabledOn(template)
+            }
+        }
+
+        fun showAllOn(template: CardTemplate): CardTemplate = template.copy(
+            showPrice = true,
+            showNetworkName = true,
+            showCredentials = true,
+            showQrCode = true,
+            showValidity = true,
+            showSupportPhone = true,
+            showCreationDate = true,
+            showSerialNumber = true,
+            showLogo = !template.logoImagePath.isNullOrBlank(),
+            priceLayout = template.priceLayout.copy(isVisible = true),
+            networkLayout = template.networkLayout.copy(isVisible = true),
+            codeBoxLayout = template.codeBoxLayout.copy(isVisible = true),
+            qrCodeLayout = template.qrCodeLayout.copy(isVisible = true),
+            metaLayout = template.metaLayout.copy(isVisible = true),
+            supportPhoneLayout = template.supportPhoneLayout.copy(isVisible = true),
+            creationDateLayout = template.creationDateLayout.copy(isVisible = true),
+            serialLayout = template.serialLayout.copy(isVisible = true),
+            logoLayout = template.logoLayout.copy(isVisible = true)
+        )
     }
 }
 

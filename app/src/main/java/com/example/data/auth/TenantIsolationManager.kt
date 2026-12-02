@@ -171,8 +171,9 @@ object TenantIsolationManager {
     ) = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext ?: context
 
-        // 1. Stop realtime listeners & clear notification cache
+        // 1. Stop realtime listeners & clear in-memory caches immediately
         runCatching { notificationRepository?.clearLocalCacheAndStop() }
+        runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
 
         // 2. Atomically reset Room database to a pristine IFRS empty state
         db.withTransaction {
@@ -198,7 +199,7 @@ object TenantIsolationManager {
             sdb.execSQL("DELETE FROM fiscal_periods")
             sdb.execSQL("DELETE FROM currency_rates")
             sdb.execSQL("DELETE FROM number_sequences")
-            sdb.execSQL("DELETE FROM audit_logs")
+            sdb.execSQL("DELETE FROM audit_log")
             sdb.execSQL("DELETE FROM idempotency_keys")
             sdb.execSQL("DELETE FROM ai_training_examples")
             sdb.execSQL("DELETE FROM organizations")
@@ -212,6 +213,7 @@ object TenantIsolationManager {
         runCatching { networkRepository?.resetForNewTenant() }
         runCatching { routerProfilesRepository?.resetForNewTenant() }
         runCatching { cardStudioRepository?.resetForNewTenant() }
+        runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
 
         // 4. Delete any leftover tenant JSON files and directories
         TENANT_JSON_FILES.forEach { fileName ->

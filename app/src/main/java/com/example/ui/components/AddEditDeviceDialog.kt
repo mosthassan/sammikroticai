@@ -132,7 +132,9 @@ fun AddEditDeviceDialog(
     var model by remember { mutableStateOf(device?.model ?: "MikroTik RouterBOARD") }
     var deviceType by remember { mutableStateOf(device?.deviceType ?: DeviceType.ACCESS_POINT) }
     var vendor by remember { mutableStateOf(device?.vendor ?: DeviceVendorProtocol.MIKROTIK_ROUTEROS) }
+    var userManuallyPickedVendor by remember { mutableStateOf(isEditingExisting) }
     var managementPortText by remember { mutableStateOf(device?.managementPort?.toString() ?: vendor.defaultPort.toString()) }
+    var webManagementPortText by remember { mutableStateOf((device?.webManagementPort ?: 80).toString()) }
     var interfaceName by remember { mutableStateOf(device?.interfaceName ?: "bridge-LAN") }
     var subnet by remember { mutableStateOf(defaultSubnet) }
     var credentials by remember { mutableStateOf(device?.credentials ?: "admin") }
@@ -141,6 +143,19 @@ fun AddEditDeviceDialog(
     var showPasswordRevealConfirm by remember { mutableStateOf(false) }
     var towerLocation by remember { mutableStateOf(device?.towerLocation ?: "") }
     var macAddress by remember { mutableStateOf(if (isCloning) "" else device?.macAddress.orEmpty()) }
+    val detectedOuiVendor = remember(macAddress) {
+        com.example.data.network.OuiVendorLookup.lookupVendor(macAddress)
+            .takeIf { it != com.example.data.network.OuiVendorLookup.UNKNOWN_VENDOR_AR }
+    }
+    val suggestedVendorProtocol = remember(macAddress, model) {
+        com.example.data.network.OuiVendorLookup.suggestVendorProtocol(macAddress, model)
+    }
+    LaunchedEffect(suggestedVendorProtocol) {
+        if (!userManuallyPickedVendor && suggestedVendorProtocol != null && suggestedVendorProtocol != vendor) {
+            vendor = suggestedVendorProtocol
+            managementPortText = suggestedVendorProtocol.defaultPort.toString()
+        }
+    }
     var frequency by remember { mutableStateOf(device?.frequency ?: "5500 MHz") }
     var notes by remember { mutableStateOf(device?.notes.orEmpty()) }
     var status by remember {
@@ -577,6 +592,7 @@ fun AddEditDeviceDialog(
                                     border = BorderStroke(1.dp, if (isSelected) MikroTikCyan else CyberBorder),
                                     modifier = Modifier
                                         .clickable {
+                                            userManuallyPickedVendor = true
                                             vendor = protocol
                                             managementPortText = protocol.defaultPort.toString()
                                         }
@@ -591,6 +607,71 @@ fun AddEditDeviceDialog(
                                     )
                                 }
                             }
+                        }
+
+                        if (suggestedVendorProtocol != null) {
+                            val ouiLabel = detectedOuiVendor?.let { "الشركة المصنّعة: $it • " }.orEmpty()
+                            Surface(
+                                color = SemanticIncomeGreen.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        vendor = suggestedVendorProtocol
+                                        managementPortText = suggestedVendorProtocol.defaultPort.toString()
+                                        userManuallyPickedVendor = true
+                                    }
+                                    .testTag("badge_oui_vendor_suggestion")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${ouiLabel}اقتراح تلقائي عبر OUI: ${suggestedVendorProtocol.labelArabic}",
+                                        color = SemanticIncomeGreen,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (vendor != suggestedVendorProtocol) {
+                                        Text(
+                                            text = "تطبيق",
+                                            color = MikroTikCyan,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (vendor == DeviceVendorProtocol.OPENWRT_KASDA ||
+                            vendor == DeviceVendorProtocol.UBIQUITI_AIROS ||
+                            vendor == DeviceVendorProtocol.GENERIC_WEB
+                        ) {
+                            OutlinedTextField(
+                                value = webManagementPortText,
+                                onValueChange = { webManagementPortText = it.filter { ch -> ch.isDigit() } },
+                                label = { Text("منفذ واجهة الويب للفحص عن بُعد (HTTP Port - الافتراضي 80)") },
+                                placeholder = { Text("80", color = TextMutedDark, fontSize = 12.sp) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("input_device_web_port"),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = MikroTikCyan,
+                                    unfocusedBorderColor = CyberBorder,
+                                    focusedTextColor = TextPrimaryDark,
+                                    unfocusedTextColor = TextPrimaryDark,
+                                    focusedContainerColor = CyberDarkCardElevated,
+                                    unfocusedContainerColor = CyberDarkCardElevated
+                                ),
+                                singleLine = true
+                            )
                         }
                     }
 
@@ -844,7 +925,7 @@ fun AddEditDeviceDialog(
                                     interfaceName = interfaceName.trim().ifBlank { "bridge-LAN" },
                                     frequency = frequency.trim(),
                                     channelWidth = device?.channelWidth ?: "20/40 MHz",
-                                    webManagementPort = device?.webManagementPort ?: 80,
+                                    webManagementPort = webManagementPortText.toIntOrNull()?.takeIf { it in 1..65535 } ?: (device?.webManagementPort ?: 80),
                                     status = if (isNewOrIpChanged) DeviceStatus.UNCHECKED else status,
                                     pingLatencyMs = if (isNewOrIpChanged) null else device?.pingLatencyMs,
                                     lastCheckedTime = if (isNewOrIpChanged) "لم يُفحص بعد" else (device?.lastCheckedTime ?: "لم يُفحص بعد"),

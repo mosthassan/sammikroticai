@@ -107,4 +107,43 @@ class CardStudioUndoAndSnapTest {
         assertEquals(0.22f, siblingSnap.snappedXRatio, 0.0001f)
         assertEquals(0.14f, siblingSnap.snappedYRatio, 0.0001f)
     }
+
+    @Test
+    fun hideAndRestoreElements_restoresCodeBoxDateAndAllElementsCleanly() {
+        val base = CardTemplate(id = "tpl-vis")
+        assertTrue(CardCanvasElement.hiddenElementsOn(base).isEmpty())
+
+        val hiddenCodeAndDate = CardCanvasElement.DATE.hideOn(
+            CardCanvasElement.CODE_BOX.hideOn(base)
+        )
+        val hiddenList = CardCanvasElement.hiddenElementsOn(hiddenCodeAndDate)
+        assertTrue(hiddenList.contains(CardCanvasElement.CODE_BOX))
+        assertTrue(hiddenList.contains(CardCanvasElement.DATE))
+        assertFalse(CardCanvasElement.CODE_BOX.isEnabledOn(hiddenCodeAndDate))
+
+        val restoredCode = CardCanvasElement.CODE_BOX.showOn(hiddenCodeAndDate)
+        assertTrue(CardCanvasElement.CODE_BOX.isEnabledOn(restoredCode))
+        assertFalse(CardCanvasElement.DATE.isEnabledOn(restoredCode))
+
+        val restoredAll = CardCanvasElement.showAllOn(hiddenCodeAndDate)
+        assertTrue(CardCanvasElement.hiddenElementsOn(restoredAll).isEmpty())
+        assertTrue(CardCanvasElement.CODE_BOX.isEnabledOn(restoredAll))
+        assertTrue(CardCanvasElement.DATE.isEnabledOn(restoredAll))
+    }
+
+    @Test
+    fun codeBoxStyles_exposesAll10ReadyDesignsAndCustomSpacingColors() {
+        assertEquals(10, com.example.data.card.CodeBoxStyle.entries.size)
+        val custom = CardTemplate(
+            codeBoxStyle = com.example.data.card.CodeBoxStyle.DOUBLE_FRAME,
+            codeDigitSpacingEm = 0.28f,
+            codeBoxBgColorHex = 0xFFFFFFFF,
+            codeBoxBorderColorHex = 0xFFEAB308,
+            backgroundFitFullImage = true
+        )
+        assertEquals(0.28f, custom.codeDigitSpacingEm, 0.0001f)
+        assertEquals(0xFFFFFFFFL, custom.codeBoxBgColorHex)
+        assertEquals(0xFFEAB308L, custom.codeBoxBorderColorHex)
+        assertTrue(custom.backgroundFitFullImage)
+    }
 }

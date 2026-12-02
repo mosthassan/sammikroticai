@@ -1,0 +1,84 @@
+package com.example.data.wifi.remote
+
+import com.example.data.auth.AppUserRole
+import com.example.data.auth.RoleAccessPolicy
+import com.example.data.network.DeviceVendorProtocol
+import com.example.data.network.RouterConnectionProfile
+import com.example.data.wifi.WifiBand
+import kotlinx.coroutines.CancellationException
+
+/**
+ * Unified entry point for Remote Spectrum & Noise Analysis across MikroTik, OpenWrt, and Ubiquiti.
+ *
+ * Security invariants enforced unconditionally on every call:
+ * 1. RBAC: Strictly restricted to [AppUserRole.NETWORK_OWNER] via [RoleAccessPolicy].
+ * 2. Private LAN only: Enforces [PrivateIpGuard.requirePrivateIpv4] (RFC1918) before any I/O.
+ * 3. Secret hygiene: Strips passwords/session tokens/cookies from any thrown error messages.
+ * 4. Tenant-safe memory cache: Stores sanitized snapshots in [RemoteSpectrumSessionCache].
+ */
+object RemoteSpectrumProvider {
+
+    suspend fun scanRemoteDevice(
+        target: RemoteScanTarget,
+        band: WifiBand,
+        activeRole: AppUserRole,
+        mainRouterProfile: RouterConnectionProfile? = null,
+        httpTransport: LanHttpTransport = PrivateLanHttpClient
+    ): Result<RemoteSpectrumResult> {
+        if (!RoleAccessPolicy.canAccessRemoteSpectrum(activeRole)) {
+            return Result.failure(
+                SecurityException("ميزة فحص الطيف عن بُعد حصرية لمالك الشبكة (NETWORK_OWNER) فقط.")
+            )
+        }
+
+        val sensitiveTokens = listOfNotNull(
+            target.resolveCredentialPassword().takeIf { it.isNotBlank() },
+            mainRouterProfile?.password?.takeIf { it.isNotBlank() }
+        )
+
+        return try {
+            PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
+
+            val result = when (target.vendor) {
+                DeviceVendorProtocol.MIKROTIK_ROUTEROS -> {
+                    MikrotikRemoteSpectrumAdapter.scan(
+                        target = target,
+                        band = band,
+                        durationMs = 3_500L
+                    )
+                }
+                DeviceVendorProtocol.OPENWRT_KASDA -> {
+                    OpenWrtUbusSpectrumAdapter.scan(
+                        target = target,
+                        band = band,
+                        mainRouterProfile = mainRouterProfile,
+                        httpTransport = httpTransport
+                    )
+                }
+                DeviceVendorProtocol.UBIQUITI_AIROS -> {
+                    UbiquitiAirOsSpectrumAdapter.scan(
+                        target = target,
+                        band = band,
+                        mainRouterProfile = mainRouterProfile,
+                        httpTransport = httpTransport
+                    )
+                }
+                DeviceVendorProtocol.GENERIC_WEB -> {
+                    throw IllegalArgumentException(
+                        "نوع الجهاز محدد كـ (جهاز عام). يرجى تحديد نوع النظام (MikroTik أو OpenWrt أو Ubiquiti) من شاشة الأجهزة لتفعيل الفحص عن بُعد."
+                    )
+                }
+            }
+
+            RemoteSpectrumSessionCache.put(result)
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val safeMsg = RemoteSecretSanitizer.sanitizeErrorMessage(e, sensitiveTokens)
+            Result.failure(
+                if (e is SecurityException) SecurityException(safeMsg) else IllegalStateException(safeMsg)
+            )
+        }
+    }
+}

@@ -440,6 +440,12 @@ fun CardStudioScreen(
                     onHideElement = { element ->
                         viewModel.updateEditingTemplate(element.hideOn(template), recordUndo = true)
                     },
+                    onRestoreElement = { element ->
+                        viewModel.updateEditingTemplate(element.showOn(template), recordUndo = true)
+                    },
+                    onShowAllElements = {
+                        viewModel.updateEditingTemplate(CardCanvasElement.showAllOn(template), recordUndo = true)
+                    },
                     onResetPositions = { viewModel.resetAllElementPositions() },
                     previewSeparatePassword = previewSeparatePassword
                 )
@@ -507,6 +513,9 @@ fun CardStudioScreen(
                 template = template,
                 onUpdateTemplate = { viewModel.updateEditingTemplate(it) },
                 onToggleCodeOnly = { viewModel.toggleStudioCodeOnlyMode() },
+                onShowAllElements = {
+                    viewModel.updateEditingTemplate(CardCanvasElement.showAllOn(template), recordUndo = true)
+                },
                 onDismiss = { activeTool = null }
             )
         }
@@ -539,6 +548,9 @@ fun CardStudioScreen(
                 onUpdateOverlayAlpha = { alpha ->
                     viewModel.updateEditingTemplate(template.copy(overlayAlpha = alpha), recordUndo = false)
                 },
+                onToggleBackgroundFitFull = { fitFull ->
+                    viewModel.updateEditingTemplate(template.copy(backgroundFitFullImage = fitFull), recordUndo = true)
+                },
                 onDismiss = { activeTool = null }
             )
         }
@@ -548,7 +560,8 @@ fun CardStudioScreen(
                 template = template,
                 previewSeparatePassword = previewSeparatePassword,
                 onSelectCodeBoxStyle = { viewModel.applyCodeBoxStyle(it) },
-                onUpdateTemplate = { viewModel.updateEditingTemplate(it) },
+                onUpdateTemplate = { viewModel.updateEditingTemplate(it, recordUndo = true) },
+                onUpdateTemplateLive = { viewModel.updateEditingTemplate(it, recordUndo = false) },
                 onTogglePreviewSeparatePassword = { previewSeparatePassword = it },
                 onDismiss = { activeTool = null }
             )

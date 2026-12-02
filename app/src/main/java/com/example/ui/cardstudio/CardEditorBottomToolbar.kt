@@ -79,9 +79,10 @@ enum class CardEditorTool(
 }
 
 private val STUDIO_SWATCHES: List<Long> = listOf(
-    0xFF00F0FF, 0xFF0284C7, 0xFF2563EB, 0xFF10B981,
-    0xFFEAB308, 0xFFEA580C, 0xFFF43F5E, 0xFFA855F7,
-    0xFF080318, 0xFF0F172A, 0xFF1E293B, 0xFFFFFFFF
+    0xFF000000, 0xFF0F172A, 0xFF1E293B, 0xFFFFFFFF,
+    0xFFF8FAFC, 0xFF00F0FF, 0xFF0284C7, 0xFF2563EB,
+    0xFF10B981, 0xFFEAB308, 0xFFEA580C, 0xFFDC2626,
+    0xFFA855F7, 0xFF080318
 )
 
 /**
@@ -150,7 +151,7 @@ fun CardEditorBottomToolbar(
 }
 
 /**
- * Tool Sheet: Texts & Layer Visibility Switches.
+ * Tool Sheet: Texts & Complete Layer Visibility Controls (all 9 elements + Show All).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -158,6 +159,7 @@ fun CardTextsEditorSheet(
     template: CardTemplate,
     onUpdateTemplate: (CardTemplate) -> Unit,
     onToggleCodeOnly: () -> Unit,
+    onShowAllElements: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -175,18 +177,30 @@ fun CardTextsEditorSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Text("نصوص وعناصر الكرت", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("نصوص وعناصر الكرت", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                OutlinedButton(
+                    onClick = onShowAllElements,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_sheet_show_all_elements")
+                ) {
+                    Text("إظهار كافة العناصر", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
                 OutlinedButton(
                     onClick = onToggleCodeOnly,
-                    modifier = Modifier.testTag("btn_toggle_code_only_mode")
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_toggle_code_only_mode")
                 ) {
                     Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text("وضع الكود فقط", fontSize = 11.5.sp)
                 }
             }
@@ -239,25 +253,81 @@ fun CardTextsEditorSheet(
             }
 
             HorizontalDivider()
-            Text("إظهار / إخفاء العناصر", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+            Text("إظهار / إخفاء جميع عناصر الكرت", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
 
-            ToggleSettingRow("إظهار اسم الشبكة", template.showNetworkName) {
-                onUpdateTemplate(template.copy(showNetworkName = it))
+            ToggleSettingRow("إظهار صندوق الكود", template.showCredentials && template.codeBoxLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showCredentials = enabled,
+                        codeBoxLayout = template.codeBoxLayout.copy(isVisible = true)
+                    )
+                )
             }
-            ToggleSettingRow("إظهار شارة السعر", template.showPrice) {
-                onUpdateTemplate(template.copy(showPrice = it))
+            ToggleSettingRow("إظهار رمز QR", template.showQrCode && template.qrCodeLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showQrCode = enabled,
+                        qrCodeLayout = template.qrCodeLayout.copy(isVisible = true)
+                    )
+                )
             }
-            ToggleSettingRow("إظهار السعة والصلاحية", template.showValidity) {
-                onUpdateTemplate(template.copy(showValidity = it))
+            ToggleSettingRow("إظهار اسم الشبكة", template.showNetworkName && template.networkLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showNetworkName = enabled,
+                        networkLayout = template.networkLayout.copy(isVisible = true)
+                    )
+                )
             }
-            ToggleSettingRow("إظهار هاتف الدعم", template.showSupportPhone) {
-                onUpdateTemplate(template.copy(showSupportPhone = it))
+            ToggleSettingRow("إظهار شارة السعر", template.showPrice && template.priceLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showPrice = enabled,
+                        priceLayout = template.priceLayout.copy(isVisible = true)
+                    )
+                )
             }
-            ToggleSettingRow("إظهار تاريخ الإصدار", template.showCreationDate) {
-                onUpdateTemplate(template.copy(showCreationDate = it))
+            ToggleSettingRow("إظهار السعة والصلاحية", template.showValidity && template.metaLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showValidity = enabled,
+                        metaLayout = template.metaLayout.copy(isVisible = true)
+                    )
+                )
             }
-            ToggleSettingRow("إظهار الرقم التسلسلي (#)", template.showSerialNumber) {
-                onUpdateTemplate(template.copy(showSerialNumber = it))
+            ToggleSettingRow("إظهار هاتف الدعم", template.showSupportPhone && template.supportPhoneLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showSupportPhone = enabled,
+                        supportPhoneLayout = template.supportPhoneLayout.copy(isVisible = true)
+                    )
+                )
+            }
+            ToggleSettingRow("إظهار تاريخ الإصدار", template.showCreationDate && template.creationDateLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showCreationDate = enabled,
+                        creationDateLayout = template.creationDateLayout.copy(isVisible = true)
+                    )
+                )
+            }
+            ToggleSettingRow("إظهار الرقم التسلسلي (#)", template.showSerialNumber && template.serialLayout.isVisible) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showSerialNumber = enabled,
+                        serialLayout = template.serialLayout.copy(isVisible = true)
+                    )
+                )
+            }
+            if (!template.logoImagePath.isNullOrBlank()) {
+                ToggleSettingRow("إظهار شعار الشبكة", template.showLogo && template.logoLayout.isVisible) { enabled ->
+                    onUpdateTemplate(
+                        template.copy(
+                            showLogo = enabled,
+                            logoLayout = template.logoLayout.copy(isVisible = true)
+                        )
+                    )
+                }
             }
         }
     }
@@ -392,6 +462,7 @@ fun CardBackgroundEditorSheet(
     onRemoveBackgroundImage: () -> Unit,
     onApplyPhotoshopOverlayMode: () -> Unit,
     onUpdateOverlayAlpha: (Float) -> Unit,
+    onToggleBackgroundFitFull: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -469,6 +540,12 @@ fun CardBackgroundEditorSheet(
                     }
 
                     if (!template.customBackgroundImagePath.isNullOrBlank()) {
+                        ToggleSettingRow(
+                            label = "احتواء كامل صورة الخلفية بدون قص الحواف",
+                            checked = template.backgroundFitFullImage,
+                            onCheckedChange = onToggleBackgroundFitFull
+                        )
+
                         OutlinedButton(
                             onClick = onApplyPhotoshopOverlayMode,
                             modifier = Modifier
@@ -517,7 +594,8 @@ fun CardBackgroundEditorSheet(
 }
 
 /**
- * Tool Sheet: Code Box Styles (all 5 variants), QR Code settings, and Separate Password preview.
+ * Tool Sheet: 10 Code Box Styles, Digit Size, Digit Spacing, Box Dimensions,
+ * Full Box Fill/Border/Text Color Controls, QR Code settings, and Separate Password preview.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -526,6 +604,7 @@ fun CardCodeAndQrSheet(
     previewSeparatePassword: Boolean,
     onSelectCodeBoxStyle: (CodeBoxStyle) -> Unit,
     onUpdateTemplate: (CardTemplate) -> Unit,
+    onUpdateTemplateLive: (CardTemplate) -> Unit,
     onTogglePreviewSeparatePassword: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -544,9 +623,22 @@ fun CardCodeAndQrSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("نمط صندوق الكود ورمز QR", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("تصميم صندوق الكود والأرقام وQR", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
-            Text("نمط صندوق الكود (5 أنماط متطابقة في PDF)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            ToggleSettingRow(
+                label = "إظهار صندوق الكود على الكرت",
+                checked = template.showCredentials && template.codeBoxLayout.isVisible
+            ) { enabled ->
+                onUpdateTemplate(
+                    template.copy(
+                        showCredentials = enabled,
+                        codeBoxLayout = template.codeBoxLayout.copy(isVisible = true)
+                    )
+                )
+            }
+
+            // 10 Ready-Made Code Box Styles
+            Text("شكل صندوق الكود (10 تصاميم جاهزة مطابقة لـ PDF)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -556,7 +648,7 @@ fun CardCodeAndQrSheet(
                     FilterChip(
                         selected = template.codeBoxStyle == style,
                         onClick = { onSelectCodeBoxStyle(style) },
-                        label = { Text(style.displayNameAr, fontSize = 12.sp) },
+                        label = { Text(style.displayNameAr, fontSize = 11.5.sp) },
                         modifier = Modifier.testTag("code_style_${style.name.lowercase()}")
                     )
                 }
@@ -564,11 +656,137 @@ fun CardCodeAndQrSheet(
 
             HorizontalDivider()
 
+            // Flexible Code Digit Size, Digit Spacing, and Box Width/Height Sliders
+            Text("حجم الأرقام وتباعدها وأبعاد الصندوق", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+
+            LabeledSliderRow(
+                label = "حجم أرقام الكود",
+                valueLabel = "${(template.codeBoxLayout.fontSizeScale * 100).roundToInt()}%",
+                value = template.codeBoxLayout.fontSizeScale.coerceIn(0.55f, 2.2f),
+                valueRange = 0.55f..2.2f,
+                testTag = "slider_code_font_size",
+                onValueChange = { nextScale ->
+                    // Gently expand box height alongside larger digit scale so digits visibly grow larger
+                    val minRecommendedHeight = (0.18f + (nextScale - 0.6f) * 0.16f).coerceIn(0.18f, 0.52f)
+                    val nextHeight = maxOf(template.codeBoxLayout.heightRatio, minRecommendedHeight)
+                    onUpdateTemplateLive(
+                        template.copy(
+                            codeBoxLayout = template.codeBoxLayout.copy(
+                                fontSizeScale = nextScale,
+                                heightRatio = if (nextScale < template.codeBoxLayout.fontSizeScale) {
+                                    minRecommendedHeight.coerceAtMost(template.codeBoxLayout.heightRatio)
+                                } else {
+                                    nextHeight
+                                }
+                            )
+                        )
+                    )
+                }
+            )
+
+            LabeledSliderRow(
+                label = "تباعد الأرقام داخل الصندوق",
+                valueLabel = "${(template.codeDigitSpacingEm * 100).roundToInt()}%",
+                value = template.codeDigitSpacingEm.coerceIn(0f, 0.50f),
+                valueRange = 0f..0.50f,
+                testTag = "slider_code_digit_spacing",
+                onValueChange = { spacing ->
+                    onUpdateTemplateLive(template.copy(codeDigitSpacingEm = spacing))
+                }
+            )
+
+            LabeledSliderRow(
+                label = "عرض صندوق الكود",
+                valueLabel = "${(template.codeBoxLayout.widthRatio * 100).roundToInt()}%",
+                value = template.codeBoxLayout.widthRatio.coerceIn(0.28f, 0.96f),
+                valueRange = 0.28f..0.96f,
+                testTag = "slider_code_box_width",
+                onValueChange = { wRatio ->
+                    onUpdateTemplateLive(
+                        template.copy(codeBoxLayout = template.codeBoxLayout.copy(widthRatio = wRatio))
+                    )
+                }
+            )
+
+            LabeledSliderRow(
+                label = "ارتفاع صندوق الكود",
+                valueLabel = "${(template.codeBoxLayout.heightRatio * 100).roundToInt()}%",
+                value = template.codeBoxLayout.heightRatio.coerceIn(0.14f, 0.58f),
+                valueRange = 0.14f..0.58f,
+                testTag = "slider_code_box_height",
+                onValueChange = { hRatio ->
+                    onUpdateTemplateLive(
+                        template.copy(codeBoxLayout = template.codeBoxLayout.copy(heightRatio = hRatio))
+                    )
+                }
+            )
+
+            ToggleSettingRow(
+                label = "أرقام عريضة (Bold) لوضوح فائق بالطباعة",
+                checked = template.codeBoxLayout.isBold
+            ) { bold ->
+                onUpdateTemplate(template.copy(codeBoxLayout = template.codeBoxLayout.copy(isBold = bold)))
+            }
+
+            HorizontalDivider()
+
+            // Full User Color Control for Code Box Fill, Border, and Digit Text
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("ألوان صندوق الكود", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                OutlinedButton(
+                    onClick = {
+                        onUpdateTemplate(
+                            template.copy(
+                                codeBoxBgColorHex = null,
+                                codeBoxBorderColorHex = null,
+                                codeBoxLayout = template.codeBoxLayout.copy(textColorHex = template.textColorHex)
+                            )
+                        )
+                    },
+                    modifier = Modifier.testTag("btn_reset_code_box_colors")
+                ) {
+                    Text("افتراضي", fontSize = 11.sp)
+                }
+            }
+
+            OptionalColorSwatchRow(
+                title = "لون خلفية الصندوق",
+                selectedHex = template.codeBoxBgColorHex,
+                onSelect = { hex -> onUpdateTemplate(template.copy(codeBoxBgColorHex = hex)) }
+            )
+
+            OptionalColorSwatchRow(
+                title = "لون إطار الصندوق",
+                selectedHex = template.codeBoxBorderColorHex,
+                onSelect = { hex -> onUpdateTemplate(template.copy(codeBoxBorderColorHex = hex)) }
+            )
+
+            ColorSwatchRow(
+                title = "لون نص الأرقام داخل الصندوق",
+                selectedHex = template.codeBoxLayout.textColorHex,
+                onSelect = { hex ->
+                    onUpdateTemplate(
+                        template.copy(codeBoxLayout = template.codeBoxLayout.copy(textColorHex = hex))
+                    )
+                }
+            )
+
+            HorizontalDivider()
+
             ToggleSettingRow(
                 label = "إظهار رمز QR (معيار ISO/IEC 18004)",
-                checked = template.showQrCode
+                checked = template.showQrCode && template.qrCodeLayout.isVisible
             ) { enabled ->
-                onUpdateTemplate(template.copy(showQrCode = enabled))
+                onUpdateTemplate(
+                    template.copy(
+                        showQrCode = enabled,
+                        qrCodeLayout = template.qrCodeLayout.copy(isVisible = true)
+                    )
+                )
             }
 
             if (template.showQrCode) {
@@ -594,6 +812,71 @@ fun CardCodeAndQrSheet(
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun LabeledSliderRow(
+    label: String,
+    valueLabel: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    testTag: String,
+    onValueChange: (Float) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(text = valueLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = BrandCyanPrimary)
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            modifier = Modifier.testTag(testTag)
+        )
+    }
+}
+
+@Composable
+private fun OptionalColorSwatchRow(
+    title: String,
+    selectedHex: Long?,
+    onSelect: (Long?) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(text = title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = selectedHex == null,
+                onClick = { onSelect(null) },
+                label = { Text("تلقائي", fontSize = 11.sp) }
+            )
+            STUDIO_SWATCHES.forEach { hex ->
+                val isSelected = hex == selectedHex
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(Color(hex))
+                        .border(
+                            width = if (isSelected) 3.dp else 1.dp,
+                            color = if (isSelected) BrandCyanPrimary else MaterialTheme.colorScheme.outline,
+                            shape = CircleShape
+                        )
+                        .clickable { onSelect(hex) }
+                )
+            }
         }
     }
 }

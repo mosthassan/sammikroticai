@@ -95,6 +95,7 @@ import com.example.data.wifi.ScanRefreshInterval
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiSecurityType
+import com.example.data.wifi.remote.SpectrumScanSource
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
@@ -120,8 +121,9 @@ fun WifiSpectrumScreen(
     var showSectorPickerDialog by remember { mutableStateOf(false) }
     var selectedSectorForConfirm by remember { mutableStateOf<NetworkDevice?>(null) }
 
+    val isRemoteMode = uiState.scanSource == SpectrumScanSource.REMOTE_DEVICE && uiState.canUseRemoteSpectrum
     val remainingFreeScans = if (isPro) Int.MAX_VALUE else licenseManager.remainingFreeSpectrumScans()
-    val isBlurLocked = !isPro && remainingFreeScans <= 0 && !uiState.isScanning
+    val isBlurLocked = !isRemoteMode && !isPro && remainingFreeScans <= 0 && !uiState.isScanning
 
     // Runtime Permission Launcher for FINE_LOCATION and NEARBY_WIFI_DEVICES
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -141,6 +143,7 @@ fun WifiSpectrumScreen(
 
     LaunchedEffect(isPro) {
         viewModel.refreshSubscriptionQuotaState()
+        viewModel.refreshSectors()
     }
 
     Box(modifier = modifier.fillMaxSize().background(CyberDarkCanvas)) {
@@ -154,7 +157,41 @@ fun WifiSpectrumScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        if (!isPro) {
+        // 0. Smart Source Switcher (Local Phone vs Remote Network Device — NETWORK_OWNER only)
+        if (uiState.canUseRemoteSpectrum) {
+            item {
+                SpectrumSourceSwitcherCard(
+                    selectedSource = uiState.scanSource,
+                    canUseRemoteSpectrum = uiState.canUseRemoteSpectrum,
+                    onSelectSource = { viewModel.setScanSource(it) }
+                )
+            }
+        }
+
+        // 0.5. Remote Device Selector & Real Noise Floor Card when Remote Mode is active
+        if (isRemoteMode) {
+            item {
+                RemoteDeviceSelectorCard(
+                    targets = uiState.remoteTargets,
+                    selectedTarget = uiState.selectedRemoteTarget,
+                    selectedBand = uiState.selectedBand,
+                    isScanning = uiState.isRemoteScanning,
+                    errorMessage = uiState.remoteErrorMessage,
+                    onSelectTarget = { viewModel.selectRemoteTarget(it) },
+                    onRefreshTargets = { viewModel.refreshSectors() },
+                    onStartScan = { viewModel.performRemoteScan() },
+                    onCancelScan = { viewModel.cancelRemoteScan() }
+                )
+            }
+
+            uiState.remoteNoiseFloor?.let { noiseSnapshot ->
+                item {
+                    RemoteNoiseFloorCard(snapshot = noiseSnapshot)
+                }
+            }
+        }
+
+        if (!isRemoteMode && !isPro) {
             item {
                 Card(
                     modifier = Modifier
@@ -195,8 +232,8 @@ fun WifiSpectrumScreen(
                 }
             }
         }
-        // 1. Permission Warning Banner if missing
-        if (!uiState.hasPermissions || uiState.scanState is ScanState.NoPermission) {
+        // 1. Permission Warning Banner if missing (Local Phone Mode only)
+        if (!isRemoteMode && (!uiState.hasPermissions || uiState.scanState is ScanState.NoPermission)) {
             item {
                 Card(
                     modifier = Modifier
@@ -254,8 +291,8 @@ fun WifiSpectrumScreen(
             }
         }
 
-        // 1.5. WiFi Disabled Banner
-        if (uiState.scanState is ScanState.WifiDisabled || !uiState.isWifiEnabled) {
+        // 1.5. WiFi Disabled Banner (Local Phone Mode only)
+        if (!isRemoteMode && (uiState.scanState is ScanState.WifiDisabled || !uiState.isWifiEnabled)) {
             item {
                 Card(
                     modifier = Modifier

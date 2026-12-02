@@ -9,15 +9,14 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,6 +25,7 @@ import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
@@ -92,6 +92,8 @@ fun InteractiveCardCanvas(
     onDragElementLayout: (CardCanvasElement, ElementLayout) -> Unit,
     onCommitElementLayout: (CardCanvasElement, ElementLayout) -> Unit,
     onHideElement: (CardCanvasElement) -> Unit,
+    onRestoreElement: (CardCanvasElement) -> Unit,
+    onShowAllElements: () -> Unit,
     onResetPositions: () -> Unit,
     previewSeparatePassword: Boolean = false,
     modifier: Modifier = Modifier
@@ -158,12 +160,26 @@ fun InteractiveCardCanvas(
     val latestSelected by rememberUpdatedState(selectedElement)
     val isThermal = resolvedLayout.isThermal
 
-    val displayAspect = remember(resolvedLayout) {
+    val exactAspect = remember(resolvedLayout) {
         if (resolvedLayout.isThermal) {
-            (resolvedLayout.pageWidthMm / resolvedLayout.pageHeightMm).coerceIn(0.65f, 1.15f)
+            (resolvedLayout.pageWidthMm / resolvedLayout.pageHeightMm.coerceAtLeast(1f)).coerceIn(0.45f, 2.5f)
         } else {
-            resolvedLayout.cardAspectRatio.coerceIn(1.05f, 3.4f)
+            (resolvedLayout.cardWidthMm / resolvedLayout.cardHeightMm.coerceAtLeast(1f)).coerceIn(0.45f, 4.5f)
         }
+    }
+
+    val hiddenElements = remember(
+        template.showCredentials, template.codeBoxLayout.isVisible,
+        template.showQrCode, template.qrCodeLayout.isVisible,
+        template.showPrice, template.priceLayout.isVisible,
+        template.showNetworkName, template.networkLayout.isVisible,
+        template.showValidity, template.metaLayout.isVisible,
+        template.showCreationDate, template.creationDateLayout.isVisible,
+        template.showSupportPhone, template.supportPhoneLayout.isVisible,
+        template.showSerialNumber, template.serialLayout.isVisible,
+        template.showLogo, template.logoLayout.isVisible, template.logoImagePath
+    ) {
+        CardCanvasElement.hiddenElementsOn(template)
     }
 
     Column(
@@ -171,17 +187,26 @@ fun InteractiveCardCanvas(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Card Artwork Stage
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = if (isThermal) 270.dp else 460.dp)
-                .heightIn(max = if (isThermal) 340.dp else 255.dp)
-                .aspectRatio(displayAspect)
-                .shadow(elevation = 10.dp, shape = RoundedCornerShape(14.dp))
-                .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .onSizeChanged { canvasSizePx = it }
+        // Card Artwork Stage — exact physical mm aspect ratio matching Full-Sheet Preview & 300 DPI PDF 1:1
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
+            val maxStageW = minOf(maxWidth, if (isThermal) 270.dp else 480.dp)
+            val maxStageH = if (isThermal) 340.dp else 290.dp
+            val (fittedW, fittedH) = if (maxStageW.value / maxStageH.value > exactAspect) {
+                (maxStageH * exactAspect) to maxStageH
+            } else {
+                maxStageW to (maxStageW / exactAspect)
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(width = fittedW, height = fittedH)
+                    .shadow(elevation = 10.dp, shape = RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .onSizeChanged { canvasSizePx = it }
                 .pointerInput(isThermal) {
                     if (isThermal) return@pointerInput
                     detectTapGestures(
@@ -335,37 +360,46 @@ fun InteractiveCardCanvas(
                 }
             }
         }
+        }
 
-        // Contextual Selected-Element Quick Control Bar (replaces cluttered legacy sliders)
+        // Contextual Selected-Element Quick Control Bar
         if (!isThermal && selectedElement != null && selectedElement.isEnabledOn(template)) {
             val layout = selectedElement.extractLayout(template)
             SelectedElementQuickBar(
                 element = selectedElement,
                 layout = layout,
                 onDecreaseSize = {
-                    val next = if (selectedElement == CardCanvasElement.QR || selectedElement == CardCanvasElement.LOGO) {
-                        layout.copy(
+                    val next = when (selectedElement) {
+                        CardCanvasElement.QR, CardCanvasElement.LOGO -> layout.copy(
                             widthRatio = (layout.widthRatio - 0.03f).coerceAtLeast(0.10f),
                             heightRatio = (layout.heightRatio - 0.04f).coerceAtLeast(0.14f)
                         )
-                    } else {
-                        layout.copy(
-                            fontSizeScale = (layout.fontSizeScale - 0.1f).coerceAtLeast(0.6f),
-                            heightRatio = (layout.heightRatio - 0.02f).coerceAtLeast(0.10f)
+                        CardCanvasElement.CODE_BOX -> layout.copy(
+                            fontSizeScale = (layout.fontSizeScale - 0.12f).coerceAtLeast(0.55f),
+                            heightRatio = (layout.heightRatio - 0.03f).coerceAtLeast(0.14f),
+                            widthRatio = (layout.widthRatio - 0.03f).coerceAtLeast(0.30f)
+                        )
+                        else -> layout.copy(
+                            fontSizeScale = (layout.fontSizeScale - 0.12f).coerceAtLeast(0.55f),
+                            heightRatio = (layout.heightRatio - 0.025f).coerceAtLeast(0.10f)
                         )
                     }
                     onCommitElementLayout(selectedElement, next)
                 },
                 onIncreaseSize = {
-                    val next = if (selectedElement == CardCanvasElement.QR || selectedElement == CardCanvasElement.LOGO) {
-                        layout.copy(
+                    val next = when (selectedElement) {
+                        CardCanvasElement.QR, CardCanvasElement.LOGO -> layout.copy(
                             widthRatio = (layout.widthRatio + 0.03f).coerceAtMost(0.55f),
                             heightRatio = (layout.heightRatio + 0.04f).coerceAtMost(0.75f)
                         )
-                    } else {
-                        layout.copy(
-                            fontSizeScale = (layout.fontSizeScale + 0.1f).coerceAtMost(1.8f),
-                            heightRatio = (layout.heightRatio + 0.02f).coerceAtMost(0.45f)
+                        CardCanvasElement.CODE_BOX -> layout.copy(
+                            fontSizeScale = (layout.fontSizeScale + 0.12f).coerceAtMost(2.2f),
+                            heightRatio = (layout.heightRatio + 0.035f).coerceAtMost(0.58f),
+                            widthRatio = (layout.widthRatio + 0.04f).coerceAtMost(0.95f)
+                        )
+                        else -> layout.copy(
+                            fontSizeScale = (layout.fontSizeScale + 0.12f).coerceAtMost(2.0f),
+                            heightRatio = (layout.heightRatio + 0.025f).coerceAtMost(0.45f)
                         )
                     }
                     onCommitElementLayout(selectedElement, next)
@@ -394,6 +428,68 @@ fun InteractiveCardCanvas(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        // Instant 1-Tap Restore Strip whenever ANY element is hidden (including Code Box, Date, QR, etc.)
+        if (!isThermal && hiddenElements.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("hidden_elements_restore_strip")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "عناصر مخفية — اضغط لإعادة إظهارها فوراً:",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AssistChip(
+                            onClick = onShowAllElements,
+                            label = {
+                                Text(
+                                    text = "إظهار الكل",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BrandCyanPrimary
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Visibility,
+                                    contentDescription = "إظهار كافة العناصر",
+                                    tint = BrandCyanPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            modifier = Modifier.testTag("btn_restore_all_elements")
+                        )
+                        hiddenElements.forEach { hidden ->
+                            AssistChip(
+                                onClick = {
+                                    onRestoreElement(hidden)
+                                    onSelectElement(hidden)
+                                },
+                                label = { Text("+ ${hidden.labelAr}", fontSize = 11.5.sp) },
+                                modifier = Modifier.testTag("btn_restore_element_${hidden.key}")
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

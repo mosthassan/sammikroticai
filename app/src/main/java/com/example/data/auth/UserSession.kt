@@ -120,6 +120,7 @@ object RoleAccessPolicy {
     fun canAccessRouterOsSettings(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessRouterOsTerminal(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessWifiSpectrum(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
+    fun canAccessRemoteSpectrum(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessPartnerEquityAndCapital(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessNetProfitReports(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessPurchasesAndAssets(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER

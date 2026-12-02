@@ -124,16 +124,33 @@ object OuiVendorLookup {
         "C0:B8:E6" to "Ruijie",
         "EC:B9:70" to "Ruijie",
 
-        // Xiaomi
+        // Xiaomi / Redmi (frequently flashed with OpenWrt)
         "0C:1D:AF" to "Xiaomi",
         "28:6C:07" to "Xiaomi",
         "34:CE:00" to "Xiaomi",
         "50:64:2B" to "Xiaomi",
         "64:09:80" to "Xiaomi",
         "78:11:DC" to "Xiaomi",
+        "88:C3:97" to "Xiaomi",
         "9C:99:A0" to "Xiaomi",
         "C4:0B:CB" to "Xiaomi",
         "F8:A4:5F" to "Xiaomi",
+
+        // Kasda Networks (KT series / OpenWrt)
+        "00:1A:2B" to "Kasda",
+        "00:25:68" to "Kasda",
+        "44:94:FC" to "Kasda",
+        "6C:B0:CE" to "Kasda",
+        "90:17:AC" to "Kasda",
+        "C8:51:95" to "Kasda",
+
+        // 360 / Qihoo (360T7M / OpenWrt)
+        "00:E0:4C" to "360 / Qihoo",
+        "10:05:B1" to "360 / Qihoo",
+        "34:96:72" to "360 / Qihoo",
+        "50:FA:84" to "360 / Qihoo",
+        "88:25:93" to "360 / Qihoo",
+        "B8:F8:83" to "360 / Qihoo",
 
         // Cisco
         "00:00:0C" to "Cisco",
@@ -188,4 +205,64 @@ object OuiVendorLookup {
      * Returns true if the MAC belongs to a known ISP/networking equipment manufacturer.
      */
     fun isKnownVendor(rawMac: String?): Boolean = lookupVendor(rawMac) != UNKNOWN_VENDOR_AR
+
+    /**
+     * Automatically suggests the matching [DeviceVendorProtocol] from a device's MAC address (OUI)
+     * and optional model/name hint (e.g., Kasda KT, 360T7M, Xiaomi, LiteBeam, NanoStation, RouterBOARD).
+     */
+    fun suggestVendorProtocol(
+        rawMac: String?,
+        modelHint: String? = null
+    ): DeviceVendorProtocol? {
+        val ouiVendor = lookupVendor(rawMac)
+        if (ouiVendor != UNKNOWN_VENDOR_AR) {
+            when {
+                ouiVendor.equals("MikroTik", ignoreCase = true) ->
+                    return DeviceVendorProtocol.MIKROTIK_ROUTEROS
+                ouiVendor.equals("Ubiquiti", ignoreCase = true) ->
+                    return DeviceVendorProtocol.UBIQUITI_AIROS
+                ouiVendor.equals("Kasda", ignoreCase = true) ||
+                    ouiVendor.contains("360", ignoreCase = true) ||
+                    ouiVendor.equals("Xiaomi", ignoreCase = true) ||
+                    ouiVendor.equals("Totolink", ignoreCase = true) ->
+                    return DeviceVendorProtocol.OPENWRT_KASDA
+            }
+        }
+
+        val hint = modelHint.orEmpty().trim()
+        if (hint.isBlank()) return null
+        return when {
+            hint.contains("MikroTik", ignoreCase = true) ||
+                hint.contains("RouterOS", ignoreCase = true) ||
+                hint.contains("RouterBOARD", ignoreCase = true) ||
+                hint.contains("hAP", ignoreCase = true) ||
+                hint.contains("cAP", ignoreCase = true) ||
+                hint.contains("LHG", ignoreCase = true) ||
+                hint.contains("SXT", ignoreCase = true) ||
+                hint.contains("MantBox", ignoreCase = true) -> DeviceVendorProtocol.MIKROTIK_ROUTEROS
+
+            hint.contains("Ubiquiti", ignoreCase = true) ||
+                hint.contains("UBNT", ignoreCase = true) ||
+                hint.contains("airOS", ignoreCase = true) ||
+                hint.contains("airMAX", ignoreCase = true) ||
+                hint.contains("LiteBeam", ignoreCase = true) ||
+                hint.contains("NanoStation", ignoreCase = true) ||
+                hint.contains("PowerBeam", ignoreCase = true) ||
+                hint.contains("Rocket", ignoreCase = true) ||
+                hint.contains("NanoBeam", ignoreCase = true) -> DeviceVendorProtocol.UBIQUITI_AIROS
+
+            hint.contains("OpenWrt", ignoreCase = true) ||
+                hint.contains("Kasda", ignoreCase = true) ||
+                hint.contains("KT", ignoreCase = false) ||
+                hint.contains("360T7", ignoreCase = true) ||
+                hint.contains("T7M", ignoreCase = true) ||
+                hint.contains("Qihoo", ignoreCase = true) ||
+                hint.contains("Xiaomi", ignoreCase = true) ||
+                hint.contains("Redmi", ignoreCase = true) ||
+                hint.contains("AX3000", ignoreCase = true) ||
+                hint.contains("WR30U", ignoreCase = true) -> DeviceVendorProtocol.OPENWRT_KASDA
+
+            else -> null
+        }
+    }
 }

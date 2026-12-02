@@ -718,7 +718,14 @@ object CardVisualRenderer {
     ) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         if (bgBitmap != null && !bgBitmap.isRecycled && bgBitmap.width > 0 && bgBitmap.height > 0) {
-            drawBitmapCenterCrop(canvas, bgBitmap, rect, paint)
+            if (template.backgroundFitFullImage) {
+                paint.color = template.backgroundColorHex.toInt()
+                paint.style = Paint.Style.FILL
+                canvas.drawRect(rect, paint)
+                drawBitmapAspectFit(canvas, bgBitmap, rect)
+            } else {
+                drawBitmapCenterCrop(canvas, bgBitmap, rect, paint)
+            }
             if (template.overlayAlpha > 0f) {
                 paint.color = Color.BLACK
                 paint.alpha = (template.overlayAlpha * 255f).roundToInt().coerceIn(0, 230)
@@ -763,115 +770,141 @@ object CardVisualRenderer {
     ) {
         val primaryColor = template.primaryColorHex.toInt()
         val accentColor = template.accentColorHex.toInt()
-        val codeColor = template.codeBoxLayout.textColorHex.toInt()
+        val customBg = template.codeBoxBgColorHex?.toInt()
+        val borderColor = template.codeBoxBorderColorHex?.toInt() ?: primaryColor
+        val rawCodeColor = template.codeBoxLayout.textColorHex.toInt()
+        val spacingEm = template.codeDigitSpacingEm.coerceIn(0f, 0.55f)
         val codeFont = if (template.codeBoxLayout.isBold) typography.codeBold else typography.codeRegular
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         val radius = (codeRect.height() * 0.22f).coerceAtLeast(2f)
 
+        // Resolve readable digit color while respecting explicit user choice when custom bg is set
+        fun resolveDigitColor(defaultLightFallback: Int = Color.parseColor("#0F172A")): Int {
+            if (customBg != null) {
+                return rawCodeColor
+            }
+            return if (isCleanWhite && isLightColor(rawCodeColor)) defaultLightFallback else rawCodeColor
+        }
+
+        val tightTextRect = insetRect(codeRect, codeRect.width() * 0.045f, codeRect.height() * 0.06f)
+
         when (template.codeBoxStyle) {
             CodeBoxStyle.MODERN_BOX -> {
                 paint.style = Paint.Style.FILL
-                paint.color = if (isCleanWhite) Color.parseColor("#F8FAFC") else Color.parseColor("#0B1120")
-                paint.alpha = if (isCleanWhite) 255 else 215
+                paint.color = customBg ?: if (isCleanWhite) Color.parseColor("#F8FAFC") else Color.parseColor("#0B1120")
+                paint.alpha = if (customBg != null) Color.alpha(customBg) else if (isCleanWhite) 255 else 220
                 canvas.drawRoundRect(codeRect, radius, radius, paint)
 
                 paint.style = Paint.Style.STROKE
-                paint.color = primaryColor
-                paint.alpha = 235
+                paint.color = borderColor
+                paint.alpha = 240
                 paint.strokeWidth = strokeBase * 1.25f
                 canvas.drawRoundRect(codeRect, radius, radius, paint)
 
                 drawTextInRect(
                     canvas = canvas,
-                    target = insetRect(codeRect, codeRect.width() * 0.08f, codeRect.height() * 0.14f),
+                    target = tightTextRect,
                     text = card.username,
-                    color = if (isCleanWhite && isLightColor(codeColor)) Color.parseColor("#0F172A") else codeColor,
+                    color = resolveDigitColor(),
                     typeface = codeFont,
                     fontScale = template.codeBoxLayout.fontSizeScale,
-                    baseHeightFraction = 0.72f
+                    baseHeightFraction = 0.80f,
+                    letterSpacingEm = spacingEm
                 )
             }
 
             CodeBoxStyle.PILL_BADGE -> {
                 val pillRadius = codeRect.height() / 2f
                 paint.style = Paint.Style.FILL
-                paint.shader = LinearGradient(
-                    codeRect.left, codeRect.top, codeRect.right, codeRect.bottom,
-                    primaryColor, accentColor, Shader.TileMode.CLAMP
-                )
-                paint.alpha = if (isCleanWhite) 38 else 64
+                if (customBg != null) {
+                    paint.color = customBg
+                    paint.alpha = Color.alpha(customBg)
+                } else {
+                    paint.shader = LinearGradient(
+                        codeRect.left, codeRect.top, codeRect.right, codeRect.bottom,
+                        primaryColor, accentColor, Shader.TileMode.CLAMP
+                    )
+                    paint.alpha = if (isCleanWhite) 42 else 72
+                }
                 canvas.drawRoundRect(codeRect, pillRadius, pillRadius, paint)
                 paint.shader = null
 
                 paint.style = Paint.Style.STROKE
-                paint.color = primaryColor
+                paint.color = borderColor
                 paint.alpha = 255
                 paint.strokeWidth = strokeBase * 1.4f
                 canvas.drawRoundRect(codeRect, pillRadius, pillRadius, paint)
 
                 drawTextInRect(
                     canvas = canvas,
-                    target = insetRect(codeRect, codeRect.width() * 0.10f, codeRect.height() * 0.14f),
+                    target = insetRect(codeRect, codeRect.width() * 0.07f, codeRect.height() * 0.07f),
                     text = card.username,
-                    color = if (isCleanWhite && isLightColor(codeColor)) Color.parseColor("#0F172A") else codeColor,
+                    color = resolveDigitColor(),
                     typeface = codeFont,
                     fontScale = template.codeBoxLayout.fontSizeScale,
-                    baseHeightFraction = 0.70f
+                    baseHeightFraction = 0.78f,
+                    letterSpacingEm = spacingEm
                 )
             }
 
             CodeBoxStyle.SPLIT_DIGITS -> {
                 val chars = card.username.toCharArray()
                 val n = chars.size.coerceAtLeast(1)
-                val gap = (codeRect.width() * 0.018f).coerceIn(1f, 6f)
+                val gapFraction = (0.012f + spacingEm * 0.095f).coerceIn(0.01f, 0.07f)
+                val gap = (codeRect.width() * gapFraction).coerceIn(1f, codeRect.width() * 0.45f / n)
                 val boxW = ((codeRect.width() - gap * (n - 1)) / n).coerceAtLeast(2f)
                 val cellRadius = (min(boxW, codeRect.height()) * 0.18f).coerceAtLeast(1.5f)
-                val digitColor = if (isCleanWhite && isLightColor(codeColor)) Color.parseColor("#0F172A") else codeColor
+                val digitColor = resolveDigitColor()
+                val cellFill = customBg ?: if (isCleanWhite) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
 
                 for (i in chars.indices) {
                     val left = codeRect.left + i * (boxW + gap)
                     val cell = RectF(left, codeRect.top, left + boxW, codeRect.bottom)
                     paint.style = Paint.Style.FILL
-                    paint.color = if (isCleanWhite) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-                    paint.alpha = 230
+                    paint.color = cellFill
+                    paint.alpha = if (customBg != null) Color.alpha(customBg) else 235
                     canvas.drawRoundRect(cell, cellRadius, cellRadius, paint)
 
                     paint.style = Paint.Style.STROKE
-                    paint.color = primaryColor
-                    paint.alpha = 200
-                    paint.strokeWidth = strokeBase * 0.9f
+                    paint.color = borderColor
+                    paint.alpha = 220
+                    paint.strokeWidth = strokeBase * 0.95f
                     canvas.drawRoundRect(cell, cellRadius, cellRadius, paint)
 
                     drawTextInRect(
                         canvas = canvas,
-                        target = insetRect(cell, cell.width() * 0.10f, cell.height() * 0.12f),
+                        target = insetRect(cell, cell.width() * 0.06f, cell.height() * 0.07f),
                         text = chars[i].toString(),
                         color = digitColor,
                         typeface = codeFont,
                         fontScale = template.codeBoxLayout.fontSizeScale,
-                        baseHeightFraction = 0.72f
+                        baseHeightFraction = 0.80f
                     )
                 }
             }
 
             CodeBoxStyle.SCRATCH_FOIL -> {
                 paint.style = Paint.Style.FILL
-                paint.shader = LinearGradient(
-                    codeRect.left, codeRect.top, codeRect.right, codeRect.bottom,
-                    Color.parseColor("#E2E8F0"),
-                    Color.parseColor("#CBD5E1"),
-                    Shader.TileMode.CLAMP
-                )
+                if (customBg != null) {
+                    paint.color = customBg
+                    paint.alpha = Color.alpha(customBg)
+                } else {
+                    paint.shader = LinearGradient(
+                        codeRect.left, codeRect.top, codeRect.right, codeRect.bottom,
+                        Color.parseColor("#E2E8F0"),
+                        Color.parseColor("#CBD5E1"),
+                        Shader.TileMode.CLAMP
+                    )
+                }
                 canvas.drawRoundRect(codeRect, radius, radius, paint)
                 paint.shader = null
 
-                // Subtle diagonal security hatch lines
                 val hatchSave = canvas.save()
                 val hatchClip = Path().apply { addRoundRect(codeRect, radius, radius, Path.Direction.CW) }
                 canvas.clipPath(hatchClip)
                 val hatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#94A3B8")
-                    alpha = 70
+                    alpha = 68
                     strokeWidth = strokeBase * 0.7f
                 }
                 val step = max(4f, codeRect.height() * 0.28f)
@@ -883,30 +916,36 @@ object CardVisualRenderer {
                 canvas.restoreToCount(hatchSave)
 
                 paint.style = Paint.Style.STROKE
-                paint.color = Color.parseColor("#64748B")
-                paint.strokeWidth = strokeBase * 1.1f
+                paint.color = template.codeBoxBorderColorHex?.toInt() ?: Color.parseColor("#64748B")
+                paint.strokeWidth = strokeBase * 1.15f
                 canvas.drawRoundRect(codeRect, radius, radius, paint)
 
+                val scratchTextColor = if (customBg != null || !isLightColor(rawCodeColor)) {
+                    rawCodeColor
+                } else {
+                    Color.parseColor("#0F172A")
+                }
                 drawTextInRect(
                     canvas = canvas,
-                    target = insetRect(codeRect, codeRect.width() * 0.08f, codeRect.height() * 0.14f),
+                    target = tightTextRect,
                     text = card.username,
-                    color = Color.parseColor("#0F172A"),
+                    color = scratchTextColor,
                     typeface = codeFont,
                     fontScale = template.codeBoxLayout.fontSizeScale,
-                    baseHeightFraction = 0.72f
+                    baseHeightFraction = 0.80f,
+                    letterSpacingEm = spacingEm
                 )
             }
 
             CodeBoxStyle.TICKET_DASHED -> {
                 paint.style = Paint.Style.FILL
-                paint.color = if (isCleanWhite) Color.WHITE else Color.parseColor("#0F172A")
-                paint.alpha = if (isCleanWhite) 255 else 185
+                paint.color = customBg ?: if (isCleanWhite) Color.WHITE else Color.parseColor("#0F172A")
+                paint.alpha = if (customBg != null) Color.alpha(customBg) else if (isCleanWhite) 255 else 195
                 canvas.drawRoundRect(codeRect, radius * 0.6f, radius * 0.6f, paint)
 
                 paint.style = Paint.Style.STROKE
-                paint.color = primaryColor
-                paint.alpha = 240
+                paint.color = borderColor
+                paint.alpha = 245
                 paint.strokeWidth = strokeBase * 1.15f
                 paint.pathEffect = DashPathEffect(
                     floatArrayOf(max(3f, strokeBase * 3.5f), max(2f, strokeBase * 2.2f)),
@@ -917,12 +956,166 @@ object CardVisualRenderer {
 
                 drawTextInRect(
                     canvas = canvas,
-                    target = insetRect(codeRect, codeRect.width() * 0.08f, codeRect.height() * 0.14f),
+                    target = tightTextRect,
                     text = card.username,
-                    color = if (isCleanWhite && isLightColor(codeColor)) Color.parseColor("#0F172A") else codeColor,
+                    color = resolveDigitColor(),
                     typeface = codeFont,
                     fontScale = template.codeBoxLayout.fontSizeScale,
-                    baseHeightFraction = 0.72f
+                    baseHeightFraction = 0.80f,
+                    letterSpacingEm = spacingEm
+                )
+            }
+
+            CodeBoxStyle.SOLID_CONTRAST -> {
+                val fill = customBg ?: Color.WHITE
+                paint.style = Paint.Style.FILL
+                paint.color = fill
+                paint.alpha = if (customBg != null) Color.alpha(customBg) else 250
+                canvas.drawRoundRect(codeRect, radius, radius, paint)
+
+                if (template.codeBoxBorderColorHex != null) {
+                    paint.style = Paint.Style.STROKE
+                    paint.color = borderColor
+                    paint.alpha = 255
+                    paint.strokeWidth = strokeBase * 1.25f
+                    canvas.drawRoundRect(codeRect, radius, radius, paint)
+                }
+
+                val contrastText = if (customBg == null && isLightColor(rawCodeColor)) {
+                    Color.parseColor("#0F172A")
+                } else {
+                    rawCodeColor
+                }
+                drawTextInRect(
+                    canvas = canvas,
+                    target = tightTextRect,
+                    text = card.username,
+                    color = contrastText,
+                    typeface = codeFont,
+                    fontScale = template.codeBoxLayout.fontSizeScale,
+                    baseHeightFraction = 0.82f,
+                    letterSpacingEm = spacingEm
+                )
+            }
+
+            CodeBoxStyle.DOUBLE_FRAME -> {
+                paint.style = Paint.Style.FILL
+                paint.color = customBg ?: if (isCleanWhite) Color.WHITE else Color.parseColor("#0C0A09")
+                paint.alpha = if (customBg != null) Color.alpha(customBg) else 235
+                canvas.drawRoundRect(codeRect, radius * 0.8f, radius * 0.8f, paint)
+
+                paint.style = Paint.Style.STROKE
+                paint.color = borderColor
+                paint.alpha = 255
+                paint.strokeWidth = strokeBase * 1.35f
+                canvas.drawRoundRect(codeRect, radius * 0.8f, radius * 0.8f, paint)
+
+                val innerInset = max(2.2f, strokeBase * 2.6f)
+                val innerRect = insetRect(codeRect, innerInset, innerInset)
+                if (innerRect.width() > 6f && innerRect.height() > 6f) {
+                    paint.strokeWidth = strokeBase * 0.75f
+                    paint.alpha = 185
+                    canvas.drawRoundRect(innerRect, (radius * 0.55f).coerceAtLeast(1.5f), (radius * 0.55f).coerceAtLeast(1.5f), paint)
+                }
+
+                drawTextInRect(
+                    canvas = canvas,
+                    target = insetRect(codeRect, codeRect.width() * 0.06f, codeRect.height() * 0.09f),
+                    text = card.username,
+                    color = resolveDigitColor(),
+                    typeface = codeFont,
+                    fontScale = template.codeBoxLayout.fontSizeScale,
+                    baseHeightFraction = 0.78f,
+                    letterSpacingEm = spacingEm
+                )
+            }
+
+            CodeBoxStyle.SOFT_GLASS -> {
+                paint.style = Paint.Style.FILL
+                paint.color = customBg ?: if (isCleanWhite) Color.parseColor("#FFFFFF") else Color.parseColor("#0F172A")
+                paint.alpha = if (customBg != null) Color.alpha(customBg).coerceAtMost(190) else 135
+                canvas.drawRoundRect(codeRect, radius * 1.15f, radius * 1.15f, paint)
+
+                paint.style = Paint.Style.STROKE
+                paint.color = template.codeBoxBorderColorHex?.toInt() ?: Color.WHITE
+                paint.alpha = 190
+                paint.strokeWidth = strokeBase * 1.0f
+                canvas.drawRoundRect(codeRect, radius * 1.15f, radius * 1.15f, paint)
+
+                drawTextInRect(
+                    canvas = canvas,
+                    target = tightTextRect,
+                    text = card.username,
+                    color = resolveDigitColor(),
+                    typeface = codeFont,
+                    fontScale = template.codeBoxLayout.fontSizeScale,
+                    baseHeightFraction = 0.80f,
+                    letterSpacingEm = spacingEm
+                )
+            }
+
+            CodeBoxStyle.UNDERLINE_MINIMAL -> {
+                if (customBg != null) {
+                    paint.style = Paint.Style.FILL
+                    paint.color = customBg
+                    paint.alpha = Color.alpha(customBg)
+                    canvas.drawRoundRect(codeRect, radius * 0.5f, radius * 0.5f, paint)
+                }
+
+                val barH = max(2f, codeRect.height() * 0.11f)
+                paint.style = Paint.Style.FILL
+                paint.color = borderColor
+                paint.alpha = 255
+                canvas.drawRoundRect(
+                    RectF(codeRect.left + codeRect.width() * 0.06f, codeRect.bottom - barH, codeRect.right - codeRect.width() * 0.06f, codeRect.bottom),
+                    barH / 2f,
+                    barH / 2f,
+                    paint
+                )
+
+                drawTextInRect(
+                    canvas = canvas,
+                    target = RectF(codeRect.left + codeRect.width() * 0.04f, codeRect.top + codeRect.height() * 0.04f, codeRect.right - codeRect.width() * 0.04f, codeRect.bottom - barH - 1.5f),
+                    text = card.username,
+                    color = resolveDigitColor(),
+                    typeface = codeFont,
+                    fontScale = template.codeBoxLayout.fontSizeScale,
+                    baseHeightFraction = 0.84f,
+                    letterSpacingEm = spacingEm
+                )
+            }
+
+            CodeBoxStyle.RIBBON_BANNER -> {
+                paint.style = Paint.Style.FILL
+                paint.color = customBg ?: if (isCleanWhite) Color.parseColor("#F8FAFC") else Color.parseColor("#111827")
+                paint.alpha = if (customBg != null) Color.alpha(customBg) else 235
+                canvas.drawRoundRect(codeRect, radius * 0.7f, radius * 0.7f, paint)
+
+                val ribbonW = (codeRect.width() * 0.06f).coerceIn(3f, 14f)
+                val ribbonSave = canvas.save()
+                val clip = Path().apply { addRoundRect(codeRect, radius * 0.7f, radius * 0.7f, Path.Direction.CW) }
+                canvas.clipPath(clip)
+                paint.color = borderColor
+                paint.alpha = 255
+                canvas.drawRect(codeRect.left, codeRect.top, codeRect.left + ribbonW, codeRect.bottom, paint)
+                canvas.drawRect(codeRect.right - ribbonW, codeRect.top, codeRect.right, codeRect.bottom, paint)
+                canvas.restoreToCount(ribbonSave)
+
+                paint.style = Paint.Style.STROKE
+                paint.color = borderColor
+                paint.alpha = 180
+                paint.strokeWidth = strokeBase * 0.9f
+                canvas.drawRoundRect(codeRect, radius * 0.7f, radius * 0.7f, paint)
+
+                drawTextInRect(
+                    canvas = canvas,
+                    target = RectF(codeRect.left + ribbonW + 2f, codeRect.top + codeRect.height() * 0.06f, codeRect.right - ribbonW - 2f, codeRect.bottom - codeRect.height() * 0.06f),
+                    text = card.username,
+                    color = resolveDigitColor(),
+                    typeface = codeFont,
+                    fontScale = template.codeBoxLayout.fontSizeScale,
+                    baseHeightFraction = 0.80f,
+                    letterSpacingEm = spacingEm
                 )
             }
         }
@@ -1027,15 +1220,17 @@ object CardVisualRenderer {
         color: Int,
         typeface: Typeface,
         fontScale: Float,
-        baseHeightFraction: Float
+        baseHeightFraction: Float,
+        letterSpacingEm: Float = 0f
     ) {
         if (text.isBlank() || target.width() <= 1f || target.height() <= 1f) return
         val paint = createTextPaint(typeface).apply {
             this.color = color
             textAlign = Paint.Align.CENTER
-            textSize = (target.height() * baseHeightFraction * fontScale.coerceIn(0.5f, 2f))
+            letterSpacing = letterSpacingEm.coerceIn(0f, 0.6f)
+            textSize = (target.height() * baseHeightFraction * fontScale.coerceIn(0.45f, 2.4f))
                 .coerceAtLeast(4f)
-                .coerceAtMost(target.height() * 0.96f)
+                .coerceAtMost(target.height() * 0.98f)
         }
         fitTextToWidth(paint, text, target.width())
         val baseline = target.centerY() - (paint.ascent() + paint.descent()) / 2f
