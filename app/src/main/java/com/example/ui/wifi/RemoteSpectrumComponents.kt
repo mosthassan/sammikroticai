@@ -6,14 +6,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -21,30 +24,50 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CellTower
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lan
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +79,7 @@ import com.example.data.wifi.remote.RemoteNoiseFloorSnapshot
 import com.example.data.wifi.remote.RemoteScanTarget
 import com.example.data.wifi.remote.RemoteScanTransportPath
 import com.example.data.wifi.remote.SpectrumScanSource
+import com.example.domain.network.DeviceSortOption
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCardElevated
@@ -161,9 +185,23 @@ private fun SourceOptionPill(
     }
 }
 
+private fun vendorShortLabel(vendor: DeviceVendorProtocol): String = when (vendor) {
+    DeviceVendorProtocol.MIKROTIK_ROUTEROS -> "MikroTik"
+    DeviceVendorProtocol.OPENWRT_KASDA -> "OpenWrt"
+    DeviceVendorProtocol.UBIQUITI_AIROS -> "Ubiquiti"
+    DeviceVendorProtocol.GENERIC_WEB -> "Web"
+}
+
 /**
  * Remote Device Selector & Scan Control Card for MikroTik, OpenWrt (Kasda/360/Xiaomi), and Ubiquiti airOS.
+ * Features:
+ * - Pinned active device spotlight at the top (no scrolling required to see active device)
+ * - Fast inline search (name, partial IP like "88", model, tower location)
+ * - Compact vendor filter pills (الكل / MikroTik / OpenWrt / Ubiquiti)
+ * - Numeric IPv4 default sorting + flexible sort selector (IP ↑ / IP ↓ / الاسم / النظام)
+ * - Full searchable & sortable ModalBottomSheet for large networks
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RemoteDeviceSelectorCard(
     targets: List<RemoteScanTarget>,
@@ -175,8 +213,21 @@ fun RemoteDeviceSelectorCard(
     onRefreshTargets: () -> Unit,
     onStartScan: () -> Unit,
     onCancelScan: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    allTargetsCount: Int = targets.size,
+    searchQuery: String = "",
+    onSearchQueryChange: (String) -> Unit = {},
+    selectedVendorFilter: DeviceVendorProtocol? = null,
+    onVendorFilterChange: (DeviceVendorProtocol?) -> Unit = {},
+    sortOption: DeviceSortOption = DeviceSortOption.IP_ASC,
+    onSortOptionChange: (DeviceSortOption) -> Unit = {},
+    onClearFilters: () -> Unit = {}
 ) {
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showPickerSheet by remember { mutableStateOf(false) }
+
+    val hasActiveFilters = searchQuery.isNotBlank() || selectedVendorFilter != null
+
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -246,7 +297,7 @@ fun RemoteDeviceSelectorCard(
                 }
             }
 
-            if (targets.isEmpty()) {
+            if (allTargetsCount == 0) {
                 Surface(
                     color = CyberDarkSurface,
                     shape = RoundedCornerShape(10.dp),
@@ -271,7 +322,7 @@ fun RemoteDeviceSelectorCard(
                         OutlinedButton(
                             onClick = onRefreshTargets,
                             shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.heightIn(min = 44.dp)
+                            modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(6.dp))
@@ -280,73 +331,411 @@ fun RemoteDeviceSelectorCard(
                     }
                 }
             } else {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(targets, key = { it.id }) { target ->
-                        val isSelected = selectedTarget?.id == target.id
-                        val vendorBadge = when (target.vendor) {
-                            DeviceVendorProtocol.MIKROTIK_ROUTEROS -> "MikroTik"
-                            DeviceVendorProtocol.OPENWRT_KASDA -> "OpenWrt"
-                            DeviceVendorProtocol.UBIQUITI_AIROS -> "Ubiquiti"
-                            DeviceVendorProtocol.GENERIC_WEB -> "Web"
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isSelected) BrandCyanPrimary.copy(alpha = 0.2f) else CyberDarkSurface,
-                            border = BorderStroke(
-                                width = if (isSelected) 1.5.dp else 1.dp,
-                                color = if (isSelected) BrandCyanPrimary else CyberBorder
-                            ),
+                // 1. Pinned Selected Target Spotlight (Always visible at top without scrolling)
+                selectedTarget?.let { active ->
+                    Surface(
+                        shape = RoundedCornerShape(11.dp),
+                        color = BrandCyanPrimary.copy(alpha = 0.13f),
+                        border = BorderStroke(1.2.dp, BrandCyanPrimary.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showPickerSheet = true }
+                            .testTag("card_selected_remote_target_spotlight")
+                    ) {
+                        Row(
                             modifier = Modifier
-                                .clickable { onSelectTarget(target) }
-                                .testTag("remote_target_${target.id}")
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(BrandCyanPrimary.copy(alpha = 0.22f)),
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = if (target.isMainRouterProfile) Icons.Default.Router else Icons.Default.CellTower,
-                                        contentDescription = null,
-                                        tint = if (isSelected) BrandCyanPrimary else TextSecondaryDark,
+                                        imageVector = if (active.isMainRouterProfile) Icons.Default.Router else Icons.Default.CellTower,
+                                        contentDescription = "الجهاز المحدد حالياً",
+                                        tint = BrandCyanPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "المحدد:",
+                                            color = BrandCyanPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = active.displayName,
+                                            color = TextPrimaryDark,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = active.ipAddress,
+                                            color = BrandCyanPrimary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp
+                                        )
+                                        Text(
+                                            text = "• ${vendorShortLabel(active.vendor)}",
+                                            color = TextSecondaryDark,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        val extra = listOf(active.towerLocation, active.model)
+                                            .firstOrNull { it.isNotBlank() && it != active.displayName }
+                                        if (!extra.isNullOrBlank()) {
+                                            Text(
+                                                text = "• $extra",
+                                                color = TextMutedDark,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (active.hasStoredPassword) {
+                                            Icon(
+                                                imageVector = Icons.Default.Lock,
+                                                contentDescription = "بيانات مشفرة",
+                                                tint = SemanticIncomeGreen,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Surface(
+                                color = CyberDarkSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .heightIn(min = 36.dp)
+                                    .clickable { showPickerSheet = true }
+                                    .testTag("btn_open_remote_target_picker_sheet")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.List,
+                                        contentDescription = "عرض كل الأجهزة والبحث",
+                                        tint = BrandCyanPrimary,
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
-                                        text = target.displayName,
-                                        color = if (isSelected) TextPrimaryDark else TextSecondaryDark,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = vendorBadge,
+                                        text = "تغيير ($allTargetsCount)",
                                         color = BrandCyanPrimary,
                                         fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.Bold
                                     )
-                                    Text(
-                                        text = "• ${target.ipAddress}",
-                                        color = TextMutedDark,
-                                        fontSize = 10.sp
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Fast Inline Search + Sort Dropdown Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchQueryChange,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("input_remote_target_search"),
+                        placeholder = {
+                            Text(
+                                text = "ابحث بالاسم أو IP مثل 88 أو الموديل أو البرج",
+                                color = TextMutedDark,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "بحث الأجهزة",
+                                tint = BrandCyanPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onSearchQueryChange("") },
+                                    modifier = Modifier.testTag("btn_clear_remote_target_search")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "مسح البحث",
+                                        tint = TextMutedDark,
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    if (target.hasStoredPassword) {
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = CyberDarkSurface,
+                            unfocusedContainerColor = CyberDarkSurface,
+                            focusedBorderColor = BrandCyanPrimary,
+                            unfocusedBorderColor = CyberBorder,
+                            focusedTextColor = TextPrimaryDark,
+                            unfocusedTextColor = TextPrimaryDark
+                        )
+                    )
+
+                    Box {
+                        Surface(
+                            color = CyberDarkSurface,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable { showSortMenu = true }
+                                .testTag("btn_remote_target_sort")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SwapVert,
+                                    contentDescription = "فرز الأجهزة",
+                                    tint = BrandCyanPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = sortOption.shortLabelAr,
+                                    color = TextPrimaryDark,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    tint = TextSecondaryDark,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showSortMenu,
+                            onDismissRequest = { showSortMenu = false },
+                            containerColor = CyberDarkCardElevated
+                        ) {
+                            DeviceSortOption.entries.forEach { option ->
+                                val active = option == sortOption
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = option.labelAr,
+                                            color = if (active) BrandCyanPrimary else TextPrimaryDark,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                            fontSize = 12.sp
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        if (active) {
+                                            Icon(
+                                                imageVector = Icons.Default.CheckCircle,
+                                                contentDescription = null,
+                                                tint = BrandCyanPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        onSortOptionChange(option)
+                                        showSortMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. Compact Vendor Quick Filter Pills
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    item(key = "vendor_all") {
+                        CompactFilterPill(
+                            label = if (hasActiveFilters) "الكل (${targets.size}/$allTargetsCount)" else "الكل ($allTargetsCount)",
+                            selected = selectedVendorFilter == null,
+                            onClick = { onVendorFilterChange(null) },
+                            testTagName = "filter_remote_vendor_all"
+                        )
+                    }
+                    item(key = "vendor_mikrotik") {
+                        CompactFilterPill(
+                            label = "MikroTik",
+                            selected = selectedVendorFilter == DeviceVendorProtocol.MIKROTIK_ROUTEROS,
+                            onClick = { onVendorFilterChange(DeviceVendorProtocol.MIKROTIK_ROUTEROS) },
+                            testTagName = "filter_remote_vendor_mikrotik"
+                        )
+                    }
+                    item(key = "vendor_openwrt") {
+                        CompactFilterPill(
+                            label = "OpenWrt",
+                            selected = selectedVendorFilter == DeviceVendorProtocol.OPENWRT_KASDA,
+                            onClick = { onVendorFilterChange(DeviceVendorProtocol.OPENWRT_KASDA) },
+                            testTagName = "filter_remote_vendor_openwrt"
+                        )
+                    }
+                    item(key = "vendor_ubiquiti") {
+                        CompactFilterPill(
+                            label = "Ubiquiti",
+                            selected = selectedVendorFilter == DeviceVendorProtocol.UBIQUITI_AIROS,
+                            onClick = { onVendorFilterChange(DeviceVendorProtocol.UBIQUITI_AIROS) },
+                            testTagName = "filter_remote_vendor_ubiquiti"
+                        )
+                    }
+                }
+
+                // 4. Numeric-IP-Sorted Device Strip
+                if (targets.isEmpty()) {
+                    Surface(
+                        color = CyberDarkSurface,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, CyberBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "لا توجد أجهزة مطابقة لـ \"$searchQuery\"",
+                                color = TextSecondaryDark,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onClearFilters,
+                                modifier = Modifier.testTag("btn_reset_remote_filters")
+                            ) {
+                                Text("عرض الكل", color = BrandCyanPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                } else {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(targets, key = { it.id }) { target ->
+                            val isSelected = selectedTarget?.id == target.id
+                            val vendorBadge = vendorShortLabel(target.vendor)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) BrandCyanPrimary.copy(alpha = 0.2f) else CyberDarkSurface,
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) BrandCyanPrimary else CyberBorder
+                                ),
+                                modifier = Modifier
+                                    .clickable { onSelectTarget(target) }
+                                    .testTag("remote_target_${target.id}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Default.Lock,
-                                            contentDescription = "بيانات مشفرة",
-                                            tint = SemanticIncomeGreen,
-                                            modifier = Modifier.size(11.dp)
+                                            imageVector = if (target.isMainRouterProfile) Icons.Default.Router else Icons.Default.CellTower,
+                                            contentDescription = null,
+                                            tint = if (isSelected) BrandCyanPrimary else TextSecondaryDark,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = target.displayName,
+                                            color = if (isSelected) TextPrimaryDark else TextSecondaryDark,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = target.ipAddress.ifBlank { "بدون IP" },
+                                            color = if (isSelected) BrandCyanPrimary else TextPrimaryDark,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "• $vendorBadge",
+                                            color = BrandCyanPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        if (target.hasStoredPassword) {
+                                            Icon(
+                                                imageVector = Icons.Default.Lock,
+                                                contentDescription = "بيانات مشفرة",
+                                                tint = SemanticIncomeGreen,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                        }
+                                    }
+                                    val subMeta = listOf(target.towerLocation, target.model)
+                                        .filter { it.isNotBlank() && it != target.displayName }
+                                        .joinToString(" • ")
+                                    if (subMeta.isNotBlank()) {
+                                        Text(
+                                            text = subMeta,
+                                            color = TextMutedDark,
+                                            fontSize = 9.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
@@ -449,6 +838,335 @@ fun RemoteDeviceSelectorCard(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showPickerSheet) {
+        RemoteTargetPickerBottomSheet(
+            targets = targets,
+            allTargetsCount = allTargetsCount,
+            selectedTarget = selectedTarget,
+            searchQuery = searchQuery,
+            onSearchQueryChange = onSearchQueryChange,
+            selectedVendorFilter = selectedVendorFilter,
+            onVendorFilterChange = onVendorFilterChange,
+            sortOption = sortOption,
+            onSortOptionChange = onSortOptionChange,
+            onClearFilters = onClearFilters,
+            onSelectTarget = { chosen ->
+                onSelectTarget(chosen)
+                showPickerSheet = false
+            },
+            onDismiss = { showPickerSheet = false }
+        )
+    }
+}
+
+@Composable
+private fun CompactFilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTagName: String
+) {
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = if (selected) BrandCyanPrimary.copy(alpha = 0.2f) else CyberDarkSurface,
+        border = BorderStroke(
+            width = if (selected) 1.2.dp else 1.dp,
+            color = if (selected) BrandCyanPrimary else CyberBorder
+        ),
+        modifier = Modifier
+            .heightIn(min = 34.dp)
+            .clickable(onClick = onClick)
+            .testTag(testTagName)
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                color = if (selected) BrandCyanPrimary else TextSecondaryDark,
+                fontSize = 11.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemoteTargetPickerBottomSheet(
+    targets: List<RemoteScanTarget>,
+    allTargetsCount: Int,
+    selectedTarget: RemoteScanTarget?,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    selectedVendorFilter: DeviceVendorProtocol?,
+    onVendorFilterChange: (DeviceVendorProtocol?) -> Unit,
+    sortOption: DeviceSortOption,
+    onSortOptionChange: (DeviceSortOption) -> Unit,
+    onClearFilters: () -> Unit,
+    onSelectTarget: (RemoteScanTarget) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = CyberDarkCardElevated
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "اختيار جهاز الفحص عن بُعد",
+                        color = TextPrimaryDark,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "مرتب رقمياً حسب الـ IP (${targets.size} من $allTargetsCount جهاز)",
+                        color = TextSecondaryDark,
+                        fontSize = 11.sp
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "إغلاق", tint = TextSecondaryDark)
+                }
+            }
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sheet_input_remote_target_search"),
+                placeholder = {
+                    Text(
+                        text = "ابحث بالاسم، IP (مثل 88 أو 120)، الموديل، أو موقع البرج",
+                        color = TextMutedDark,
+                        fontSize = 12.sp
+                    )
+                },
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(18.dp))
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { onSearchQueryChange("") }) {
+                            Icon(Icons.Default.Close, contentDescription = "مسح", tint = TextMutedDark, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CyberDarkSurface,
+                    unfocusedContainerColor = CyberDarkSurface,
+                    focusedBorderColor = BrandCyanPrimary,
+                    unfocusedBorderColor = CyberBorder,
+                    focusedTextColor = TextPrimaryDark,
+                    unfocusedTextColor = TextPrimaryDark
+                )
+            )
+
+            // Sort options strip
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(DeviceSortOption.entries, key = { it.name }) { opt ->
+                    CompactFilterPill(
+                        label = opt.shortLabelAr,
+                        selected = opt == sortOption,
+                        onClick = { onSortOptionChange(opt) },
+                        testTagName = "sheet_sort_${opt.name.lowercase()}"
+                    )
+                }
+            }
+
+            // Vendor filter strip
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                item(key = "sheet_all") {
+                    CompactFilterPill(
+                        label = "الكل",
+                        selected = selectedVendorFilter == null,
+                        onClick = { onVendorFilterChange(null) },
+                        testTagName = "sheet_vendor_all"
+                    )
+                }
+                item(key = "sheet_mikrotik") {
+                    CompactFilterPill(
+                        label = "MikroTik",
+                        selected = selectedVendorFilter == DeviceVendorProtocol.MIKROTIK_ROUTEROS,
+                        onClick = { onVendorFilterChange(DeviceVendorProtocol.MIKROTIK_ROUTEROS) },
+                        testTagName = "sheet_vendor_mikrotik"
+                    )
+                }
+                item(key = "sheet_openwrt") {
+                    CompactFilterPill(
+                        label = "OpenWrt",
+                        selected = selectedVendorFilter == DeviceVendorProtocol.OPENWRT_KASDA,
+                        onClick = { onVendorFilterChange(DeviceVendorProtocol.OPENWRT_KASDA) },
+                        testTagName = "sheet_vendor_openwrt"
+                    )
+                }
+                item(key = "sheet_ubiquiti") {
+                    CompactFilterPill(
+                        label = "Ubiquiti",
+                        selected = selectedVendorFilter == DeviceVendorProtocol.UBIQUITI_AIROS,
+                        onClick = { onVendorFilterChange(DeviceVendorProtocol.UBIQUITI_AIROS) },
+                        testTagName = "sheet_vendor_ubiquiti"
+                    )
+                }
+            }
+
+            if (targets.isEmpty()) {
+                Surface(
+                    color = CyberDarkSurface,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CyberBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("لا توجد أجهزة مطابقة للبحث الحالي", color = TextSecondaryDark, fontSize = 12.sp)
+                        OutlinedButton(onClick = onClearFilters) {
+                            Text("مسح الفلتر", color = BrandCyanPrimary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp)
+                ) {
+                    items(targets, key = { it.id }) { target ->
+                        val isSelected = selectedTarget?.id == target.id
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) BrandCyanPrimary.copy(alpha = 0.16f) else CyberDarkSurface,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) BrandCyanPrimary else CyberBorder
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clickable { onSelectTarget(target) }
+                                .testTag("sheet_remote_target_${target.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (target.isMainRouterProfile) Icons.Default.Router else Icons.Default.CellTower,
+                                        contentDescription = null,
+                                        tint = if (isSelected) BrandCyanPrimary else TextSecondaryDark,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = target.displayName,
+                                            color = TextPrimaryDark,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = target.ipAddress.ifBlank { "بدون IP" },
+                                                color = BrandCyanPrimary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp
+                                            )
+                                            Text(
+                                                text = "• ${vendorShortLabel(target.vendor)}",
+                                                color = TextSecondaryDark,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                        val details = listOf(target.towerLocation, target.model)
+                                            .filter { it.isNotBlank() && it != target.displayName }
+                                            .joinToString(" • ")
+                                        if (details.isNotBlank()) {
+                                            Text(
+                                                text = details,
+                                                color = TextMutedDark,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (target.hasStoredPassword) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = "بيانات مشفرة",
+                                            tint = SemanticIncomeGreen,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "محدد حالياً",
+                                            tint = BrandCyanPrimary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

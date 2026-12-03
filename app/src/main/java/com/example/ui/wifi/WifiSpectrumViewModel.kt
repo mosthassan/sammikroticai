@@ -9,6 +9,7 @@ import com.example.data.auth.RoleAccessPolicy
 import com.example.data.network.ChannelApplierService
 import com.example.data.network.ChannelApplyResult
 import com.example.data.network.DeviceType
+import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterProfilesRepository
@@ -29,6 +30,8 @@ import com.example.data.wifi.remote.RemoteSpectrumResult
 import com.example.data.wifi.remote.RemoteSpectrumSessionCache
 import com.example.data.wifi.remote.SpectrumScanSource
 import com.example.domain.ai.FirebaseAiModelPolicy
+import com.example.domain.network.DeviceSortOption
+import com.example.domain.network.DeviceSortingAndSearch
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
@@ -95,6 +98,10 @@ data class WifiSpectrumUiState(
     val scanSource: SpectrumScanSource = SpectrumScanSource.LOCAL_PHONE,
     val canUseRemoteSpectrum: Boolean = false,
     val remoteTargets: List<RemoteScanTarget> = emptyList(),
+    val filteredRemoteTargets: List<RemoteScanTarget> = emptyList(),
+    val remoteTargetSearchQuery: String = "",
+    val remoteTargetVendorFilter: DeviceVendorProtocol? = null,
+    val remoteTargetSortOption: DeviceSortOption = DeviceSortOption.IP_ASC,
     val selectedRemoteTarget: RemoteScanTarget? = null,
     val isRemoteScanning: Boolean = false,
     val remoteNoiseFloor: RemoteNoiseFloorSnapshot? = null,
@@ -135,9 +142,12 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             refreshInterval = if (licenseManager.isPro()) ScanRefreshInterval.SECONDS_5 else ScanRefreshInterval.MANUAL,
             remainingFreeScans = licenseManager.remainingFreeSpectrumScans(),
             isFreeQuotaExhausted = !licenseManager.canPerformWifiSpectrumScan(),
-            availableSectors = networkRepository.devices.value.filter { it.deviceType == DeviceType.ACCESS_POINT },
+            availableSectors = DeviceSortingAndSearch.sortNetworkDevices(
+                networkRepository.devices.value.filter { it.deviceType == DeviceType.ACCESS_POINT }
+            ),
             canUseRemoteSpectrum = RoleAccessPolicy.canAccessRemoteSpectrum(initialRole),
             remoteTargets = initialRemoteTargets,
+            filteredRemoteTargets = initialRemoteTargets,
             selectedRemoteTarget = initialRemoteTargets.firstOrNull()
         )
     )
@@ -187,22 +197,89 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 list.add(target)
             }
         }
-        return list
+        return DeviceSortingAndSearch.sortRemoteTargets(list, DeviceSortOption.IP_ASC)
     }
 
     fun refreshSectors() {
-        val sectors = networkRepository.devices.value.filter { it.deviceType == DeviceType.ACCESS_POINT }
+        val sectors = DeviceSortingAndSearch.sortNetworkDevices(
+            networkRepository.devices.value.filter { it.deviceType == DeviceType.ACCESS_POINT }
+        )
         val targets = buildRemoteTargets()
         val canUseRemote = RoleAccessPolicy.canAccessRemoteSpectrum(resolveActiveRole())
         _uiState.update { current ->
             val retainedTarget = targets.firstOrNull { it.id == current.selectedRemoteTarget?.id }
                 ?: targets.firstOrNull()
+            val filteredTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                targets = targets,
+                query = current.remoteTargetSearchQuery,
+                vendorFilter = current.remoteTargetVendorFilter,
+                sortOption = current.remoteTargetSortOption
+            )
             current.copy(
                 availableSectors = sectors,
                 canUseRemoteSpectrum = canUseRemote,
                 remoteTargets = targets,
+                filteredRemoteTargets = filteredTargets,
                 selectedRemoteTarget = retainedTarget,
                 scanSource = if (!canUseRemote) SpectrumScanSource.LOCAL_PHONE else current.scanSource
+            )
+        }
+    }
+
+    fun updateRemoteTargetSearchQuery(query: String) {
+        _uiState.update { current ->
+            current.copy(
+                remoteTargetSearchQuery = query,
+                filteredRemoteTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                    targets = current.remoteTargets,
+                    query = query,
+                    vendorFilter = current.remoteTargetVendorFilter,
+                    sortOption = current.remoteTargetSortOption
+                )
+            )
+        }
+    }
+
+    fun setRemoteTargetVendorFilter(vendor: DeviceVendorProtocol?) {
+        _uiState.update { current ->
+            val nextVendor = if (current.remoteTargetVendorFilter == vendor) null else vendor
+            current.copy(
+                remoteTargetVendorFilter = nextVendor,
+                filteredRemoteTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                    targets = current.remoteTargets,
+                    query = current.remoteTargetSearchQuery,
+                    vendorFilter = nextVendor,
+                    sortOption = current.remoteTargetSortOption
+                )
+            )
+        }
+    }
+
+    fun setRemoteTargetSortOption(option: DeviceSortOption) {
+        _uiState.update { current ->
+            current.copy(
+                remoteTargetSortOption = option,
+                filteredRemoteTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                    targets = current.remoteTargets,
+                    query = current.remoteTargetSearchQuery,
+                    vendorFilter = current.remoteTargetVendorFilter,
+                    sortOption = option
+                )
+            )
+        }
+    }
+
+    fun clearRemoteTargetFilters() {
+        _uiState.update { current ->
+            current.copy(
+                remoteTargetSearchQuery = "",
+                remoteTargetVendorFilter = null,
+                filteredRemoteTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                    targets = current.remoteTargets,
+                    query = "",
+                    vendorFilter = null,
+                    sortOption = current.remoteTargetSortOption
+                )
             )
         }
     }
@@ -236,11 +313,18 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                     source = SpectrumScanSource.REMOTE_DEVICE
                 )
             } else {
-                _uiState.update {
-                    it.copy(
+                _uiState.update { current ->
+                    val filteredTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                        targets = refreshedTargets,
+                        query = current.remoteTargetSearchQuery,
+                        vendorFilter = current.remoteTargetVendorFilter,
+                        sortOption = current.remoteTargetSortOption
+                    )
+                    current.copy(
                         scanSource = SpectrumScanSource.REMOTE_DEVICE,
                         canUseRemoteSpectrum = true,
                         remoteTargets = refreshedTargets,
+                        filteredRemoteTargets = filteredTargets,
                         selectedRemoteTarget = chosen,
                         remoteErrorMessage = null
                     )
@@ -379,11 +463,18 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         val now = result.noiseFloor.scannedAtEpochMs
         val initialHistory = selectedMeter?.let { listOf(SignalHistoryPoint(now, it.rssiDbm)) } ?: emptyList()
 
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val filteredTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                targets = targets,
+                query = current.remoteTargetSearchQuery,
+                vendorFilter = current.remoteTargetVendorFilter,
+                sortOption = current.remoteTargetSortOption
+            )
+            current.copy(
                 scanSource = source,
                 canUseRemoteSpectrum = true,
                 remoteTargets = targets,
+                filteredRemoteTargets = filteredTargets,
                 selectedRemoteTarget = selectedTarget,
                 isRemoteScanning = false,
                 isScanning = false,

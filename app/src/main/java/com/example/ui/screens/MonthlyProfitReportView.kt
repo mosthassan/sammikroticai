@@ -117,7 +117,7 @@ fun MonthlyProfitReportView(
             .fillMaxSize()
             .testTag("monthly_profit_report_view")
     ) {
-        // Fiscal Year Selector & Top Header
+        // Fiscal Year + Month Selector Top Header
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -140,7 +140,7 @@ fun MonthlyProfitReportView(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "الأرباح الشهرية وتفكيك الدخل",
+                                text = "التقرير الشهري وتوزيع الأرباح",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = TextPrimaryDark
@@ -173,6 +173,25 @@ fun MonthlyProfitReportView(
                     }
 
                     if (report != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        // Top Month Selector Chips (Easy Month + Year selection right at the top)
+                        val monthChipsScroll = rememberScrollState()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(monthChipsScroll),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            report.months.forEach { m ->
+                                FilterChip(
+                                    selected = m.monthIndex == selectedMonthIndex,
+                                    onClick = { selectedMonthIndex = m.monthIndex },
+                                    label = { Text(m.monthName, fontSize = 11.sp) },
+                                    modifier = Modifier.testTag("month_chip_${m.monthIndex}")
+                                )
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -192,51 +211,66 @@ fun MonthlyProfitReportView(
         }
 
         if (report != null) {
-            item {
-                val context = LocalContext.current
-                ReportExportButtons(
-                    onExportPdf = {
-                        val pdf = ReportsPdfGenerator.generateMonthlyProfitPdf(context, report)
-                        ReportExportManager.sharePdf(context, pdf, "تقرير الأرباح والخسائر الشهرية ${report.fiscalYear}")
-                    },
-                    onExportCsv = {
-                        val csv = ReportsCsvGenerator.generateMonthlyProfitCsv(context, report)
-                        ReportExportManager.shareCsv(context, csv, "الأرباح الشهرية ${report.fiscalYear}")
-                    },
-                    tagPrefix = "monthly_profit"
-                )
-            }
-        }
-
-        if (report == null) {
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("جاري استخراج تفكيك الأرباح الشهرية للشبكة...", color = TextSecondaryDark)
-                }
-            }
-        } else {
-            // Full Year Summary Hero Card
-            item {
-                YearSummaryHeroCard(report = report)
-            }
-
-            // Month Comparison Selector Card
             val selectedItem = report.months.find { it.monthIndex == selectedMonthIndex } ?: report.months.first()
             val prevMonthItem = if (selectedItem.monthIndex > 1) {
                 report.months.find { it.monthIndex == selectedItem.monthIndex - 1 }
             } else null
 
             item {
+                val context = LocalContext.current
+                ReportExportButtons(
+                    onExportPdf = {
+                        val pdf = ReportsPdfGenerator.generateMonthlyProfitPdf(
+                            context = context,
+                            report = report,
+                            selectedMonthIndex = selectedItem.monthIndex
+                        )
+                        ReportExportManager.sharePdf(
+                            context,
+                            pdf,
+                            "تقرير شهر ${selectedItem.monthName} ${report.fiscalYear}"
+                        )
+                    },
+                    onExportCsv = {
+                        val csv = ReportsCsvGenerator.generateMonthlyProfitCsv(
+                            context = context,
+                            report = report,
+                            selectedMonthIndex = selectedItem.monthIndex
+                        )
+                        ReportExportManager.shareCsv(
+                            context,
+                            csv,
+                            "تقرير شهر ${selectedItem.monthName} ${report.fiscalYear}"
+                        )
+                    },
+                    tagPrefix = "monthly_profit"
+                )
+            }
+
+            // Selected Month Executive Summary (Sales, Expenses, Receivables/Debt, Net Profit/Loss)
+            item {
+                SelectedMonthSummaryCard(
+                    selectedMonth = selectedItem,
+                    previousMonth = prevMonthItem,
+                    onStatusClick = { statusDialogMonth = selectedItem }
+                )
+            }
+
+            // Selected Month Partner Distribution Table (Share %, Month Profit/Loss Share, Month Drawings, Net Due)
+            item {
+                MonthlyPartnerDistributionCard(selectedMonth = selectedItem)
+            }
+
+            // Full Year Summary Hero Card
+            item {
+                YearSummaryHeroCard(report = report)
+            }
+
+            // Month Comparison Details
+            item {
                 MonthComparisonSection(
                     selectedMonth = selectedItem,
                     previousMonth = prevMonthItem,
-                    allMonths = report.months,
-                    onSelectMonth = { selectedMonthIndex = it },
                     onStatusClick = { statusDialogMonth = selectedItem }
                 )
             }
@@ -251,7 +285,7 @@ fun MonthlyProfitReportView(
                 )
             }
 
-            // Partner Share Estimation Card
+            // Annual Partner Share Estimation Card
             item {
                 PartnerShareEstimationCard(
                     totalNetProfitMinor = report.yearTotalNetProfitMinor,
@@ -259,6 +293,17 @@ fun MonthlyProfitReportView(
                     partnerShares = report.partnerShares,
                     selectedMonthName = selectedItem.monthName
                 )
+            }
+        } else {
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("جاري استخراج تفكيك الأرباح الشهرية للشبكة...", color = TextSecondaryDark)
+                }
             }
         }
     }
@@ -357,11 +402,393 @@ private fun YearSummaryHeroCard(report: MonthlyProfitReport) {
 }
 
 @Composable
+private fun SelectedMonthSummaryCard(
+    selectedMonth: MonthlyProfitItem,
+    previousMonth: MonthlyProfitItem?,
+    onStatusClick: (() -> Unit)? = null
+) {
+    val isProfit = selectedMonth.netProfitMinor >= 0L
+    val profitColor = if (isProfit) SemanticIncomeGreen else SemanticExpenseRed
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(14.dp),
+        border = androidx.compose.foundation.BorderStroke(1.5.dp, MikroTikCyan.copy(alpha = 0.55f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("selected_month_summary_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "ملخص المشروع — ${selectedMonth.monthName} ${selectedMonth.fiscalYear}",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = TextPrimaryDark
+                    )
+                    Text(
+                        text = "المبيعات • المصروفات • المديونية (1201) • صافي النتيجة",
+                        fontSize = 10.sp,
+                        color = TextSecondaryDark
+                    )
+                }
+                MonthStatusChip(status = selectedMonth.status, onClick = onStatusClick)
+            }
+
+            // Row 1: Total Sales & Total Expenses
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = CyberDarkCardElevated,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("selected_month_sales")
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("إجمالي المبيعات", fontSize = 10.sp, color = TextSecondaryDark)
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = Money(selectedMonth.netRevenueMinor, CurrencyCode.FUNCTIONAL).format(),
+                            fontWeight = FontWeight.Black,
+                            fontSize = 14.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = SemanticIncomeGreen
+                        )
+                        Text(
+                            text = "صافي إيرادات الشهر",
+                            fontSize = 9.sp,
+                            color = TextMutedDark
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = CyberDarkCardElevated,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("selected_month_expenses")
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("إجمالي المصروفات", fontSize = 10.sp, color = TextSecondaryDark)
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = Money(selectedMonth.totalExpensesMinor, CurrencyCode.FUNCTIONAL).format(),
+                            fontWeight = FontWeight.Black,
+                            fontSize = 14.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = SemanticExpenseRed
+                        )
+                        Text(
+                            text = "إنترنت + تشغيل + إهلاك",
+                            fontSize = 9.sp,
+                            color = TextMutedDark
+                        )
+                    }
+                }
+            }
+
+            // Row 2: Monthly & Cumulative Receivables (1201) + Monthly Net Profit/Loss
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = CyberDarkCardElevated,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("selected_month_receivables")
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("إجمالي المديونية (الشهر)", fontSize = 10.sp, color = TextSecondaryDark)
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = Money(selectedMonth.monthlyReceivablesNetMinor, CurrencyCode.FUNCTIONAL).format(),
+                            fontWeight = FontWeight.Black,
+                            fontSize = 14.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = SemanticWarningAmber
+                        )
+                        Text(
+                            text = "التراكمي بنهاية الشهر: ${Money(selectedMonth.cumulativeReceivablesMinor, CurrencyCode.FUNCTIONAL).format()}",
+                            fontSize = 9.sp,
+                            color = TextMutedDark
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isProfit) CyberDarkCardElevated else SemanticExpenseRed.copy(alpha = 0.14f),
+                    border = androidx.compose.foundation.BorderStroke(1.2.dp, profitColor.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("selected_month_net_profit")
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(
+                            text = if (isProfit) "إجمالي صافي الأرباح" else "صافي خسارة الشهر",
+                            fontSize = 10.sp,
+                            fontWeight = if (isProfit) FontWeight.Normal else FontWeight.Bold,
+                            color = if (isProfit) TextSecondaryDark else SemanticExpenseRed
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = Money(selectedMonth.netProfitMinor, CurrencyCode.FUNCTIONAL).format(),
+                            fontWeight = FontWeight.Black,
+                            fontSize = 14.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = profitColor
+                        )
+                        val deltaText = if (previousMonth != null) {
+                            val diff = selectedMonth.netProfitMinor - previousMonth.netProfitMinor
+                            "عن السابق: ${if (diff >= 0) "+" else ""}${Money(diff, CurrencyCode.FUNCTIONAL).format()}"
+                        } else {
+                            "الهامش: ${formatBps(selectedMonth.netMarginBasisPoints)}"
+                        }
+                        Text(
+                            text = deltaText,
+                            fontSize = 9.sp,
+                            color = TextMutedDark
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MonthlyPartnerDistributionCard(
+    selectedMonth: MonthlyProfitItem
+) {
+    val isLossMonth = selectedMonth.netProfitMinor < 0L
+    val distributions = selectedMonth.partnerDistributions
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(12.dp),
+        border = androidx.compose.foundation.BorderStroke(
+            width = 1.dp,
+            color = if (isLossMonth) SemanticExpenseRed.copy(alpha = 0.55f) else CyberBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("monthly_partner_distribution_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Group,
+                        contentDescription = null,
+                        tint = if (isLossMonth) SemanticExpenseRed else MikroTikCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isLossMonth) {
+                            "توزيع خسارة شهر ${selectedMonth.monthName} على الشركاء"
+                        } else {
+                            "توزيع أرباح شهر ${selectedMonth.monthName} على الشركاء"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimaryDark
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (isLossMonth) SemanticExpenseRed.copy(alpha = 0.16f) else MikroTikCyan.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = if (isLossMonth) "شهر خسارة" else "Hare-Niemeyer",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isLossMonth) SemanticExpenseRed else MikroTikCyan,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            if (isLossMonth) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SemanticExpenseRed.copy(alpha = 0.12f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = SemanticExpenseRed,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "هذا الشهر سجل صافي خسارة (${Money(selectedMonth.netProfitMinor, CurrencyCode.FUNCTIONAL).format()})؛ يظهر نصيب كل شريك من الخسارة منفصلاً عن مسحوباته الجارية دون المساس برأس المال.",
+                            fontSize = 10.sp,
+                            color = SemanticExpenseRed
+                        )
+                    }
+                }
+            }
+
+            if (distributions.isEmpty()) {
+                Text(
+                    text = "لا يوجد شركاء نشطون مسجلون لعرض جدول التوزيع الشهري.",
+                    fontSize = 12.sp,
+                    color = TextMutedDark,
+                    modifier = Modifier.padding(vertical = 6.dp)
+                )
+            } else {
+                // Header Strip
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CyberDarkCardElevated)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("الشريك (%)", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextSecondaryDark, modifier = Modifier.weight(1.3f))
+                    Text(
+                        if (isLossMonth) "نصيب الخسارة" else "نصيب الأرباح",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextSecondaryDark,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("مسحوبات الشهر", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextSecondaryDark, modifier = Modifier.weight(1f))
+                    Text("صافي الشهر", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextSecondaryDark, modifier = Modifier.weight(1.1f))
+                }
+
+                distributions.forEach { dist ->
+                    val shareColor = if (dist.monthProfitShareMinor >= 0L) SemanticIncomeGreen else SemanticExpenseRed
+                    val netColor = if (dist.netDueForMonthMinor >= 0L) MikroTikCyan else SemanticExpenseRed
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .testTag("monthly_dist_row_${dist.partnerPartyId}")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1.3f)) {
+                                Text(dist.partnerName, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = TextPrimaryDark)
+                                Text(formatBps(dist.equityPercentageBasisPoints), fontSize = 10.sp, color = MikroTikCyan, fontFamily = FontFamily.Monospace)
+                            }
+                            Text(
+                                text = Money(dist.monthProfitShareMinor, CurrencyCode.FUNCTIONAL).format(false),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = shareColor,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = Money(dist.monthDrawingsMinor, CurrencyCode.FUNCTIONAL).format(false),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (dist.monthDrawingsMinor > 0L) SemanticWarningAmber else TextSecondaryDark,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = Money(dist.netDueForMonthMinor, CurrencyCode.FUNCTIONAL).format(false),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                fontFamily = FontFamily.Monospace,
+                                color = netColor,
+                                modifier = Modifier.weight(1.1f)
+                            )
+                        }
+                        if (dist.isOverdrawnForMonth || dist.isLossMonth) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = dist.statusLabelAr,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = SemanticExpenseRed
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = CyberBorder.copy(alpha = 0.35f), thickness = 0.5.dp)
+                }
+
+                // Totals Verification Footer
+                val totalShares = distributions.sumOf { it.monthProfitShareMinor }
+                val totalDrawings = distributions.sumOf { it.monthDrawingsMinor }
+                val totalNet = distributions.sumOf { it.netDueForMonthMinor }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(MikroTikCyan.copy(alpha = 0.10f))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("الإجمالي", fontSize = 11.sp, fontWeight = FontWeight.Black, color = TextPrimaryDark, modifier = Modifier.weight(1.3f))
+                    Text(
+                        text = Money(totalShares, CurrencyCode.FUNCTIONAL).format(false),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (totalShares >= 0L) SemanticIncomeGreen else SemanticExpenseRed,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = Money(totalDrawings, CurrencyCode.FUNCTIONAL).format(false),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = SemanticWarningAmber,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = Money(totalNet, CurrencyCode.FUNCTIONAL).format(false),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (totalNet >= 0L) MikroTikCyan else SemanticExpenseRed,
+                        modifier = Modifier.weight(1.1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MonthComparisonSection(
     selectedMonth: MonthlyProfitItem,
     previousMonth: MonthlyProfitItem?,
-    allMonths: List<MonthlyProfitItem>,
-    onSelectMonth: (Int) -> Unit,
     onStatusClick: (() -> Unit)? = null
 ) {
     Card(
@@ -391,26 +818,6 @@ private fun MonthComparisonSection(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
-
-            // Month Selector Chips
-            val scrollState = rememberScrollState()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(scrollState),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                allMonths.forEach { m ->
-                    FilterChip(
-                        selected = m.monthIndex == selectedMonth.monthIndex,
-                        onClick = { onSelectMonth(m.monthIndex) },
-                        label = { Text(m.monthName, fontSize = 11.sp) },
-                        modifier = Modifier.testTag("month_chip_${m.monthIndex}")
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
 
             // Comparison Details
             Row(

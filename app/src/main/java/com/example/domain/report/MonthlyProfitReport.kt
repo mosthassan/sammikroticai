@@ -22,6 +22,30 @@ data class MonthlyProfitStatus(
     val reasonsList: List<String> = emptyList()
 )
 
+data class MonthlyPartnerDistribution(
+    val partnerPartyId: String,
+    val partnerName: String,
+    val equityPercentageBasisPoints: Int,
+    val monthProfitShareMinor: Long,
+    val monthDrawingsMinor: Long,
+    val netDueForMonthMinor: Long = monthProfitShareMinor - monthDrawingsMinor
+) {
+    val isLossMonth: Boolean
+        get() = monthProfitShareMinor < 0L
+
+    val isOverdrawnForMonth: Boolean
+        get() = netDueForMonthMinor < 0L
+
+    val statusLabelAr: String
+        get() = when {
+            isLossMonth && monthDrawingsMinor > 0L -> "خسارة + مسحوبات (مدين على الشريك)"
+            isLossMonth -> "نصيب من خسارة الشهر (لا أرباح للسحب)"
+            netDueForMonthMinor < 0L -> "سحب بالزيادة على الأرباح (مدين على الشريك)"
+            netDueForMonthMinor == 0L -> "متوازن"
+            else -> "صافي مستحق للسحب"
+        }
+}
+
 data class MonthlyProfitItem(
     val fiscalYear: Int,
     val monthIndex: Int, // 1..12
@@ -51,7 +75,13 @@ data class MonthlyProfitItem(
     val netProfitMinor: Long, // Can be negative (no max(0))
     val netMarginBasisPoints: Int,
     val cumulativeProfitMinor: Long,
-    val status: MonthlyProfitStatus
+    val status: MonthlyProfitStatus,
+    val totalExpensesMinor: Long = directIspCostMinor + totalOperatingExpensesMinor + depreciationExpenseMinor,
+    val monthlyCreditSalesMinor: Long = 0L,
+    val monthlyReceivablesCollectedMinor: Long = 0L,
+    val monthlyReceivablesNetMinor: Long = 0L,
+    val cumulativeReceivablesMinor: Long = 0L,
+    val partnerDistributions: List<MonthlyPartnerDistribution> = emptyList()
 )
 
 data class PartnerProfitShare(
@@ -206,7 +236,9 @@ fun calculatePartnerProfitShares(
     totalProfitMinor: Long,
     partners: List<PartyEntity>
 ): List<PartnerProfitShare> {
-    val activePartners = if (partners.any { it.isPartner }) {
+    val activePartners = if (partners.any { it.isPartner && it.isActive }) {
+        partners.filter { it.isPartner && it.isActive }
+    } else if (partners.any { it.isPartner }) {
         partners.filter { it.isPartner }
     } else {
         partners
@@ -225,27 +257,25 @@ fun calculatePartnerProfitShares(
     }
 
     val isLoss = totalProfitMinor < 0L
-    val absAmount = if (isLoss) -totalProfitMinor else totalProfitMinor
+    val totalAmountBig = BigInteger.valueOf(totalProfitMinor).abs()
 
     val weights = activePartners.map {
         if (it.equityPercentageBasisPoints > 0) it.equityPercentageBasisPoints.toLong() else 1L
     }
     val totalWeight = weights.sum()
-
-    val totalAmountBig = BigInteger.valueOf(absAmount)
     val totalWeightBig = BigInteger.valueOf(totalWeight)
 
     val quotas = LongArray(activePartners.size)
-    val remainders = LongArray(activePartners.size)
+    val remainders = Array(activePartners.size) { BigInteger.ZERO }
 
     for (i in activePartners.indices) {
         val prod = totalAmountBig.multiply(BigInteger.valueOf(weights[i]))
         quotas[i] = prod.divide(totalWeightBig).toLong()
-        remainders[i] = prod.remainder(totalWeightBig).toLong()
+        remainders[i] = prod.remainder(totalWeightBig)
     }
 
     val sumQuotas = quotas.sum()
-    val shortfall = (absAmount - sumQuotas).toInt()
+    val shortfall = totalAmountBig.subtract(BigInteger.valueOf(sumQuotas)).toInt()
 
     val sortedIndices = activePartners.indices.sortedWith(
         compareByDescending<Int> { remainders[it] }
@@ -253,7 +283,7 @@ fun calculatePartnerProfitShares(
     )
 
     val extra = BooleanArray(activePartners.size)
-    for (s in 0 until shortfall) {
+    for (s in 0 until shortfall.coerceIn(0, activePartners.size)) {
         extra[sortedIndices[s]] = true
     }
 
@@ -265,6 +295,30 @@ fun calculatePartnerProfitShares(
             partnerName = p.name,
             equityPercentageBasisPoints = p.equityPercentageBasisPoints,
             estimatedShareMinor = share
+        )
+    }
+}
+
+/**
+ * Computes per-partner monthly profit/loss distribution paired with separate current drawings (3201)
+ * for that month. Handles net loss months (monthNetProfitMinor < 0) safely without sign inversion
+ * or overlap with drawings: netDueForMonthMinor = monthProfitShareMinor - monthDrawingsMinor.
+ */
+fun calculateMonthlyPartnerDistributions(
+    monthNetProfitMinor: Long,
+    partners: List<PartyEntity>,
+    drawingsByPartnerId: Map<String, Long> = emptyMap()
+): List<MonthlyPartnerDistribution> {
+    val shares = calculatePartnerProfitShares(monthNetProfitMinor, partners)
+    return shares.map { share ->
+        val drawings = (drawingsByPartnerId[share.partnerPartyId] ?: 0L).coerceAtLeast(0L)
+        MonthlyPartnerDistribution(
+            partnerPartyId = share.partnerPartyId,
+            partnerName = share.partnerName,
+            equityPercentageBasisPoints = share.equityPercentageBasisPoints,
+            monthProfitShareMinor = share.estimatedShareMinor,
+            monthDrawingsMinor = drawings,
+            netDueForMonthMinor = share.estimatedShareMinor - drawings
         )
     }
 }
@@ -308,6 +362,23 @@ suspend fun generateMonthlyProfitReport(
 
     val allTreasuries = db.treasuryDao().getAllTreasuriesSync()
     val foreignTreasuries = allTreasuries.filter { it.currency != "YER" }
+
+    // Resolve active partners once and respect active equityShareMode
+    val rawPartners = if (partners.isNotEmpty()) {
+        partners.filter { it.isActive }
+    } else {
+        db.partyDao().getAllPartiesSync().filter { it.isPartner && it.isActive }
+    }
+    val effectivePartners = if (org?.equityShareMode == com.example.core.model.EquityShareMode.DERIVED_FROM_CAPITAL.name && rawPartners.isNotEmpty()) {
+        val totalCap = db.journalDao().getTotalCapitalBalanceSync()
+        if (totalCap > 0L) {
+            rawPartners.map { p ->
+                val cap = db.journalDao().getPartnerCapitalBalanceSync(p.id)
+                val derivedBps = ((cap * 10_000L) / totalCap).toInt().coerceAtLeast(0)
+                p.copy(equityPercentageBasisPoints = derivedBps)
+            }
+        } else rawPartners
+    } else rawPartners
 
     val startOfFiscalYear = LocalDate.of(fiscalYear, fiscalYearStartMonth, 1)
 
@@ -392,7 +463,7 @@ suspend fun generateMonthlyProfitReport(
 
         val monthName = ARABIC_MONTH_NAMES.getOrElse(monthStart.monthValue - 1) { "شهر ${monthStart.monthValue}" }
 
-        val item = calculateSingleMonthProfit(
+        val baseItem = calculateSingleMonthProfit(
             fiscalYear = fiscalYear,
             monthIndex = periodIndex,
             monthName = monthName,
@@ -401,6 +472,35 @@ suspend fun generateMonthlyProfitReport(
             rows = rows,
             cumulativeBeforeMinor = runningCumulative,
             periodStatus = status
+        )
+
+        // Accounts Receivable (1201) monthly activity & closing cumulative balance
+        val arMovement = db.journalDao().getAccountMovementTotalsInRange(
+            accountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
+            fromEpochDay = fromEpoch,
+            toEpochDay = toEpoch
+        )
+        val cumulativeAr = db.journalDao().getAccountNetBaseBalanceAsOf(
+            accountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
+            asOfDateEpochDay = toEpoch
+        )
+
+        // Per-partner current drawings (3201) during this month & monthly Hare-Niemeyer distribution
+        val monthDrawingsMap = db.journalDao()
+            .getPartnerDrawingsByPartyInRange(fromEpoch, toEpoch)
+            .associate { it.partyId to it.totalDrawingsMinor.coerceAtLeast(0L) }
+        val monthlyDistributions = calculateMonthlyPartnerDistributions(
+            monthNetProfitMinor = baseItem.netProfitMinor,
+            partners = effectivePartners,
+            drawingsByPartnerId = monthDrawingsMap
+        )
+
+        val item = baseItem.copy(
+            monthlyCreditSalesMinor = arMovement.totalDebitMinor,
+            monthlyReceivablesCollectedMinor = arMovement.totalCreditMinor,
+            monthlyReceivablesNetMinor = arMovement.netDebitMinor,
+            cumulativeReceivablesMinor = cumulativeAr,
+            partnerDistributions = monthlyDistributions
         )
 
         runningCumulative = item.cumulativeProfitMinor
@@ -454,8 +554,7 @@ suspend fun generateMonthlyProfitReport(
     val reconciliationSummary = ReconciliationSummary(checks = checks)
 
     // Partner shares for the year total
-    val activePartners = if (partners.isNotEmpty()) partners else db.partyDao().getAllPartiesSync().filter { it.isPartner }
-    val partnerShares = calculatePartnerProfitShares(yearNetProfit, activePartners)
+    val partnerShares = calculatePartnerProfitShares(yearNetProfit, effectivePartners)
 
     return MonthlyProfitReport(
         fiscalYear = fiscalYear,

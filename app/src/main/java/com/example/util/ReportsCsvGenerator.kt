@@ -80,11 +80,41 @@ object ReportsCsvGenerator {
     // =========================================================================
     // 1. MONTHLY PROFIT REPORT CSV
     // =========================================================================
-    fun generateMonthlyProfitCsv(context: Context, report: MonthlyProfitReport): File {
+    fun generateMonthlyProfitCsv(
+        context: Context,
+        report: MonthlyProfitReport,
+        selectedMonthIndex: Int? = null
+    ): File {
         val sb = StringBuilder()
+        val selectedMonth = selectedMonthIndex?.let { idx -> report.months.find { it.monthIndex == idx } }
 
         // Header metadata
         sb.appendLine("${escape("تقرير الأرباح والخسائر الشهرية (12 شهراً)")},${escape("السنة المالية: ${report.fiscalYear}")}")
+        if (selectedMonth != null) {
+            sb.appendLine()
+            sb.appendLine(escape("--- ملخص الشهر المختار: ${selectedMonth.monthName} ${report.fiscalYear} ---"))
+            sb.appendLine("${escape("إجمالي المبيعات")},${escape("إجمالي المصروفات")},${escape("مديونية الشهر (1201)")},${escape("المديونية التراكمية (1201)")},${escape("صافي ربح/خسارة الشهر")}")
+            sb.appendLine(
+                "${formatDecimal(selectedMonth.netRevenueMinor)},${formatDecimal(selectedMonth.totalExpensesMinor)}," +
+                    "${formatDecimal(selectedMonth.monthlyReceivablesNetMinor)},${formatDecimal(selectedMonth.cumulativeReceivablesMinor)}," +
+                    "${formatDecimal(selectedMonth.netProfitMinor)}"
+            )
+            if (selectedMonth.partnerDistributions.isNotEmpty()) {
+                sb.appendLine()
+                sb.appendLine(escape("--- جدول توزيع نتيجة شهر ${selectedMonth.monthName} على الشركاء ---"))
+                sb.appendLine(
+                    "${escape("اسم الشريك")},${escape("نسبة الملكية")},${escape("نصيب الشهر (ربح/خسارة)")}," +
+                        "${escape("مسحوبات الشهر (3201)")},${escape("صافي المستحق للشهر")},${escape("الحالة")}"
+                )
+                for (dist in selectedMonth.partnerDistributions) {
+                    sb.appendLine(
+                        "${escape(dist.partnerName)},${escape(formatBasisPoints(dist.equityPercentageBasisPoints))}," +
+                            "${formatDecimal(dist.monthProfitShareMinor)},${formatDecimal(dist.monthDrawingsMinor)}," +
+                            "${formatDecimal(dist.netDueForMonthMinor)},${escape(dist.statusLabelAr)}"
+                    )
+                }
+            }
+        }
         sb.appendLine()
 
         // Column headers
@@ -106,6 +136,9 @@ object ReportsCsvGenerator {
         sb.append(escape("مصاريف أخرى")).append(",")
         sb.append(escape("إجمالي المصاريف")).append(",")
         sb.append(escape("إهلاك الأصول")).append(",")
+        sb.append(escape("إجمالي المصروفات الكلية")).append(",")
+        sb.append(escape("صافي مديونية الشهر (1201)")).append(",")
+        sb.append(escape("المديونية التراكمية (1201)")).append(",")
         sb.append(escape("أرباح صرف محققة")).append(",")
         sb.append(escape("خسائر صرف محققة")).append(",")
         sb.append(escape("أرباح تشغيلية محققة")).append(",")
@@ -136,6 +169,9 @@ object ReportsCsvGenerator {
             sb.append(formatDecimal(m.otherExpensesMinor)).append(",")
             sb.append(formatDecimal(m.totalOperatingExpensesMinor)).append(",")
             sb.append(formatDecimal(m.depreciationExpenseMinor)).append(",")
+            sb.append(formatDecimal(m.totalExpensesMinor)).append(",")
+            sb.append(formatDecimal(m.monthlyReceivablesNetMinor)).append(",")
+            sb.append(formatDecimal(m.cumulativeReceivablesMinor)).append(",")
             sb.append(formatDecimal(m.realizedFxGainMinor)).append(",")
             sb.append(formatDecimal(m.realizedFxLossMinor)).append(",")
             sb.append(formatDecimal(m.realizedOperatingProfitMinor)).append(",")
@@ -148,6 +184,9 @@ object ReportsCsvGenerator {
         }
 
         // Year Totals Row
+        val yearAllExpenses = report.yearTotalDirectIspCostMinor + report.yearTotalOperatingExpensesMinor + report.yearTotalDepreciationMinor
+        val yearArNet = report.months.sumOf { it.monthlyReceivablesNetMinor }
+        val yearClosingAr = report.months.lastOrNull()?.cumulativeReceivablesMinor ?: 0L
         sb.append(escape("الإجمالي السنوي")).append(",")
         sb.append("").append(",")
         sb.append("").append(",")
@@ -166,6 +205,9 @@ object ReportsCsvGenerator {
         sb.append("").append(",")
         sb.append(formatDecimal(report.yearTotalOperatingExpensesMinor)).append(",")
         sb.append(formatDecimal(report.yearTotalDepreciationMinor)).append(",")
+        sb.append(formatDecimal(yearAllExpenses)).append(",")
+        sb.append(formatDecimal(yearArNet)).append(",")
+        sb.append(formatDecimal(yearClosingAr)).append(",")
         sb.append("").append(",")
         sb.append("").append(",")
         sb.append("").append(",")
@@ -192,7 +234,8 @@ object ReportsCsvGenerator {
         val recMsg = "${report.reconciliation.passedCount}/${report.reconciliation.checks.size} فحوصات معتمدة"
         sb.appendLine("${escape("المطابقة المحاسبية")},${escape(recStatus)},${escape(recMsg)}")
 
-        return writeCsvFile(context, "monthly_profit_${report.fiscalYear}", sb.toString())
+        val suffix = selectedMonth?.let { "_m${it.monthIndex}" } ?: ""
+        return writeCsvFile(context, "monthly_profit_${report.fiscalYear}${suffix}", sb.toString())
     }
 
     // =========================================================================

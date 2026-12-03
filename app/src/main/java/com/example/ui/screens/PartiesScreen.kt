@@ -291,6 +291,16 @@ fun PartiesScreen(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
+            val partnerEquityById = remember { mutableStateOf<Map<String, com.example.domain.usecase.PartnerEquityReportItem>>(emptyMap()) }
+            LaunchedEffect(parties, selectedTab) {
+                if (parties.any { it.isPartner }) {
+                    val summary = runCatching { viewModel.partnerEquityUseCase.getEquitySummary() }.getOrNull()
+                    if (summary != null) {
+                        partnerEquityById.value = summary.partners.associateBy { it.partnerId }
+                    }
+                }
+            }
+
             // Parties List
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -298,6 +308,7 @@ fun PartiesScreen(
             ) {
                 items(filteredParties) { party ->
                     var partyBalance by remember { mutableStateOf<Long?>(null) }
+                    val partnerEquity = if (party.isPartner) partnerEquityById.value[party.id] else null
 
                     LaunchedEffect(party.id) {
                         partyBalance = if (party.isPartner) {
@@ -325,143 +336,207 @@ fun PartiesScreen(
                             }
                             .testTag("party_item_${party.id}")
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(12.dp)
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primaryContainer),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = if (party.isCustomer) Icons.Default.Store else Icons.Default.Person,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text(text = party.name, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        if (party.isCustomer) RoleChip("وكيل/بقالة", SemanticIncomeGreen)
-                                        if (party.isVendor) RoleChip("مورد", Color(0xFF3B82F6))
-                                        if (party.isPartner) RoleChip("شريك", SemanticWarningAmber)
-                                        if (!party.isActive) RoleChip("مؤرشف", Color.Gray)
+                                        Icon(
+                                            imageVector = if (party.isCustomer) Icons.Default.Store else Icons.Default.Person,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Text(text = party.name, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (party.isCustomer) RoleChip("وكيل/بقالة", SemanticIncomeGreen)
+                                            if (party.isVendor) RoleChip("مورد", Color(0xFF3B82F6))
+                                            if (party.isPartner) RoleChip("شريك", SemanticWarningAmber)
+                                            if (!party.isActive) RoleChip("مؤرشف", Color.Gray)
 
-                                        if (party.phone.isNotBlank()) {
-                                            val context = LocalContext.current
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Surface(
-                                                shape = RoundedCornerShape(4.dp),
-                                                color = Color(0xFF25D366).copy(alpha = 0.15f),
-                                                modifier = Modifier.clickable {
-                                                    WhatsAppDispatcher.sendTextMessage(
-                                                        context,
-                                                        party.phone,
-                                                        "مرحباً ${party.name}، بخصوص حسابك في شبكة SamMikrotik."
-                                                    )
-                                                }
-                                            ) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                            if (party.phone.isNotBlank()) {
+                                                val context = LocalContext.current
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(4.dp),
+                                                    color = Color(0xFF25D366).copy(alpha = 0.15f),
+                                                    modifier = Modifier.clickable {
+                                                        WhatsAppDispatcher.sendTextMessage(
+                                                            context,
+                                                            party.phone,
+                                                            "مرحباً ${party.name}، بخصوص حسابك في شبكة SamMikrotik."
+                                                        )
+                                                    }
                                                 ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Phone,
-                                                        contentDescription = "واتساب",
-                                                        tint = Color(0xFF25D366),
-                                                        modifier = Modifier.size(10.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(2.dp))
-                                                    Text(
-                                                        party.phone,
-                                                        fontSize = 9.sp,
-                                                        color = Color(0xFF25D366),
-                                                        fontWeight = FontWeight.Bold
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Phone,
+                                                            contentDescription = "واتساب",
+                                                            tint = Color(0xFF25D366),
+                                                            modifier = Modifier.size(10.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(2.dp))
+                                                        Text(
+                                                            party.phone,
+                                                            fontSize = 9.sp,
+                                                            color = Color(0xFF25D366),
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Column(horizontalAlignment = Alignment.End) {
+                                    if (party.isPartner && partnerEquity != null) {
+                                        Text(
+                                            text = "رأس المال (ثابت)",
+                                            fontSize = 9.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        AmountText(
+                                            money = Money(partnerEquity.historicalCapitalMinor, CurrencyCode.FUNCTIONAL),
+                                            semanticType = AmountSemanticType.INCOME,
+                                            fontSize = 14
+                                        )
+                                    } else {
+                                        partyBalance?.let { bal ->
+                                            AmountText(
+                                                money = Money(bal, CurrencyCode.FUNCTIONAL),
+                                                semanticType = AmountSemanticType.AUTO,
+                                                fontSize = 14
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        if (party.isPartner && isOwner) "إدارة رأس المال والسندات ➔" else "انقر لكشف الحساب",
+                                        fontSize = 10.sp,
+                                        color = if (party.isPartner && isOwner) MikroTikCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontWeight = if (party.isPartner && isOwner) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                    if (party.isCustomer && canGeneratePosCodes) {
+                                        val posEntry = posCodesByPartyId[party.id]
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MikroTikCyan.copy(alpha = 0.16f),
+                                            border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .clickable {
+                                                    viewModel.generateOrGetPosTransparencyCode(
+                                                        partyId = party.id,
+                                                        partyName = party.name,
+                                                        partyPhone = party.phone,
+                                                        forceNew = false,
+                                                        onCloudSyncResult = { syncRes ->
+                                                            if (syncRes.isSuccess) {
+                                                                val latestCode = viewModel.accessCodes.value.firstOrNull {
+                                                                    it.partyId == party.id && it.role == AppUserRole.POS_MERCHANT && it.isActive
+                                                                }?.code ?: posEntry?.code
+                                                                if (!latestCode.isNullOrBlank()) {
+                                                                    val msg = AccessCodeEntry.buildPosWhatsAppMessage(
+                                                                        networkName = viewModel.resolveCurrentNetworkName(),
+                                                                        code = latestCode
+                                                                    )
+                                                                    shareViaWhatsApp(context, party.phone, msg)
+                                                                }
+                                                            }
+                                                        }
                                                     )
                                                 }
+                                                .testTag("party_pos_code_chip_${party.id}")
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Share,
+                                                    contentDescription = "إصدار ومشاركة كود الشفافية",
+                                                    tint = MikroTikCyan,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = posEntry?.code ?: "كود شفافية POS",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MikroTikCyan
+                                                )
                                             }
                                         }
                                     }
                                 }
                             }
 
-                            Column(horizontalAlignment = Alignment.End) {
-                                partyBalance?.let { bal ->
-                                    AmountText(
-                                        money = Money(bal, CurrencyCode.FUNCTIONAL),
-                                        semanticType = AmountSemanticType.AUTO,
-                                        fontSize = 14
-                                    )
-                                }
-                                Text(
-                                    if (party.isPartner && isOwner) "إدارة رأس المال والسندات ➔" else "انقر لكشف الحساب",
-                                    fontSize = 10.sp,
-                                    color = if (party.isPartner && isOwner) MikroTikCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontWeight = if (party.isPartner && isOwner) FontWeight.Bold else FontWeight.Normal
-                                )
-                                if (party.isCustomer && canGeneratePosCodes) {
-                                    val posEntry = posCodesByPartyId[party.id]
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = MikroTikCyan.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
-                                        modifier = Modifier
-                                            .clickable {
-                                                viewModel.generateOrGetPosTransparencyCode(
-                                                    partyId = party.id,
-                                                    partyName = party.name,
-                                                    partyPhone = party.phone,
-                                                    forceNew = false,
-                                                    onCloudSyncResult = { syncRes ->
-                                                        if (syncRes.isSuccess) {
-                                                            val latestCode = viewModel.accessCodes.value.firstOrNull {
-                                                                it.partyId == party.id && it.role == AppUserRole.POS_MERCHANT && it.isActive
-                                                            }?.code ?: posEntry?.code
-                                                            if (!latestCode.isNullOrBlank()) {
-                                                                val msg = AccessCodeEntry.buildPosWhatsAppMessage(
-                                                                    networkName = viewModel.resolveCurrentNetworkName(),
-                                                                    code = latestCode
-                                                                )
-                                                                shareViaWhatsApp(context, party.phone, msg)
-                                                            }
-                                                        }
-                                                    }
-                                                )
-                                            }
-                                            .testTag("party_pos_code_chip_${party.id}")
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Share,
-                                                contentDescription = "إصدار ومشاركة كود الشفافية",
-                                                tint = MikroTikCyan,
-                                                modifier = Modifier.size(11.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = posEntry?.code ?: "كود شفافية POS",
-                                                fontSize = 10.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                color = MikroTikCyan
-                                            )
-                                        }
+                            // 4-Pillar Compact Strip for Partners (Capital fixed, Profit Share, Drawings, Available Profit / Overdrawn)
+                            if (party.isPartner && partnerEquity != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("نصيب الأرباح", fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            text = Money(partnerEquity.profitShareMinor, CurrencyCode.FUNCTIONAL).format(),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (partnerEquity.profitShareMinor >= 0L) SemanticIncomeGreen else SemanticExpenseRed
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("المسحوبات الجارية", fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            text = Money(partnerEquity.totalDrawingsMinor, CurrencyCode.FUNCTIONAL).format(),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = SemanticWarningAmber
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1.2f), horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            text = if (partnerEquity.isOverdrawnOnProfit) "سحب بالزيادة (مدين)" else "المتاح للسحب",
+                                            fontSize = 9.sp,
+                                            fontWeight = if (partnerEquity.isOverdrawnOnProfit) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (partnerEquity.isOverdrawnOnProfit) SemanticExpenseRed else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = Money(partnerEquity.availableProfitForWithdrawalMinor, CurrencyCode.FUNCTIONAL).format(),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Black,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (partnerEquity.isOverdrawnOnProfit) SemanticExpenseRed else SemanticIncomeGreen
+                                        )
                                     }
                                 }
                             }

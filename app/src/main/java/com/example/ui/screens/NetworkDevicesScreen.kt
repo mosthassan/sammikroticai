@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
@@ -50,6 +51,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -94,6 +97,8 @@ import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterNeighborDevice
 import com.example.data.network.VlanTelemetrySnapshot
 import com.example.domain.network.DeviceOutageWatchdog
+import com.example.domain.network.DeviceSortOption
+import com.example.domain.network.DeviceSortingAndSearch
 import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
@@ -136,6 +141,8 @@ fun NetworkDevicesScreen(
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedStatusFilter by remember { mutableStateOf<DeviceStatus?>(null) }
+    var selectedSortOption by remember { mutableStateOf(DeviceSortOption.IP_ASC) }
+    var showSortMenu by remember { mutableStateOf(false) }
     var activeSubTab by remember { mutableIntStateOf(0) } // 0: Monitored, 1: Deep Discovery, 2: Neighbors, 3: VLANs
     var isPingingAll by remember { mutableStateOf(false) }
 
@@ -245,30 +252,25 @@ fun NetworkDevicesScreen(
     val offlineCount = remember(devices) { devices.count { it.status == DeviceStatus.OFFLINE } }
     val uncheckedCount = remember(devices) { devices.count { it.status == DeviceStatus.UNCHECKED } }
 
-    val filteredDevices = remember(devices, searchQuery, selectedStatusFilter) {
-        devices.filter { dev ->
-            val matchesSearch = searchQuery.isBlank() ||
-                dev.name.contains(searchQuery, ignoreCase = true) ||
-                dev.ipAddress.contains(searchQuery, ignoreCase = true) ||
-                dev.macAddress.contains(searchQuery, ignoreCase = true) ||
-                dev.model.contains(searchQuery, ignoreCase = true)
-            val matchesStatus = selectedStatusFilter == null || dev.status == selectedStatusFilter
-            matchesSearch && matchesStatus
-        }
+    val filteredDevices = remember(devices, searchQuery, selectedStatusFilter, selectedSortOption) {
+        DeviceSortingAndSearch.filterAndSortNetworkDevices(
+            devices = devices,
+            query = searchQuery,
+            statusFilter = selectedStatusFilter,
+            sortOption = selectedSortOption
+        )
     }
 
-    val filteredArp = remember(arpDevices, searchQuery) {
-        arpDevices.filter { arp ->
-            searchQuery.isBlank() ||
-                arp.name.contains(searchQuery, ignoreCase = true) ||
-                arp.ipAddress.contains(searchQuery, ignoreCase = true) ||
-                arp.macAddress.contains(searchQuery, ignoreCase = true) ||
-                arp.interfaceName.contains(searchQuery, ignoreCase = true)
-        }
+    val filteredArp = remember(arpDevices, searchQuery, selectedSortOption) {
+        DeviceSortingAndSearch.filterAndSortNetworkDevices(
+            devices = arpDevices,
+            query = searchQuery,
+            sortOption = selectedSortOption
+        )
     }
 
-    val filteredNeighbors = remember(neighbors, searchQuery) {
-        neighbors.filter { n ->
+    val filteredNeighbors = remember(neighbors, searchQuery, selectedSortOption) {
+        val matched = neighbors.filter { n ->
             searchQuery.isBlank() ||
                 n.identity.contains(searchQuery, ignoreCase = true) ||
                 n.ipAddress.contains(searchQuery, ignoreCase = true) ||
@@ -277,6 +279,7 @@ fun NetworkDevicesScreen(
                 n.board.contains(searchQuery, ignoreCase = true) ||
                 n.interfaceName.contains(searchQuery, ignoreCase = true)
         }
+        DeviceSortingAndSearch.sortNeighbors(matched, selectedSortOption)
     }
 
     Column(
@@ -428,35 +431,123 @@ fun NetworkDevicesScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Search Bar
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("search_device_input"),
-            placeholder = { Text("بحث بالاسم أو IP أو MAC أو الواجهة", color = TextMutedDark, fontSize = 13.sp) },
-            leadingIcon = {
-                Icon(Icons.Default.Search, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(20.dp))
-            },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { searchQuery = "" }) {
-                        Icon(Icons.Default.Close, contentDescription = "مسح", tint = TextMutedDark, modifier = Modifier.size(18.dp))
+        // Search Bar + Quick Numeric IPv4 Sort Menu
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("search_device_input"),
+                placeholder = {
+                    Text(
+                        "بحث بالاسم، IP، الموديل، MAC، أو البرج",
+                        color = TextMutedDark,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(20.dp))
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { searchQuery = "" },
+                            modifier = Modifier.testTag("btn_clear_device_search")
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "مسح", tint = TextMutedDark, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CyberDarkCardElevated,
+                    unfocusedContainerColor = CyberDarkCardElevated,
+                    focusedBorderColor = MikroTikCyan,
+                    unfocusedBorderColor = CyberBorder,
+                    focusedTextColor = TextPrimaryDark,
+                    unfocusedTextColor = TextPrimaryDark
+                ),
+                singleLine = true
+            )
+
+            Box {
+                Surface(
+                    color = CyberDarkCardElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .clickable { showSortMenu = true }
+                        .testTag("btn_sort_network_devices")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SwapVert,
+                            contentDescription = "فرز الأجهزة",
+                            tint = MikroTikCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = selectedSortOption.shortLabelAr,
+                            color = TextPrimaryDark,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = TextSecondaryDark,
+                            modifier = Modifier.size(14.dp)
+                        )
                     }
                 }
-            },
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = CyberDarkCardElevated,
-                unfocusedContainerColor = CyberDarkCardElevated,
-                focusedBorderColor = MikroTikCyan,
-                unfocusedBorderColor = CyberBorder,
-                focusedTextColor = TextPrimaryDark,
-                unfocusedTextColor = TextPrimaryDark
-            ),
-            singleLine = true
-        )
+
+                DropdownMenu(
+                    expanded = showSortMenu,
+                    onDismissRequest = { showSortMenu = false },
+                    containerColor = CyberDarkCardElevated
+                ) {
+                    DeviceSortOption.entries.forEach { option ->
+                        val active = option == selectedSortOption
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = option.labelAr,
+                                    color = if (active) MikroTikCyan else TextPrimaryDark,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            trailingIcon = {
+                                if (active) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = null,
+                                        tint = MikroTikCyan,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            },
+                            onClick = {
+                                selectedSortOption = option
+                                showSortMenu = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 

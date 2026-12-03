@@ -274,61 +274,33 @@ private fun PartnerStatementSubView(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        // Running Balances Row
+                        // 4 Clear Pillars: Original Capital (Fixed), Profit Share, Current Drawings, Net Available Profit
+                        PartnerFourPillarGrid(
+                            capitalMinor = statement.capitalClosingBalanceMinor,
+                            profitShareMinor = statement.totalProfitShareMinor,
+                            drawingsMinor = statement.totalCurrentDrawingsMinor,
+                            availableProfitMinor = statement.availableProfitForWithdrawalMinor,
+                            capitalSubtitle = "ثابت • افتتاحي: ${Money(statement.capitalOpeningBalanceMinor, CurrencyCode.FUNCTIONAL).format()}",
+                            tagPrefix = "partner_stmt"
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Capital Account (3101)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("رأس المال (3101):", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(modifier = Modifier.height(2.dp))
-                                AmountText(
-                                    money = Money(statement.capitalClosingBalanceMinor, CurrencyCode.FUNCTIONAL),
-                                    semanticType = AmountSemanticType.INCOME,
-                                    fontSize = 16,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "افتتاحي: ${Money(statement.capitalOpeningBalanceMinor, CurrencyCode.FUNCTIONAL).format()}",
-                                    fontSize = 10.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            // Current Account (3201)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("جاري الشريك (3201):", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(modifier = Modifier.height(2.dp))
-                                AmountText(
-                                    money = Money(statement.currentClosingBalanceMinor, CurrencyCode.FUNCTIONAL),
-                                    semanticType = if (statement.currentClosingBalanceMinor >= 0) AmountSemanticType.INCOME else AmountSemanticType.EXPENSE,
-                                    fontSize = 16,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "افتتاحي: ${Money(statement.currentOpeningBalanceMinor, CurrencyCode.FUNCTIONAL).format()}",
-                                    fontSize = 10.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            // Total Equity
-                            Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                                Text("إجمالي حقوق الشريك:", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(modifier = Modifier.height(2.dp))
-                                AmountText(
-                                    money = Money(statement.totalClosingEquityMinor, CurrencyCode.FUNCTIONAL),
-                                    semanticType = AmountSemanticType.NEUTRAL,
-                                    fontSize = 16,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "صافي التغير: ${Money(statement.netChangeEquityMinor, CurrencyCode.FUNCTIONAL).format()}",
-                                    fontSize = 10.sp,
-                                    color = if (statement.netChangeEquityMinor >= 0) SemanticIncomeGreen else SemanticExpenseRed
-                                )
-                            }
+                            Text(
+                                text = "رصيد جاري الشريك (3201): ${Money(statement.currentClosingBalanceMinor, CurrencyCode.FUNCTIONAL).format()}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (statement.currentClosingBalanceMinor >= 0) MikroTikCyan else SemanticExpenseRed
+                            )
+                            Text(
+                                text = "صافي التغير: ${Money(statement.netChangeEquityMinor, CurrencyCode.FUNCTIONAL).format()}",
+                                fontSize = 10.sp,
+                                color = if (statement.netChangeEquityMinor >= 0) SemanticIncomeGreen else SemanticExpenseRed
+                            )
                         }
                     }
                 }
@@ -717,19 +689,184 @@ private fun PartnerEquitySummaryCard(partner: PartnerEquitySummaryRow) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Breakdown Grid
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                SummaryColumn("رأس المال النهائي", partner.capitalClosingMinor)
-                SummaryColumn("الجاري النهائي", partner.currentClosingMinor)
-                SummaryColumn("الربح المقدر (Largest Remainder)", partner.estimatedPeriodProfitMinor)
-            }
+            // 4 Clear Pillars: Original Capital (Fixed), Profit Share, Current Drawings, Net Available Profit
+            PartnerFourPillarGrid(
+                capitalMinor = partner.capitalClosingMinor,
+                profitShareMinor = partner.totalProfitShareMinor,
+                drawingsMinor = partner.withdrawalsMinor,
+                availableProfitMinor = partner.availableProfitForWithdrawalMinor,
+                capitalSubtitle = "ثابت لا يتأثر بالمسحوبات",
+                tagPrefix = "equity_partner_${partner.partnerPartyId}"
+            )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 SummaryDetailText("مساهمات نقدية:", partner.cashContributionsMinor)
                 SummaryDetailText("مساهمات عينية:", partner.inKindContributionsMinor)
-                SummaryDetailText("مسحوبات:", partner.withdrawalsMinor)
+                SummaryDetailText("جاري الشريك (3201):", partner.currentClosingMinor)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PartnerFourPillarGrid(
+    capitalMinor: Long,
+    profitShareMinor: Long,
+    drawingsMinor: Long,
+    availableProfitMinor: Long,
+    capitalSubtitle: String = "ثابت لا يتأثر بالمسحوبات",
+    tagPrefix: String = "partner_pillars"
+) {
+    val isOverdrawn = availableProfitMinor < 0L
+    val availableColor = if (isOverdrawn) SemanticExpenseRed else SemanticIncomeGreen
+    val profitColor = if (profitShareMinor >= 0L) SemanticIncomeGreen else SemanticExpenseRed
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // 1) Original Capital (3101) - Fixed
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("${tagPrefix}_capital")
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(
+                        text = "1) رأس المال الأصلي (3101)",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = Money(capitalMinor, CurrencyCode.FUNCTIONAL).format(),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        color = MikroTikCyan
+                    )
+                    Text(
+                        text = capitalSubtitle,
+                        fontSize = 9.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // 2) Partner Share of Profits
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, profitColor.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("${tagPrefix}_profit_share")
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(
+                        text = "2) نصيب الشريك من الأرباح",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = Money(profitShareMinor, CurrencyCode.FUNCTIONAL).format(),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        color = profitColor
+                    )
+                    Text(
+                        text = if (profitShareMinor < 0L) "نصيب من صافي الخسارة" else "الموزّع + التقديري",
+                        fontSize = 9.sp,
+                        color = if (profitShareMinor < 0L) SemanticExpenseRed else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // 3) Total Current Drawings (3201)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("${tagPrefix}_drawings")
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(
+                        text = "3) إجمالي المسحوبات الجارية",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = Money(drawingsMinor, CurrencyCode.FUNCTIONAL).format(),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (drawingsMinor > 0L) SemanticWarningAmber else MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "من جاري الشريك (3201)",
+                        fontSize = 9.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // 4) Net Available Profit for Withdrawal (Profit Share - Drawings)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (isOverdrawn) SemanticExpenseRed.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(
+                    width = if (isOverdrawn) 1.5.dp else 1.dp,
+                    color = availableColor.copy(alpha = if (isOverdrawn) 0.85f else 0.45f)
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("${tagPrefix}_available_profit")
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(
+                        text = "4) صافي الأرباح المتاحة للسحب",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isOverdrawn) SemanticExpenseRed else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = Money(availableProfitMinor, CurrencyCode.FUNCTIONAL).format(),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                        color = availableColor
+                    )
+                    Text(
+                        text = if (isOverdrawn) {
+                            "سحب بالزيادة على الأرباح (مدين على الشريك)"
+                        } else {
+                            "نصيب الأرباح − المسحوبات"
+                        },
+                        fontSize = 9.sp,
+                        fontWeight = if (isOverdrawn) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isOverdrawn) SemanticExpenseRed else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }

@@ -4,12 +4,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.dao.DeviceDao
 import com.example.data.network.DeviceSaveResult
+import com.example.data.network.DeviceStatus
+import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
+import com.example.domain.network.DeviceSortOption
+import com.example.domain.network.DeviceSortingAndSearch
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -19,8 +25,30 @@ class NetworkDeviceViewModel(
 
     val devices: StateFlow<List<NetworkDevice>> = repository.devices
 
+    private val _sortOption = MutableStateFlow(DeviceSortOption.IP_ASC)
+    val sortOption: StateFlow<DeviceSortOption> = _sortOption.asStateFlow()
+
     private val _userMessage = MutableSharedFlow<String>()
     val userMessage: SharedFlow<String> = _userMessage.asSharedFlow()
+
+    fun setSortOption(option: DeviceSortOption) {
+        _sortOption.value = option
+    }
+
+    fun filterAndSortDevices(
+        query: String = "",
+        statusFilter: DeviceStatus? = null,
+        vendorFilter: DeviceVendorProtocol? = null,
+        option: DeviceSortOption = _sortOption.value
+    ): List<NetworkDevice> {
+        return DeviceSortingAndSearch.filterAndSortNetworkDevices(
+            devices = devices.value,
+            query = query,
+            statusFilter = statusFilter,
+            vendorFilter = vendorFilter,
+            sortOption = option
+        )
+    }
 
     /**
      * Clones an existing device preserving all technical configurations

@@ -49,7 +49,10 @@ data class RemoteScanTarget(
     val isMainRouterProfile: Boolean = false,
     val hasStoredPassword: Boolean = false,
     val sourceDevice: NetworkDevice? = null,
-    val sourceRouterProfile: RouterConnectionProfile? = null
+    val sourceRouterProfile: RouterConnectionProfile? = null,
+    val model: String = "",
+    val towerLocation: String = "",
+    val macAddress: String = ""
 ) {
     fun resolveCredentialPassword(): String {
         return sourceDevice?.password ?: sourceRouterProfile?.password.orEmpty()
@@ -76,7 +79,10 @@ data class RemoteScanTarget(
                 username = device.credentials.trim(),
                 isMainRouterProfile = false,
                 hasStoredPassword = device.password.isNotBlank(),
-                sourceDevice = device
+                sourceDevice = device,
+                model = device.model.trim(),
+                towerLocation = device.towerLocation.trim(),
+                macAddress = device.macAddress.trim()
             )
         }
 
@@ -93,7 +99,9 @@ data class RemoteScanTarget(
                 username = profile.username.trim().ifBlank { "admin" },
                 isMainRouterProfile = true,
                 hasStoredPassword = profile.password.isNotBlank(),
-                sourceRouterProfile = profile
+                sourceRouterProfile = profile,
+                model = "MikroTik RouterOS",
+                towerLocation = "الراوتر الرئيسي"
             )
         }
     }

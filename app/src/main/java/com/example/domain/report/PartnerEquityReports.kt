@@ -62,7 +62,10 @@ data class PartnerStatementReport(
     val totalCurrentDebitMinor: Long,
     val totalCurrentCreditMinor: Long,
     val lines: List<PartnerStatementLine>,
-    val reconciliation: ReconciliationSummary
+    val reconciliation: ReconciliationSummary,
+    val estimatedPeriodProfitShareMinor: Long = 0L,
+    val distributedDividendsMinor: Long = 0L,
+    val totalCurrentDrawingsMinor: Long = 0L
 ) {
     val totalOpeningEquityMinor: Long
         get() = capitalOpeningBalanceMinor + currentOpeningBalanceMinor
@@ -72,6 +75,15 @@ data class PartnerStatementReport(
 
     val netChangeEquityMinor: Long
         get() = totalClosingEquityMinor - totalOpeningEquityMinor
+
+    val totalProfitShareMinor: Long
+        get() = distributedDividendsMinor + estimatedPeriodProfitShareMinor
+
+    val availableProfitForWithdrawalMinor: Long
+        get() = totalProfitShareMinor - totalCurrentDrawingsMinor
+
+    val isOverdrawnOnProfit: Boolean
+        get() = availableProfitForWithdrawalMinor < 0L
 }
 
 /**
@@ -120,10 +132,20 @@ data class PartnerEquitySummaryRow(
     val dividendsReceivedMinor: Long,
     val estimatedPeriodProfitMinor: Long,
     val capitalClosingMinor: Long,
-    val currentClosingMinor: Long
+    val currentClosingMinor: Long,
+    val capitalReductionsMinor: Long = 0L
 ) {
     val totalPartnerEquityMinor: Long
         get() = capitalClosingMinor + currentClosingMinor + estimatedPeriodProfitMinor
+
+    val totalProfitShareMinor: Long
+        get() = dividendsReceivedMinor + estimatedPeriodProfitMinor
+
+    val availableProfitForWithdrawalMinor: Long
+        get() = totalProfitShareMinor - withdrawalsMinor
+
+    val isOverdrawnOnProfit: Boolean
+        get() = availableProfitForWithdrawalMinor < 0L
 }
 
 /**
@@ -255,6 +277,27 @@ suspend fun generatePartnerStatementReport(
         )
     )
 
+    // Period profit share + distributed dividends + current drawings (strictly 3201, never touching 3101)
+    val nominalAccounts = db.journalDao().getNominalAccountBalancesForPeriod(fromEpochDay, toEpochDay)
+    val periodRevenue = nominalAccounts.filter { it.accountCode.startsWith("4") }
+        .sumOf { it.totalCreditMinor - it.totalDebitMinor }
+    val periodExpense = nominalAccounts.filter { it.accountCode.startsWith("5") }
+        .sumOf { it.totalDebitMinor - it.totalCreditMinor }
+    val periodNetProfit = periodRevenue - periodExpense
+    val allPartners = db.partyDao().getPartnersSync().filter { it.isActive }
+    val estimatedProfitShare = calculatePartnerProfitShares(periodNetProfit, allPartners)
+        .firstOrNull { it.partnerPartyId == partnerPartyId }?.estimatedShareMinor ?: 0L
+    val distributedDividends = db.journalDao().getPartnerCurrentDividendsInRange(
+        partyId = partnerPartyId,
+        fromEpochDay = fromEpochDay,
+        toEpochDay = toEpochDay
+    )
+    val totalCurrentDrawings = db.journalDao().getPartnerCurrentDrawingsInRange(
+        partyId = partnerPartyId,
+        fromEpochDay = fromEpochDay,
+        toEpochDay = toEpochDay
+    ).coerceAtLeast(0L)
+
     return PartnerStatementReport(
         partnerPartyId = partnerPartyId,
         partnerName = partner.name,
@@ -270,7 +313,10 @@ suspend fun generatePartnerStatementReport(
         totalCurrentDebitMinor = totalCurDebit,
         totalCurrentCreditMinor = totalCurCredit,
         lines = statementLines,
-        reconciliation = ReconciliationSummary(checks)
+        reconciliation = ReconciliationSummary(checks),
+        estimatedPeriodProfitShareMinor = estimatedProfitShare,
+        distributedDividendsMinor = distributedDividends,
+        totalCurrentDrawingsMinor = totalCurrentDrawings
     )
 }
 
@@ -473,7 +519,7 @@ suspend fun generateStatementOfChangesInEquityReport(
         var pCash = 0L
         var pInKind = 0L
         var pPaid = 0L
-        var pWith = 0L
+        var pCapReduction = 0L
         var pDiv = 0L
 
         for (pLine in pLines) {
@@ -486,7 +532,8 @@ suspend fun generateStatementOfChangesInEquityReport(
                 if (isCr) {
                     if (hasAst) pInKind += amt else pCash += amt
                 } else {
-                    pWith += amt
+                    // Explicit capital reduction on 3101 is isolated from current drawings (3201)
+                    pCapReduction += amt
                 }
             } else if (pLine.accountCode == AccountConstants.PARTNER_CURRENT) {
                 if (isCr) {
@@ -494,11 +541,16 @@ suspend fun generateStatementOfChangesInEquityReport(
                     else if (pLine.docType == DocumentType.DIVIDEND_DISTRIBUTION.name || pLine.memo.contains("توزيع أرباح")) pDiv += amt
                     else if (hasAst) pInKind += amt
                     else pCash += amt
-                } else {
-                    pWith += amt
                 }
             }
         }
+
+        // Current drawings strictly from 3201 (net of any voided drawing reversals)
+        val pWith = db.journalDao().getPartnerCurrentDrawingsInRange(
+            partyId = partner.id,
+            fromEpochDay = fromEpochDay,
+            toEpochDay = toEpochDay
+        ).coerceAtLeast(0L)
 
         val pCapClose = db.journalDao().getPartnerAccountCreditBalanceAsOf(partner.id, AccountConstants.CAPITAL, toEpochDay)
         val pCurClose = db.journalDao().getPartnerAccountCreditBalanceAsOf(partner.id, AccountConstants.PARTNER_CURRENT, toEpochDay)
@@ -518,7 +570,8 @@ suspend fun generateStatementOfChangesInEquityReport(
                 dividendsReceivedMinor = pDiv,
                 estimatedPeriodProfitMinor = pEstimatedProfit,
                 capitalClosingMinor = pCapClose,
-                currentClosingMinor = pCurClose
+                currentClosingMinor = pCurClose,
+                capitalReductionsMinor = pCapReduction
             )
         )
     }

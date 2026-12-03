@@ -57,6 +57,18 @@ data class AccountPeriodBalance(
     val netDebitMinor: Long get() = totalDebitMinor - totalCreditMinor
 }
 
+data class AccountPeriodMovementRow(
+    val totalDebitMinor: Long,
+    val totalCreditMinor: Long
+) {
+    val netDebitMinor: Long get() = totalDebitMinor - totalCreditMinor
+}
+
+data class PartnerDrawingTotalRow(
+    val partyId: String,
+    val totalDrawingsMinor: Long
+)
+
 data class StatementLineRow(
     val entryId: String,
     val docId: String,
@@ -434,6 +446,114 @@ internal interface JournalDao {
         WHERE partyId = :partyId AND accountCode = '3201'
     """)
     fun getPartnerCurrentBalanceFlow(partyId: String): Flow<Long>
+
+    @Query("""
+        SELECT COALESCE(SUM(
+            CASE
+                WHEN je.type = 'REVERSAL' THEN -jl.baseCreditMinor
+                ELSE jl.baseDebitMinor
+            END
+        ), 0)
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.entryId = je.id
+        INNER JOIN documents d ON je.docId = d.id
+        WHERE jl.partyId = :partyId
+          AND jl.accountCode = '3201'
+          AND je.type != 'CLOSING'
+          AND (:fromEpochDay IS NULL OR je.entryDateEpochDay >= :fromEpochDay)
+          AND (:toEpochDay IS NULL OR je.entryDateEpochDay <= :toEpochDay)
+          AND (
+              (je.type != 'REVERSAL' AND jl.baseDebitMinor > 0)
+              OR (je.type = 'REVERSAL' AND jl.baseCreditMinor > 0 AND EXISTS (
+                  SELECT 1 FROM journal_lines jl2
+                  INNER JOIN journal_entries je2 ON jl2.entryId = je2.id
+                  WHERE je2.docId = d.id
+                    AND je2.type = 'NORMAL'
+                    AND jl2.partyId = :partyId
+                    AND jl2.accountCode = '3201'
+                    AND jl2.baseDebitMinor > 0
+              ))
+          )
+    """)
+    suspend fun getPartnerCurrentDrawingsInRange(
+        partyId: String,
+        fromEpochDay: Long? = null,
+        toEpochDay: Long? = null
+    ): Long
+
+    @Query("""
+        SELECT jl.partyId AS partyId,
+               COALESCE(SUM(
+                   CASE
+                       WHEN je.type = 'REVERSAL' THEN -jl.baseCreditMinor
+                       ELSE jl.baseDebitMinor
+                   END
+               ), 0) AS totalDrawingsMinor
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.entryId = je.id
+        INNER JOIN documents d ON je.docId = d.id
+        WHERE jl.partyId IS NOT NULL
+          AND jl.accountCode = '3201'
+          AND je.type != 'CLOSING'
+          AND je.entryDateEpochDay >= :fromEpochDay
+          AND je.entryDateEpochDay <= :toEpochDay
+          AND (
+              (je.type != 'REVERSAL' AND jl.baseDebitMinor > 0)
+              OR (je.type = 'REVERSAL' AND jl.baseCreditMinor > 0 AND EXISTS (
+                  SELECT 1 FROM journal_lines jl2
+                  INNER JOIN journal_entries je2 ON jl2.entryId = je2.id
+                  WHERE je2.docId = d.id
+                    AND je2.type = 'NORMAL'
+                    AND jl2.partyId = jl.partyId
+                    AND jl2.accountCode = '3201'
+                    AND jl2.baseDebitMinor > 0
+              ))
+          )
+        GROUP BY jl.partyId
+    """)
+    suspend fun getPartnerDrawingsByPartyInRange(
+        fromEpochDay: Long,
+        toEpochDay: Long
+    ): List<PartnerDrawingTotalRow>
+
+    @Query("""
+        SELECT COALESCE(SUM(
+            CASE
+                WHEN je.type = 'REVERSAL' THEN -jl.baseDebitMinor
+                ELSE jl.baseCreditMinor
+            END
+        ), 0)
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.entryId = je.id
+        INNER JOIN documents d ON je.docId = d.id
+        WHERE jl.partyId = :partyId
+          AND jl.accountCode = '3201'
+          AND d.type = 'DIVIDEND_DISTRIBUTION'
+          AND je.type != 'CLOSING'
+          AND (:fromEpochDay IS NULL OR je.entryDateEpochDay >= :fromEpochDay)
+          AND (:toEpochDay IS NULL OR je.entryDateEpochDay <= :toEpochDay)
+    """)
+    suspend fun getPartnerCurrentDividendsInRange(
+        partyId: String,
+        fromEpochDay: Long? = null,
+        toEpochDay: Long? = null
+    ): Long
+
+    @Query("""
+        SELECT COALESCE(SUM(jl.baseDebitMinor), 0) AS totalDebitMinor,
+               COALESCE(SUM(jl.baseCreditMinor), 0) AS totalCreditMinor
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.entryId = je.id
+        WHERE jl.accountCode = :accountCode
+          AND je.entryDateEpochDay >= :fromEpochDay
+          AND je.entryDateEpochDay <= :toEpochDay
+          AND je.type != 'CLOSING'
+    """)
+    suspend fun getAccountMovementTotalsInRange(
+        accountCode: String,
+        fromEpochDay: Long,
+        toEpochDay: Long
+    ): AccountPeriodMovementRow
 
     @Query("""
         SELECT COALESCE(SUM(jl.baseDebitMinor - jl.baseCreditMinor), 0)

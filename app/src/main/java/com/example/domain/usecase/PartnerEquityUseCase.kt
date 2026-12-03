@@ -23,8 +23,17 @@ data class PartnerEquityReportItem(
     val historicalCapitalMinor: Long,
     val currentAccountBalanceMinor: Long,
     val equityBasisPoints: Int, // e.g. 5000 = 50.00%
-    val sharePercentText: String
-)
+    val sharePercentText: String,
+    val profitShareMinor: Long = 0L,
+    val totalDrawingsMinor: Long = 0L,
+    val availableProfitForWithdrawalMinor: Long = profitShareMinor - totalDrawingsMinor
+) {
+    val isOverdrawnOnProfit: Boolean
+        get() = availableProfitForWithdrawalMinor < 0L
+
+    val overdrawnAmountMinor: Long
+        get() = if (availableProfitForWithdrawalMinor < 0L) -availableProfitForWithdrawalMinor else 0L
+}
 
 data class PartnerEquitySummary(
     val mode: EquityShareMode,
@@ -116,9 +125,36 @@ class PartnerEquityUseCase(
             }
         }
 
+        val partnerCapitals = allPartners.associate { partner ->
+            partner.id to db.journalDao().getPartnerCapitalBalanceSync(partner.id)
+        }
+        val unclosedNetProfit = db.journalDao().getUnclosedNominalBalance(null)
+        val partnerWeights = allPartners.map { partner ->
+            val capital = partnerCapitals[partner.id] ?: 0L
+            val weight = when (mode) {
+                EquityShareMode.DERIVED_FROM_CAPITAL -> {
+                    if (totalHistoricalCapital > 0L) capital.coerceAtLeast(0L)
+                    else partner.equityPercentageBasisPoints.toLong().coerceAtLeast(1L)
+                }
+                EquityShareMode.FIXED_AGREED -> {
+                    partner.equityPercentageBasisPoints.toLong().coerceAtLeast(1L)
+                }
+            }
+            PartnerWeight(partner.id, partner.name, weight)
+        }
+        val unclosedProfitSharesByPartner = calculateSignedHareNiemeyerShares(
+            totalProfitOrLossMinor = unclosedNetProfit,
+            partnerWeights = partnerWeights
+        )
+
         val items = allPartners.map { partner ->
-            val capital = db.journalDao().getPartnerCapitalBalanceSync(partner.id)
+            val capital = partnerCapitals[partner.id] ?: 0L
             val current = db.journalDao().getPartnerCurrentBalanceSync(partner.id)
+            val distributedDividends = db.journalDao().getPartnerCurrentDividendsInRange(partner.id, null, null)
+            val unclosedShare = unclosedProfitSharesByPartner[partner.id] ?: 0L
+            val totalProfitShare = distributedDividends + unclosedShare
+            val totalDrawings = db.journalDao().getPartnerCurrentDrawingsInRange(partner.id, null, null).coerceAtLeast(0L)
+            val availableProfit = totalProfitShare - totalDrawings
 
             val bps = when (mode) {
                 EquityShareMode.DERIVED_FROM_CAPITAL -> {
@@ -140,7 +176,10 @@ class PartnerEquityUseCase(
                 historicalCapitalMinor = capital,
                 currentAccountBalanceMinor = current,
                 equityBasisPoints = bps,
-                sharePercentText = pctFormatted
+                sharePercentText = pctFormatted,
+                profitShareMinor = totalProfitShare,
+                totalDrawingsMinor = totalDrawings,
+                availableProfitForWithdrawalMinor = availableProfit
             )
         }
 
@@ -152,6 +191,56 @@ class PartnerEquityUseCase(
             validationMessage = validationMsg,
             partners = items
         )
+    }
+
+    /**
+     * Signed Largest Remainder (Hare-Niemeyer) allocation supporting positive profit, zero, and net loss (< 0).
+     * Guarantees sum of allocated shares == totalProfitOrLossMinor down to 1 minor unit.
+     */
+    fun calculateSignedHareNiemeyerShares(
+        totalProfitOrLossMinor: Long,
+        partnerWeights: List<PartnerWeight>
+    ): Map<String, Long> {
+        if (partnerWeights.isEmpty()) return emptyMap()
+        if (totalProfitOrLossMinor == 0L) {
+            return partnerWeights.associate { it.partnerId to 0L }
+        }
+        val normalizedWeights = partnerWeights.map {
+            it.copy(weight = it.weight.coerceAtLeast(0L))
+        }
+        val effectiveWeights = if (normalizedWeights.sumOf { it.weight } > 0L) {
+            normalizedWeights
+        } else {
+            partnerWeights.map { it.copy(weight = 1L) }
+        }
+        val isLoss = totalProfitOrLossMinor < 0L
+        val absBig = BigInteger.valueOf(totalProfitOrLossMinor).abs()
+        val totalWeight = effectiveWeights.sumOf { it.weight }
+        val totalWeightBig = BigInteger.valueOf(totalWeight)
+
+        val quotas = LongArray(effectiveWeights.size)
+        val remainders = Array(effectiveWeights.size) { BigInteger.ZERO }
+        for (i in effectiveWeights.indices) {
+            val prod = absBig.multiply(BigInteger.valueOf(effectiveWeights[i].weight))
+            quotas[i] = prod.divide(totalWeightBig).toLong()
+            remainders[i] = prod.remainder(totalWeightBig)
+        }
+
+        val allocatedSum = quotas.sum()
+        val shortfall = absBig.subtract(BigInteger.valueOf(allocatedSum)).toInt()
+        val sortedIndices = effectiveWeights.indices.sortedWith(
+            compareByDescending<Int> { remainders[it] }
+                .thenBy { effectiveWeights[it].partnerId }
+        )
+        val extra = BooleanArray(effectiveWeights.size)
+        for (i in 0 until shortfall.coerceIn(0, effectiveWeights.size)) {
+            extra[sortedIndices[i]] = true
+        }
+
+        return effectiveWeights.mapIndexed { idx, pw ->
+            val shareAbs = quotas[idx] + if (extra[idx]) 1L else 0L
+            pw.partnerId to if (isLoss) -shareAbs else shareAbs
+        }.toMap()
     }
 
     /**

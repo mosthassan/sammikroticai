@@ -80,12 +80,15 @@ object ReportsPdfGenerator {
         context: Context,
         report: MonthlyProfitReport,
         organizationName: String = "",
-        organizationContact: String = ""
+        organizationContact: String = "",
+        selectedMonthIndex: Int? = null
     ): File {
         val (resolvedOrgName, resolvedOrgContact) = resolveReportIdentity(context, organizationName, organizationContact)
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
-        val file = File(docsDir, "monthly_profit_${report.fiscalYear}_${System.currentTimeMillis()}.pdf")
+        val selectedMonth = selectedMonthIndex?.let { idx -> report.months.find { it.monthIndex == idx } }
+        val fileSuffix = selectedMonth?.let { "_m${it.monthIndex}" } ?: ""
+        val file = File(docsDir, "monthly_profit_${report.fiscalYear}${fileSuffix}_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
 
         var pageNumber = 1
@@ -93,73 +96,153 @@ object ReportsPdfGenerator {
         var page = document.startPage(pageInfo)
         var canvas = page.canvas
 
-        drawHeaderBanner(canvas, resolvedOrgName, "تقرير الأرباح والخسائر الشهرية", "MONTHLY PROFIT & LOSS STATEMENT", resolvedOrgContact)
+        val reportTitle = if (selectedMonth != null) {
+            "التقرير الشهري للمشروع — ${selectedMonth.monthName} ${report.fiscalYear}"
+        } else {
+            "تقرير الأرباح والخسائر الشهرية"
+        }
+        drawHeaderBanner(canvas, resolvedOrgName, reportTitle, "MONTHLY PROFIT & PARTNER DISTRIBUTION", resolvedOrgContact)
 
         var currentY = 94f
+        val maxY = 720f
+        val rowH = 22f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        // Details / KPI Card
+        fun startNextPage(subtitle: String) {
+            drawPageFooter(canvas, pageNumber, showWatermark)
+            document.finishPage(page)
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+            page = document.startPage(pageInfo)
+            canvas = page.canvas
+            drawHeaderBanner(canvas, resolvedOrgName, subtitle, "MONTHLY PROFIT (CONT.)", resolvedOrgContact)
+            currentY = 94f
+        }
+
+        // Selected Month Executive Summary & Partner Distribution Table
+        if (selectedMonth != null) {
+            val netProfitLabel = if (selectedMonth.netProfitMinor >= 0L) "صافي أرباح الشهر" else "صافي خسارة الشهر"
+            currentY = drawKpiBox(
+                canvas = canvas,
+                startY = currentY,
+                title = "ملخص شهر ${selectedMonth.monthName} ${report.fiscalYear}",
+                kpis = listOf(
+                    Pair("إجمالي المبيعات", Money(selectedMonth.netRevenueMinor, CurrencyCode.YER).format()),
+                    Pair("إجمالي المصروفات", Money(selectedMonth.totalExpensesMinor, CurrencyCode.YER).format()),
+                    Pair("مديونية الشهر (1201)", Money(selectedMonth.monthlyReceivablesNetMinor, CurrencyCode.YER).format()),
+                    Pair("المديونية التراكمية", Money(selectedMonth.cumulativeReceivablesMinor, CurrencyCode.YER).format()),
+                    Pair(netProfitLabel, Money(selectedMonth.netProfitMinor, CurrencyCode.YER).format())
+                )
+            )
+            currentY += 10f
+
+            if (selectedMonth.partnerDistributions.isNotEmpty()) {
+                val distCols = listOf(
+                    Pair("الشريك", 115f),
+                    Pair("النسبة %", 58f),
+                    Pair(if (selectedMonth.netProfitMinor < 0L) "نصيب الخسارة" else "نصيب الأرباح", 85f),
+                    Pair("مسحوبات الشهر", 85f),
+                    Pair("صافي المستحق", 85f),
+                    Pair("الحالة", 95f)
+                )
+                if (currentY + 46f > maxY) {
+                    startNextPage("توزيع أرباح ${selectedMonth.monthName} ${report.fiscalYear}")
+                }
+                currentY = drawTableHeader(canvas = canvas, startY = currentY, columns = distCols)
+
+                selectedMonth.partnerDistributions.forEachIndexed { idx, dist ->
+                    if (currentY + rowH > maxY) {
+                        startNextPage("توزيع أرباح ${selectedMonth.monthName} (تابع)")
+                        currentY = drawTableHeader(canvas = canvas, startY = currentY, columns = distCols)
+                    }
+                    if (idx % 2 == 1) {
+                        paint.color = COLOR_ROW_ALT
+                        paint.style = Paint.Style.FILL
+                        canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+                    }
+                    paint.color = COLOR_BORDER
+                    paint.strokeWidth = 0.5f
+                    paint.style = Paint.Style.STROKE
+                    canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+
+                    var colX = MARGIN_RIGHT.toFloat()
+                    colX -= 115f
+                    drawText(canvas, dist.partnerName, colX, currentY + 4f, 111, 9f, COLOR_TEXT_PRIMARY, Layout.Alignment.ALIGN_CENTER, true)
+                    colX -= 58f
+                    val pctStr = "${dist.equityPercentageBasisPoints / 100}.${(dist.equityPercentageBasisPoints % 100).toString().padStart(2, '0')}%"
+                    drawText(canvas, pctStr, colX, currentY + 4f, 54, 9f, COLOR_NAVY_MEDIUM, Layout.Alignment.ALIGN_CENTER)
+                    colX -= 85f
+                    val shareColor = if (dist.monthProfitShareMinor >= 0L) COLOR_SUCCESS else COLOR_DANGER
+                    drawText(canvas, Money(dist.monthProfitShareMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 81, 9f, shareColor, Layout.Alignment.ALIGN_CENTER, true)
+                    colX -= 85f
+                    drawText(canvas, Money(dist.monthDrawingsMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 81, 9f, COLOR_TEXT_PRIMARY, Layout.Alignment.ALIGN_CENTER)
+                    colX -= 85f
+                    val netColor = if (dist.netDueForMonthMinor >= 0L) COLOR_SUCCESS else COLOR_DANGER
+                    drawText(canvas, Money(dist.netDueForMonthMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 81, 9f, netColor, Layout.Alignment.ALIGN_CENTER, true)
+                    colX -= 95f
+                    val statusColor = if (dist.isOverdrawnForMonth || dist.isLossMonth) COLOR_DANGER else COLOR_TEXT_MUTED
+                    drawText(canvas, dist.statusLabelAr, colX, currentY + 4f, 91, 7.5f, statusColor, Layout.Alignment.ALIGN_CENTER)
+
+                    currentY += rowH
+                }
+                currentY += 12f
+            }
+        }
+
+        // Annual Details / KPI Card
+        if (currentY + 90f > maxY) {
+            startNextPage("ملخص السنة المالية ${report.fiscalYear}")
+        }
+        val yearTotalExpenses = report.yearTotalDirectIspCostMinor + report.yearTotalOperatingExpensesMinor + report.yearTotalDepreciationMinor
         currentY = drawKpiBox(
             canvas = canvas,
             startY = currentY,
             title = "ملخص السنة المالية ${report.fiscalYear}",
             kpis = listOf(
-                Pair("صافي الإيرادات", Money(report.yearTotalNetRevenueMinor, CurrencyCode.YER).format()),
-                Pair("تكلفة الإنترنت المباشرة", Money(report.yearTotalDirectIspCostMinor, CurrencyCode.YER).format()),
-                Pair("إجمالي الربح", Money(report.yearTotalGrossProfitMinor, CurrencyCode.YER).format()),
-                Pair("المصاريف التشغيلية", Money(report.yearTotalOperatingExpensesMinor, CurrencyCode.YER).format()),
+                Pair("صافي المبيعات", Money(report.yearTotalNetRevenueMinor, CurrencyCode.YER).format()),
+                Pair("إجمالي المصروفات", Money(yearTotalExpenses, CurrencyCode.YER).format()),
+                Pair("مجمل الربح", Money(report.yearTotalGrossProfitMinor, CurrencyCode.YER).format()),
                 Pair("صافي الربح السنوي", Money(report.yearTotalNetProfitMinor, CurrencyCode.YER).format())
             )
         )
 
         currentY += 12f
 
+        val monthCols = listOf(
+            Pair("الشهر", 55f),
+            Pair("المبيعات", 75f),
+            Pair("المصروفات", 75f),
+            Pair("مديونية الشهر", 75f),
+            Pair("صافي الربح", 80f),
+            Pair("التراكمي", 80f),
+            Pair("الحالة", 83f)
+        )
+
+        if (currentY + 48f > maxY) {
+            startNextPage("تقرير الأرباح والخسائر الشهرية (تابع)")
+        }
+
         // Table Header
         currentY = drawTableHeader(
             canvas = canvas,
             startY = currentY,
-            columns = listOf(
-                Pair("الشهر", 60f),
-                Pair("صافي الإيراد", 75f),
-                Pair("تكلفة النت", 70f),
-                Pair("مجمل الربح", 75f),
-                Pair("المصاريف", 70f),
-                Pair("صافي الربح", 85f),
-                Pair("الحالة", 88f)
-            )
+            columns = monthCols
         )
-
-        val rowH = 22f
-        val maxY = 700f
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         report.months.forEachIndexed { idx, m ->
             if (currentY + rowH > maxY) {
-                drawPageFooter(canvas, pageNumber, showWatermark)
-                document.finishPage(page)
-                pageNumber++
-                pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-                page = document.startPage(pageInfo)
-                canvas = page.canvas
-                drawHeaderBanner(canvas, resolvedOrgName, "تقرير الأرباح والخسائر الشهرية (تابع)", "MONTHLY PROFIT (CONT.)", resolvedOrgContact)
-                currentY = 94f
+                startNextPage("تقرير الأرباح والخسائر الشهرية (تابع)")
                 currentY = drawTableHeader(
                     canvas = canvas,
                     startY = currentY,
-                    columns = listOf(
-                        Pair("الشهر", 60f),
-                        Pair("صافي الإيراد", 75f),
-                        Pair("تكلفة النت", 70f),
-                        Pair("مجمل الربح", 75f),
-                        Pair("المصاريف", 70f),
-                        Pair("صافي الربح", 85f),
-                        Pair("الحالة", 88f)
-                    )
+                    columns = monthCols
                 )
             }
 
             // Draw row background
             if (idx % 2 == 1) {
                 paint.color = COLOR_ROW_ALT
+                paint.style = Paint.Style.FILL
                 canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
             }
             paint.color = COLOR_BORDER
@@ -169,27 +252,28 @@ object ReportsPdfGenerator {
 
             var colX = MARGIN_RIGHT.toFloat()
             // الشهر
-            colX -= 60f
-            drawText(canvas, m.monthName, colX, currentY + 4f, 56, 9.5f, COLOR_TEXT_PRIMARY, Layout.Alignment.ALIGN_CENTER, true)
-            // صافي الإيراد
+            colX -= 55f
+            drawText(canvas, m.monthName, colX, currentY + 4f, 51, 9.5f, COLOR_TEXT_PRIMARY, Layout.Alignment.ALIGN_CENTER, true)
+            // المبيعات
             colX -= 75f
             drawText(canvas, Money(m.netRevenueMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 71, 9f, COLOR_TEXT_PRIMARY, Layout.Alignment.ALIGN_CENTER)
-            // تكلفة النت
-            colX -= 70f
-            drawText(canvas, Money(m.directIspCostMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 66, 9f, COLOR_DANGER, Layout.Alignment.ALIGN_CENTER)
-            // مجمل الربح
+            // المصروفات
             colX -= 75f
-            drawText(canvas, Money(m.grossProfitMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 71, 9f, COLOR_TEXT_PRIMARY, Layout.Alignment.ALIGN_CENTER)
-            // المصاريف
-            colX -= 70f
-            drawText(canvas, Money(m.totalOperatingExpensesMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 66, 9f, COLOR_DANGER, Layout.Alignment.ALIGN_CENTER)
+            drawText(canvas, Money(m.totalExpensesMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 71, 9f, COLOR_DANGER, Layout.Alignment.ALIGN_CENTER)
+            // مديونية الشهر
+            colX -= 75f
+            drawText(canvas, Money(m.monthlyReceivablesNetMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 71, 9f, COLOR_NAVY_MEDIUM, Layout.Alignment.ALIGN_CENTER)
             // صافي الربح
-            colX -= 85f
+            colX -= 80f
             val profitColor = if (m.netProfitMinor >= 0) COLOR_SUCCESS else COLOR_DANGER
-            drawText(canvas, Money(m.netProfitMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 81, 9.5f, profitColor, Layout.Alignment.ALIGN_CENTER, true)
+            drawText(canvas, Money(m.netProfitMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 76, 9.5f, profitColor, Layout.Alignment.ALIGN_CENTER, true)
+            // التراكمي
+            colX -= 80f
+            val cumColor = if (m.cumulativeProfitMinor >= 0) COLOR_TEXT_PRIMARY else COLOR_DANGER
+            drawText(canvas, Money(m.cumulativeProfitMinor, CurrencyCode.YER).format(false), colX, currentY + 4f, 76, 9f, cumColor, Layout.Alignment.ALIGN_CENTER)
             // الحالة
-            colX -= 88f
-            drawText(canvas, m.status.status.title, colX, currentY + 4f, 84, 8f, COLOR_TEXT_MUTED, Layout.Alignment.ALIGN_CENTER)
+            colX -= 83f
+            drawText(canvas, m.status.status.title, colX, currentY + 4f, 79, 8f, COLOR_TEXT_MUTED, Layout.Alignment.ALIGN_CENTER)
 
             currentY += rowH
         }
@@ -197,7 +281,10 @@ object ReportsPdfGenerator {
         currentY += 14f
 
         // Partner Shares if present
-        if (report.partnerShares.isNotEmpty() && currentY < 640f) {
+        if (report.partnerShares.isNotEmpty()) {
+            if (currentY + 60f > maxY) {
+                startNextPage("ملخص حصص الشركاء السنوية")
+            }
             val partnersSummary = report.partnerShares.joinToString("  |  ") {
                 "${it.partnerName}: ${Money(it.estimatedShareMinor, CurrencyCode.YER).format()}"
             }
@@ -206,6 +293,9 @@ object ReportsPdfGenerator {
         }
 
         // Reconciliation Badge
+        if (currentY + 36f > maxY) {
+            startNextPage("اعتماد المطابقة المحاسبية")
+        }
         val isRec = report.reconciliation.reconciled
         val msg = "${report.reconciliation.passedCount}/${report.reconciliation.checks.size} فحوصات معتمدة"
         drawReconciliationBadge(canvas, currentY, isRec, msg)

@@ -115,6 +115,13 @@ fun PartnerDetailDialog(
     val treasuries by viewModel.allTreasuries.collectAsState(initial = emptyList())
     val org by viewModel.organization.collectAsState(initial = null)
     val networkConfig by viewModel.networkRepository.config.collectAsState()
+    var partnerEquityItem by remember { mutableStateOf<com.example.domain.usecase.PartnerEquityReportItem?>(null) }
+
+    LaunchedEffect(partner.id, dynamicCapitalMinor, currentAccountMinor, partnerDocs.size) {
+        partnerEquityItem = runCatching {
+            viewModel.partnerEquityUseCase.getEquitySummary().partners.firstOrNull { it.partnerId == partner.id }
+        }.getOrNull()
+    }
 
     var showNewContributionDialog by remember { mutableStateOf(false) }
     var docToVoid by remember { mutableStateOf<DocumentEntity?>(null) }
@@ -175,45 +182,113 @@ fun PartnerDetailDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Dynamic Capital and Current Account Hero Cards
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    // Capital Account 3101
-                    Card(
-                        modifier = Modifier.weight(1f),
-                        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-                        border = BorderStroke(1.dp, CyberBorder),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Text("رأس المال التاريخي (3101)", color = TextSecondaryDark, fontSize = 11.sp)
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                Money(dynamicCapitalMinor, CurrencyCode.YER).format(),
-                                color = StatusOnline,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Black
-                            )
-                            Text("مجمد بالتكلفة التاريخية (IAS 21)", color = TextMutedDark, fontSize = 9.sp)
+                // 4 Separate Partner Pillars: Fixed Capital (3101), Profit Share, Current Drawings (3201), Available Profit
+                val profitShareMinor = partnerEquityItem?.profitShareMinor ?: 0L
+                val totalDrawingsMinor = partnerEquityItem?.totalDrawingsMinor ?: 0L
+                val availableProfitMinor = partnerEquityItem?.availableProfitForWithdrawalMinor ?: (profitShareMinor - totalDrawingsMinor)
+                val isOverdrawn = availableProfitMinor < 0L
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // 1) Original Capital (3101) — Fixed
+                        Card(
+                            modifier = Modifier.weight(1f),
+                            colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                            border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text("1) رأس المال الأصلي (3101)", color = TextSecondaryDark, fontSize = 10.sp)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    Money(dynamicCapitalMinor, CurrencyCode.YER).format(),
+                                    color = StatusOnline,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Black
+                                )
+                                Text("ثابت لا يتأثر بالمسحوبات", color = TextMutedDark, fontSize = 9.sp)
+                            }
+                        }
+
+                        // 2) Profit Share
+                        Card(
+                            modifier = Modifier.weight(1f),
+                            colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                            border = BorderStroke(1.dp, CyberBorder),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text("2) نصيب الشريك من الأرباح", color = TextSecondaryDark, fontSize = 10.sp)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    Money(profitShareMinor, CurrencyCode.YER).format(),
+                                    color = if (profitShareMinor >= 0L) StatusOnline else SemanticExpenseRed,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Black
+                                )
+                                Text(
+                                    if (profitShareMinor < 0L) "نصيب من صافي الخسارة" else "الموزّع + أرباح الفترة",
+                                    color = if (profitShareMinor < 0L) SemanticExpenseRed else TextMutedDark,
+                                    fontSize = 9.sp
+                                )
+                            }
                         }
                     }
 
-                    // Current Account 3201
-                    Card(
-                        modifier = Modifier.weight(1f),
-                        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-                        border = BorderStroke(1.dp, CyberBorder),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Text("جاري الشريك (3201)", color = TextSecondaryDark, fontSize = 11.sp)
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                Money(currentAccountMinor, CurrencyCode.YER).format(),
-                                color = if (currentAccountMinor >= 0) MikroTikCyan else SemanticExpenseRed,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Black
-                            )
-                            Text("أرباح موزعة ومسحوبات", color = TextMutedDark, fontSize = 9.sp)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // 3) Total Current Drawings (3201)
+                        Card(
+                            modifier = Modifier.weight(1f),
+                            colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                            border = BorderStroke(1.dp, CyberBorder),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text("3) إجمالي المسحوبات الجارية", color = TextSecondaryDark, fontSize = 10.sp)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    Money(totalDrawingsMinor, CurrencyCode.YER).format(),
+                                    color = if (totalDrawingsMinor > 0L) Color(0xFFF59E0B) else TextPrimaryDark,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Black
+                                )
+                                Text("جاري الشريك (3201): ${Money(currentAccountMinor, CurrencyCode.YER).format()}", color = TextMutedDark, fontSize = 9.sp)
+                            }
+                        }
+
+                        // 4) Net Available Profit for Withdrawal
+                        Card(
+                            modifier = Modifier.weight(1f),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isOverdrawn) SemanticExpenseRed.copy(alpha = 0.14f) else CyberDarkCardElevated
+                            ),
+                            border = BorderStroke(
+                                width = if (isOverdrawn) 1.5.dp else 1.dp,
+                                color = if (isOverdrawn) SemanticExpenseRed else StatusOnline.copy(alpha = 0.45f)
+                            ),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    "4) صافي الأرباح المتاحة للسحب",
+                                    color = if (isOverdrawn) SemanticExpenseRed else TextSecondaryDark,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (isOverdrawn) FontWeight.Bold else FontWeight.Normal
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    Money(availableProfitMinor, CurrencyCode.YER).format(),
+                                    color = if (isOverdrawn) SemanticExpenseRed else MikroTikCyan,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Black
+                                )
+                                Text(
+                                    if (isOverdrawn) "سحب بالزيادة على الأرباح (مدين على الشريك)" else "نصيب الأرباح − المسحوبات",
+                                    color = if (isOverdrawn) SemanticExpenseRed else TextMutedDark,
+                                    fontSize = 9.sp,
+                                    fontWeight = if (isOverdrawn) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
                         }
                     }
                 }

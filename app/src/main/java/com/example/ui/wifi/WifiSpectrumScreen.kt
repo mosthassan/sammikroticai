@@ -172,11 +172,19 @@ fun WifiSpectrumScreen(
         if (isRemoteMode) {
             item {
                 RemoteDeviceSelectorCard(
-                    targets = uiState.remoteTargets,
+                    targets = uiState.filteredRemoteTargets,
+                    allTargetsCount = uiState.remoteTargets.size,
                     selectedTarget = uiState.selectedRemoteTarget,
                     selectedBand = uiState.selectedBand,
                     isScanning = uiState.isRemoteScanning,
                     errorMessage = uiState.remoteErrorMessage,
+                    searchQuery = uiState.remoteTargetSearchQuery,
+                    onSearchQueryChange = { viewModel.updateRemoteTargetSearchQuery(it) },
+                    selectedVendorFilter = uiState.remoteTargetVendorFilter,
+                    onVendorFilterChange = { viewModel.setRemoteTargetVendorFilter(it) },
+                    sortOption = uiState.remoteTargetSortOption,
+                    onSortOptionChange = { viewModel.setRemoteTargetSortOption(it) },
+                    onClearFilters = { viewModel.clearRemoteTargetFilters() },
                     onSelectTarget = { viewModel.selectRemoteTarget(it) },
                     onRefreshTargets = { viewModel.refreshSectors() },
                     onStartScan = { viewModel.performRemoteScan() },
