@@ -1,5 +1,6 @@
 package com.example.domain.report
 
+import androidx.annotation.Keep
 import com.example.core.ledger.AccountConstants
 import com.example.core.ledger.DocumentType
 import com.example.core.model.CurrencyCode
@@ -23,6 +24,16 @@ enum class PartnerMotionType(val titleAr: String) {
 }
 
 /**
+ * Detailed asset item linked to an in-kind capital contribution document.
+ */
+@Keep
+data class PartnerContributedAssetItem(
+    val name: String,
+    val purchaseCostMinor: Long,
+    val usefulLifeMonths: Int
+)
+
+/**
  * Line item in Partner Statement of Account.
  */
 data class PartnerStatementLine(
@@ -41,7 +52,9 @@ data class PartnerStatementLine(
     val debitMinor: Long,
     val creditMinor: Long,
     val capitalRunningBalanceMinor: Long,
-    val currentRunningBalanceMinor: Long
+    val currentRunningBalanceMinor: Long,
+    val docNotes: String = "",
+    val assetDetails: List<PartnerContributedAssetItem> = emptyList()
 )
 
 /**
@@ -245,7 +258,15 @@ suspend fun generatePartnerStatementReport(
                 debitMinor = raw.baseDebitMinor,
                 creditMinor = raw.baseCreditMinor,
                 capitalRunningBalanceMinor = runningCapital,
-                currentRunningBalanceMinor = runningCurrent
+                currentRunningBalanceMinor = runningCurrent,
+                docNotes = raw.docNotes,
+                assetDetails = assets.map {
+                    PartnerContributedAssetItem(
+                        name = it.name,
+                        purchaseCostMinor = it.purchaseCostMinor,
+                        usefulLifeMonths = it.usefulLifeMonths
+                    )
+                }
             )
         )
     }

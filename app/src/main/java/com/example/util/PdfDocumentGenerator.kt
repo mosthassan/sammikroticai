@@ -21,10 +21,12 @@ import android.text.TextPaint
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.example.core.model.CurrencyCode
+import com.example.core.model.ExchangeRate
 import com.example.core.model.Money
 import com.example.data.local.entity.DocumentEntity
 import com.example.data.local.entity.DocumentItemEntity
 import com.example.data.local.entity.PartyEntity
+import com.example.domain.report.PartnerStatementLine
 import com.example.domain.usecase.StatementOfAccountReport
 import java.io.File
 import java.io.FileOutputStream
@@ -472,6 +474,368 @@ object PdfDocumentGenerator {
         )
 
         drawPageFooter(canvas, 1, showWatermark)
+        document.finishPage(page)
+
+        FileOutputStream(outputFile).use { out ->
+            document.writeTo(out)
+        }
+        document.close()
+
+        return outputFile
+    }
+
+    /**
+     * Generates a Pixel-Perfect Branded In-Kind Partner Capital Contribution Voucher PDF.
+     */
+    fun generatePartnerContributionPdf(
+        context: Context,
+        partnerName: String,
+        line: PartnerStatementLine,
+        organizationName: String = "",
+        organizationContact: String = ""
+    ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolvePdfIdentity(context, organizationName, organizationContact)
+        val docsDir = getDocsDirectory(context)
+        val outputFile = File(
+            docsDir,
+            "partner_contribution_${line.docNumber}_${System.currentTimeMillis()}.pdf"
+        )
+
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
+        val document = PdfDocument()
+        var pageNumber = 1
+        var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+        var page = document.startPage(pageInfo)
+        var canvas = page.canvas
+
+        drawHeaderBanner(
+            canvas = canvas,
+            orgName = resolvedOrgName,
+            titleAr = "سند مساهمة عينية برأس المال",
+            titleEn = "IN-KIND CAPITAL CONTRIBUTION",
+            contactInfo = resolvedOrgContact
+        )
+
+        var currentY = 98f
+
+        val localValueMinor = if (line.creditMinor > 0L) line.creditMinor else line.debitMinor
+        val origCurr = CurrencyCode.fromString(line.currency)
+        val rateStr = ExchangeRate.formatRateMicros(line.exchangeRateMicros)
+
+        currentY = drawPartnerContributionHeroBox(
+            canvas = canvas,
+            startY = currentY,
+            partnerName = partnerName,
+            line = line,
+            localValueMinor = localValueMinor,
+            origCurr = origCurr,
+            rateStr = rateStr
+        )
+
+        currentY += 14f
+
+        val detailRows = buildList {
+            add("رقم السند" to "#${line.docNumber}")
+            add("تاريخ العملية" to TransactionDateUtils.formatEpochDay(line.dateEpochDay))
+            add("اسم الشريك المساهم" to partnerName)
+            add("الحساب المقيد" to "${line.accountCode} — رأس المال")
+            if (origCurr != CurrencyCode.YER) {
+                add(
+                    "المبلغ الأصلي وسعر الصرف" to
+                        "${Money(line.amountOrigMinor, origCurr).format()} @ $rateStr ريال/${origCurr.name}"
+                )
+            }
+            add("القيمة بالعملة المحلية" to Money(localValueMinor, CurrencyCode.YER).format())
+            add("رصيد رأس المال بعد العملية" to Money(line.capitalRunningBalanceMinor, CurrencyCode.YER).format())
+            add("بيان الأصول العينية المساهم بها" to line.description.ifBlank { line.motionNameAr })
+            if (line.docNotes.isNotBlank() && line.docNotes.trim() != line.description.trim()) {
+                add("ملاحظات السند الإضافية" to line.docNotes.trim())
+            }
+        }
+
+        currentY = drawDynamicDetailsTable(
+            canvas = canvas,
+            startY = currentY,
+            sectionTitle = "بيانات سند المساهمة العينية الرسمية",
+            rows = detailRows,
+            accentColor = COLOR_NAVY_DARK
+        )
+
+        if (line.assetDetails.isNotEmpty()) {
+            currentY += 14f
+            if (currentY + 60f > PAGE_HEIGHT - 100f) {
+                drawPageFooter(canvas, pageNumber, showWatermark)
+                document.finishPage(page)
+                pageNumber++
+                pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+                page = document.startPage(pageInfo)
+                canvas = page.canvas
+                drawHeaderBanner(
+                    canvas = canvas,
+                    orgName = resolvedOrgName,
+                    titleAr = "سند مساهمة عينية برأس المال (تابع)",
+                    titleEn = "IN-KIND CAPITAL CONTRIBUTION (CONT.)",
+                    contactInfo = resolvedOrgContact
+                )
+                currentY = 98f
+            }
+
+            currentY = drawContributedAssetHeaders(canvas, currentY)
+            line.assetDetails.forEachIndexed { idx, asset ->
+                val nameHeight = measureTextHeight(
+                    text = asset.name.ifBlank { "أصل ثابت" },
+                    width = 286,
+                    textSize = 9.5f,
+                    isBold = true
+                )
+                val rowH = maxOf(26f, nameHeight + 12f)
+                if (currentY + rowH > PAGE_HEIGHT - 120f) {
+                    drawPageFooter(canvas, pageNumber, showWatermark)
+                    document.finishPage(page)
+                    pageNumber++
+                    pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+                    page = document.startPage(pageInfo)
+                    canvas = page.canvas
+                    drawHeaderBanner(
+                        canvas = canvas,
+                        orgName = resolvedOrgName,
+                        titleAr = "سند مساهمة عينية برأس المال (تابع)",
+                        titleEn = "IN-KIND CAPITAL CONTRIBUTION (CONT.)",
+                        contactInfo = resolvedOrgContact
+                    )
+                    currentY = 98f
+                    currentY = drawContributedAssetHeaders(canvas, currentY)
+                }
+                currentY = drawContributedAssetRow(
+                    canvas = canvas,
+                    startY = currentY,
+                    index = idx + 1,
+                    name = asset.name.ifBlank { "أصل ثابت" },
+                    usefulLifeMonths = asset.usefulLifeMonths,
+                    costMinor = asset.purchaseCostMinor,
+                    rowHeight = rowH,
+                    isAlt = idx % 2 != 0
+                )
+            }
+        }
+
+        currentY += 16f
+        if (currentY + 120f > PAGE_HEIGHT - 45f) {
+            drawPageFooter(canvas, pageNumber, showWatermark)
+            document.finishPage(page)
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+            page = document.startPage(pageInfo)
+            canvas = page.canvas
+            drawHeaderBanner(
+                canvas = canvas,
+                orgName = resolvedOrgName,
+                titleAr = "سند مساهمة عينية برأس المال (تابع)",
+                titleEn = "IN-KIND CAPITAL CONTRIBUTION (CONT.)",
+                contactInfo = resolvedOrgContact
+            )
+            currentY = 104f
+        }
+
+        currentY = drawVoucherAuthenticityStrip(
+            canvas = canvas,
+            startY = currentY,
+            orgName = resolvedOrgName,
+            contactInfo = resolvedOrgContact,
+            isVoided = false
+        )
+
+        currentY += 22f
+        drawOfficialSignOffFooter(
+            canvas = canvas,
+            startY = currentY,
+            firstPartyLabel = "ختم واعتماد إدارة الشبكة",
+            secondPartyLabel = "توقيع الشريك المساهم ($partnerName)"
+        )
+
+        drawPageFooter(canvas, pageNumber, showWatermark)
+        document.finishPage(page)
+
+        FileOutputStream(outputFile).use { out ->
+            document.writeTo(out)
+        }
+        document.close()
+
+        return outputFile
+    }
+
+    /**
+     * Generates a Pixel-Perfect Branded Purchase Invoice PDF (فاتورة مشتريات ومعدات)
+     * ready to share with suppliers, partners, or agents.
+     */
+    fun generatePurchaseInvoicePdf(
+        context: Context,
+        invoice: DocumentEntity,
+        items: List<DocumentItemEntity>,
+        vendor: PartyEntity?,
+        organizationName: String = "",
+        organizationContact: String = ""
+    ): File {
+        val (resolvedOrgName, resolvedOrgContact) = resolvePdfIdentity(context, organizationName, organizationContact)
+        val docsDir = getDocsDirectory(context)
+        val formattedDocNum = "PUR_${invoice.fiscalYear}_${invoice.docNumber}"
+        val outputFile = File(docsDir, "${formattedDocNum}_${System.currentTimeMillis()}.pdf")
+
+        val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
+        val document = PdfDocument()
+        val curr = CurrencyCode.fromString(invoice.currency)
+
+        var pageNumber = 1
+        var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+        var page = document.startPage(pageInfo)
+        var canvas = page.canvas
+
+        drawHeaderBanner(
+            canvas = canvas,
+            orgName = resolvedOrgName,
+            titleAr = "فاتورة مشتريات ومعدات",
+            titleEn = "PURCHASE INVOICE",
+            contactInfo = resolvedOrgContact
+        )
+
+        var currentY = 96f
+
+        currentY = drawPurchaseDetailsBox(
+            canvas = canvas,
+            startY = currentY,
+            invoice = invoice,
+            vendor = vendor,
+            currency = curr
+        )
+
+        if (invoice.notes.isNotBlank()) {
+            currentY += 8f
+            val notesText = "البيان والملاحظات: ${invoice.notes.trim()}"
+            val measuredNotesH = measureTextHeight(notesText, CONTENT_WIDTH - 20, 9.5f, isBold = false)
+            val stripH = maxOf(26f, measuredNotesH + 12f)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val rect = RectF(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + stripH)
+            paint.style = Paint.Style.FILL
+            paint.color = 0xFFF8FAFC.toInt()
+            canvas.drawRoundRect(rect, 6f, 6f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.color = COLOR_BORDER
+            paint.strokeWidth = 0.7f
+            canvas.drawRoundRect(rect, 6f, 6f, paint)
+            drawText(
+                canvas = canvas,
+                text = notesText,
+                x = MARGIN_LEFT + 10f,
+                y = currentY + 6f,
+                width = CONTENT_WIDTH - 20,
+                textSize = 9.5f,
+                textColor = COLOR_TEXT_PRIMARY,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = false
+            )
+            currentY += stripH
+        }
+
+        currentY += 12f
+        currentY = drawPurchaseTableHeaders(canvas, currentY)
+
+        if (items.isEmpty()) {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            paint.color = Color.WHITE
+            canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + 34f, paint)
+            paint.color = COLOR_BORDER
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 0.5f
+            canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + 34f, paint)
+
+            drawText(
+                canvas = canvas,
+                text = "بند مشتريات ومستلزمات شبكة",
+                x = MARGIN_LEFT.toFloat(),
+                y = currentY + 10f,
+                width = CONTENT_WIDTH,
+                textSize = 10.5f,
+                textColor = COLOR_TEXT_PRIMARY,
+                align = Layout.Alignment.ALIGN_CENTER,
+                isBold = false
+            )
+            currentY += 34f
+        } else {
+            items.forEachIndexed { index, item ->
+                val descDisplay = buildString {
+                    append(item.description.ifBlank { "بند مشتريات" })
+                    if (item.isAsset) append("\n[أصل ثابت - حساب 1501]")
+                }
+                val textH = measureTextHeight(descDisplay, (INV_COL_NAME_W - 10).toInt(), 9.5f, isBold = true)
+                val rowH = maxOf(28f, textH + 12f)
+
+                if (currentY + rowH > PAGE_HEIGHT - 150f) {
+                    drawPageFooter(canvas, pageNumber, showWatermark)
+                    document.finishPage(page)
+                    pageNumber++
+                    pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+                    page = document.startPage(pageInfo)
+                    canvas = page.canvas
+
+                    drawHeaderBanner(
+                        canvas = canvas,
+                        orgName = resolvedOrgName,
+                        titleAr = "فاتورة مشتريات ومعدات (تابع)",
+                        titleEn = "PURCHASE INVOICE (CONT.)",
+                        contactInfo = resolvedOrgContact
+                    )
+                    currentY = 96f
+                    currentY = drawPurchaseTableHeaders(canvas, currentY)
+                }
+
+                currentY = drawPurchaseRow(
+                    canvas = canvas,
+                    startY = currentY,
+                    index = index + 1,
+                    item = item,
+                    descDisplay = descDisplay,
+                    currency = curr,
+                    rowHeight = rowH,
+                    isAlt = index % 2 != 0
+                )
+            }
+        }
+
+        currentY += 12f
+        if (currentY + 140f > PAGE_HEIGHT - 45f) {
+            drawPageFooter(canvas, pageNumber, showWatermark)
+            document.finishPage(page)
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+            page = document.startPage(pageInfo)
+            canvas = page.canvas
+            drawHeaderBanner(
+                canvas = canvas,
+                orgName = resolvedOrgName,
+                titleAr = "فاتورة مشتريات ومعدات (تابع)",
+                titleEn = "PURCHASE INVOICE (CONT.)",
+                contactInfo = resolvedOrgContact
+            )
+            currentY = 104f
+        }
+
+        currentY = drawPurchaseSummaryCard(
+            canvas = canvas,
+            startY = currentY,
+            invoice = invoice,
+            itemsCount = items.size,
+            currency = curr
+        )
+
+        currentY += 20f
+        drawOfficialSignOffFooter(
+            canvas = canvas,
+            startY = currentY,
+            firstPartyLabel = "ختم واعتماد إدارة الشبكة",
+            secondPartyLabel = "توقيع المورد / المستلم"
+        )
+
+        drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
 
         FileOutputStream(outputFile).use { out ->
@@ -1536,6 +1900,581 @@ object PdfDocumentGenerator {
             align = Layout.Alignment.ALIGN_CENTER,
             isBold = false
         )
+    }
+
+    // =========================================================================
+    // PARTNER IN-KIND CONTRIBUTION & PURCHASE INVOICE PDF HELPERS
+    // =========================================================================
+    private fun drawPartnerContributionHeroBox(
+        canvas: Canvas,
+        startY: Float,
+        partnerName: String,
+        line: PartnerStatementLine,
+        localValueMinor: Long,
+        origCurr: CurrencyCode,
+        rateStr: String
+    ): Float {
+        val boxHeight = 86f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = 0xFFF1F5F9.toInt()
+        paint.style = Paint.Style.FILL
+        val rect = RectF(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + boxHeight)
+        canvas.drawRoundRect(rect, 8f, 8f, paint)
+
+        paint.color = COLOR_BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(rect, 8f, 8f, paint)
+
+        val leftBoxWidth = 210f
+        val leftRect = RectF(MARGIN_LEFT + 8f, startY + 8f, MARGIN_LEFT + 8f + leftBoxWidth, startY + boxHeight - 8f)
+        paint.style = Paint.Style.FILL
+        paint.color = 0xFFF0FDF4.toInt()
+        canvas.drawRoundRect(leftRect, 6f, 6f, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.color = COLOR_SUCCESS
+        paint.strokeWidth = 1.3f
+        canvas.drawRoundRect(leftRect, 6f, 6f, paint)
+
+        drawText(
+            canvas = canvas,
+            text = "القيمة المقيدة برأس المال (محلي):",
+            x = MARGIN_LEFT + 14f,
+            y = startY + 14f,
+            width = 196,
+            textSize = 9.5f,
+            textColor = COLOR_SUCCESS,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        drawText(
+            canvas = canvas,
+            text = Money(localValueMinor, CurrencyCode.YER).format(),
+            x = MARGIN_LEFT + 14f,
+            y = startY + 34f,
+            width = 196,
+            textSize = 15.5f,
+            textColor = COLOR_SUCCESS,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        if (origCurr != CurrencyCode.YER) {
+            drawText(
+                canvas = canvas,
+                text = "الأصل: ${Money(line.amountOrigMinor, origCurr).format()} @ $rateStr",
+                x = MARGIN_LEFT + 14f,
+                y = startY + 58f,
+                width = 196,
+                textSize = 8.5f,
+                textColor = COLOR_TEXT_MUTED,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = false
+            )
+        }
+
+        val rightX = MARGIN_LEFT + leftBoxWidth + 18f
+        val rightWidth = MARGIN_RIGHT - rightX.toInt() - 10
+        drawText(
+            canvas = canvas,
+            text = "الشريك المساهم: $partnerName",
+            x = rightX,
+            y = startY + 13f,
+            width = rightWidth,
+            textSize = 13f,
+            textColor = COLOR_TEXT_PRIMARY,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        drawText(
+            canvas = canvas,
+            text = "رقم السند: #${line.docNumber}  •  حساب ${line.accountCode} (رأس المال)",
+            x = rightX,
+            y = startY + 34f,
+            width = rightWidth,
+            textSize = 10f,
+            textColor = COLOR_NAVY_MEDIUM,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        drawText(
+            canvas = canvas,
+            text = "التاريخ: ${TransactionDateUtils.formatEpochDay(line.dateEpochDay)}  •  الرصيد بعد العملية: ${Money(line.capitalRunningBalanceMinor, CurrencyCode.YER).format()}",
+            x = rightX,
+            y = startY + 54f,
+            width = rightWidth,
+            textSize = 8.8f,
+            textColor = COLOR_TEXT_MUTED,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = false
+        )
+
+        return startY + boxHeight
+    }
+
+    private fun drawDynamicDetailsTable(
+        canvas: Canvas,
+        startY: Float,
+        sectionTitle: String,
+        rows: List<Pair<String, String>>,
+        accentColor: Int
+    ): Float {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        var currentY = startY
+
+        val headerH = 26f
+        paint.color = COLOR_NAVY_MEDIUM
+        paint.style = Paint.Style.FILL
+        canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + headerH, paint)
+
+        drawText(
+            canvas = canvas,
+            text = sectionTitle,
+            x = MARGIN_LEFT + 8f,
+            y = currentY + 6f,
+            width = CONTENT_WIDTH - 16,
+            textSize = 10.5f,
+            textColor = Color.WHITE,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+        currentY += headerH
+
+        val labelColW = 165f
+        val valueColW = CONTENT_WIDTH - labelColW
+
+        rows.forEachIndexed { index, (label, value) ->
+            val isAmountRow = label.contains("القيمة") || label.contains("رصيد") || label.contains("المبلغ")
+            val textSize = if (isAmountRow) 10.8f else 9.8f
+            val measuredValueH = measureTextHeight(
+                text = value,
+                width = (valueColW - 16).toInt(),
+                textSize = textSize,
+                isBold = isAmountRow
+            )
+            val measuredLabelH = measureTextHeight(
+                text = label,
+                width = (labelColW - 12).toInt(),
+                textSize = 9.8f,
+                isBold = true
+            )
+            val rowH = maxOf(28f, maxOf(measuredValueH, measuredLabelH) + 14f)
+
+            paint.style = Paint.Style.FILL
+            paint.color = if (index % 2 == 0) Color.WHITE else COLOR_ROW_ALT
+            canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+
+            val labelX = MARGIN_RIGHT - labelColW
+            paint.color = 0xFFF1F5F9.toInt()
+            canvas.drawRect(labelX, currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+
+            paint.style = Paint.Style.STROKE
+            paint.color = COLOR_BORDER
+            paint.strokeWidth = 0.6f
+            canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
+            canvas.drawLine(labelX, currentY, labelX, currentY + rowH, paint)
+
+            drawText(
+                canvas = canvas,
+                text = label,
+                x = labelX + 6f,
+                y = currentY + 7f,
+                width = (labelColW - 12).toInt(),
+                textSize = 9.8f,
+                textColor = COLOR_NAVY_DARK,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = true
+            )
+
+            drawText(
+                canvas = canvas,
+                text = value,
+                x = MARGIN_LEFT + 8f,
+                y = currentY + 7f,
+                width = (valueColW - 16).toInt(),
+                textSize = textSize,
+                textColor = if (isAmountRow) accentColor else COLOR_TEXT_PRIMARY,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = isAmountRow
+            )
+
+            currentY += rowH
+        }
+
+        return currentY
+    }
+
+    private fun drawContributedAssetHeaders(canvas: Canvas, startY: Float): Float {
+        val h = 25f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = COLOR_NAVY_MEDIUM
+        paint.style = Paint.Style.FILL
+        canvas.drawRect(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + h, paint)
+
+        var curX = MARGIN_RIGHT.toFloat()
+        drawHeaderCell(canvas, "م", curX - 35f, startY, 35f, h)
+        curX -= 35f
+        drawHeaderCell(canvas, "تفاصيل الأصل العيني المساهم به", curX - 298f, startY, 298f, h)
+        curX -= 298f
+        drawHeaderCell(canvas, "العمر الإنتاجي", curX - 75f, startY, 75f, h)
+        curX -= 75f
+        drawHeaderCell(canvas, "التكلفة المقدرة", curX - 115f, startY, 115f, h)
+        return startY + h
+    }
+
+    private fun drawContributedAssetRow(
+        canvas: Canvas,
+        startY: Float,
+        index: Int,
+        name: String,
+        usefulLifeMonths: Int,
+        costMinor: Long,
+        rowHeight: Float,
+        isAlt: Boolean
+    ): Float {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = if (isAlt) COLOR_ROW_ALT else Color.WHITE
+        paint.style = Paint.Style.FILL
+        canvas.drawRect(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + rowHeight, paint)
+
+        paint.color = COLOR_BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 0.5f
+        canvas.drawRect(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + rowHeight, paint)
+
+        var curX = MARGIN_RIGHT.toFloat()
+        drawCellText(canvas, index.toString(), curX - 35f, startY, 35f, rowHeight, COLOR_TEXT_MUTED)
+        curX -= 35f
+
+        drawCellBorderAndWrappedText(
+            canvas = canvas,
+            text = name,
+            x = curX - 298f,
+            y = startY,
+            width = 298f,
+            height = rowHeight,
+            color = COLOR_TEXT_PRIMARY,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+        curX -= 298f
+
+        drawCellText(canvas, "$usefulLifeMonths شهر", curX - 75f, startY, 75f, rowHeight, COLOR_TEXT_MUTED)
+        curX -= 75f
+
+        drawCellText(
+            canvas,
+            Money(costMinor, CurrencyCode.YER).format(),
+            curX - 115f,
+            startY,
+            115f,
+            rowHeight,
+            COLOR_NAVY_DARK,
+            isBold = true,
+            isMonospace = true
+        )
+        return startY + rowHeight
+    }
+
+    private fun drawPurchaseDetailsBox(
+        canvas: Canvas,
+        startY: Float,
+        invoice: DocumentEntity,
+        vendor: PartyEntity?,
+        currency: CurrencyCode
+    ): Float {
+        val boxHeight = 82f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        paint.color = 0xFFF1F5F9.toInt()
+        paint.style = Paint.Style.FILL
+        val rect = RectF(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + boxHeight)
+        canvas.drawRoundRect(rect, 8f, 8f, paint)
+
+        paint.color = COLOR_BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(rect, 8f, 8f, paint)
+
+        val isVoided = invoice.status == "VOIDED"
+        val statusText = if (isVoided) "ملغية بقيد عكسي" else "فاتورة مشتريات معتمدة"
+        val statusColor = if (isVoided) COLOR_DANGER else COLOR_NAVY_DARK
+
+        val leftBoxWidth = 205f
+        val leftBoxRect = RectF(MARGIN_LEFT + 8f, startY + 8f, MARGIN_LEFT + 8f + leftBoxWidth, startY + boxHeight - 8f)
+        paint.style = Paint.Style.FILL
+        paint.color = if (isVoided) 0xFFFEF2F2.toInt() else Color.WHITE
+        canvas.drawRoundRect(leftBoxRect, 6f, 6f, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.color = if (isVoided) COLOR_DANGER else COLOR_BORDER
+        paint.strokeWidth = 1.2f
+        canvas.drawRoundRect(leftBoxRect, 6f, 6f, paint)
+
+        drawText(
+            canvas = canvas,
+            text = "حالة الفاتورة: $statusText",
+            x = MARGIN_LEFT + 14f,
+            y = startY + 13f,
+            width = 190,
+            textSize = 9.5f,
+            textColor = statusColor,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        drawText(
+            canvas = canvas,
+            text = Money(invoice.totalMinor, currency).format(),
+            x = MARGIN_LEFT + 14f,
+            y = startY + 32f,
+            width = 190,
+            textSize = 15f,
+            textColor = statusColor,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        if (currency != CurrencyCode.YER) {
+            val rateStr = ExchangeRate.formatRateMicros(invoice.exchangeRateMicros)
+            drawText(
+                canvas = canvas,
+                text = "المعادل: ${Money(invoice.totalBaseMinor, CurrencyCode.YER).format()} @ $rateStr",
+                x = MARGIN_LEFT + 14f,
+                y = startY + 55f,
+                width = 190,
+                textSize = 8.2f,
+                textColor = COLOR_TEXT_MUTED,
+                align = Layout.Alignment.ALIGN_OPPOSITE,
+                isBold = false
+            )
+        }
+
+        val rightX = MARGIN_LEFT + leftBoxWidth + 18f
+        val rightWidth = MARGIN_RIGHT - rightX.toInt() - 10
+        val formattedDocNum = "#PUR-${invoice.fiscalYear}-${invoice.docNumber.toString().padStart(4, '0')}"
+
+        drawText(
+            canvas = canvas,
+            text = "المورد: ${vendor?.name?.ifBlank { null } ?: "مورد عام"}",
+            x = rightX,
+            y = startY + 13f,
+            width = rightWidth,
+            textSize = 13f,
+            textColor = COLOR_TEXT_PRIMARY,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        drawText(
+            canvas = canvas,
+            text = "رقم الفاتورة: $formattedDocNum",
+            x = rightX,
+            y = startY + 34f,
+            width = rightWidth,
+            textSize = 10.5f,
+            textColor = COLOR_NAVY_MEDIUM,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+
+        val dateStr = "التاريخ: ${TransactionDateUtils.formatEpochDay(invoice.dateEpochDay)}"
+        drawText(
+            canvas = canvas,
+            text = if (vendor?.phone.isNullOrBlank()) dateStr else "$dateStr | هاتف: ${vendor?.phone}",
+            x = rightX,
+            y = startY + 53f,
+            width = rightWidth,
+            textSize = 9.5f,
+            textColor = COLOR_TEXT_MUTED,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = false
+        )
+
+        return startY + boxHeight
+    }
+
+    private fun drawPurchaseTableHeaders(canvas: Canvas, startY: Float): Float {
+        val h = 26f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = COLOR_NAVY_MEDIUM
+        paint.style = Paint.Style.FILL
+        canvas.drawRect(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + h, paint)
+
+        var curX = MARGIN_RIGHT.toFloat()
+        drawHeaderCell(canvas, "م", curX - INV_COL_NUM_W, startY, INV_COL_NUM_W, h)
+        curX -= INV_COL_NUM_W
+        drawHeaderCell(canvas, "الصنف / الأصل والبيان", curX - INV_COL_NAME_W, startY, INV_COL_NAME_W, h)
+        curX -= INV_COL_NAME_W
+        drawHeaderCell(canvas, "الكمية", curX - INV_COL_QTY_W, startY, INV_COL_QTY_W, h)
+        curX -= INV_COL_QTY_W
+        drawHeaderCell(canvas, "سعر الوحدة", curX - INV_COL_PRICE_W, startY, INV_COL_PRICE_W, h)
+        curX -= INV_COL_PRICE_W
+        drawHeaderCell(canvas, "الإجمالي", curX - INV_COL_TOTAL_W, startY, INV_COL_TOTAL_W, h)
+
+        return startY + h
+    }
+
+    private fun drawPurchaseRow(
+        canvas: Canvas,
+        startY: Float,
+        index: Int,
+        item: DocumentItemEntity,
+        descDisplay: String,
+        currency: CurrencyCode,
+        rowHeight: Float,
+        isAlt: Boolean
+    ): Float {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = if (isAlt) COLOR_ROW_ALT else Color.WHITE
+        paint.style = Paint.Style.FILL
+        canvas.drawRect(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + rowHeight, paint)
+
+        paint.color = COLOR_BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 0.5f
+        canvas.drawRect(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + rowHeight, paint)
+
+        var curX = MARGIN_RIGHT.toFloat()
+        drawCellText(canvas, index.toString(), curX - INV_COL_NUM_W, startY, INV_COL_NUM_W, rowHeight, COLOR_TEXT_MUTED)
+        curX -= INV_COL_NUM_W
+
+        drawCellBorderAndWrappedText(
+            canvas = canvas,
+            text = descDisplay,
+            x = curX - INV_COL_NAME_W,
+            y = startY,
+            width = INV_COL_NAME_W,
+            height = rowHeight,
+            color = COLOR_TEXT_PRIMARY,
+            align = Layout.Alignment.ALIGN_OPPOSITE,
+            isBold = true
+        )
+        curX -= INV_COL_NAME_W
+
+        drawCellText(canvas, "${item.quantity}", curX - INV_COL_QTY_W, startY, INV_COL_QTY_W, rowHeight, COLOR_NAVY_DARK, isMonospace = true)
+        curX -= INV_COL_QTY_W
+
+        drawCellText(canvas, Money(item.unitPriceMinor, currency).format(), curX - INV_COL_PRICE_W, startY, INV_COL_PRICE_W, rowHeight, COLOR_TEXT_MUTED, isMonospace = true)
+        curX -= INV_COL_PRICE_W
+
+        drawCellText(canvas, Money(item.totalMinor, currency).format(), curX - INV_COL_TOTAL_W, startY, INV_COL_TOTAL_W, rowHeight, COLOR_NAVY_DARK, isBold = true, isMonospace = true)
+
+        return startY + rowHeight
+    }
+
+    private fun drawPurchaseSummaryCard(
+        canvas: Canvas,
+        startY: Float,
+        invoice: DocumentEntity,
+        itemsCount: Int,
+        currency: CurrencyCode
+    ): Float {
+        val h = 48f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = 0xFFF1F5F9.toInt()
+        paint.style = Paint.Style.FILL
+        val rect = RectF(MARGIN_LEFT.toFloat(), startY, MARGIN_RIGHT.toFloat(), startY + h)
+        canvas.drawRoundRect(rect, 6f, 6f, paint)
+
+        paint.color = COLOR_BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1f
+        canvas.drawRoundRect(rect, 6f, 6f, paint)
+
+        val colWidth = CONTENT_WIDTH / 3f
+
+        drawSummaryColumn(
+            canvas = canvas,
+            x = MARGIN_RIGHT - colWidth,
+            y = startY,
+            width = colWidth,
+            title = "عدد البنود المسجلة:",
+            value = "$itemsCount بند",
+            color = COLOR_TEXT_PRIMARY
+        )
+
+        drawSummaryColumn(
+            canvas = canvas,
+            x = MARGIN_RIGHT - colWidth * 2f,
+            y = startY,
+            width = colWidth,
+            title = "المعادل بالريال اليمني:",
+            value = Money(invoice.totalBaseMinor, CurrencyCode.YER).format(),
+            color = COLOR_NAVY_MEDIUM
+        )
+
+        drawSummaryColumn(
+            canvas = canvas,
+            x = MARGIN_LEFT.toFloat(),
+            y = startY,
+            width = colWidth,
+            title = "إجمالي الفاتورة (${currency.name}):",
+            value = Money(invoice.totalMinor, currency).format(),
+            color = if (invoice.status == "VOIDED") COLOR_DANGER else COLOR_NAVY_DARK,
+            isHighlight = true
+        )
+
+        return startY + h
+    }
+
+    private fun drawCellBorderAndWrappedText(
+        canvas: Canvas,
+        text: String,
+        x: Float,
+        y: Float,
+        width: Float,
+        height: Float,
+        color: Int,
+        align: Layout.Alignment = Layout.Alignment.ALIGN_OPPOSITE,
+        isBold: Boolean = false
+    ) {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = COLOR_BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 0.5f
+        canvas.drawRect(x, y, x + width, y + height, paint)
+
+        drawText(
+            canvas = canvas,
+            text = text,
+            x = x + 4f,
+            y = y + 6f,
+            width = (width - 8).toInt(),
+            textSize = 9.5f,
+            textColor = color,
+            align = align,
+            isBold = isBold
+        )
+    }
+
+    private fun measureTextHeight(
+        text: String,
+        width: Int,
+        textSize: Float,
+        isBold: Boolean = false,
+        isMonospace: Boolean = false
+    ): Float {
+        if (text.isBlank() || width <= 0) return textSize + 4f
+        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.textSize = textSize
+            typeface = when {
+                isMonospace -> Typeface.create(Typeface.MONOSPACE, if (isBold) Typeface.BOLD else Typeface.NORMAL)
+                isBold -> Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                else -> Typeface.DEFAULT
+            }
+        }
+        val layout = StaticLayout.Builder.obtain(text, 0, text.length, textPaint, width)
+            .setAlignment(Layout.Alignment.ALIGN_OPPOSITE)
+            .setTextDirection(TextDirectionHeuristics.ANYRTL_LTR)
+            .setLineSpacing(0f, 1f)
+            .setIncludePad(false)
+            .build()
+        return layout.height.toFloat()
     }
 
     // =========================================================================

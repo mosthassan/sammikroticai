@@ -11,7 +11,13 @@ import android.os.Build
 import android.widget.Toast
 import androidx.annotation.Keep
 import androidx.core.content.FileProvider
+import com.example.core.model.CurrencyCode
+import com.example.core.model.ExchangeRate
+import com.example.core.model.Money
+import com.example.data.local.entity.DocumentEntity
+import com.example.data.local.entity.DocumentItemEntity
 import com.example.data.local.entity.PartyEntity
+import com.example.domain.report.PartnerStatementLine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -858,6 +864,184 @@ object WhatsAppDispatcher {
             phoneNumber = party.phone,
             message = message,
             pickerSubtitleAr = "كشف حساب • ${party.name}"
+        )
+    }
+
+    /**
+     * Pure, unit-testable builder for a formatted In-Kind Partner Capital Contribution voucher text.
+     */
+    fun buildPartnerContributionShareMessage(
+        partnerName: String,
+        line: PartnerStatementLine,
+        networkName: String = "",
+        supportPhone: String = ""
+    ): String {
+        val localValueMinor = if (line.creditMinor > 0L) line.creditMinor else line.debitMinor
+        val origCurr = CurrencyCode.fromString(line.currency)
+        val dateStr = TransactionDateUtils.formatEpochDay(line.dateEpochDay)
+        val cleanNetName = networkName.trim()
+        val cleanPhone = supportPhone.trim()
+
+        return buildString {
+            if (cleanNetName.isNotBlank()) {
+                append("🌐 *$cleanNetName*\n")
+            }
+            append("🧱 *سند مساهمة عينية برأس المال #${line.docNumber}*\n")
+            append("━━━━━━━━━━━━━━━━━━━━\n")
+            append("رقم السند: #${line.docNumber}\n")
+            append("التاريخ: $dateStr\n")
+            append("اسم الشريك: $partnerName\n")
+            append("الحساب: ${line.accountCode} (رأس المال)\n")
+            append("البيان / الأصول المساهم بها:\n${line.description.ifBlank { line.motionNameAr }}\n")
+            if (line.assetDetails.isNotEmpty()) {
+                append("تفاصيل الأصول العينية:\n")
+                line.assetDetails.forEachIndexed { idx, asset ->
+                    append(
+                        "  ${idx + 1}. ${asset.name} — ${Money(asset.purchaseCostMinor, CurrencyCode.YER).format()} (العمر: ${asset.usefulLifeMonths} شهر)\n"
+                    )
+                }
+            }
+            if (line.docNotes.isNotBlank() && line.docNotes.trim() != line.description.trim()) {
+                append("ملاحظات إضافية: ${line.docNotes.trim()}\n")
+            }
+            append("━━━━━━━━━━━━━━━━━━━━\n")
+            if (origCurr != CurrencyCode.YER) {
+                val rateStr = ExchangeRate.formatRateMicros(line.exchangeRateMicros)
+                append("المبلغ الأصلي: ${Money(line.amountOrigMinor, origCurr).format()}\n")
+                append("سعر الصرف: $rateStr ريال/${origCurr.name}\n")
+            }
+            append("القيمة بالعملة المحلية: *${Money(localValueMinor, CurrencyCode.YER).format()}*\n")
+            append("رصيد رأس المال بعد العملية: *${Money(line.capitalRunningBalanceMinor, CurrencyCode.YER).format()}*\n")
+            append("━━━━━━━━━━━━━━━━━━━━\n")
+            if (cleanNetName.isNotBlank()) {
+                append("✨ صادر عبر $cleanNetName")
+            } else {
+                append("✨ صادر عبر نظام SamMikrotik المحاسبي")
+            }
+            if (cleanPhone.isNotBlank()) {
+                append("\n📞 للتواصل: $cleanPhone")
+            }
+        }
+    }
+
+    /**
+     * Dispatches a formatted In-Kind Capital Contribution voucher text via WhatsApp / Share picker.
+     */
+    fun dispatchPartnerContributionShare(
+        context: Context,
+        partnerName: String,
+        partnerPhone: String = "",
+        line: PartnerStatementLine,
+        networkName: String = "",
+        supportPhone: String = "",
+        forcePicker: Boolean = true
+    ) {
+        val (resolvedName, resolvedPhone) = resolveTenantIdentity(context, networkName, supportPhone)
+        val message = buildPartnerContributionShareMessage(
+            partnerName = partnerName,
+            line = line,
+            networkName = resolvedName,
+            supportPhone = resolvedPhone
+        )
+        sendTextMessage(
+            context = context,
+            phoneNumber = partnerPhone,
+            message = message,
+            forcePicker = forcePicker,
+            pickerTitleAr = "مشاركة سند مساهمة عينية #${line.docNumber}",
+            pickerSubtitleAr = "$partnerName • حساب ${line.accountCode}"
+        )
+    }
+
+    /**
+     * Pure, unit-testable builder for a formatted Purchase Invoice message ready to send to an agent or partner.
+     */
+    fun buildPurchaseInvoiceShareMessage(
+        invoice: DocumentEntity,
+        items: List<DocumentItemEntity>,
+        vendorName: String,
+        networkName: String = "",
+        supportPhone: String = ""
+    ): String {
+        val curr = CurrencyCode.fromString(invoice.currency)
+        val isVoided = invoice.status == "VOIDED"
+        val formattedCode = "#PUR-${invoice.fiscalYear}-${invoice.docNumber.toString().padStart(4, '0')}"
+        val dateStr = TransactionDateUtils.formatEpochDay(invoice.dateEpochDay)
+        val cleanNetName = networkName.trim()
+        val cleanPhone = supportPhone.trim()
+
+        return buildString {
+            if (cleanNetName.isNotBlank()) {
+                append("🌐 *$cleanNetName*\n")
+            }
+            append("🧾 *فاتورة مشتريات ومعدات $formattedCode*\n")
+            if (isVoided) {
+                append("⚠️ *الحالة: فاتورة ملغية بقيد عكسي (VOIDED)*\n")
+            }
+            append("━━━━━━━━━━━━━━━━━━━━\n")
+            append("رقم الفاتورة: #${invoice.docNumber} ($formattedCode)\n")
+            append("المورد: ${vendorName.ifBlank { "مورد عام" }}\n")
+            append("التاريخ: $dateStr\n")
+            if (items.isNotEmpty()) {
+                append("الأصناف والمعدات:\n")
+                items.forEachIndexed { idx, itm ->
+                    val assetTag = if (itm.isAsset) " [أصل ثابت 1501]" else ""
+                    append(
+                        "  ${idx + 1}. ${itm.description.ifBlank { "بند مشتريات" }}$assetTag — ${itm.quantity} × ${Money(itm.unitPriceMinor, curr).format()} = ${Money(itm.totalMinor, curr).format()}\n"
+                    )
+                }
+            }
+            append("━━━━━━━━━━━━━━━━━━━━\n")
+            append("الإجمالي: *${Money(invoice.totalMinor, curr).format()}*\n")
+            if (curr != CurrencyCode.YER) {
+                val rateStr = ExchangeRate.formatRateMicros(invoice.exchangeRateMicros)
+                append("سعر الصرف: $rateStr ريال/${curr.name}\n")
+                append("المعادل بالعملة المحلية: *${Money(invoice.totalBaseMinor, CurrencyCode.YER).format()}*\n")
+            }
+            if (invoice.notes.isNotBlank()) {
+                append("البيان والملاحظات: ${invoice.notes.trim()}\n")
+            }
+            append("━━━━━━━━━━━━━━━━━━━━\n")
+            if (cleanNetName.isNotBlank()) {
+                append("✨ صادر عبر $cleanNetName")
+            } else {
+                append("✨ صادر عبر نظام SamMikrotik المحاسبي")
+            }
+            if (cleanPhone.isNotBlank()) {
+                append("\n📞 للتواصل: $cleanPhone")
+            }
+        }
+    }
+
+    /**
+     * Dispatches a formatted Purchase Invoice text via WhatsApp / Share picker.
+     */
+    fun dispatchPurchaseInvoiceShare(
+        context: Context,
+        invoice: DocumentEntity,
+        items: List<DocumentItemEntity>,
+        vendor: PartyEntity?,
+        targetPhone: String = vendor?.phone.orEmpty(),
+        networkName: String = "",
+        supportPhone: String = "",
+        forcePicker: Boolean = true
+    ) {
+        val (resolvedName, resolvedPhone) = resolveTenantIdentity(context, networkName, supportPhone)
+        val vendorName = vendor?.name?.ifBlank { "مورد عام" } ?: "مورد عام"
+        val message = buildPurchaseInvoiceShareMessage(
+            invoice = invoice,
+            items = items,
+            vendorName = vendorName,
+            networkName = resolvedName,
+            supportPhone = resolvedPhone
+        )
+        sendTextMessage(
+            context = context,
+            phoneNumber = targetPhone,
+            message = message,
+            forcePicker = forcePicker,
+            pickerTitleAr = "مشاركة فاتورة المشتريات #${invoice.docNumber}",
+            pickerSubtitleAr = "$vendorName • ${Money(invoice.totalMinor, CurrencyCode.fromString(invoice.currency)).format()}"
         )
     }
 }

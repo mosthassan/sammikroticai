@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -27,8 +28,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ShoppingCart
 import com.example.ui.components.PurchaseJsonBackupDialog
 import com.example.ui.components.EditImportedPurchaseDialog
@@ -42,6 +45,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -71,17 +75,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import com.example.util.PdfDocumentGenerator
+import com.example.util.WhatsAppDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import com.example.core.ledger.AccountConstants
 import com.example.core.model.CurrencyCode
 import com.example.core.model.ExchangeRate
@@ -147,8 +160,71 @@ fun PurchasesAssetsScreen(
     var invoiceItemsForDetail by remember { mutableStateOf<List<DocumentItemEntity>>(emptyList()) }
     var invoiceFilter by remember { mutableStateOf("ALL") }
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var previewPdfFile by remember { mutableStateOf<File?>(null) }
+    var previewPdfTitle by remember { mutableStateOf("") }
+    var previewPdfRecipientPhone by remember { mutableStateOf("") }
+    var isGeneratingPdf by remember { mutableStateOf(false) }
+
     val partyMap = remember(parties) { parties.associateBy { it.id } }
     val purchaseInvoices = remember(documents) { documents.filter { it.type == "PURCHASE_INVOICE" } }
+
+    fun generateAndPreviewPurchasePdf(
+        inv: DocumentEntity,
+        preloadedItems: List<DocumentItemEntity>? = null
+    ) {
+        if (isGeneratingPdf) return
+        isGeneratingPdf = true
+        val vendor = partyMap[inv.partyId]
+        fun createPdf(items: List<DocumentItemEntity>) {
+            scope.launch {
+                val pdf = withContext(Dispatchers.IO) {
+                    PdfDocumentGenerator.generatePurchaseInvoicePdf(
+                        context = context,
+                        invoice = inv,
+                        items = items,
+                        vendor = vendor
+                    )
+                }
+                isGeneratingPdf = false
+                previewPdfTitle = "فاتورة مشتريات #${inv.docNumber}"
+                previewPdfRecipientPhone = vendor?.phone.orEmpty()
+                previewPdfFile = pdf
+            }
+        }
+        if (preloadedItems != null) {
+            createPdf(preloadedItems)
+        } else {
+            viewModel.getDocumentItems(inv.id) { loaded ->
+                createPdf(loaded)
+            }
+        }
+    }
+
+    fun sharePurchaseText(
+        inv: DocumentEntity,
+        preloadedItems: List<DocumentItemEntity>? = null
+    ) {
+        val vendor = partyMap[inv.partyId]
+        if (preloadedItems != null) {
+            WhatsAppDispatcher.dispatchPurchaseInvoiceShare(
+                context = context,
+                invoice = inv,
+                items = preloadedItems,
+                vendor = vendor
+            )
+        } else {
+            viewModel.getDocumentItems(inv.id) { loaded ->
+                WhatsAppDispatcher.dispatchPurchaseInvoiceShare(
+                    context = context,
+                    invoice = inv,
+                    items = loaded,
+                    vendor = vendor
+                )
+            }
+        }
+    }
 
     Scaffold(
         floatingActionButton = {
@@ -282,48 +358,96 @@ fun PurchasesAssetsScreen(
                                 )
                                 .testTag("purchase_card_${inv.docNumber}")
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("فاتورة مشتريات #${inv.docNumber}", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        StatusChip(status = inv.status)
-                                        Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text("فاتورة مشتريات #${inv.docNumber}", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            StatusChip(status = inv.status)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = com.example.util.TransactionDateUtils.formatEpochDay(inv.dateEpochDay),
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                        }
+                                        Text("المورد: $vendorName", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                        if (inv.notes.isNotBlank()) {
+                                            Text(inv.notes, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
                                         Text(
-                                            text = com.example.util.TransactionDateUtils.formatEpochDay(inv.dateEpochDay),
+                                            text = if (isVoided) "ملغية بقيد عكسي (تمت استعادة الأرصدة وإلغاء الأجهزة) ✕" else "اضغط لعرض التفاصيل أو إلغاء الفاتورة 🔍",
                                             fontSize = 11.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontFamily = FontFamily.Monospace
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (isVoided) SemanticExpenseRed else MikroTikCyan
                                         )
                                     }
-                                    Text("المورد: $vendorName", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                                    if (inv.notes.isNotBlank()) {
-                                        Text(inv.notes, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        AmountText(
+                                            money = Money(inv.totalMinor, CurrencyCode.fromString(inv.currency)),
+                                            semanticType = if (isVoided) AmountSemanticType.NEUTRAL else AmountSemanticType.EXPENSE,
+                                            fontSize = 14
+                                        )
+                                        if (inv.currency != CurrencyCode.FUNCTIONAL.name) {
+                                            Text(
+                                                "المعادل: ${Money(inv.totalBaseMinor, CurrencyCode.FUNCTIONAL).format()}",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = if (isVoided) "ملغية بقيد عكسي (تمت استعادة الأرصدة وإلغاء الأجهزة) ✕" else "اضغط لعرض التفاصيل أو إلغاء الفاتورة 🔍",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (isVoided) SemanticExpenseRed else MikroTikCyan
-                                    )
                                 }
-                                Column(horizontalAlignment = Alignment.End) {
-                                    AmountText(
-                                        money = Money(inv.totalMinor, CurrencyCode.fromString(inv.currency)),
-                                        semanticType = if (isVoided) AmountSemanticType.NEUTRAL else AmountSemanticType.EXPENSE,
-                                        fontSize = 14
-                                    )
-                                    if (inv.currency != CurrencyCode.FUNCTIONAL.name) {
-                                        Text(
-                                            "المعادل: ${Money(inv.totalBaseMinor, CurrencyCode.FUNCTIONAL).format()}",
-                                            fontSize = 10.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                                Spacer(modifier = Modifier.height(8.dp))
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { generateAndPreviewPurchasePdf(inv) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.6f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("btn_purchase_pdf_${inv.docNumber}")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.PictureAsPdf,
+                                            contentDescription = "تصدير فاتورة المشتريات PDF",
+                                            tint = MikroTikCyan,
+                                            modifier = Modifier.size(16.dp)
                                         )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("تصدير PDF", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MikroTikCyan)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { sharePurchaseText(inv) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.6f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("btn_purchase_share_${inv.docNumber}")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Share,
+                                            contentDescription = "مشاركة فاتورة المشتريات",
+                                            tint = SemanticIncomeGreen,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("مشاركة الفاتورة", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = SemanticIncomeGreen)
                                     }
                                 }
                             }
@@ -622,34 +746,111 @@ fun PurchasesAssetsScreen(
                 }
             },
             confirmButton = {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (!isVoided) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Button(
                             onClick = {
-                                invoiceToVoid = inv
+                                val itemsSnapshot = invoiceItemsForDetail
                                 selectedInvoiceForDetail = null
+                                generateAndPreviewPurchasePdf(inv, itemsSnapshot)
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed),
+                            colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan),
                             shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.testTag("btn_void_purchase_invoice")
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_detail_purchase_pdf")
                         ) {
-                            Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("إلغاء الفاتورة (Void)", fontWeight = FontWeight.Bold)
+                            Text("تصدير PDF", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = {
+                                sharePurchaseText(inv, invoiceItemsForDetail)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_detail_purchase_share")
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("مشاركة نص", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
-                    Button(
-                        onClick = { selectedInvoiceForDetail = null },
-                        shape = RoundedCornerShape(8.dp)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("إغلاق")
+                        if (!isVoided) {
+                            Button(
+                                onClick = {
+                                    invoiceToVoid = inv
+                                    selectedInvoiceForDetail = null
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_void_purchase_invoice")
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("إلغاء الفاتورة (Void)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                        TextButton(
+                            onClick = { selectedInvoiceForDetail = null },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("إغلاق")
+                        }
                     }
                 }
             }
         )
+    }
+
+    previewPdfFile?.let { pdfFile ->
+        PdfPreviewDialog(
+            pdfFile = pdfFile,
+            title = previewPdfTitle,
+            recipientPhone = previewPdfRecipientPhone,
+            onDismiss = { previewPdfFile = null }
+        )
+    }
+
+    if (isGeneratingPdf) {
+        Dialog(onDismissRequest = {}) {
+            Surface(
+                color = CyberDarkCardElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, CyberBorder),
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(color = MikroTikCyan, modifier = Modifier.size(24.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("جاري توليد فاتورة المشتريات (PDF)...", fontSize = 13.sp, color = TextPrimaryDark)
+                }
+            }
+        }
     }
 
     // Void Purchase Confirmation Dialog

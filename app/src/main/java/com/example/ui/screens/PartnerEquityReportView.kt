@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.TrendingDown
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
@@ -32,19 +35,28 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MonetizationOn
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Receipt
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -52,6 +64,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,15 +72,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
 import com.example.ui.components.ReportExportButtons
+import com.example.util.PdfDocumentGenerator
 import com.example.util.ReportExportManager
 import com.example.util.ReportsCsvGenerator
 import com.example.util.ReportsPdfGenerator
+import com.example.util.TransactionDateUtils
+import com.example.util.WhatsAppDispatcher
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import com.example.core.model.CurrencyCode
 import com.example.core.model.ExchangeRate
 import com.example.core.model.Money
@@ -184,6 +205,36 @@ private fun PartnerStatementSubView(
     onSelectPartner: (String) -> Unit,
     statement: PartnerStatementReport?
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var selectedContributionLine by remember { mutableStateOf<PartnerStatementLine?>(null) }
+    var previewPdfFile by remember { mutableStateOf<File?>(null) }
+    var previewPdfTitle by remember { mutableStateOf("") }
+    var isGeneratingPdf by remember { mutableStateOf(false) }
+
+    val selectedPartnerObj = remember(partners, selectedPartnerId) {
+        partners.firstOrNull { it.id == selectedPartnerId }
+    }
+    val partnerDisplayName = statement?.partnerName ?: selectedPartnerObj?.name.orEmpty()
+    val partnerPhone = selectedPartnerObj?.phone.orEmpty()
+
+    fun openContributionPdfPreview(line: PartnerStatementLine) {
+        if (isGeneratingPdf) return
+        isGeneratingPdf = true
+        scope.launch {
+            val pdf = withContext(Dispatchers.IO) {
+                PdfDocumentGenerator.generatePartnerContributionPdf(
+                    context = context,
+                    partnerName = partnerDisplayName,
+                    line = line
+                )
+            }
+            isGeneratingPdf = false
+            previewPdfTitle = "سند مساهمة عينية #${line.docNumber}"
+            previewPdfFile = pdf
+        }
+    }
+
     if (partners.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
@@ -338,7 +389,69 @@ private fun PartnerStatementSubView(
                 }
             } else {
                 items(statement.lines) { line ->
-                    PartnerStatementLineCard(line = line)
+                    val isInKind = line.motionType == PartnerMotionType.IN_KIND_CONTRIBUTION
+                    PartnerStatementLineCard(
+                        line = line,
+                        onViewDetails = if (isInKind) ({ selectedContributionLine = line }) else null,
+                        onExportPdf = if (isInKind) ({ openContributionPdfPreview(line) }) else null,
+                        onShareText = if (isInKind) ({
+                            WhatsAppDispatcher.dispatchPartnerContributionShare(
+                                context = context,
+                                partnerName = partnerDisplayName,
+                                partnerPhone = partnerPhone,
+                                line = line
+                            )
+                        }) else null
+                    )
+                }
+            }
+        }
+    }
+
+    selectedContributionLine?.let { line ->
+        PartnerContributionDetailDialog(
+            partnerName = partnerDisplayName,
+            line = line,
+            onExportPdf = {
+                selectedContributionLine = null
+                openContributionPdfPreview(line)
+            },
+            onShareText = {
+                WhatsAppDispatcher.dispatchPartnerContributionShare(
+                    context = context,
+                    partnerName = partnerDisplayName,
+                    partnerPhone = partnerPhone,
+                    line = line
+                )
+            },
+            onDismiss = { selectedContributionLine = null }
+        )
+    }
+
+    previewPdfFile?.let { pdfFile ->
+        PdfPreviewDialog(
+            pdfFile = pdfFile,
+            title = previewPdfTitle,
+            recipientPhone = partnerPhone,
+            onDismiss = { previewPdfFile = null }
+        )
+    }
+
+    if (isGeneratingPdf) {
+        Dialog(onDismissRequest = {}) {
+            Surface(
+                color = CyberDarkCardElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, CyberBorder),
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(color = MikroTikCyan, modifier = Modifier.size(24.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("جاري توليد سند المساهمة العينية (PDF)...", fontSize = 13.sp, color = TextPrimaryDark)
                 }
             }
         }
@@ -346,7 +459,12 @@ private fun PartnerStatementSubView(
 }
 
 @Composable
-private fun PartnerStatementLineCard(line: PartnerStatementLine) {
+private fun PartnerStatementLineCard(
+    line: PartnerStatementLine,
+    onViewDetails: (() -> Unit)? = null,
+    onExportPdf: (() -> Unit)? = null,
+    onShareText: (() -> Unit)? = null
+) {
     val motionColor = when (line.motionType) {
         PartnerMotionType.CASH_CONTRIBUTION -> SemanticIncomeGreen
         PartnerMotionType.IN_KIND_CONTRIBUTION -> BrandCyanPrimary
@@ -368,7 +486,12 @@ private fun PartnerStatementLineCard(line: PartnerStatementLine) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+            .let { mod ->
+                if (onViewDetails != null) mod.clickable { onViewDetails() } else mod
+            }
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             // Header: Date, Motion Badge, Doc#
@@ -484,7 +607,320 @@ private fun PartnerStatementLineCard(line: PartnerStatementLine) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
+            if (line.motionType == PartnerMotionType.IN_KIND_CONTRIBUTION &&
+                (onViewDetails != null || onExportPdf != null || onShareText != null)
+            ) {
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (onViewDetails != null) {
+                        OutlinedButton(
+                            onClick = onViewDetails,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_in_kind_detail_${line.docNumber}")
+                        ) {
+                            Icon(
+                                Icons.Default.Visibility,
+                                contentDescription = "عرض تفاصيل السند",
+                                tint = BrandCyanPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                "تفاصيل السند",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BrandCyanPrimary
+                            )
+                        }
+                    }
+                    if (onExportPdf != null) {
+                        OutlinedButton(
+                            onClick = onExportPdf,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_in_kind_pdf_${line.docNumber}")
+                        ) {
+                            Icon(
+                                Icons.Default.PictureAsPdf,
+                                contentDescription = "تصدير سند PDF",
+                                tint = MikroTikCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("PDF", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MikroTikCyan)
+                        }
+                    }
+                    if (onShareText != null) {
+                        OutlinedButton(
+                            onClick = onShareText,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_in_kind_share_${line.docNumber}")
+                        ) {
+                            Icon(
+                                Icons.Default.Share,
+                                contentDescription = "مشاركة نص السند",
+                                tint = SemanticIncomeGreen,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("مشاركة", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = SemanticIncomeGreen)
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun PartnerContributionDetailDialog(
+    partnerName: String,
+    line: PartnerStatementLine,
+    onExportPdf: () -> Unit,
+    onShareText: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val localValueMinor = if (line.creditMinor > 0L) line.creditMinor else line.debitMinor
+    val origCurr = CurrencyCode.fromString(line.currency)
+    val rateStr = ExchangeRate.formatRateMicros(line.exchangeRateMicros)
+    val scrollState = rememberScrollState()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Build, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("سند مساهمة عينية #${line.docNumber}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                }
+                Surface(
+                    color = BrandCyanPrimary.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "حساب ${line.accountCode}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = BrandCyanPrimary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ContributionInfoRow("رقم السند:", "#${line.docNumber}")
+                        ContributionInfoRow("التاريخ:", TransactionDateUtils.formatEpochDay(line.dateEpochDay), monospace = true)
+                        ContributionInfoRow("اسم الشريك:", partnerName)
+                        ContributionInfoRow("الحساب المقيد:", "${line.accountCode} (رأس المال)")
+                        if (origCurr != CurrencyCode.YER) {
+                            ContributionInfoRow(
+                                "المبلغ الأصلي:",
+                                Money(line.amountOrigMinor, origCurr).format(),
+                                valueColor = MikroTikCyan,
+                                monospace = true
+                            )
+                            ContributionInfoRow(
+                                "سعر الصرف:",
+                                "$rateStr ريال/${origCurr.name}",
+                                valueColor = MikroTikCyan,
+                                monospace = true
+                            )
+                        }
+                        ContributionInfoRow(
+                            "القيمة بالعملة المحلية:",
+                            Money(localValueMinor, CurrencyCode.FUNCTIONAL).format(),
+                            valueColor = SemanticIncomeGreen,
+                            monospace = true
+                        )
+                        ContributionInfoRow(
+                            "رصيد رأس المال بعد العملية:",
+                            Money(line.capitalRunningBalanceMinor, CurrencyCode.FUNCTIONAL).format(),
+                            valueColor = MikroTikCyan,
+                            monospace = true
+                        )
+                    }
+                }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "تفاصيل الأصول العينية المساهم بها:",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = MikroTikCyan
+                        )
+                        Text(
+                            text = line.description.ifBlank { line.motionNameAr },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (line.docNotes.isNotBlank() && line.docNotes.trim() != line.description.trim()) {
+                            Text(
+                                text = "ملاحظات السند: ${line.docNotes.trim()}",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (line.assetDetails.isNotEmpty()) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 4.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                            )
+                            line.assetDetails.forEachIndexed { idx, asset ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${idx + 1}. ${asset.name}",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "العمر الإنتاجي: ${asset.usefulLifeMonths} شهر",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = Money(asset.purchaseCostMinor, CurrencyCode.FUNCTIONAL).format(),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = SemanticIncomeGreen
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onExportPdf,
+                        colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_dialog_in_kind_pdf")
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("تصدير PDF", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = onShareText,
+                        colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_dialog_in_kind_share")
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("مشاركة نص", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .heightIn(min = 48.dp)
+                ) {
+                    Text("إغلاق")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun ContributionInfoRow(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+    monospace: Boolean = false
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = value,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+            color = valueColor,
+            textAlign = TextAlign.End
+        )
     }
 }
 

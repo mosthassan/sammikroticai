@@ -40,10 +40,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Inventory2
@@ -151,8 +149,6 @@ import java.time.LocalDate
  *      [عرض] (Eye icon): Detailed items dialog.
  *      [PDF] (Document icon): Instantly generate & preview branded PDF invoice.
  *      [واتساب] (WhatsApp icon): Dispatch formatted receipt or PDF directly to customer number.
- *      [استنساخ] (Copy icon): Clone invoice items into a new draft.
- *      [تعديل] (Pencil icon): Edit invoice details.
  *      [حذف] (Trash icon): Void invoice with confirmation dialog.
  */
 @Composable
@@ -647,42 +643,6 @@ fun SalesInvoicesContent(
                     onWhatsAppClick = {
                         invoiceForWhatsApp = inv
                     },
-                    onCloneClick = {
-                        fetchDocumentItems(inv.id) { items ->
-                            val drafts = items.map { item ->
-                                SalesItemDraftState(
-                                    selectedPackageId = item.packageId ?: "",
-                                    description = item.description,
-                                    quantityText = item.quantity.toString(),
-                                    unitPriceText = (item.unitPriceMinor / 100L).toString()
-                                )
-                            }
-                            cloningInvoiceDraft = drafts
-                            cloningPartyId = inv.partyId
-                            cloningNotes = "نسخة مستنسخة من فاتورة #INV-${inv.fiscalYear}-${inv.docNumber}"
-                            editingDocId = null
-                            isCloneActive = true
-                            showNewInvoiceSheet = true
-                        }
-                    },
-                    onEditClick = {
-                        fetchDocumentItems(inv.id) { items ->
-                            val drafts = items.map { item ->
-                                SalesItemDraftState(
-                                    selectedPackageId = item.packageId ?: "",
-                                    description = item.description,
-                                    quantityText = item.quantity.toString(),
-                                    unitPriceText = (item.unitPriceMinor / 100L).toString()
-                                )
-                            }
-                            cloningInvoiceDraft = drafts
-                            cloningPartyId = inv.partyId
-                            cloningNotes = inv.notes
-                            editingDocId = inv.id
-                            isCloneActive = false
-                            showNewInvoiceSheet = true
-                        }
-                    },
                     onDeleteClick = {
                         invoiceToVoid = inv
                     }
@@ -1033,8 +993,6 @@ fun InvoiceItemCard(
     onViewClick: () -> Unit,
     onPdfClick: () -> Unit,
     onWhatsAppClick: () -> Unit,
-    onCloneClick: () -> Unit,
-    onEditClick: () -> Unit,
     onDeleteClick: () -> Unit,
     verificationRecord: DocumentVerificationRecord? = null,
     modifier: Modifier = Modifier
@@ -1284,7 +1242,7 @@ fun InvoiceItemCard(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Instant Actions Row: [عرض] [PDF] [واتساب] [استنساخ] [تعديل] [حذف]
+                // Instant Actions Row: [عرض] [PDF] [واتساب] [حذف]
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1317,27 +1275,7 @@ fun InvoiceItemCard(
                         tag = "btn_whatsapp_invoice_${invoice.docNumber}"
                     )
 
-                    // 4. [استنساخ] (Copy icon): Clone invoice items into a new draft
-                    ActionButtonChip(
-                        icon = Icons.Default.ContentCopy,
-                        label = "استنساخ",
-                        tint = InvestmentGold,
-                        onClick = onCloneClick,
-                        tag = "btn_clone_invoice_${invoice.docNumber}"
-                    )
-
-                    // 5. [تعديل] (Pencil icon): Edit invoice details
-                    if (!isVoided) {
-                        ActionButtonChip(
-                            icon = Icons.Default.Edit,
-                            label = "تعديل",
-                            tint = Color(0xFF38BDF8),
-                            onClick = onEditClick,
-                            tag = "btn_edit_invoice_${invoice.docNumber}"
-                        )
-                    }
-
-                    // 6. [حذف] (Trash icon with confirmation dialog): Void invoice
+                    // 4. [حذف] (Trash icon with confirmation dialog): Void invoice
                     if (!isVoided) {
                         ActionButtonChip(
                             icon = Icons.Default.Delete,
