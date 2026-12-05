@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
@@ -32,9 +33,13 @@ import com.example.core.model.CurrencyCode
 import com.example.core.model.Money
 import com.example.core.time.AppClock
 import com.example.data.auth.AccessCodeEntry
+import com.example.data.auth.AppUserRole
 import com.example.data.auth.DocumentVerificationRecord
 import com.example.data.auth.DocumentVerificationStatus
 import com.example.data.auth.LinkedPosNetwork
+import com.example.data.auth.PosOrderMessage
+import com.example.data.auth.PosPortalDocumentDto
+import com.example.data.auth.PosPortalDocumentItemDto
 import com.example.data.auth.PosRestockOrder
 import com.example.data.auth.PosRestockOrderItem
 import com.example.data.auth.PosSupportTicket
@@ -43,7 +48,9 @@ import com.example.data.auth.TicketCategory
 import com.example.data.auth.TicketStatus
 import com.example.data.local.entity.CardPackageEntity
 import com.example.data.local.entity.DocumentEntity
+import com.example.data.local.entity.DocumentItemEntity
 import com.example.data.local.entity.PartyEntity
+import com.example.data.notifications.AppNotification
 import com.example.domain.usecase.StatementItem
 import com.example.domain.usecase.StatementOfAccountReport
 import com.example.ui.theme.MikroTikCyan
@@ -97,6 +104,8 @@ fun PosMerchantPortalScreen(
     val isLinkingPosNetwork by viewModel.isLinkingPosNetwork.collectAsStateWithLifecycle()
     val networkConfig by viewModel.networkRepository.config.collectAsStateWithLifecycle()
     val currentThemeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+    val notifications by viewModel.notifications.collectAsStateWithLifecycle()
+    val unreadNotificationsCount by viewModel.unreadNotificationsCount.collectAsStateWithLifecycle()
 
     val currentNetworkId = session?.networkId?.takeIf { it.isNotBlank() } ?: "DEFAULT_ORG"
     val boundPartyId = session?.boundPartyId.orEmpty()
@@ -174,7 +183,7 @@ fun PosMerchantPortalScreen(
                         partyId = boundPartyId,
                         dateEpochDay = dto.docDateEpochDay,
                         currency = dto.currency,
-                        exchangeRateMicros = 1_000_000L,
+                        exchangeRateMicros = dto.exchangeRateMicros,
                         totalMinor = dto.totalOrigMinor,
                         totalBaseMinor = dto.totalBaseMinor,
                         status = dto.status,
@@ -184,6 +193,10 @@ fun PosMerchantPortalScreen(
                 ?.sortedByDescending { it.dateEpochDay }
                 ?: emptyList()
         }
+    }
+
+    val portalDocById = remember(cloudPortalSnapshot) {
+        cloudPortalSnapshot?.documents.orEmpty().associateBy { it.docId }
     }
 
     val portalPackages = remember(allPackages, cloudPortalSnapshot, currentNetworkId) {
@@ -237,6 +250,23 @@ fun PosMerchantPortalScreen(
     // Phase 3: In-App Restock Order Dialog & Support Ticket Dialog States
     var showNewRestockOrderDialog by remember { mutableStateOf(false) }
     var showNewSupportTicketDialog by remember { mutableStateOf(false) }
+
+    // Document Details & Order Reply & Notifications Dialog States
+    var detailDocId by remember { mutableStateOf<String?>(null) }
+    var localDetailItems by remember { mutableStateOf<List<DocumentItemEntity>>(emptyList()) }
+    LaunchedEffect(detailDocId) {
+        val targetId = detailDocId
+        if (!targetId.isNullOrBlank()) {
+            viewModel.getDocumentItems(targetId) { fetched ->
+                localDetailItems = fetched
+            }
+        } else {
+            localDetailItems = emptyList()
+        }
+    }
+    var replyingOrder by remember { mutableStateOf<PosRestockOrder?>(null) }
+    var orderReplyInput by remember { mutableStateOf("") }
+    var showPosNotificationsDialog by remember { mutableStateOf(false) }
 
     val curr = CurrencyCode.FUNCTIONAL
     val currentMonthStartEpochDay = remember {
@@ -297,7 +327,7 @@ fun PosMerchantPortalScreen(
                                 )
                             }
                         }
-                        Column {
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -307,7 +337,8 @@ fun PosMerchantPortalScreen(
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
@@ -318,7 +349,9 @@ fun PosMerchantPortalScreen(
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MikroTikCyan,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        softWrap = false,
+                                        maxLines = 1
                                     )
                                 }
                             }
@@ -345,6 +378,29 @@ fun PosMerchantPortalScreen(
                         onSelectMode = { viewModel.setThemeMode(it) }
                     )
                     IconButton(
+                        onClick = { showPosNotificationsDialog = true },
+                        modifier = Modifier.testTag("pos_portal_notifications_btn")
+                    ) {
+                        BadgedBox(
+                            badge = {
+                                if (unreadNotificationsCount > 0) {
+                                    Badge {
+                                        Text(
+                                            text = unreadNotificationsCount.coerceAtMost(99).toString(),
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(
+                                Icons.Default.Notifications,
+                                contentDescription = "الإشعارات والردود",
+                                tint = if (unreadNotificationsCount > 0) SemanticWarningAmber else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    IconButton(
                         onClick = {
                             if (boundPartyId.isNotBlank()) {
                                 viewModel.syncPartyVerificationsWithCloud(boundPartyId)
@@ -368,9 +424,9 @@ fun PosMerchantPortalScreen(
                     OutlinedButton(
                         onClick = onSwitchOrLogoutRole,
                         modifier = Modifier
-                            .padding(end = 8.dp)
+                            .padding(end = 6.dp)
                             .testTag("pos_portal_switch_role_btn"),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.ExitToApp,
@@ -378,7 +434,12 @@ fun PosMerchantPortalScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("تبديل الحساب / خروج", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = "خروج",
+                            style = MaterialTheme.typography.labelMedium,
+                            softWrap = false,
+                            maxLines = 1
+                        )
                     }
                 }
             )
@@ -805,7 +866,11 @@ fun PosMerchantPortalScreen(
                                 PosStatementVerificationCard(
                                     item = item,
                                     currency = curr,
+                                    portalDoc = portalDocById[item.docId],
                                     verification = verification,
+                                    onViewDetails = {
+                                        detailDocId = item.docId
+                                    },
                                     onConfirmClick = {
                                         viewModel.confirmDocumentReceiptByPos(
                                             documentId = item.docId,
@@ -877,6 +942,7 @@ fun PosMerchantPortalScreen(
                         ) {
                             items(filteredPartyDocuments, key = { it.id }) { doc ->
                                 val isReceipt = doc.type == "RECEIPT_VOUCHER"
+                                val portalDoc = portalDocById[doc.id]
                                 val verification = verificationsMap[doc.id]
                                     ?: DocumentVerificationRecord(
                                         documentId = doc.id,
@@ -885,6 +951,7 @@ fun PosMerchantPortalScreen(
                                     )
 
                                 Card(
+                                    onClick = { detailDocId = doc.id },
                                     shape = RoundedCornerShape(12.dp),
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                                     border = BorderStroke(
@@ -894,7 +961,8 @@ fun PosMerchantPortalScreen(
                                             DocumentVerificationStatus.DISPUTED_BY_POS -> SemanticWarningAmber.copy(alpha = 0.55f)
                                             DocumentVerificationStatus.PENDING_POS_CONFIRMATION -> MaterialTheme.colorScheme.outlineVariant
                                         }
-                                    )
+                                    ),
+                                    modifier = Modifier.testTag("pos_doc_card_${doc.id}")
                                 ) {
                                     Column(
                                         modifier = Modifier
@@ -917,17 +985,53 @@ fun PosMerchantPortalScreen(
                                                     contentDescription = null,
                                                     tint = if (isReceipt) SemanticIncomeGreen else MaterialTheme.colorScheme.primary
                                                 )
-                                                Column {
+                                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                     Text(
                                                         text = if (isReceipt) "سند قبض #${doc.docNumber}" else "فاتورة مبيعات #${doc.docNumber}",
                                                         style = MaterialTheme.typography.bodyMedium,
                                                         fontWeight = FontWeight.Bold
                                                     )
+                                                    val itemsPreview = remember(portalDoc) {
+                                                        val itemsList = portalDoc?.items.orEmpty()
+                                                        if (itemsList.isNotEmpty()) {
+                                                            val totalCards = itemsList.sumOf { it.quantity }
+                                                            val names = itemsList.take(2).joinToString("، ") { "${it.quantity}× ${it.description}" }
+                                                            val extra = if (itemsList.size > 2) " (+${itemsList.size - 2})" else ""
+                                                            "الأصناف ($totalCards كرت): $names$extra"
+                                                        } else {
+                                                            ""
+                                                        }
+                                                    }
+                                                    if (itemsPreview.isNotBlank()) {
+                                                        Text(
+                                                            text = itemsPreview,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MikroTikCyan,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    if (isReceipt && !portalDoc?.treasuryName.isNullOrBlank()) {
+                                                        Text(
+                                                            text = "الخزينة المستلمة: ${portalDoc?.treasuryName}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = SemanticIncomeGreen
+                                                        )
+                                                    }
+                                                    if (!portalDoc?.allocationNote.isNullOrBlank()) {
+                                                        Text(
+                                                            text = portalDoc?.allocationNote.orEmpty(),
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
                                                     if (doc.notes.isNotBlank()) {
                                                         Text(
                                                             text = doc.notes,
                                                             style = MaterialTheme.typography.bodySmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis
                                                         )
                                                     }
                                                     Text(
@@ -937,13 +1041,49 @@ fun PosMerchantPortalScreen(
                                                     )
                                                 }
                                             }
-                                            Text(
-                                                text = Money(doc.totalBaseMinor, curr).format(),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isReceipt) SemanticIncomeGreen else MaterialTheme.colorScheme.onSurface
-                                            )
+                                            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(
+                                                    text = Money(doc.totalBaseMinor, curr).format(),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isReceipt) SemanticIncomeGreen else MaterialTheme.colorScheme.onSurface
+                                                )
+                                                if (!isReceipt && portalDoc != null && portalDoc.settledBaseMinor > 0L) {
+                                                    val remaining = (doc.totalBaseMinor - portalDoc.settledBaseMinor).coerceAtLeast(0L)
+                                                    Text(
+                                                        text = if (remaining == 0L) "مسددة بالكامل" else "المتبقي: ${Money(remaining, curr).format()}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontSize = 10.sp,
+                                                        color = if (remaining == 0L) SemanticIncomeGreen else SemanticWarningAmber
+                                                    )
+                                                }
+                                                Surface(
+                                                    onClick = { detailDocId = doc.id },
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = MikroTikCyan.copy(alpha = 0.14f),
+                                                    modifier = Modifier.testTag("pos_doc_details_btn_${doc.id}")
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.Visibility,
+                                                            contentDescription = "عرض التفاصيل",
+                                                            tint = MikroTikCyan,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                        Text(
+                                                            text = "التفاصيل",
+                                                            fontSize = 10.sp,
+                                                            color = MikroTikCyan,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
 
                                         // Verification Status Badge & Mutual Handshake Actions
@@ -1084,6 +1224,10 @@ fun PosMerchantPortalScreen(
                             items(myOrders, key = { it.orderId }) { order ->
                                 PosRestockOrderHistoryCard(
                                     order = order,
+                                    onOpenReplyDialog = {
+                                        replyingOrder = order
+                                        orderReplyInput = ""
+                                    },
                                     onSendWhatsAppReminder = {
                                         val supportPhone = networkConfig.supportWhatsapp.ifBlank { networkConfig.supportPhone }
                                         val msg = order.buildWhatsAppReminderMessage(networkName)
@@ -1390,6 +1534,84 @@ fun PosMerchantPortalScreen(
             onDismiss = { previewPdfFile = null }
         )
     }
+
+    // Document Details Dialog (Tab 0 & Tab 1 click-through)
+    detailDocId?.let { targetDocId ->
+        val matchedDoc = partyDocuments.firstOrNull { it.id == targetDocId }
+        val portalDto = portalDocById[targetDocId]
+        val matchedStmt = report?.items?.firstOrNull { it.docId == targetDocId }
+        val verification = verificationsMap[targetDocId]
+            ?: DocumentVerificationRecord(
+                documentId = targetDocId,
+                partyId = boundPartyId,
+                status = DocumentVerificationStatus.PENDING_POS_CONFIRMATION
+            )
+        PosPortalDocumentDetailDialog(
+            docId = targetDocId,
+            docEntity = matchedDoc,
+            portalDto = portalDto,
+            statementItem = matchedStmt,
+            localItems = localDetailItems,
+            baseCurrency = curr,
+            verification = verification,
+            onConfirmVerification = {
+                viewModel.confirmDocumentReceiptByPos(
+                    documentId = targetDocId,
+                    partyId = boundPartyId
+                )
+            },
+            onDisputeVerification = {
+                detailDocId = null
+                val docNum = matchedDoc?.docNumber ?: portalDto?.docNumber ?: matchedStmt?.docNumber ?: 0L
+                val docType = matchedDoc?.type ?: portalDto?.docType ?: matchedStmt?.docType ?: ""
+                disputingDocId = targetDocId
+                disputingDocLabel = "${formatDocTypeAr(docType)} #$docNum"
+                disputeNoteInput = verification.disputeNote
+            },
+            onDismiss = { detailDocId = null }
+        )
+    }
+
+    // POS Order Messaging Dialog
+    replyingOrder?.let { targetOrder ->
+        PosOrderFollowUpDialog(
+            order = targetOrder,
+            messageInput = orderReplyInput,
+            onMessageInputChange = { orderReplyInput = it },
+            onDismiss = {
+                replyingOrder = null
+                orderReplyInput = ""
+            },
+            onSend = {
+                val clean = orderReplyInput.trim()
+                if (clean.isNotBlank()) {
+                    viewModel.replyToPosRestockOrder(
+                        orderId = targetOrder.orderId,
+                        messageText = clean
+                    )
+                    replyingOrder = null
+                    orderReplyInput = ""
+                }
+            }
+        )
+    }
+
+    // In-Portal Notifications Dialog
+    if (showPosNotificationsDialog) {
+        PosPortalNotificationsDialog(
+            notifications = notifications,
+            onMarkRead = { notif ->
+                if (!notif.isRead) viewModel.markNotificationRead(notif.id)
+            },
+            onMarkAllRead = { viewModel.markAllNotificationsRead() },
+            onOpenOrdersTab = { notif ->
+                if (!notif.isRead) viewModel.markNotificationRead(notif.id)
+                showPosNotificationsDialog = false
+                selectedTab = 2
+            },
+            onDismiss = { showPosNotificationsDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -1447,11 +1669,14 @@ private fun ExecutiveKpiCard(
 private fun PosStatementVerificationCard(
     item: StatementItem,
     currency: CurrencyCode,
+    portalDoc: PosPortalDocumentDto? = null,
     verification: DocumentVerificationRecord,
+    onViewDetails: () -> Unit = {},
     onConfirmClick: () -> Unit,
     onDisputeClick: () -> Unit
 ) {
     Card(
+        onClick = onViewDetails,
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
@@ -1475,16 +1700,40 @@ private fun PosStatementVerificationCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = "${formatDocTypeAr(item.docType)} #${item.docNumber}",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold
                     )
+                    val extraDetailPreview = remember(portalDoc) {
+                        val items = portalDoc?.items.orEmpty()
+                        when {
+                            items.isNotEmpty() -> {
+                                val summary = items.take(2).joinToString("، ") { "${it.quantity}× ${it.description}" }
+                                val more = if (items.size > 2) " (+${items.size - 2})" else ""
+                                "الأصناف: $summary$more"
+                            }
+                            !portalDoc?.treasuryName.isNullOrBlank() -> "الخزينة: ${portalDoc?.treasuryName}"
+                            !portalDoc?.allocationNote.isNullOrBlank() -> portalDoc?.allocationNote.orEmpty()
+                            else -> ""
+                        }
+                    }
+                    if (extraDetailPreview.isNotBlank()) {
+                        Text(
+                            text = extraDetailPreview,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MikroTikCyan,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
-                        text = item.memo.ifBlank { "قيد محاسبي موثق" },
+                        text = item.memo.ifBlank { portalDoc?.memo.orEmpty().ifBlank { "قيد محاسبي موثق" } },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = runCatching { LocalDate.ofEpochDay(item.entryDateEpochDay).toString() }.getOrDefault(""),
@@ -1493,7 +1742,7 @@ private fun PosStatementVerificationCard(
                         fontFamily = FontFamily.Monospace
                     )
                 }
-                Column(horizontalAlignment = Alignment.End) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     if (item.baseDebitMinor > 0L) {
                         Text(
                             text = "فاتورة/مدين: +${Money(item.baseDebitMinor, currency).format()}",
@@ -1518,6 +1767,31 @@ private fun PosStatementVerificationCard(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold
                     )
+                    Surface(
+                        onClick = onViewDetails,
+                        shape = RoundedCornerShape(6.dp),
+                        color = MikroTikCyan.copy(alpha = 0.14f),
+                        modifier = Modifier.testTag("pos_statement_details_btn_${item.docId}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Visibility,
+                                contentDescription = "تفاصيل المستند",
+                                tint = MikroTikCyan,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "عرض التفاصيل",
+                                fontSize = 10.sp,
+                                color = MikroTikCyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1946,6 +2220,7 @@ private fun PosNewRestockOrderDialog(
 @Composable
 private fun PosRestockOrderHistoryCard(
     order: PosRestockOrder,
+    onOpenReplyDialog: () -> Unit,
     onSendWhatsAppReminder: () -> Unit
 ) {
     val statusColor = when (order.status) {
@@ -1959,6 +2234,9 @@ private fun PosRestockOrderHistoryCard(
         runCatching {
             SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(order.createdAtEpochMs))
         }.getOrDefault("")
+    }
+    val orderMessages = remember(order.messages, order.adminReply, order.updatedAtEpochMs) {
+        order.effectiveMessages()
     }
 
     Card(
@@ -2044,20 +2322,110 @@ private fun PosRestockOrderHistoryCard(
                 )
             }
 
-            // Quick WhatsApp Reminder Button
-            OutlinedButton(
-                onClick = onSendWhatsAppReminder,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("pos_order_whatsapp_reminder_btn_${order.orderId}"),
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            if (orderMessages.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = SemanticIncomeGreen.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "💬 ردود ومراسلات الإدارة / الوكيل (${orderMessages.size}):",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SemanticIncomeGreen,
+                            fontWeight = FontWeight.Bold
+                        )
+                        orderMessages.forEach { msg ->
+                            val isAdminSide = msg.senderRole == AppUserRole.NETWORK_OWNER ||
+                                msg.senderRole == AppUserRole.DISTRIBUTOR_AGENT
+                            val accent = if (isAdminSide) SemanticIncomeGreen else MikroTikCyan
+                            val msgTime = remember(msg.createdAtEpochMs) {
+                                runCatching {
+                                    SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(msg.createdAtEpochMs))
+                                }.getOrDefault("")
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = accent.copy(alpha = 0.12f),
+                                border = BorderStroke(0.8.dp, accent.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${msg.senderName} (${msg.senderRole.titleAr})",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = accent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = msgTime,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                    Text(
+                                        text = msg.text,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Action Row: Reply In-App + WhatsApp Reminder
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "📲 إرسال تذكير عبر واتساب",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                OutlinedButton(
+                    onClick = onOpenReplyDialog,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 44.dp)
+                        .testTag("pos_order_reply_btn_${order.orderId}"),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, MikroTikCyan),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "💬 رد / مراسلة",
+                        fontSize = 11.sp,
+                        color = MikroTikCyan,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onSendWhatsAppReminder,
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .defaultMinSize(minHeight = 44.dp)
+                        .testTag("pos_order_whatsapp_reminder_btn_${order.orderId}"),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "📲 تذكير واتساب",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }
@@ -2309,3 +2677,500 @@ private fun PosSupportTicketHistoryCard(
     }
 }
 
+@Composable
+private fun PosPortalDocumentDetailDialog(
+    docId: String,
+    docEntity: DocumentEntity?,
+    portalDto: PosPortalDocumentDto?,
+    statementItem: StatementItem?,
+    localItems: List<DocumentItemEntity>,
+    baseCurrency: CurrencyCode,
+    verification: DocumentVerificationRecord,
+    onConfirmVerification: () -> Unit,
+    onDisputeVerification: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val docType = docEntity?.type ?: portalDto?.docType ?: statementItem?.docType ?: ""
+    val docNumber = docEntity?.docNumber ?: portalDto?.docNumber ?: statementItem?.docNumber ?: 0L
+    val dateEpochDay = docEntity?.dateEpochDay ?: portalDto?.docDateEpochDay ?: statementItem?.entryDateEpochDay ?: 0L
+    val docCurrencyCode = docEntity?.currency ?: portalDto?.currency ?: statementItem?.currency ?: baseCurrency.name
+    val docCurrency = CurrencyCode.fromString(docCurrencyCode)
+    val totalOrigMinor = docEntity?.totalMinor ?: portalDto?.totalOrigMinor ?: statementItem?.origMinor ?: 0L
+    val totalBaseMinor = docEntity?.totalBaseMinor ?: portalDto?.totalBaseMinor
+        ?: statementItem?.let { maxOf(it.baseDebitMinor, it.baseCreditMinor) } ?: 0L
+    val exchangeRateMicros = docEntity?.exchangeRateMicros?.takeIf { it > 0L }
+        ?: portalDto?.exchangeRateMicros?.takeIf { it > 0L }
+        ?: 1_000_000L
+    val memo = docEntity?.notes?.takeIf { it.isNotBlank() }
+        ?: portalDto?.memo?.takeIf { it.isNotBlank() }
+        ?: statementItem?.memo.orEmpty()
+    val treasuryName = portalDto?.treasuryName.orEmpty()
+    val allocationNote = portalDto?.allocationNote.orEmpty()
+    val settledBaseMinor = portalDto?.settledBaseMinor ?: 0L
+    val isReceipt = docType.equals("RECEIPT_VOUCHER", ignoreCase = true) || docType.contains("RECEIPT", ignoreCase = true)
+    val isInvoice = docType.equals("SALES_INVOICE", ignoreCase = true) || docType.contains("INVOICE", ignoreCase = true)
+
+    val effectiveItems: List<PosPortalDocumentItemDto> = remember(localItems, portalDto) {
+        if (localItems.isNotEmpty()) {
+            localItems.map {
+                PosPortalDocumentItemDto(
+                    description = it.description.ifBlank { "كروت إنترنت" },
+                    quantity = it.quantity,
+                    unitPriceMinor = it.unitPriceMinor,
+                    totalMinor = it.totalMinor
+                )
+            }
+        } else {
+            portalDto?.items.orEmpty()
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isReceipt) "تفاصيل سند قبض #$docNumber"
+                    else if (isInvoice) "تفاصيل فاتورة مبيعات #$docNumber"
+                    else "${formatDocTypeAr(docType)} #$docNumber",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                val badgeColor = when (verification.status) {
+                    DocumentVerificationStatus.CONFIRMED_BY_POS -> SemanticIncomeGreen
+                    DocumentVerificationStatus.DISPUTED_BY_POS -> SemanticWarningAmber
+                    DocumentVerificationStatus.PENDING_POS_CONFIRMATION -> MikroTikCyan
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = badgeColor.copy(alpha = 0.14f),
+                    border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = verification.status.posBadgeAr,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .testTag("pos_doc_detail_dialog_$docId"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Summary Card
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PosDetailInfoRow(
+                            label = "التاريخ:",
+                            value = runCatching { LocalDate.ofEpochDay(dateEpochDay).toString() }.getOrDefault("—")
+                        )
+                        PosDetailInfoRow(
+                            label = if (isReceipt) "إجمالي المبلغ المستلم:" else "إجمالي الفاتورة:",
+                            value = Money(totalBaseMinor, baseCurrency).format(),
+                            valueColor = if (isReceipt) SemanticIncomeGreen else MikroTikCyan
+                        )
+                        if (docCurrency != baseCurrency && totalOrigMinor > 0L) {
+                            PosDetailInfoRow(
+                                label = "المبلغ بالعملة الأصلية:",
+                                value = Money(totalOrigMinor, docCurrency).format()
+                            )
+                            val rateFormatted = String.format(Locale.US, "%.2f", exchangeRateMicros / 1_000_000.0)
+                            PosDetailInfoRow(
+                                label = "سعر الصرف:",
+                                value = "$rateFormatted ${baseCurrency.symbol}/${docCurrency.name}"
+                            )
+                        }
+                        if (isInvoice && portalDto != null) {
+                            val remainingMinor = (totalBaseMinor - settledBaseMinor).coerceAtLeast(0L)
+                            PosDetailInfoRow(
+                                label = "المبلغ المحصل / المسدد:",
+                                value = Money(settledBaseMinor, baseCurrency).format(),
+                                valueColor = SemanticIncomeGreen
+                            )
+                            PosDetailInfoRow(
+                                label = "المبلغ المتبقي (آجل):",
+                                value = Money(remainingMinor, baseCurrency).format(),
+                                valueColor = if (remainingMinor > 0L) SemanticWarningAmber else SemanticIncomeGreen
+                            )
+                        }
+                        if (treasuryName.isNotBlank()) {
+                            PosDetailInfoRow(
+                                label = "الخزينة / الصندوق:",
+                                value = treasuryName,
+                                valueColor = SemanticIncomeGreen
+                            )
+                        }
+                        if (allocationNote.isNotBlank()) {
+                            PosDetailInfoRow(
+                                label = "ربط الفواتير:",
+                                value = allocationNote
+                            )
+                        }
+                        if (memo.isNotBlank()) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                            Text(
+                                text = "البيان والملاحظات:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = memo,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                // Itemized Lines Section
+                if (effectiveItems.isNotEmpty()) {
+                    val totalCards = effectiveItems.sumOf { it.quantity }
+                    Text(
+                        text = "بنود وأصناف الفاتورة (${effectiveItems.size} صنف • $totalCards كرت):",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        effectiveItems.forEach { itm ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = itm.description.ifBlank { "كروت إنترنت" },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "الكمية: ${itm.quantity} × ${Money(itm.unitPriceMinor, docCurrency).format()}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = Money(itm.totalMinor, docCurrency).format(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = MikroTikCyan
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (isInvoice) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = SemanticWarningAmber.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "تفاصيل الفئات غير مرفقة في هذه النسخة القديمة من الكشف. يمكنك طلب إعادة نشر الكشف من مالك الشبكة لعرض بنود الفاتورة السابقة.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SemanticWarningAmber,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                if (verification.status == DocumentVerificationStatus.PENDING_POS_CONFIRMATION) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onConfirmVerification,
+                            colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1.2f)
+                        ) {
+                            Text("✅ تأكيد المطابقة", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onDisputeVerification,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, SemanticWarningAmber),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("⚠️ اعتراض", color = SemanticWarningAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("pos_doc_detail_close_btn")
+            ) {
+                Text("إغلاق")
+            }
+        }
+    )
+}
+
+@Composable
+private fun PosDetailInfoRow(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Bold,
+            color = valueColor
+        )
+    }
+}
+
+@Composable
+private fun PosOrderFollowUpDialog(
+    order: PosRestockOrder,
+    messageInput: String,
+    onMessageInputChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onSend: () -> Unit
+) {
+    val quickReplies = remember {
+        listOf(
+            "نحن بانتظار استلام الدفعة، شكراً لكم",
+            "متى يتوقع وصول الكروت المطلوبة؟",
+            "يرجى تجهيز الدفعة في أقرب وقت ممكن"
+        )
+    }
+    val existingMessages = remember(order.messages, order.adminReply, order.updatedAtEpochMs) {
+        order.effectiveMessages()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "💬 مراسلة بخصوص الطلب #${order.orderId}",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (existingMessages.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        existingMessages.forEach { msg ->
+                            val isAdminSide = msg.senderRole == AppUserRole.NETWORK_OWNER ||
+                                msg.senderRole == AppUserRole.DISTRIBUTOR_AGENT
+                            val accent = if (isAdminSide) SemanticIncomeGreen else MikroTikCyan
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = accent.copy(alpha = 0.12f),
+                                border = BorderStroke(0.8.dp, accent.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "${msg.senderName} (${msg.senderRole.titleAr})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = accent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(text = msg.text, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    quickReplies.forEach { tpl ->
+                        AssistChip(
+                            onClick = { onMessageInputChange(tpl) },
+                            label = { Text(tpl, fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = messageInput,
+                    onValueChange = onMessageInputChange,
+                    label = { Text("رسالتك للوكيل أو إدارة الشبكة") },
+                    placeholder = { Text("اكتب رسالتك هنا...") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_order_followup_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSend,
+                enabled = messageInput.trim().isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan),
+                modifier = Modifier.testTag("pos_order_followup_send_btn")
+            ) {
+                Text("إرسال الرسالة", color = Color.Black, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("إلغاء")
+            }
+        }
+    )
+}
+
+@Composable
+private fun PosPortalNotificationsDialog(
+    notifications: List<AppNotification>,
+    onMarkRead: (AppNotification) -> Unit,
+    onMarkAllRead: () -> Unit,
+    onOpenOrdersTab: (AppNotification) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "🔔 الإشعارات والردود (${notifications.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                if (notifications.any { !it.isRead }) {
+                    TextButton(onClick = onMarkAllRead) {
+                        Text("تحديد الكل كمقروء", fontSize = 11.sp)
+                    }
+                }
+            }
+        },
+        text = {
+            if (notifications.isEmpty()) {
+                Text(
+                    text = "لا توجد إشعارات واردة حالياً.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    notifications.take(25).forEach { notif ->
+                        Surface(
+                            onClick = { onOpenOrdersTab(notif) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (!notif.isRead) {
+                                MikroTikCyan.copy(alpha = 0.12f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (!notif.isRead) MikroTikCyan.copy(alpha = 0.5f)
+                                else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = notif.title,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (!notif.isRead) MikroTikCyan else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (!notif.isRead) {
+                                        TextButton(
+                                            onClick = { onMarkRead(notif) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("مقروء", fontSize = 10.sp)
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = notif.body,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) {
+                Text("إغلاق")
+            }
+        }
+    )
+}

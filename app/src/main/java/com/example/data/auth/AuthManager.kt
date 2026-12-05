@@ -1707,6 +1707,53 @@ class AuthManager(private val context: Context) {
     }
 
     /**
+     * Appends an in-app message/reply to a [PosRestockOrder] thread (symmetric to support tickets),
+     * optionally transitioning [RestockOrderStatus], and preserves all existing messages.
+     */
+    fun addPosRestockOrderMessage(
+        orderId: String,
+        senderRole: AppUserRole,
+        senderName: String,
+        messageText: String,
+        isAdminResponder: Boolean,
+        newStatus: RestockOrderStatus? = null,
+        senderUid: String? = null,
+        createdAtEpochMs: Long = System.currentTimeMillis()
+    ): PosRestockOrder? {
+        val cleanId = orderId.trim()
+        val cleanText = messageText.trim()
+        if (cleanId.isBlank() || cleanText.isBlank()) return null
+        val currentList = _posRestockOrders.value.toMutableList()
+        val idx = currentList.indexOfFirst { it.orderId == cleanId }
+        if (idx < 0) return null
+        val current = currentList[idx]
+        val cleanSenderName = senderName.trim().ifBlank { senderRole.titleAr }
+        val newMsg = PosOrderMessage(
+            messageId = "MSG-${UUID.randomUUID().toString().take(8).uppercase()}",
+            senderRole = senderRole,
+            senderName = cleanSenderName,
+            text = cleanText,
+            createdAtEpochMs = createdAtEpochMs
+        )
+        val mergedMessages = (current.effectiveMessages() + newMsg).sortedBy { it.createdAtEpochMs }
+        val effectiveUpdatedAt = maxOf(current.updatedAtEpochMs + 1L, createdAtEpochMs)
+        val cleanSenderUid = senderUid?.trim()?.takeIf { it.isNotBlank() }
+        val updated = current.copy(
+            status = newStatus ?: current.status,
+            handledBy = if (isAdminResponder) cleanSenderName else current.handledBy,
+            updatedAtEpochMs = effectiveUpdatedAt,
+            senderUid = if (!isAdminResponder && current.senderUid.isNullOrBlank()) cleanSenderUid else current.senderUid,
+            adminReply = if (isAdminResponder) cleanText else current.adminReply,
+            adminReplyBy = if (isAdminResponder) cleanSenderName else current.adminReplyBy,
+            adminReplyAtEpochMs = if (isAdminResponder) createdAtEpochMs else current.adminReplyAtEpochMs,
+            messages = mergedMessages
+        )
+        currentList[idx] = updated
+        savePosRestockOrdersToPrefs(currentList)
+        return updated
+    }
+
+    /**
      * Merges remote [PosRestockOrder] records pulled from Firestore into local storage.
      */
     fun mergeRemotePosRestockOrders(remoteOrders: List<PosRestockOrder>) {
@@ -1714,9 +1761,7 @@ class AuthManager(private val context: Context) {
         val byId = _posRestockOrders.value.associateBy { it.orderId }.toMutableMap()
         remoteOrders.forEach { remote ->
             val existing = byId[remote.orderId]
-            if (existing == null || remote.updatedAtEpochMs >= existing.updatedAtEpochMs) {
-                byId[remote.orderId] = remote
-            }
+            byId[remote.orderId] = if (existing == null) remote else existing.mergeWith(remote)
         }
         savePosRestockOrdersToPrefs(byId.values.toList())
     }

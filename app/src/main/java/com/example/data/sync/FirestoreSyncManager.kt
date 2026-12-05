@@ -2161,9 +2161,17 @@ class FirestoreSyncManager(
                         )
                     ) {
                         val existing = mergedById[remote.orderId]
-                        if (existing == null || remote.updatedAtEpochMs >= existing.updatedAtEpochMs) {
+                        if (existing == null) {
                             mergedById[remote.orderId] = remote
                             saveLocalOrderFallback(remote)
+                        } else {
+                            val merged = existing.mergeWith(remote)
+                            if (remote.updatedAtEpochMs >= existing.updatedAtEpochMs ||
+                                merged.effectiveMessages().size != existing.effectiveMessages().size
+                            ) {
+                                mergedById[remote.orderId] = merged
+                                saveLocalOrderFallback(merged)
+                            }
                         }
                     }
                 }

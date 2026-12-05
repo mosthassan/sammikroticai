@@ -21,6 +21,7 @@ import com.example.data.auth.DocumentVerificationRecord
 import com.example.data.auth.DocumentVerificationStatus
 import com.example.data.auth.LinkedPosNetwork
 import com.example.data.auth.PosPortalDocumentDto
+import com.example.data.auth.PosPortalDocumentItemDto
 import com.example.data.auth.PosPortalPackageDto
 import com.example.data.auth.PosPortalSnapshot
 import com.example.data.auth.PosPortalSnapshotPackager
@@ -631,6 +632,17 @@ class PosWalletViewModel(
             endDateEpochDay = null
         )
         val docs = db.documentDao().getDocumentsByPartySync(partyId)
+        val docIds = docs.map { it.id }
+        val itemsByDocId = if (docIds.isNotEmpty()) {
+            db.documentDao().getItemsForDocuments(docIds).groupBy { it.docId }
+        } else {
+            emptyMap()
+        }
+        val treasuriesById = db.treasuryDao().getAllTreasuriesSync().associateBy { it.id }
+        val activeAllocations = db.allocationDao().getAllActiveAllocationsSync()
+        val allocsByInvoiceId = activeAllocations.groupBy { it.invoiceDocId }
+        val allocsByPaymentId = activeAllocations.groupBy { it.paymentDocId }
+        val docNumberById = docs.associate { it.id to it.docNumber }
         val pkgs = db.cardPackageDao().getAllPackagesSync().filter { it.isActive }
 
         val allLinesChronological = statement.items.map { item ->
@@ -649,6 +661,43 @@ class PosWalletViewModel(
             )
         }
         val allDocsNewestFirst = docs.sortedByDescending { it.createdAt }.map { doc ->
+            val entries = db.journalDao().getEntriesForDocument(doc.id)
+            val normalEntry = entries.firstOrNull { it.type == "NORMAL" } ?: entries.firstOrNull()
+            val entryLines = normalEntry?.let { db.journalDao().getLinesForEntry(it.id) }.orEmpty()
+            val treasuryLine = entryLines.firstOrNull {
+                !it.treasuryId.isNullOrBlank() && it.accountCode in setOf("1101", "1102")
+            } ?: entryLines.firstOrNull { !it.treasuryId.isNullOrBlank() }
+            val treasuryName = treasuryLine?.treasuryId
+                ?.let { treasuriesById[it]?.name }
+                ?.takeIf { it.isNotBlank() }
+                .orEmpty()
+            val settledBaseMinor = when (doc.type) {
+                "SALES_INVOICE" -> (allocsByInvoiceId[doc.id]?.sumOf { it.allocatedBaseMinor } ?: 0L)
+                    .coerceAtMost(doc.totalBaseMinor)
+                "RECEIPT_VOUCHER" -> doc.totalBaseMinor
+                else -> 0L
+            }
+            val allocationNote = when (doc.type) {
+                "RECEIPT_VOUCHER" -> {
+                    val invNums = allocsByPaymentId[doc.id].orEmpty()
+                        .mapNotNull { docNumberById[it.invoiceDocId] }
+                        .distinct()
+                    if (invNums.isNotEmpty()) {
+                        "تخصيص سداد لفاتورة: " + invNums.joinToString("، ") { "#$it" }
+                    } else {
+                        ""
+                    }
+                }
+                else -> ""
+            }
+            val docItems = itemsByDocId[doc.id].orEmpty().map { item ->
+                PosPortalDocumentItemDto(
+                    description = item.description.ifBlank { "كروت إنترنت" },
+                    quantity = item.quantity,
+                    unitPriceMinor = item.unitPriceMinor,
+                    totalMinor = item.totalMinor
+                )
+            }
             PosPortalDocumentDto(
                 docId = doc.id,
                 docType = doc.type,
@@ -658,7 +707,12 @@ class PosWalletViewModel(
                 totalOrigMinor = doc.totalMinor,
                 totalBaseMinor = doc.totalBaseMinor,
                 status = doc.status,
-                memo = doc.notes
+                memo = doc.notes.ifBlank { normalEntry?.memo.orEmpty() },
+                exchangeRateMicros = doc.exchangeRateMicros,
+                items = docItems,
+                settledBaseMinor = settledBaseMinor,
+                treasuryName = treasuryName,
+                allocationNote = allocationNote
             )
         }
         val pkgDtos = pkgs.map { pkg ->
@@ -978,7 +1032,8 @@ class PosWalletViewModel(
                         ?: updated.senderAgentId?.trim()?.takeIf { it.isNotBlank() }
                         ?: netId
                 } else {
-                    updated.partyId.trim().ifBlank { netId }
+                    updated.senderUid?.trim()?.takeIf { it.isNotBlank() }
+                        ?: updated.partyId.trim().ifBlank { netId }
                 }
                 val senderUid = currentUser.value?.uid?.trim().orEmpty()
                 val statusTitle = when (newStatus) {
@@ -1003,6 +1058,92 @@ class PosWalletViewModel(
                 )
             }
             sharedUserMessage.emit("تم تحديث حالة الطلب (#${updated.orderId}) إلى: ${newStatus.badgeAr}")
+        }
+    }
+
+    /**
+     * Appends an in-app message/reply to a [PosRestockOrder] thread and sends a real-time
+     * notification to the peer (Owner/Agent -> POS/Agent, or POS/Agent -> Agent/Owner).
+     */
+    fun replyToPosRestockOrder(
+        orderId: String,
+        messageText: String,
+        newStatus: RestockOrderStatus? = null,
+        onUpdated: (PosRestockOrder) -> Unit = {}
+    ) {
+        val cleanText = messageText.trim()
+        if (cleanText.isBlank()) {
+            workScope.launch { sharedUserMessage.emit("يرجى كتابة نص الرسالة أو الرد أولاً") }
+            return
+        }
+        val netId = resolveCurrentNetworkId()
+        val role = activeRole.value
+        val session = currentUser.value
+        val existingOrder = posRestockOrders.value.firstOrNull { it.orderId == orderId.trim() } ?: return
+        val isResponder = (role == AppUserRole.NETWORK_OWNER) ||
+            (role == AppUserRole.DISTRIBUTOR_AGENT && !existingOrder.isFromAgent)
+        val senderName = when (role) {
+            AppUserRole.NETWORK_OWNER -> session?.displayName?.takeIf { it.isNotBlank() }
+                ?: session?.networkName?.takeIf { it.isNotBlank() }
+                ?: "مالك الشبكة"
+            AppUserRole.DISTRIBUTOR_AGENT -> session?.agentName?.takeIf { it.isNotBlank() }
+                ?: session?.displayName?.takeIf { it.isNotBlank() }
+                ?: "وكيل التوزيع"
+            AppUserRole.POS_MERCHANT -> session?.boundPartyName?.takeIf { it.isNotBlank() }
+                ?: existingOrder.partyName.ifBlank { "نقطة البيع" }
+        }
+        val senderUid = session?.uid?.trim().orEmpty()
+        val updated = authManager.addPosRestockOrderMessage(
+            orderId = orderId,
+            senderRole = role,
+            senderName = senderName,
+            messageText = cleanText,
+            isAdminResponder = isResponder,
+            newStatus = newStatus,
+            senderUid = senderUid.takeIf { it.isNotBlank() }
+        ) ?: return
+        onUpdated(updated)
+        workScope.launch {
+            syncManager.syncPosRestockOrderToCloud(netId, updated)
+            val targetUid = if (isResponder) {
+                updated.senderUid?.trim()?.takeIf { it.isNotBlank() }
+                    ?: if (updated.isFromAgent) {
+                        updated.senderAgentId?.trim()?.takeIf { it.isNotBlank() } ?: netId
+                    } else {
+                        updated.partyId.trim().ifBlank { netId }
+                    }
+            } else {
+                if (role == AppUserRole.DISTRIBUTOR_AGENT) {
+                    netId
+                } else {
+                    updated.targetRecipientUid?.trim()?.takeIf { it.isNotBlank() }
+                        ?: updated.assignedAgentId?.trim()?.takeIf { it.isNotBlank() }
+                        ?: netId
+                }
+            }
+            if (targetUid.isNotBlank()) {
+                val statusSuffix = if (newStatus != null) " (${newStatus.labelAr})" else ""
+                val title = if (isResponder) {
+                    "رد جديد على طلب الكروت #${updated.orderId}$statusSuffix"
+                } else {
+                    "رسالة من ${updated.partyName} بخصوص طلب #${updated.orderId}"
+                }
+                notificationRepository.sendNotification(
+                    targetUid = targetUid,
+                    notification = AppNotification(
+                        recipientUid = targetUid,
+                        senderUid = senderUid,
+                        networkId = netId,
+                        title = title,
+                        body = "$senderName: ${cleanText.take(150)}",
+                        type = NotificationType.POS_ORDER.name,
+                        deepLinkTarget = NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS,
+                        referenceId = updated.orderId
+                    ),
+                    dispatchLocallyIfSelf = (targetUid == senderUid)
+                )
+            }
+            sharedUserMessage.emit("💬 تم إرسال الرسالة على طلب الكروت (#${updated.orderId}) بنجاح")
         }
     }
 

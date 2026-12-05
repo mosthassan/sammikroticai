@@ -20,7 +20,6 @@ import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Store
-import androidx.compose.material.icons.filled.Style
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,7 +44,6 @@ import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
-import com.example.ui.theme.MikroTikCyan
 import com.example.ui.theme.SamSecondaryBlue
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
@@ -62,9 +60,9 @@ private data class MoreMenuTile(
 )
 
 /**
- * Organized Grid-Card ModalBottomSheet for the 5th bottom navigation tab ("المزيد").
+ * Organized Grid-Card ModalBottomSheet for the "المزيد" bottom navigation item.
  * Splits secondary owner modules into two clear domains:
- * 1) المخزون والعملاء والمشتريات
+ * 1) العملاء والمشتريات
  * 2) التقارير والرقابة المحاسبية
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -80,16 +78,6 @@ fun NavigationMoreSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val operationsAndStock = buildList {
-        add(
-            MoreMenuTile(
-                tabIndex = 6,
-                title = "الكروت والباقات",
-                subtitle = "الفئات، المخزن، والاستوديو",
-                icon = Icons.Default.Style,
-                accent = MikroTikCyan,
-                testTag = "more_card_packages_studio"
-            )
-        )
         add(
             MoreMenuTile(
                 tabIndex = 5,
@@ -164,14 +152,14 @@ fun NavigationMoreSheet(
                     color = TextPrimaryDark
                 )
                 Text(
-                    text = "وصول سريع ومنظم للمخزون والعملاء والتقارير والرقابة المحاسبية",
+                    text = "وصول سريع ومنظم للعملاء والمشتريات والتقارير والرقابة المحاسبية",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondaryDark
                 )
             }
 
             if (operationsAndStock.isNotEmpty()) {
-                MoreSectionLabel(title = "المخزون والعملاء والمشتريات")
+                MoreSectionLabel(title = "العملاء والمشتريات")
                 MoreGridCards(
                     items = operationsAndStock,
                     activeTabIndex = activeTabIndex,

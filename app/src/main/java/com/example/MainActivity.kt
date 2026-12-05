@@ -898,29 +898,33 @@ class MainActivity : FragmentActivity() {
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 if (activeRole == AppUserRole.NETWORK_OWNER) {
-                                    // Market-Grade Fixed 5-Tab Bottom Navigation Bar + "المزيد"
-                                    val isMoreSelected = selectedTabIndex in setOf(4, 5, 6, 8, 9)
+                                    // Fixed 6-Item Bottom Navigation Bar + "المزيد"
+                                    val isMoreSelected = selectedTabIndex in setOf(4, 5, 8, 9)
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .windowInsetsPadding(WindowInsets.navigationBars)
-                                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         val primaryTabs = listOf(
                                             0 to MainTab.Operations,
                                             1 to MainTab.Dashboard,
                                             2 to MainTab.Sales,
-                                            3 to MainTab.Vouchers
+                                            3 to MainTab.Vouchers,
+                                            6 to MainTab.CardsAndPackages
                                         )
                                         primaryTabs.forEach { (index, tab) ->
                                             val isSelected = selectedTabIndex == index
+                                            val compactLabel = if (tab == MainTab.CardsAndPackages) "الكروت" else tab.title
                                             BottomNavCompactItem(
-                                                title = tab.title,
+                                                title = compactLabel,
                                                 icon = tab.icon,
                                                 selected = isSelected,
                                                 onClick = { selectedTabIndex = index },
+                                                contentDescription = tab.title,
+                                                compact = true,
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .testTag(tab.tag)
@@ -931,6 +935,7 @@ class MainActivity : FragmentActivity() {
                                             icon = Icons.Default.GridView,
                                             selected = isMoreSelected,
                                             onClick = { showMoreMenuSheet = true },
+                                            compact = true,
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .testTag("tab_more_menu")
@@ -1474,7 +1479,9 @@ private fun BottomNavCompactItem(
     icon: ImageVector,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    contentDescription: String = title,
+    compact: Boolean = false
 ) {
     Surface(
         onClick = onClick,
@@ -1486,19 +1493,19 @@ private fun BottomNavCompactItem(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 6.dp),
+                .padding(horizontal = if (compact) 2.dp else 4.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = title,
+                contentDescription = contentDescription,
                 tint = if (selected) BrandCyanPrimary else TextSecondaryDark,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(if (compact) 19.dp else 20.dp)
             )
             Text(
                 text = title,
-                fontSize = 10.5.sp,
+                fontSize = if (compact) 10.sp else 10.5.sp,
                 fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
                 color = if (selected) BrandCyanPrimary else TextSecondaryDark,
                 maxLines = 1,

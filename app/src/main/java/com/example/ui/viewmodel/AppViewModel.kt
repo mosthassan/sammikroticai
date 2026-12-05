@@ -651,6 +651,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         posWalletViewModel.submitPosRestockOrder(partyId, partyName, items, note, onSubmitted)
     fun updatePosRestockOrderStatus(orderId: String, newStatus: RestockOrderStatus, handledBy: String? = null, onUpdated: (PosRestockOrder) -> Unit = {}) =
         posWalletViewModel.updatePosRestockOrderStatus(orderId, newStatus, handledBy, onUpdated)
+    fun replyToPosRestockOrder(orderId: String, messageText: String, newStatus: RestockOrderStatus? = null, onUpdated: (PosRestockOrder) -> Unit = {}) =
+        posWalletViewModel.replyToPosRestockOrder(orderId, messageText, newStatus, onUpdated)
     fun submitPosSupportTicket(partyId: String, partyName: String, category: TicketCategory, message: String, voucherCode: String? = null, onSubmitted: (PosSupportTicket) -> Unit = {}) =
         posWalletViewModel.submitPosSupportTicket(partyId, partyName, category, message, voucherCode, onSubmitted)
     fun updatePosSupportTicketStatus(ticketId: String, newStatus: TicketStatus, adminReply: String? = null, onUpdated: (PosSupportTicket) -> Unit = {}) =

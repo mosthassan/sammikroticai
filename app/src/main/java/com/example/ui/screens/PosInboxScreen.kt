@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -25,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.auth.AppUserRole
+import com.example.data.auth.PosOrderMessage
 import com.example.data.auth.PosRestockOrder
 import com.example.data.auth.PosSupportTicket
 import com.example.data.auth.RestockOrderStatus
@@ -204,6 +206,10 @@ fun PosInboxScreen(
     var replyingTicket by remember { mutableStateOf<PosSupportTicket?>(null) }
     var replyTextInput by remember { mutableStateOf("") }
     var replyTargetStatus by remember { mutableStateOf(TicketStatus.RESOLVED) }
+
+    var replyingOrder by remember { mutableStateOf<PosRestockOrder?>(null) }
+    var orderReplyInput by remember { mutableStateOf("") }
+    var orderReplyTargetStatus by remember { mutableStateOf<RestockOrderStatus?>(null) }
 
     var showAgentNewOrderDialog by remember { mutableStateOf(false) }
     var showAgentNewTicketDialog by remember { mutableStateOf(false) }
@@ -553,7 +559,14 @@ fun PosInboxScreen(
                         ) {
                             items(orders, key = { it.orderId }) { order ->
                                 if (isAgentRole && agentInboxDirection == 1) {
-                                    OutgoingAgentRestockOrderCard(order = order)
+                                    OutgoingAgentRestockOrderCard(
+                                        order = order,
+                                        onOpenReplyDialog = {
+                                            replyingOrder = order
+                                            orderReplyInput = ""
+                                            orderReplyTargetStatus = null
+                                        }
+                                    )
                                 } else {
                                     val assignedAgentLabel = order.assignedAgentId?.let { id ->
                                         agentDisplayNameById[id] ?: id
@@ -568,6 +581,11 @@ fun PosInboxScreen(
                                                 orderId = order.orderId,
                                                 newStatus = nextStatus
                                             )
+                                        },
+                                        onOpenReplyDialog = {
+                                            replyingOrder = order
+                                            orderReplyInput = ""
+                                            orderReplyTargetStatus = null
                                         },
                                         onTopUpAgentWallet = {
                                             walletTopUpError = null
@@ -911,6 +929,36 @@ fun PosInboxScreen(
             }
         )
     }
+    // Restock Order Messaging / Reply Dialog
+    replyingOrder?.let { targetOrder ->
+        val isResponder = isOwnerRole || (isAgentRole && !targetOrder.isFromAgent)
+        PosOrderReplyDialog(
+            order = targetOrder,
+            isResponder = isResponder,
+            messageInput = orderReplyInput,
+            onMessageInputChange = { orderReplyInput = it },
+            targetStatus = orderReplyTargetStatus,
+            onTargetStatusChange = { orderReplyTargetStatus = it },
+            onDismiss = {
+                replyingOrder = null
+                orderReplyInput = ""
+                orderReplyTargetStatus = null
+            },
+            onSend = {
+                val clean = orderReplyInput.trim()
+                if (clean.isNotBlank()) {
+                    viewModel.replyToPosRestockOrder(
+                        orderId = targetOrder.orderId,
+                        messageText = clean,
+                        newStatus = if (isResponder) orderReplyTargetStatus else null
+                    )
+                    replyingOrder = null
+                    orderReplyInput = ""
+                    orderReplyTargetStatus = null
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -920,6 +968,7 @@ private fun InboxRestockOrderCard(
     assignedAgentLabel: String?,
     canCreateInvoices: Boolean,
     onUpdateStatus: (RestockOrderStatus) -> Unit,
+    onOpenReplyDialog: () -> Unit,
     onTopUpAgentWallet: () -> Unit,
     onIssueSalesInvoice: () -> Unit
 ) {
@@ -1086,6 +1135,39 @@ private fun InboxRestockOrderCard(
                 )
             }
 
+            val orderMessages = remember(order.messages, order.adminReply, order.updatedAtEpochMs) {
+                order.effectiveMessages()
+            }
+            if (orderMessages.isNotEmpty()) {
+                PosOrderMessageThreadBox(messages = orderMessages)
+            }
+
+            // Direct In-App Reply Button (Owner/Agent <-> POS/Agent)
+            OutlinedButton(
+                onClick = onOpenReplyDialog,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, MikroTikCyan),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 44.dp)
+                    .testTag("inbox_order_reply_btn_${order.orderId}")
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Send,
+                    contentDescription = "رد برسالة على الطلب",
+                    tint = MikroTikCyan,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (order.isFromAgent) "💬 رد / رسالة للوكيل" else "💬 رد / رسالة لنقطة البيع",
+                    color = MikroTikCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
             // Status Controls: قبول وتجهيز | تم التسليم | اعتذار/إلغاء
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1192,7 +1274,10 @@ private fun InboxRestockOrderCard(
 }
 
 @Composable
-private fun OutgoingAgentRestockOrderCard(order: PosRestockOrder) {
+private fun OutgoingAgentRestockOrderCard(
+    order: PosRestockOrder,
+    onOpenReplyDialog: () -> Unit
+) {
     val statusColor = when (order.status) {
         RestockOrderStatus.PENDING -> SemanticWarningAmber
         RestockOrderStatus.PREPARING -> MikroTikCyan
@@ -1311,6 +1396,31 @@ private fun OutgoingAgentRestockOrderCard(order: PosRestockOrder) {
                     style = MaterialTheme.typography.labelSmall,
                     color = SemanticIncomeGreen,
                     fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            val orderMessages = remember(order.messages, order.adminReply, order.updatedAtEpochMs) {
+                order.effectiveMessages()
+            }
+            if (orderMessages.isNotEmpty()) {
+                PosOrderMessageThreadBox(messages = orderMessages)
+            }
+
+            OutlinedButton(
+                onClick = onOpenReplyDialog,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, MikroTikCyan),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 44.dp)
+                    .testTag("agent_order_reply_btn_${order.orderId}")
+            ) {
+                Text(
+                    text = "💬 إرسال رسالة / متابعة للمالك",
+                    color = MikroTikCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
@@ -1593,4 +1703,235 @@ private fun InboxSupportTicketCard(
             }
         }
     }
+}
+
+@Composable
+private fun PosOrderMessageThreadBox(
+    messages: List<PosOrderMessage>,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = SemanticIncomeGreen.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.35f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "💬 المراسلات والتحديثات (${messages.size}):",
+                style = MaterialTheme.typography.labelSmall,
+                color = SemanticIncomeGreen,
+                fontWeight = FontWeight.Bold
+            )
+            messages.forEach { msg ->
+                val isAdminSide = msg.senderRole == AppUserRole.NETWORK_OWNER ||
+                    msg.senderRole == AppUserRole.DISTRIBUTOR_AGENT
+                val accent = if (isAdminSide) SemanticIncomeGreen else MikroTikCyan
+                val timeStr = remember(msg.createdAtEpochMs) {
+                    runCatching {
+                        SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(msg.createdAtEpochMs))
+                    }.getOrDefault("")
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = accent.copy(alpha = 0.12f),
+                    border = BorderStroke(0.8.dp, accent.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${msg.senderName} (${msg.senderRole.titleAr})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accent,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = timeStr,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 10.sp
+                            )
+                        }
+                        Text(
+                            text = msg.text,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PosOrderReplyDialog(
+    order: PosRestockOrder,
+    isResponder: Boolean,
+    messageInput: String,
+    onMessageInputChange: (String) -> Unit,
+    targetStatus: RestockOrderStatus?,
+    onTargetStatusChange: (RestockOrderStatus?) -> Unit,
+    onDismiss: () -> Unit,
+    onSend: () -> Unit
+) {
+    val quickTemplates = remember(isResponder) {
+        if (isResponder) {
+            listOf(
+                "سأجهز الكروت الآن وسيتم تسليمها قريباً",
+                "تم تجهيز الطلب وسيصل اليوم مع المندوب",
+                "الكروت المطلوبة ستصل يوم ...",
+                "يرجى تأكيد الفئات والكميات المطلوبة"
+            )
+        } else {
+            listOf(
+                "شكراً لكم، نحن بانتظار استلام الدفعة",
+                "يرجى تقديم موعد التسليم إن أمكن",
+                "تم تأكيد الكميات المطلوبة"
+            )
+        }
+    }
+    val existingMessages = remember(order.messages, order.adminReply, order.updatedAtEpochMs) {
+        order.effectiveMessages()
+    }
+    val itemsSummary = remember(order.items) {
+        order.items.joinToString(" ، ") { "${it.requestedQuantity} × ${it.packageName}" }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = if (isResponder) {
+                        "💬 مراسلة ${order.partyName} (#${order.orderId})"
+                    } else {
+                        "💬 رسالة متابعة للطلب #${order.orderId}"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = itemsSummary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MikroTikCyan
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (existingMessages.isNotEmpty()) {
+                    PosOrderMessageThreadBox(messages = existingMessages)
+                }
+
+                Text(
+                    text = "ردود سريعة جاهزة (اضغط للتعبئة والتعديل):",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    quickTemplates.forEachIndexed { idx, tpl ->
+                        AssistChip(
+                            onClick = { onMessageInputChange(tpl) },
+                            label = { Text(tpl, fontSize = 11.sp) },
+                            modifier = Modifier.testTag("pos_order_quick_reply_$idx")
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = messageInput,
+                    onValueChange = onMessageInputChange,
+                    label = {
+                        Text(
+                            if (isResponder) "نص الرسالة لنقطة البيع / الوكيل"
+                            else "نص الرسالة للإدارة"
+                        )
+                    },
+                    placeholder = { Text("مثال: سأجهز الكروت الآن أو ستصل يوم السبت...") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_inbox_order_reply_input")
+                )
+
+                if (isResponder) {
+                    Text(
+                        text = "تحديث حالة الطلب مع الرسالة (اختياري):",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = targetStatus == null,
+                            onClick = { onTargetStatusChange(null) },
+                            label = { Text("الإبقاء على الحالة", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = targetStatus == RestockOrderStatus.PREPARING,
+                            onClick = { onTargetStatusChange(RestockOrderStatus.PREPARING) },
+                            label = { Text(RestockOrderStatus.PREPARING.badgeAr, fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = targetStatus == RestockOrderStatus.FULFILLED,
+                            onClick = { onTargetStatusChange(RestockOrderStatus.FULFILLED) },
+                            label = { Text(RestockOrderStatus.FULFILLED.badgeAr, fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = targetStatus == RestockOrderStatus.CANCELLED,
+                            onClick = { onTargetStatusChange(RestockOrderStatus.CANCELLED) },
+                            label = { Text(RestockOrderStatus.CANCELLED.badgeAr, fontSize = 11.sp) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSend,
+                enabled = messageInput.trim().isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan),
+                modifier = Modifier.testTag("pos_inbox_confirm_order_reply_btn")
+            ) {
+                Text(
+                    text = if (isResponder) "إرسال الرد" else "إرسال الرسالة",
+                    color = Color.Black,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("إلغاء")
+            }
+        }
+    )
 }

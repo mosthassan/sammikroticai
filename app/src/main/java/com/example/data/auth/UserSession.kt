@@ -1,5 +1,6 @@
 package com.example.data.auth
 
+import androidx.annotation.Keep
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -689,9 +690,78 @@ data class PosRestockOrderItem(
 }
 
 /**
+ * Individual message inside a [PosRestockOrder] conversation thread (`مراسلة طلب الكروت`).
+ */
+@Keep
+data class PosOrderMessage(
+    val messageId: String,
+    val senderRole: AppUserRole = AppUserRole.NETWORK_OWNER,
+    val senderName: String = "",
+    val text: String,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "messageId" to messageId,
+        "senderRole" to senderRole.name,
+        "senderName" to senderName,
+        "text" to text,
+        "createdAtEpochMs" to createdAtEpochMs
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("messageId", messageId)
+        put("senderRole", senderRole.name)
+        put("senderName", senderName)
+        put("text", text)
+        put("createdAtEpochMs", createdAtEpochMs)
+    }
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>?): PosOrderMessage? {
+            if (map == null) return null
+            val text = map["text"]?.toString()?.trim().orEmpty()
+            if (text.isBlank()) return null
+            val role = AppUserRole.entries.firstOrNull {
+                it.name.equals(map["senderRole"]?.toString()?.trim(), ignoreCase = true)
+            } ?: AppUserRole.NETWORK_OWNER
+            val ts = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
+            val id = map["messageId"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                ?: "${ts}_${text.hashCode()}"
+            return PosOrderMessage(
+                messageId = id,
+                senderRole = role,
+                senderName = map["senderName"]?.toString()?.trim().orEmpty(),
+                text = text,
+                createdAtEpochMs = ts
+            )
+        }
+
+        fun fromJson(json: JSONObject?): PosOrderMessage? {
+            if (json == null) return null
+            val text = json.optString("text", "").trim()
+            if (text.isBlank()) return null
+            val role = AppUserRole.entries.firstOrNull {
+                it.name.equals(json.optString("senderRole", "").trim(), ignoreCase = true)
+            } ?: AppUserRole.NETWORK_OWNER
+            val ts = json.optLong("createdAtEpochMs", System.currentTimeMillis())
+            val id = json.optString("messageId", "").trim().takeIf { it.isNotBlank() }
+                ?: "${ts}_${text.hashCode()}"
+            return PosOrderMessage(
+                messageId = id,
+                senderRole = role,
+                senderName = json.optString("senderName", "").trim(),
+                text = text,
+                createdAtEpochMs = ts
+            )
+        }
+    }
+}
+
+/**
  * Structured In-App POS Restock Order (`طلب دفعة كروت جديدة`).
  * Synced under `networks/{networkId}/pos_orders/{orderId}` with full local storage fallback.
  */
+@Keep
 data class PosRestockOrder(
     val orderId: String,
     val networkId: String = "DEFAULT_ORG",
@@ -708,8 +778,50 @@ data class PosRestockOrder(
     val senderRole: AppUserRole = AppUserRole.POS_MERCHANT,
     val senderUid: String? = null,
     val senderAgentId: String? = null,
-    val targetRole: AppUserRole = if (!assignedAgentId.isNullOrBlank()) AppUserRole.DISTRIBUTOR_AGENT else AppUserRole.NETWORK_OWNER
+    val targetRole: AppUserRole = if (!assignedAgentId.isNullOrBlank()) AppUserRole.DISTRIBUTOR_AGENT else AppUserRole.NETWORK_OWNER,
+    val adminReply: String? = null,
+    val adminReplyBy: String? = null,
+    val adminReplyAtEpochMs: Long? = null,
+    val messages: List<PosOrderMessage> = emptyList()
 ) {
+    fun effectiveMessages(): List<PosOrderMessage> {
+        if (messages.isNotEmpty()) {
+            return messages.sortedBy { it.createdAtEpochMs }
+        }
+        val legacyReply = adminReply?.trim()?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val responderRole = if (isFromAgent || assignedAgentId.isNullOrBlank()) {
+            AppUserRole.NETWORK_OWNER
+        } else {
+            AppUserRole.DISTRIBUTOR_AGENT
+        }
+        return listOf(
+            PosOrderMessage(
+                messageId = "legacy_reply_$orderId",
+                senderRole = responderRole,
+                senderName = adminReplyBy?.takeIf { it.isNotBlank() }
+                    ?: handledBy?.takeIf { it.isNotBlank() }
+                    ?: responderRole.titleAr,
+                text = legacyReply,
+                createdAtEpochMs = adminReplyAtEpochMs ?: updatedAtEpochMs
+            )
+        )
+    }
+
+    fun mergeWith(other: PosRestockOrder): PosRestockOrder {
+        val mergedMsgMap = LinkedHashMap<String, PosOrderMessage>()
+        (effectiveMessages() + other.effectiveMessages()).forEach { msg ->
+            mergedMsgMap[msg.messageId] = msg
+        }
+        val mergedMessages = mergedMsgMap.values.sortedBy { it.createdAtEpochMs }
+        val primary = if (other.updatedAtEpochMs >= updatedAtEpochMs) other else this
+        val secondary = if (primary === other) this else other
+        return primary.copy(
+            adminReply = primary.adminReply?.takeIf { it.isNotBlank() } ?: secondary.adminReply,
+            adminReplyBy = primary.adminReplyBy?.takeIf { it.isNotBlank() } ?: secondary.adminReplyBy,
+            adminReplyAtEpochMs = primary.adminReplyAtEpochMs ?: secondary.adminReplyAtEpochMs,
+            messages = if (mergedMessages.isNotEmpty()) mergedMessages else primary.messages
+        )
+    }
     val estimatedTotal: Long
         get() = items.sumOf { it.lineTotal }
 
@@ -797,7 +909,11 @@ data class PosRestockOrder(
         "senderRole" to senderRole.name,
         "senderUid" to (senderUid ?: ""),
         "senderAgentId" to (senderAgentId ?: ""),
-        "targetRole" to targetRole.name
+        "targetRole" to targetRole.name,
+        "adminReply" to (adminReply ?: ""),
+        "adminReplyBy" to (adminReplyBy ?: ""),
+        "adminReplyAtEpochMs" to (adminReplyAtEpochMs ?: -1L),
+        "messages" to messages.map { it.toMap() }
     )
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -819,6 +935,12 @@ data class PosRestockOrder(
         put("senderUid", senderUid ?: "")
         put("senderAgentId", senderAgentId ?: "")
         put("targetRole", targetRole.name)
+        put("adminReply", adminReply ?: "")
+        put("adminReplyBy", adminReplyBy ?: "")
+        put("adminReplyAtEpochMs", adminReplyAtEpochMs ?: -1L)
+        val msgArr = org.json.JSONArray()
+        messages.forEach { msgArr.put(it.toJson()) }
+        put("messages", msgArr)
     }
 
     companion object {
@@ -829,6 +951,9 @@ data class PosRestockOrder(
             if (id.isBlank()) return null
             val rawItems = map["items"] as? List<Map<String, Any?>> ?: emptyList()
             val parsedItems = rawItems.mapNotNull { PosRestockOrderItem.fromMap(it) }
+            val rawMessages = map["messages"] as? List<Map<String, Any?>> ?: emptyList()
+            val parsedMessages = rawMessages.mapNotNull { PosOrderMessage.fromMap(it) }
+                .sortedBy { it.createdAtEpochMs }
             val created = (map["createdAtEpochMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
             val parsedAssignedAgent = map["assignedAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
             val parsedSenderRole = AppUserRole.entries.firstOrNull {
@@ -841,6 +966,7 @@ data class PosRestockOrder(
             } else {
                 AppUserRole.DISTRIBUTOR_AGENT
             }
+            val replyAtRaw = (map["adminReplyAtEpochMs"] as? Number)?.toLong() ?: -1L
             return PosRestockOrder(
                 orderId = id,
                 networkId = map["networkId"]?.toString()?.trim().orEmpty().ifBlank { "DEFAULT_ORG" },
@@ -859,7 +985,11 @@ data class PosRestockOrder(
                 senderRole = parsedSenderRole,
                 senderUid = map["senderUid"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
                 senderAgentId = map["senderAgentId"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
-                targetRole = parsedTargetRole
+                targetRole = parsedTargetRole,
+                adminReply = map["adminReply"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                adminReplyBy = map["adminReplyBy"]?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                adminReplyAtEpochMs = replyAtRaw.takeIf { it > 0L },
+                messages = parsedMessages
             )
         }
 
@@ -874,6 +1004,13 @@ data class PosRestockOrder(
                     PosRestockOrderItem.fromJson(arr.optJSONObject(i))?.let { parsedItems.add(it) }
                 }
             }
+            val msgArr = json.optJSONArray("messages")
+            val parsedMessages = mutableListOf<PosOrderMessage>()
+            if (msgArr != null) {
+                for (i in 0 until msgArr.length()) {
+                    PosOrderMessage.fromJson(msgArr.optJSONObject(i))?.let { parsedMessages.add(it) }
+                }
+            }
             val created = json.optLong("createdAtEpochMs", System.currentTimeMillis())
             val parsedAssignedAgent = json.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() }
             val parsedSenderRole = AppUserRole.entries.firstOrNull {
@@ -886,6 +1023,7 @@ data class PosRestockOrder(
             } else {
                 AppUserRole.DISTRIBUTOR_AGENT
             }
+            val replyAtRaw = json.optLong("adminReplyAtEpochMs", -1L)
             return PosRestockOrder(
                 orderId = id,
                 networkId = json.optString("networkId", "DEFAULT_ORG").ifBlank { "DEFAULT_ORG" },
@@ -904,7 +1042,11 @@ data class PosRestockOrder(
                 senderRole = parsedSenderRole,
                 senderUid = json.optString("senderUid", "").trim().takeIf { it.isNotBlank() },
                 senderAgentId = json.optString("senderAgentId", "").trim().takeIf { it.isNotBlank() },
-                targetRole = parsedTargetRole
+                targetRole = parsedTargetRole,
+                adminReply = json.optString("adminReply", "").trim().takeIf { it.isNotBlank() },
+                adminReplyBy = json.optString("adminReplyBy", "").trim().takeIf { it.isNotBlank() },
+                adminReplyAtEpochMs = replyAtRaw.takeIf { it > 0L },
+                messages = parsedMessages.sortedBy { it.createdAtEpochMs }
             )
         }
     }
@@ -1392,6 +1534,61 @@ data class LinkedPosNetwork(
     }
 }
 
+@Keep
+data class PosPortalDocumentItemDto(
+    val description: String,
+    val quantity: Int,
+    val unitPriceMinor: Long,
+    val totalMinor: Long
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "description" to description,
+        "quantity" to quantity,
+        "unitPriceMinor" to unitPriceMinor,
+        "totalMinor" to totalMinor
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("description", description)
+        put("quantity", quantity)
+        put("unitPriceMinor", unitPriceMinor)
+        put("totalMinor", totalMinor)
+    }
+
+    companion object {
+        fun fromMap(map: Map<String, Any?>?): PosPortalDocumentItemDto? {
+            if (map == null) return null
+            val desc = map["description"]?.toString()?.trim().orEmpty()
+            val qty = (map["quantity"] as? Number)?.toInt() ?: 0
+            val unitPrice = (map["unitPriceMinor"] as? Number)?.toLong() ?: 0L
+            val total = (map["totalMinor"] as? Number)?.toLong() ?: (qty.toLong() * unitPrice)
+            if (desc.isBlank() && qty <= 0 && total <= 0L) return null
+            return PosPortalDocumentItemDto(
+                description = desc.ifBlank { "كروت إنترنت" },
+                quantity = qty,
+                unitPriceMinor = unitPrice,
+                totalMinor = total
+            )
+        }
+
+        fun fromJson(json: JSONObject?): PosPortalDocumentItemDto? {
+            if (json == null) return null
+            val desc = json.optString("description", "").trim()
+            val qty = json.optInt("quantity", 0)
+            val unitPrice = json.optLong("unitPriceMinor", 0L)
+            val total = json.optLong("totalMinor", qty.toLong() * unitPrice)
+            if (desc.isBlank() && qty <= 0 && total <= 0L) return null
+            return PosPortalDocumentItemDto(
+                description = desc.ifBlank { "كروت إنترنت" },
+                quantity = qty,
+                unitPriceMinor = unitPrice,
+                totalMinor = total
+            )
+        }
+    }
+}
+
+@Keep
 data class PosPortalDocumentDto(
     val docId: String,
     val docType: String,
@@ -1401,7 +1598,12 @@ data class PosPortalDocumentDto(
     val totalOrigMinor: Long,
     val totalBaseMinor: Long,
     val status: String,
-    val memo: String = ""
+    val memo: String = "",
+    val exchangeRateMicros: Long = 1_000_000L,
+    val items: List<PosPortalDocumentItemDto> = emptyList(),
+    val settledBaseMinor: Long = 0L,
+    val treasuryName: String = "",
+    val allocationNote: String = ""
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "docId" to docId,
@@ -1412,14 +1614,22 @@ data class PosPortalDocumentDto(
         "totalOrigMinor" to totalOrigMinor,
         "totalBaseMinor" to totalBaseMinor,
         "status" to status,
-        "memo" to memo
+        "memo" to memo,
+        "exchangeRateMicros" to exchangeRateMicros,
+        "items" to items.map { it.toMap() },
+        "settledBaseMinor" to settledBaseMinor,
+        "treasuryName" to treasuryName,
+        "allocationNote" to allocationNote
     )
 
     companion object {
+        @Suppress("UNCHECKED_CAST")
         fun fromMap(map: Map<String, Any?>?): PosPortalDocumentDto? {
             if (map == null) return null
             val docId = map["docId"]?.toString()?.trim().orEmpty()
             if (docId.isBlank()) return null
+            val rawItems = map["items"] as? List<Map<String, Any?>> ?: emptyList()
+            val parsedItems = rawItems.mapNotNull { PosPortalDocumentItemDto.fromMap(it) }
             return PosPortalDocumentDto(
                 docId = docId,
                 docType = map["docType"]?.toString()?.trim().orEmpty(),
@@ -1429,7 +1639,12 @@ data class PosPortalDocumentDto(
                 totalOrigMinor = (map["totalOrigMinor"] as? Number)?.toLong() ?: 0L,
                 totalBaseMinor = (map["totalBaseMinor"] as? Number)?.toLong() ?: 0L,
                 status = map["status"]?.toString()?.trim().orEmpty().ifBlank { "POSTED" },
-                memo = map["memo"]?.toString()?.trim().orEmpty()
+                memo = map["memo"]?.toString()?.trim().orEmpty(),
+                exchangeRateMicros = (map["exchangeRateMicros"] as? Number)?.toLong()?.takeIf { it > 0L } ?: 1_000_000L,
+                items = parsedItems,
+                settledBaseMinor = (map["settledBaseMinor"] as? Number)?.toLong() ?: 0L,
+                treasuryName = map["treasuryName"]?.toString()?.trim().orEmpty(),
+                allocationNote = map["allocationNote"]?.toString()?.trim().orEmpty()
             )
         }
     }
@@ -1687,6 +1902,13 @@ data class PosPortalSnapshot(
                     put("totalBaseMinor", doc.totalBaseMinor)
                     put("status", doc.status)
                     put("memo", doc.memo)
+                    put("exchangeRateMicros", doc.exchangeRateMicros)
+                    put("settledBaseMinor", doc.settledBaseMinor)
+                    put("treasuryName", doc.treasuryName)
+                    put("allocationNote", doc.allocationNote)
+                    put("items", org.json.JSONArray().apply {
+                        doc.items.forEach { item -> put(item.toJson()) }
+                    })
                 })
             }
         })
@@ -1860,6 +2082,13 @@ data class PosPortalSnapshot(
                     val o = docsArr.optJSONObject(i) ?: continue
                     val docId = o.optString("docId", "").trim()
                     if (docId.isBlank()) continue
+                    val itemList = mutableListOf<PosPortalDocumentItemDto>()
+                    val itemsArr = o.optJSONArray("items")
+                    if (itemsArr != null) {
+                        for (j in 0 until itemsArr.length()) {
+                            PosPortalDocumentItemDto.fromJson(itemsArr.optJSONObject(j))?.let { itemList.add(it) }
+                        }
+                    }
                     docs.add(
                         PosPortalDocumentDto(
                             docId = docId,
@@ -1870,7 +2099,12 @@ data class PosPortalSnapshot(
                             totalOrigMinor = o.optLong("totalOrigMinor", 0L),
                             totalBaseMinor = o.optLong("totalBaseMinor", 0L),
                             status = o.optString("status", "POSTED"),
-                            memo = o.optString("memo", "")
+                            memo = o.optString("memo", ""),
+                            exchangeRateMicros = o.optLong("exchangeRateMicros", 1_000_000L).takeIf { it > 0L } ?: 1_000_000L,
+                            items = itemList,
+                            settledBaseMinor = o.optLong("settledBaseMinor", 0L),
+                            treasuryName = o.optString("treasuryName", ""),
+                            allocationNote = o.optString("allocationNote", "")
                         )
                     )
                 }
