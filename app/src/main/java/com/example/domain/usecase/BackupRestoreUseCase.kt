@@ -54,10 +54,10 @@ class BackupRestoreUseCase(
     private val invariants = LedgerInvariants(db)
 
     private val effectiveDeviceDao: DeviceDao?
-        get() = deviceDao ?: networkRepository ?: context?.let { NetworkRepository(it) }
+        get() = deviceDao ?: networkRepository ?: context?.let { NetworkRepository.getInstance(it) }
 
     private val effectiveNetworkRepository: NetworkRepository?
-        get() = networkRepository ?: (deviceDao as? NetworkRepository) ?: context?.let { NetworkRepository(it) }
+        get() = networkRepository ?: (deviceDao as? NetworkRepository) ?: context?.let { NetworkRepository.getInstance(it) }
 
     suspend fun inspectLocalChangesSince(lastSyncTimestampEpochMs: Long): LocalChangesSinceSyncReport =
         withContext(ioDispatcher) {

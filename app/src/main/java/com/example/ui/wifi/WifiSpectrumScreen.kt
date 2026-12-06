@@ -77,6 +77,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,18 +91,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.network.DeviceSaveResult
 import com.example.data.wifi.ChannelRating
 import com.example.data.wifi.ScanRefreshInterval
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiSecurityType
 import com.example.data.wifi.remote.SpectrumScanSource
+import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
+import kotlinx.coroutines.launch
 
 @Composable
 fun WifiSpectrumScreen(
@@ -116,10 +120,15 @@ fun WifiSpectrumScreen(
     val isPro = subscriptionStatus.isPro && !subscriptionStatus.isExpired
 
     val uiState by viewModel.uiState.collectAsState()
+    val allNetworkDevices by viewModel.networkDevices.collectAsState()
+    val configuredSubnets by viewModel.configuredSubnets.collectAsState()
+    val deepSnapshot by viewModel.deepDiscoverySnapshot.collectAsState()
+    val scope = rememberCoroutineScope()
     var showIntervalMenu by remember { mutableStateOf(false) }
     var pendingApplyChannel by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var showSectorPickerDialog by remember { mutableStateOf(false) }
     var selectedSectorForConfirm by remember { mutableStateOf<NetworkDevice?>(null) }
+    var deviceToQuickEdit by remember { mutableStateOf<NetworkDevice?>(null) }
 
     val isRemoteMode = uiState.scanSource == SpectrumScanSource.REMOTE_DEVICE && uiState.canUseRemoteSpectrum
     val remainingFreeScans = if (isPro) Int.MAX_VALUE else licenseManager.remainingFreeSpectrumScans()
@@ -186,6 +195,11 @@ fun WifiSpectrumScreen(
                     onSortOptionChange = { viewModel.setRemoteTargetSortOption(it) },
                     onClearFilters = { viewModel.clearRemoteTargetFilters() },
                     onSelectTarget = { viewModel.selectRemoteTarget(it) },
+                    onEditTarget = { target ->
+                        target.sourceDevice?.let { src ->
+                            deviceToQuickEdit = allNetworkDevices.firstOrNull { it.id == src.id } ?: src
+                        }
+                    },
                     onRefreshTargets = { viewModel.refreshSectors() },
                     onStartScan = { viewModel.performRemoteScan() },
                     onCancelScan = { viewModel.cancelRemoteScan() }
@@ -1403,6 +1417,49 @@ fun WifiSpectrumScreen(
             )
         }
     }
+    }
+
+    // 5. Quick Edit Dialog for Selected Remote Device
+    deviceToQuickEdit?.let { editingDevice ->
+        val quickEditSubnets = remember(deepSnapshot, configuredSubnets) {
+            buildList {
+                deepSnapshot?.routerSubnets?.forEach { add(it) }
+                configuredSubnets.map { it.cidr.trim() }.filter { it.contains("/") }.forEach { add(it) }
+            }.distinct()
+        }
+        AddEditDeviceDialog(
+            device = editingDevice,
+            isCloning = false,
+            existingDevices = allNetworkDevices,
+            liveRouterOccupancy = deepSnapshot?.liveOccupancyByIp.orEmpty(),
+            availableSubnets = quickEditSubnets,
+            onSave = { updatedDevice ->
+                scope.launch {
+                    when (val res = viewModel.saveEditedRemoteDevice(updatedDevice)) {
+                        is DeviceSaveResult.Success -> {
+                            deviceToQuickEdit = null
+                            Toast.makeText(
+                                context,
+                                "تم تحديث الجهاز '${updatedDevice.name}' ومزامنة قائمة الفحص فوراً",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        is DeviceSaveResult.IpConflict -> {
+                            Toast.makeText(
+                                context,
+                                "تعذر الحفظ: الـ IP مستخدم للجهاز '${res.conflictingDevice.name}'",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        is DeviceSaveResult.LimitReached -> {
+                            deviceToQuickEdit = null
+                            onNavigateToSubscription()
+                        }
+                    }
+                }
+            },
+            onDismiss = { deviceToQuickEdit = null }
+        )
     }
 }
 

@@ -37,13 +37,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.DeviceStatus
@@ -122,12 +126,21 @@ fun DeviceItemCard(
                 }
 
                 // Name and Type Icon
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp)
+                ) {
                     Text(
                         text = device.name,
                         color = TextPrimaryDark,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Box(
@@ -156,7 +169,7 @@ fun DeviceItemCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // IP & MAC Row (clean container)
+            // IP & MAC Row (LTR isolated to prevent BiDi label flipping like 10.0.0.4:IP)
             Surface(
                 color = Color(0xFF0F172A),
                 shape = RoundedCornerShape(10.dp),
@@ -170,36 +183,46 @@ fun DeviceItemCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "IP: ",
-                            color = TextSecondaryDark,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = device.ipAddress,
-                            color = MikroTikCyan,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp
-                        )
-                    }
-
-                    if (device.macAddress.isNotBlank()) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "MAC: ",
+                                text = "IP: ",
                                 color = TextSecondaryDark,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = device.macAddress,
-                                color = TextPrimaryDark,
+                                text = device.ipAddress,
+                                color = MikroTikCyan,
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                maxLines = 1
                             )
+                        }
+                    }
+
+                    if (device.macAddress.isNotBlank()) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(start = 8.dp)
+                            ) {
+                                Text(
+                                    text = "MAC: ",
+                                    color = TextSecondaryDark,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = device.macAddress,
+                                    color = TextPrimaryDark,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -213,11 +236,15 @@ fun DeviceItemCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Text(
                         text = "${device.source} · ",
                         color = TextSecondaryDark,
-                        fontSize = 11.sp
+                        fontSize = 11.sp,
+                        maxLines = 1
                     )
                     when {
                         device.status == DeviceStatus.ONLINE && device.pingLatencyMs != null -> {
@@ -231,7 +258,8 @@ fun DeviceItemCard(
                                 text = "استجابة $latFormatted · ",
                                 color = if (lat < 40.0) StatusOnline else StatusWarning,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
                         device.status == DeviceStatus.WARNING -> {
@@ -239,7 +267,8 @@ fun DeviceItemCard(
                                 text = "بلا رد · ",
                                 color = SemanticExpenseRed,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
                         device.status == DeviceStatus.OFFLINE -> {
@@ -247,22 +276,28 @@ fun DeviceItemCard(
                                 text = "تعذر الفحص · ",
                                 color = StatusOffline,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
                     }
                     Text(
                         text = device.lastCheckedTime,
                         color = TextMutedDark,
-                        fontSize = 10.sp
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                if (device.towerLocation.isNotBlank() && device.towerLocation != "البرج الرئيسي") {
+                if (device.towerLocation.isNotBlank()) {
                     Text(
                         text = device.towerLocation,
                         color = TextMutedDark,
-                        fontSize = 10.sp
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 8.dp)
                     )
                 }
             }
@@ -280,7 +315,7 @@ fun DeviceItemCard(
                     IconButton(
                         onClick = onDelete,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(40.dp)
                             .testTag("btn_delete_device_${device.id}")
                     ) {
                         Icon(
@@ -294,7 +329,7 @@ fun DeviceItemCard(
                     IconButton(
                         onClick = onEdit,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(40.dp)
                             .testTag("btn_edit_device_${device.id}")
                     ) {
                         Icon(
@@ -308,7 +343,7 @@ fun DeviceItemCard(
                     IconButton(
                         onClick = onClone,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(40.dp)
                             .testTag("btn_clone_device_${device.id}")
                     ) {
                         Icon(

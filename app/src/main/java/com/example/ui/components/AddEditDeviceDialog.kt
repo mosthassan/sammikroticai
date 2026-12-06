@@ -921,8 +921,8 @@ fun AddEditDeviceDialog(
                                     credentials = credentials.trim(),
                                     password = password,
                                     macAddress = macAddress.trim(),
-                                    towerLocation = towerLocation.trim().ifBlank { "البرج الرئيسي" },
-                                    interfaceName = interfaceName.trim().ifBlank { "bridge-LAN" },
+                                    towerLocation = towerLocation.trim(),
+                                    interfaceName = interfaceName.trim(),
                                     frequency = frequency.trim(),
                                     channelWidth = device?.channelWidth ?: "20/40 MHz",
                                     webManagementPort = webManagementPortText.toIntOrNull()?.takeIf { it in 1..65535 } ?: (device?.webManagementPort ?: 80),
@@ -930,7 +930,8 @@ fun AddEditDeviceDialog(
                                     pingLatencyMs = if (isNewOrIpChanged) null else device?.pingLatencyMs,
                                     lastCheckedTime = if (isNewOrIpChanged) "لم يُفحص بعد" else (device?.lastCheckedTime ?: "لم يُفحص بعد"),
                                     source = device?.source ?: "يدوي",
-                                    notes = notes.trim()
+                                    notes = notes.trim(),
+                                    updatedAtEpochMs = System.currentTimeMillis()
                                 )
                                 onSave(savedDevice)
                             }

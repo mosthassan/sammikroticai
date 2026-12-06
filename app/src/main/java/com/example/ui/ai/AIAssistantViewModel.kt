@@ -95,7 +95,7 @@ class AIAssistantViewModel internal constructor(
 
     private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
     private val db = AppDatabase.getInstance(application)
-    private val networkRepository = NetworkRepository(application)
+    private val networkRepository = NetworkRepository.getInstance(application)
     private val statementOfAccountUseCase = StatementOfAccountUseCase(db)
     private val authManager = AuthManager(application)
     private val trainingRepository = AiTrainingRepository(application, db)

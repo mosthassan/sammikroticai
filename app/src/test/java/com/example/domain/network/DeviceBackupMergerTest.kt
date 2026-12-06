@@ -228,4 +228,86 @@ class DeviceBackupMergerTest {
         assertTrue(result.toArabicSummary().contains("إضافة 1 جديد"))
         assertTrue(result.toArabicSummary().contains("إكمال حقول 1 جهاز"))
     }
+
+    @Test
+    fun `smartMerge matches by ID first when IP is edited without creating duplicate entries`() {
+        val localUpdated = NetworkDevice(
+            id = "dev-uuid-100",
+            name = "سكتور البرج المحدث",
+            ipAddress = "10.10.2.88",
+            deviceType = DeviceType.ACCESS_POINT,
+            vendor = DeviceVendorProtocol.UBIQUITI_AIROS,
+            towerLocation = "برج الجنوب",
+            interfaceName = "ether4",
+            password = "LocalEncryptedSecret!",
+            updatedAtEpochMs = 20_000L
+        )
+        val staleCloud = NetworkDevice(
+            id = "dev-uuid-100",
+            name = "سكتور البرج القديم",
+            ipAddress = "10.10.2.10",
+            deviceType = DeviceType.ACCESS_POINT,
+            vendor = DeviceVendorProtocol.MIKROTIK_ROUTEROS,
+            towerLocation = "برج قديم",
+            interfaceName = "ether1",
+            password = "",
+            updatedAtEpochMs = 10_000L
+        )
+
+        val resultKeepLocal = DeviceBackupMerger.smartMerge(
+            existing = listOf(localUpdated),
+            incoming = listOf(staleCloud)
+        )
+        assertEquals(1, resultKeepLocal.mergedDevices.size)
+        val kept = resultKeepLocal.mergedDevices.first()
+        assertEquals("dev-uuid-100", kept.id)
+        assertEquals("10.10.2.88", kept.ipAddress)
+        assertEquals("سكتور البرج المحدث", kept.name)
+        assertEquals("LocalEncryptedSecret!", kept.password)
+
+        val newerRemote = staleCloud.copy(
+            name = "سكتور من السحابة",
+            ipAddress = "10.10.2.99",
+            towerLocation = "برج الشمال",
+            updatedAtEpochMs = 30_000L
+        )
+        val resultTakeNewer = DeviceBackupMerger.smartMerge(
+            existing = listOf(localUpdated),
+            incoming = listOf(newerRemote)
+        )
+        assertEquals(1, resultTakeNewer.mergedDevices.size)
+        val updated = resultTakeNewer.mergedDevices.first()
+        assertEquals("dev-uuid-100", updated.id)
+        assertEquals("10.10.2.99", updated.ipAddress)
+        assertEquals("سكتور من السحابة", updated.name)
+        assertEquals("برج الشمال", updated.towerLocation)
+        // Must NEVER wipe local password when remote has blank secret
+        assertEquals("LocalEncryptedSecret!", updated.password)
+    }
+
+    @Test
+    fun `smartMerge excludes deleted devices recorded in deletedTombstones`() {
+        val localRemaining = NetworkDevice(
+            id = "dev-keep",
+            name = "سكتور نشط",
+            ipAddress = "10.10.1.5",
+            updatedAtEpochMs = 5_000L
+        )
+        val deletedFromCloud = NetworkDevice(
+            id = "dev-deleted-yesterday",
+            name = "جهاز محذوف محلياً",
+            ipAddress = "10.10.1.66",
+            updatedAtEpochMs = 4_000L
+        )
+        val tombstones = mapOf("dev-deleted-yesterday" to 10_000L)
+
+        val result = DeviceBackupMerger.smartMerge(
+            existing = listOf(localRemaining, deletedFromCloud),
+            incoming = listOf(deletedFromCloud, localRemaining),
+            deletedTombstones = tombstones
+        )
+        assertEquals(1, result.mergedDevices.size)
+        assertEquals("dev-keep", result.mergedDevices.first().id)
+        assertTrue(result.deletedCount >= 1)
+    }
 }

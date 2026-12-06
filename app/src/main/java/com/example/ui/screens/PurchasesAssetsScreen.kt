@@ -932,7 +932,7 @@ fun NewPurchaseBottomSheet(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val effectiveConfig = networkConfig ?: remember {
-        com.example.data.network.NetworkRepository(context).config.value
+        com.example.data.network.NetworkRepository.getInstance(context).config.value
     }
     val effectiveResolver = resolver ?: remember { ExchangeRateResolver(AppDatabase.getInstance(context)) }
     val vendors = remember(parties) { parties.filter { it.isVendor } }

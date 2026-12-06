@@ -8,11 +8,13 @@ import com.example.data.auth.AppUserRole
 import com.example.data.auth.RoleAccessPolicy
 import com.example.data.network.ChannelApplierService
 import com.example.data.network.ChannelApplyResult
+import com.example.data.network.DeviceSaveResult
 import com.example.data.network.DeviceType
 import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterProfilesRepository
+import com.example.data.network.SubnetRange
 import com.example.data.wifi.ChannelRecommendation
 import com.example.data.wifi.ChannelRecommendationEngine
 import com.example.data.wifi.CurrentWifiConnection
@@ -30,6 +32,7 @@ import com.example.data.wifi.remote.RemoteSpectrumResult
 import com.example.data.wifi.remote.RemoteSpectrumSessionCache
 import com.example.data.wifi.remote.SpectrumScanSource
 import com.example.domain.ai.FirebaseAiModelPolicy
+import com.example.domain.network.DeepDiscoverySnapshot
 import com.example.domain.network.DeviceSortOption
 import com.example.domain.network.DeviceSortingAndSearch
 import com.google.firebase.Firebase
@@ -41,6 +44,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,8 +124,12 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
     private val scannerManager = WifiScannerManager(application)
     private val licenseManager = com.example.util.LicenseManager.getInstance(application)
-    private val networkRepository = NetworkRepository(application)
-    private val routerProfilesRepository = RouterProfilesRepository(application)
+    private val networkRepository = NetworkRepository.getInstance(application)
+    private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
+
+    val networkDevices: StateFlow<List<NetworkDevice>> = networkRepository.devices
+    val configuredSubnets: StateFlow<List<SubnetRange>> = networkRepository.subnets
+    val deepDiscoverySnapshot: StateFlow<DeepDiscoverySnapshot?> = networkRepository.deepDiscoverySnapshot
 
     private val rfAdvisorPrimaryModel by lazy {
         Firebase.ai(backend = GenerativeBackend.googleAI())
@@ -157,10 +166,29 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private var remoteScanJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            combine(
+                networkRepository.devices,
+                routerProfilesRepository.activeProfile,
+                routerProfilesRepository.profiles
+            ) { _, _, _ -> }
+                .drop(1)
+                .collect {
+                    refreshSectors()
+                }
+        }
         checkPermissionsAndScan()
         if (licenseManager.isPro()) {
             startAutoRefreshLoop()
         }
+    }
+
+    suspend fun saveEditedRemoteDevice(device: NetworkDevice): DeviceSaveResult {
+        val result = networkRepository.addOrUpdateDevice(device)
+        if (result is DeviceSaveResult.Success) {
+            refreshSectors()
+        }
+        return result
     }
 
     private fun resolveActiveRole(): AppUserRole {

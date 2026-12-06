@@ -178,7 +178,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val repository = AccountingRepository(db)
     val writer = repository.ledgerWriter
     val invariants = repository.invariants
-    val networkRepository = NetworkRepository(application)
+    val networkRepository = NetworkRepository.getInstance(application)
     val notificationRepository = NotificationRepository(application)
     val appResellerRepository = AppResellerRepository(application)
     val licenseManager = LicenseManager.getInstance(application)

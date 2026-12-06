@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -48,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.DeviceSaveResult
+import com.example.data.network.DeviceStatus
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.SubnetRange
@@ -185,7 +188,37 @@ internal fun MikrotikNetworkAndDevicesTab(
                     onDeleteDevice = { deviceId ->
                         scope.launch { networkRepository.deleteDevice(deviceId) }
                     },
-                    onOpenBackup = { showDeviceBackupDialog = true }
+                    onOpenBackup = { showDeviceBackupDialog = true },
+                    onPingDevice = { dev ->
+                        scope.launch {
+                            val updated = networkRepository.pingDevice(dev)
+                            val feedback = when (updated.status) {
+                                DeviceStatus.ONLINE -> {
+                                    val lat = updated.pingLatencyMs
+                                    val latText = when {
+                                        lat == null -> "متصل"
+                                        lat <= 0.0 -> "< 1 ms"
+                                        lat % 1.0 == 0.0 -> "${lat.toInt()} ms"
+                                        else -> "$lat ms"
+                                    }
+                                    "متصل ${updated.name}: استجابة $latText"
+                                }
+                                DeviceStatus.WARNING -> "بلا رد من ${updated.name} (انتهت مهلة Ping من الراوتر)"
+                                DeviceStatus.OFFLINE -> "تعذر تنفيذ Ping من الراوتر نحو ${updated.ipAddress}"
+                                DeviceStatus.UNCHECKED -> "لم يُفحص"
+                            }
+                            Toast.makeText(context, feedback, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onOpenDeviceInBrowser = { dev ->
+                        val port = if (dev.webManagementPort != 80) ":${dev.webManagementPort}" else ""
+                        val url = "http://${dev.ipAddress}$port"
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }.onFailure {
+                            Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 )
             } else {
                 NetworkSubnetsTab(

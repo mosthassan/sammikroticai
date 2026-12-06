@@ -211,6 +211,11 @@ object TenantIsolationManager {
 
         // 3. Reset in-memory repositories & their disk files
         runCatching { networkRepository?.resetForNewTenant() }
+        runCatching {
+            NetworkRepository.peekInstanceOrNull()
+                ?.takeIf { it !== networkRepository }
+                ?.resetForNewTenant()
+        }
         runCatching { routerProfilesRepository?.resetForNewTenant() }
         runCatching { cardStudioRepository?.resetForNewTenant() }
         runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }

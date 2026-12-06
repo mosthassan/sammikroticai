@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lan
@@ -58,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,10 +68,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.DeviceVendorProtocol
@@ -221,7 +225,8 @@ fun RemoteDeviceSelectorCard(
     onVendorFilterChange: (DeviceVendorProtocol?) -> Unit = {},
     sortOption: DeviceSortOption = DeviceSortOption.IP_ASC,
     onSortOptionChange: (DeviceSortOption) -> Unit = {},
-    onClearFilters: () -> Unit = {}
+    onClearFilters: () -> Unit = {},
+    onEditTarget: ((RemoteScanTarget) -> Unit)? = null
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showPickerSheet by remember { mutableStateOf(false) }
@@ -392,13 +397,15 @@ fun RemoteDeviceSelectorCard(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text(
-                                            text = active.ipAddress,
-                                            color = BrandCyanPrimary,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 11.sp
-                                        )
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            Text(
+                                                text = active.ipAddress,
+                                                color = BrandCyanPrimary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp
+                                            )
+                                        }
                                         Text(
                                             text = "• ${vendorShortLabel(active.vendor)}",
                                             color = TextSecondaryDark,
@@ -428,32 +435,70 @@ fun RemoteDeviceSelectorCard(
                                 }
                             }
 
-                            Surface(
-                                color = CyberDarkSurface,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.5f)),
-                                modifier = Modifier
-                                    .heightIn(min = 36.dp)
-                                    .clickable { showPickerSheet = true }
-                                    .testTag("btn_open_remote_target_picker_sheet")
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                if (onEditTarget != null && active.sourceDevice != null) {
+                                    Surface(
+                                        color = CyberDarkSurface,
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, CyberBorder),
+                                        modifier = Modifier
+                                            .heightIn(min = 40.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { onEditTarget(active) }
+                                            .testTag("btn_edit_selected_remote_target")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Edit,
+                                                contentDescription = "تعديل سريع للجهاز المحدد",
+                                                tint = BrandCyanPrimary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "تعديل",
+                                                color = TextPrimaryDark,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Surface(
+                                    color = CyberDarkSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.5f)),
+                                    modifier = Modifier
+                                        .heightIn(min = 40.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { showPickerSheet = true }
+                                        .testTag("btn_open_remote_target_picker_sheet")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.List,
-                                        contentDescription = "عرض كل الأجهزة والبحث",
-                                        tint = BrandCyanPrimary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = "تغيير ($allTargetsCount)",
-                                        color = BrandCyanPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.List,
+                                            contentDescription = "عرض كل الأجهزة والبحث",
+                                            tint = BrandCyanPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "تغيير ($allTargetsCount)",
+                                            color = BrandCyanPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -704,13 +749,15 @@ fun RemoteDeviceSelectorCard(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text(
-                                            text = target.ipAddress.ifBlank { "بدون IP" },
-                                            color = if (isSelected) BrandCyanPrimary else TextPrimaryDark,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            Text(
+                                                text = target.ipAddress.ifBlank { "بدون IP" },
+                                                color = if (isSelected) BrandCyanPrimary else TextPrimaryDark,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
                                         Text(
                                             text = "• $vendorBadge",
                                             color = BrandCyanPrimary,
@@ -860,6 +907,12 @@ fun RemoteDeviceSelectorCard(
                 onSelectTarget(chosen)
                 showPickerSheet = false
             },
+            onEditTarget = onEditTarget?.let { editCb ->
+                { chosen ->
+                    showPickerSheet = false
+                    editCb(chosen)
+                }
+            },
             onDismiss = { showPickerSheet = false }
         )
     }
@@ -913,6 +966,7 @@ private fun RemoteTargetPickerBottomSheet(
     onSortOptionChange: (DeviceSortOption) -> Unit,
     onClearFilters: () -> Unit,
     onSelectTarget: (RemoteScanTarget) -> Unit,
+    onEditTarget: ((RemoteScanTarget) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1116,13 +1170,15 @@ private fun RemoteTargetPickerBottomSheet(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Text(
-                                                text = target.ipAddress.ifBlank { "بدون IP" },
-                                                color = BrandCyanPrimary,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 11.sp
-                                            )
+                                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                                Text(
+                                                    text = target.ipAddress.ifBlank { "بدون IP" },
+                                                    color = BrandCyanPrimary,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
                                             Text(
                                                 text = "• ${vendorShortLabel(target.vendor)}",
                                                 color = TextSecondaryDark,
@@ -1146,7 +1202,7 @@ private fun RemoteTargetPickerBottomSheet(
 
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     if (target.hasStoredPassword) {
                                         Icon(
@@ -1155,6 +1211,21 @@ private fun RemoteTargetPickerBottomSheet(
                                             tint = SemanticIncomeGreen,
                                             modifier = Modifier.size(14.dp)
                                         )
+                                    }
+                                    if (onEditTarget != null && target.sourceDevice != null) {
+                                        IconButton(
+                                            onClick = { onEditTarget(target) },
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .testTag("btn_sheet_edit_target_${target.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Edit,
+                                                contentDescription = "تعديل سريع للجهاز",
+                                                tint = BrandCyanPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                     if (isSelected) {
                                         Icon(

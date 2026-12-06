@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -13,11 +14,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,14 +32,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -52,6 +58,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +67,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -73,9 +81,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.DeviceSaveResult
@@ -85,6 +95,8 @@ import com.example.data.network.NetworkConfig
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.SubnetRange
+import com.example.domain.network.DeviceSortOption
+import com.example.domain.network.DeviceSortingAndSearch
 import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
@@ -292,7 +304,37 @@ fun NetworkHubScreen(
                     onDeleteDevice = { deviceId ->
                         scope.launch { networkRepository.deleteDevice(deviceId) }
                     },
-                    onOpenBackup = { showDeviceBackupDialog = true }
+                    onOpenBackup = { showDeviceBackupDialog = true },
+                    onPingDevice = { dev ->
+                        scope.launch {
+                            val updated = networkRepository.pingDevice(dev)
+                            val feedback = when (updated.status) {
+                                DeviceStatus.ONLINE -> {
+                                    val lat = updated.pingLatencyMs
+                                    val latText = when {
+                                        lat == null -> "متصل"
+                                        lat <= 0.0 -> "< 1 ms"
+                                        lat % 1.0 == 0.0 -> "${lat.toInt()} ms"
+                                        else -> "$lat ms"
+                                    }
+                                    "متصل ${updated.name}: استجابة $latText"
+                                }
+                                DeviceStatus.WARNING -> "بلا رد من ${updated.name} (انتهت مهلة Ping من الراوتر)"
+                                DeviceStatus.OFFLINE -> "تعذر تنفيذ Ping من الراوتر نحو ${updated.ipAddress}"
+                                DeviceStatus.UNCHECKED -> "لم يُفحص"
+                            }
+                            Toast.makeText(context, feedback, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onOpenDeviceInBrowser = { dev ->
+                        val port = if (dev.webManagementPort != 80) ":${dev.webManagementPort}" else ""
+                        val url = "http://${dev.ipAddress}$port"
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }.onFailure {
+                            Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 )
                 3 -> NetworkSubnetsTab(
                     subnets = subnets,
@@ -349,10 +391,11 @@ fun NetworkHubScreen(
                     val result = networkRepository.addOrUpdateDevice(savedDevice)
                     when (result) {
                         is DeviceSaveResult.Success -> {
+                            val wasCloning = isCloningDevice
                             isAddingDevice = false
                             deviceToEdit = null
                             isCloningDevice = false
-                            val msg = if (isCloningDevice) {
+                            val msg = if (wasCloning) {
                                 "تم تكرار وحفظ الجهاز '${savedDevice.name}' بنجاح"
                             } else {
                                 "تم حفظ الجهاز '${savedDevice.name}' بنجاح"
@@ -1027,8 +1070,31 @@ internal fun NetworkDevicesTab(
     onEditDevice: (NetworkDevice) -> Unit,
     onCloneDevice: (NetworkDevice) -> Unit,
     onDeleteDevice: (String) -> Unit,
-    onOpenBackup: () -> Unit
+    onOpenBackup: () -> Unit,
+    onPingDevice: (NetworkDevice) -> Unit = {},
+    onOpenDeviceInBrowser: (NetworkDevice) -> Unit = {}
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedStatusFilter by remember { mutableStateOf<DeviceStatus?>(null) }
+    var selectedSortOption by remember { mutableStateOf(DeviceSortOption.IP_ASC) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var deviceToDelete by remember { mutableStateOf<NetworkDevice?>(null) }
+
+    val totalCount = devices.size
+    val onlineCount = remember(devices) { devices.count { it.status == DeviceStatus.ONLINE } }
+    val warningCount = remember(devices) { devices.count { it.status == DeviceStatus.WARNING } }
+    val offlineCount = remember(devices) { devices.count { it.status == DeviceStatus.OFFLINE } }
+    val uncheckedCount = remember(devices) { devices.count { it.status == DeviceStatus.UNCHECKED } }
+
+    val filteredDevices = remember(devices, searchQuery, selectedStatusFilter, selectedSortOption) {
+        DeviceSortingAndSearch.filterAndSortNetworkDevices(
+            devices = devices,
+            query = searchQuery,
+            statusFilter = selectedStatusFilter,
+            sortOption = selectedSortOption
+        )
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         if (!isPro) {
             val maxDevices = com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES
@@ -1100,6 +1166,7 @@ internal fun NetworkDevicesTab(
             }
         }
 
+        // Action Bar: Add + JSON Backup
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1108,7 +1175,10 @@ internal fun NetworkDevicesTab(
             Button(
                 onClick = onAddDevice,
                 colors = ButtonDefaults.buttonColors(containerColor = MikroTikPrimary),
-                shape = RoundedCornerShape(10.dp)
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_hub_add_device")
             ) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
@@ -1118,7 +1188,10 @@ internal fun NetworkDevicesTab(
             OutlinedButton(
                 onClick = onOpenBackup,
                 border = BorderStroke(1.dp, CyberBorder),
-                shape = RoundedCornerShape(10.dp)
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_hub_devices_backup")
             ) {
                 Icon(Icons.Default.SwapVert, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
@@ -1126,31 +1199,280 @@ internal fun NetworkDevicesTab(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        if (devices.isEmpty()) {
+        // Unified Search + Numeric IPv4 Sort Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = {
+                    Text(
+                        text = "بحث بالاسم، IP، الموديل، MAC، أو البرج",
+                        color = TextMutedDark,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = "بحث الأجهزة", tint = MikroTikCyan)
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotBlank()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "مسح البحث", tint = TextMutedDark)
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CyberDarkCardElevated,
+                    unfocusedContainerColor = CyberDarkCardElevated,
+                    focusedBorderColor = MikroTikCyan,
+                    unfocusedBorderColor = CyberBorder,
+                    focusedTextColor = TextPrimaryDark,
+                    unfocusedTextColor = TextPrimaryDark
+                ),
+                singleLine = true,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("input_hub_devices_search")
+            )
+
+            Box {
+                Surface(
+                    color = CyberDarkCardElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { showSortMenu = true }
+                        .testTag("btn_sort_hub_devices")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SwapVert,
+                            contentDescription = "فرز الأجهزة",
+                            tint = MikroTikCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = selectedSortOption.shortLabelAr,
+                            color = TextPrimaryDark,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = TextSecondaryDark,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+
+                DropdownMenu(
+                    expanded = showSortMenu,
+                    onDismissRequest = { showSortMenu = false },
+                    containerColor = CyberDarkCardElevated
+                ) {
+                    DeviceSortOption.entries.forEach { option ->
+                        val active = option == selectedSortOption
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = option.labelAr,
+                                    color = if (active) MikroTikCyan else TextPrimaryDark,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            trailingIcon = {
+                                if (active) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = null,
+                                        tint = MikroTikCyan,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            },
+                            onClick = {
+                                selectedSortOption = option
+                                showSortMenu = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Compact Status Summary Filter Chips
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            HubDeviceStatusChip(
+                label = "الكل",
+                count = totalCount,
+                color = MikroTikCyan,
+                selected = selectedStatusFilter == null,
+                onClick = { selectedStatusFilter = null }
+            )
+            HubDeviceStatusChip(
+                label = "متصل",
+                count = onlineCount,
+                color = StatusOnline,
+                selected = selectedStatusFilter == DeviceStatus.ONLINE,
+                onClick = { selectedStatusFilter = if (selectedStatusFilter == DeviceStatus.ONLINE) null else DeviceStatus.ONLINE }
+            )
+            HubDeviceStatusChip(
+                label = "بلا رد",
+                count = warningCount,
+                color = SemanticExpenseRed,
+                selected = selectedStatusFilter == DeviceStatus.WARNING,
+                onClick = { selectedStatusFilter = if (selectedStatusFilter == DeviceStatus.WARNING) null else DeviceStatus.WARNING }
+            )
+            HubDeviceStatusChip(
+                label = "خطأ",
+                count = offlineCount,
+                color = StatusOffline,
+                selected = selectedStatusFilter == DeviceStatus.OFFLINE,
+                onClick = { selectedStatusFilter = if (selectedStatusFilter == DeviceStatus.OFFLINE) null else DeviceStatus.OFFLINE }
+            )
+            HubDeviceStatusChip(
+                label = "لم يُفحص",
+                count = uncheckedCount,
+                color = Color(0xFF94A3B8),
+                selected = selectedStatusFilter == DeviceStatus.UNCHECKED,
+                onClick = { selectedStatusFilter = if (selectedStatusFilter == DeviceStatus.UNCHECKED) null else DeviceStatus.UNCHECKED }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (filteredDevices.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
-                Text("لا توجد أجهزة مسجلة في الشبكة حالياً.", color = TextMutedDark)
+                Text(
+                    text = if (devices.isEmpty()) {
+                        "لا توجد أجهزة مسجلة في الشبكة حالياً."
+                    } else {
+                        "لا توجد أجهزة مطابقة للتصفية الحالية."
+                    },
+                    color = TextMutedDark
+                )
             }
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 8.dp)
             ) {
-                items(devices) { device ->
+                items(filteredDevices, key = { it.id }) { device ->
                     DeviceItemCard(
                         device = device,
                         onEdit = { onEditDevice(device) },
                         onClone = { onCloneDevice(device) },
-                        onDelete = { onDeleteDevice(device.id) }
+                        onDelete = { deviceToDelete = device },
+                        onPing = { onPingDevice(device) },
+                        onOpenInBrowser = { onOpenDeviceInBrowser(device) }
                     )
                 }
             }
+        }
+    }
+
+    deviceToDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deviceToDelete = null },
+            containerColor = CyberDarkSurface,
+            title = {
+                Text(
+                    text = "تأكيد حذف الجهاز",
+                    color = TextPrimaryDark,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "هل أنت متأكد من حذف الجهاز '${target.name}' (${target.ipAddress})؟",
+                    color = TextSecondaryDark,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteDevice(target.id)
+                        deviceToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed)
+                ) {
+                    Text("حذف نهائي", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deviceToDelete = null }) {
+                    Text("إلغاء", color = TextSecondaryDark)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HubDeviceStatusChip(
+    label: String,
+    count: Int,
+    color: Color,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (selected) color.copy(alpha = 0.2f) else CyberDarkCardElevated,
+        border = BorderStroke(if (selected) 1.4.dp else 1.dp, if (selected) color else CyberBorder),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .heightIn(min = 38.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = label,
+                color = if (selected) color else TextSecondaryDark,
+                fontSize = 11.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            )
+            Text(
+                text = "($count)",
+                color = if (selected) color else TextMutedDark,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }

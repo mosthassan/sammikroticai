@@ -50,7 +50,7 @@ import java.util.UUID
  */
 class RouterMonitoringViewModel(
     application: Application,
-    private val networkRepository: NetworkRepository = NetworkRepository(application),
+    private val networkRepository: NetworkRepository = NetworkRepository.getInstance(application),
     private val sharedUserMessage: MutableSharedFlow<String> = MutableSharedFlow(extraBufferCapacity = 16),
     private val externalScope: CoroutineScope? = null
 ) : AndroidViewModel(application) {

@@ -284,10 +284,10 @@ class FirestoreSyncManager(
     }
 
     private val effectiveDeviceDao: DeviceDao?
-        get() = deviceDao ?: networkRepository ?: NetworkRepository(context)
+        get() = deviceDao ?: networkRepository ?: NetworkRepository.getInstance(context)
 
     private val effectiveNetworkRepository: NetworkRepository?
-        get() = networkRepository ?: (deviceDao as? NetworkRepository) ?: NetworkRepository(context)
+        get() = networkRepository ?: (deviceDao as? NetworkRepository) ?: NetworkRepository.getInstance(context)
 
     private val firestore: FirebaseFirestore?
         get() = try {
@@ -1315,34 +1315,40 @@ class FirestoreSyncManager(
         if (!adapter.isAvailable()) return@withContext Result.failure(IllegalStateException("Firebase غير مهيأ"))
         try {
             val devices = effectiveDeviceDao?.getAllDevices() ?: emptyList()
-            val listMap = devices.map { d ->
-                mapOf(
-                    "id" to d.id,
-                    "name" to d.name,
-                    "ipAddress" to d.ipAddress,
-                    "deviceType" to d.deviceType.name,
-                    "vendor" to d.vendor.name,
-                    "macAddress" to d.macAddress,
-                    "towerLocation" to d.towerLocation,
-                    "interfaceName" to d.interfaceName,
-                    "frequency" to d.frequency,
-                    "channelWidth" to d.channelWidth,
-                    "status" to d.status.name,
-                    "notes" to d.notes,
-                    "model" to d.model,
-                    "managementPort" to d.managementPort,
-                    "webManagementPort" to d.webManagementPort,
-                    "subnet" to d.subnet,
-                    "source" to d.source,
-                    "credentials" to d.credentials
+            val repo = effectiveNetworkRepository
+            val payload = if (repo != null) {
+                HashMap(repo.serializeDevicesForFirestore(devices))
+            } else {
+                val listMap = devices.map { d ->
+                    mapOf(
+                        "id" to d.id,
+                        "name" to d.name,
+                        "ipAddress" to d.ipAddress,
+                        "deviceType" to d.deviceType.name,
+                        "vendor" to d.vendor.name,
+                        "macAddress" to d.macAddress,
+                        "towerLocation" to d.towerLocation,
+                        "interfaceName" to d.interfaceName,
+                        "frequency" to d.frequency,
+                        "channelWidth" to d.channelWidth,
+                        "status" to d.status.name,
+                        "notes" to d.notes,
+                        "model" to d.model,
+                        "managementPort" to d.managementPort,
+                        "webManagementPort" to d.webManagementPort,
+                        "subnet" to d.subnet,
+                        "source" to d.source,
+                        "credentials" to d.credentials,
+                        "updatedAtEpochMs" to d.updatedAtEpochMs
+                    )
+                }
+                hashMapOf<String, Any>(
+                    "devices" to listMap,
+                    "count" to devices.size,
+                    "schemaVersion" to 3,
+                    "updatedAt" to System.currentTimeMillis()
                 )
             }
-            val payload = hashMapOf(
-                "devices" to listMap,
-                "count" to devices.size,
-                "schemaVersion" to 2,
-                "updatedAt" to System.currentTimeMillis()
-            )
             adapter.set("users/$safeUid/network_devices/devices_data", payload, true)
             Result.success(devices.size)
         } catch (e: Exception) {
@@ -1359,46 +1365,19 @@ class FirestoreSyncManager(
             val doc = adapter.get("users/$safeUid/network_devices/devices_data")
             @Suppress("UNCHECKED_CAST")
             val list = doc?.get("devices") as? List<Map<String, Any?>> ?: emptyList()
-            val restored = list.mapNotNull { m ->
-                val ip = m["ipAddress"]?.toString()?.trim().orEmpty()
-                if (ip.isBlank()) return@mapNotNull null
-                val typeStr = m["deviceType"]?.toString() ?: DeviceType.ACCESS_POINT.name
-                val statusStr = m["status"]?.toString() ?: DeviceStatus.UNCHECKED.name
-                val vendorStr = m["vendor"]?.toString() ?: com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS.name
-                val parsedVendor = runCatching {
-                    com.example.data.network.DeviceVendorProtocol.valueOf(vendorStr)
-                }.getOrDefault(com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS)
-                NetworkDevice(
-                    id = m["id"]?.toString()?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
-                    name = m["name"]?.toString()?.takeIf { it.isNotBlank() } ?: ip,
-                    ipAddress = ip,
-                    deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
-                    vendor = parsedVendor,
-                    macAddress = m["macAddress"]?.toString().orEmpty(),
-                    towerLocation = m["towerLocation"]?.toString()?.takeIf { it.isNotBlank() } ?: "البرج الرئيسي",
-                    interfaceName = m["interfaceName"]?.toString()?.takeIf { it.isNotBlank() } ?: "bridge-LAN",
-                    frequency = m["frequency"]?.toString()?.takeIf { it.isNotBlank() } ?: "5500 MHz",
-                    channelWidth = m["channelWidth"]?.toString()?.takeIf { it.isNotBlank() } ?: "20/40 MHz",
-                    status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.UNCHECKED),
-                    notes = m["notes"]?.toString().orEmpty(),
-                    model = m["model"]?.toString()?.takeIf { it.isNotBlank() } ?: "MikroTik RouterBOARD",
-                    managementPort = (m["managementPort"] as? Number)?.toInt() ?: parsedVendor.defaultPort,
-                    webManagementPort = (m["webManagementPort"] as? Number)?.toInt() ?: 80,
-                    subnet = m["subnet"]?.toString()?.takeIf { it.isNotBlank() } ?: "10.10.1.0/24",
-                    source = m["source"]?.toString()?.takeIf { it.isNotBlank() } ?: "مزامنة سحابية",
-                    credentials = m["credentials"]?.toString()?.takeIf { it.isNotBlank() } ?: "admin"
-                )
-            }
-            if (restored.isNotEmpty()) {
-                val repo = networkRepository
+            val remoteTombstones = NetworkRepository.parseTombstonesMap(doc?.get("deletedDeviceTombstones"))
+            val restored = list.mapNotNull { NetworkRepository.parseCloudDeviceMap(it) }
+            if (restored.isNotEmpty() || remoteTombstones.isNotEmpty()) {
+                val repo = effectiveNetworkRepository
                 if (repo != null) {
-                    repo.mergeDevicesFromCloud(restored)
+                    repo.mergeDevicesFromCloud(restored, remoteTombstones)
                 } else {
                     val existing = effectiveDeviceDao?.getAllDevices() ?: emptyList()
                     val merged = com.example.domain.network.DeviceBackupMerger.smartMerge(
                         existing = existing,
                         incoming = restored,
-                        replaceExisting = false
+                        replaceExisting = false,
+                        deletedTombstones = remoteTombstones
                     )
                     effectiveDeviceDao?.insertAll(merged.mergedDevices)
                 }
@@ -1489,7 +1468,7 @@ class FirestoreSyncManager(
         if (!adapter.isAvailable()) return@withContext Result.failure(IllegalStateException("Firebase غير مهيأ"))
         try {
             val org = db.organizationDao().getOrganizationSync()
-            val conf = effectiveNetworkRepository?.config?.value ?: NetworkRepository(context).config.value
+            val conf = effectiveNetworkRepository?.config?.value ?: NetworkRepository.getInstance(context).config.value
             val payload = hashMapOf<String, Any?>(
                 "updatedAt" to System.currentTimeMillis(),
                 "networkConfig" to mapOf(

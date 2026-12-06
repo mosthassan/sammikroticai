@@ -200,7 +200,7 @@ object DeviceOutageWatchdog {
             _summary.value = _summary.value.copy(isCheckingNow = true, lastError = null)
 
             try {
-                val profilesRepo = RouterProfilesRepository(app)
+                val profilesRepo = RouterProfilesRepository.getInstance(app)
                 val profile = profilesRepo.activeProfile.value
                     ?: profilesRepo.profiles.value.firstOrNull { it.isActive }
                     ?: profilesRepo.profiles.value.firstOrNull { it.isDefault }
@@ -213,7 +213,7 @@ object DeviceOutageWatchdog {
                     )
                 }
 
-                val networkRepo = NetworkRepository(app)
+                val networkRepo = NetworkRepository.getInstance(app)
                 val client = MikrotikApiClient(
                     host = profile.host.trim(),
                     apiPort = profile.apiPort.takeIf { it > 0 } ?: 8728,

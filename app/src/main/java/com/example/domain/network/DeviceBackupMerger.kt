@@ -30,14 +30,16 @@ data class DeviceMergeResult(
     val skippedDuplicateCount: Int = 0,
     val invalidCount: Int = 0,
     val duplicateInFileCount: Int = 0,
+    val deletedCount: Int = 0,
     val networkName: String? = null
 ) {
-    val totalChangedCount: Int get() = addedCount + enrichedCount
+    val totalChangedCount: Int get() = addedCount + enrichedCount + deletedCount
 
     fun toArabicSummary(): String {
         val parts = mutableListOf<String>()
         if (addedCount > 0) parts.add("إضافة $addedCount جديد")
         if (enrichedCount > 0) parts.add("إكمال حقول $enrichedCount جهاز")
+        if (deletedCount > 0) parts.add("حذف $deletedCount جهاز")
         if (skippedDuplicateCount > 0) parts.add("تخطي $skippedDuplicateCount مكرر")
         if (invalidCount > 0) parts.add("تجاهل $invalidCount غير صالح")
         return if (parts.isEmpty()) "لا توجد تغييرات جديدة" else parts.joinToString(" • ")
@@ -94,6 +96,9 @@ object DeviceBackupMerger {
                 put("status", d.status.name)
                 put("source", d.source)
                 put("notes", d.notes)
+                if (d.updatedAtEpochMs > 0L) {
+                    put("updatedAtEpochMs", d.updatedAtEpochMs)
+                }
                 // Intentionally exclude credentials/password from portable JSON backups
             }
             array.put(obj)
@@ -166,10 +171,13 @@ object DeviceBackupMerger {
     }
 
     /**
-     * Non-destructive IP-keyed smart merge:
-     * - New IP -> added cleanly.
-     * - Existing IP -> preserves all existing user fields and ONLY fills blank/default fields.
-     * - Exact duplicate -> skipped cleanly.
+     * Non-destructive smart merge supporting:
+     * 1. Deletion tombstones ([deletedTombstones]) so deleted devices are never resurrected.
+     * 2. Primary matching by immutable device `id`, with fallback to `ipAddress` for legacy imports.
+     * 3. Timestamp precedence (`updatedAtEpochMs`) so newer edits (even IP/name/port/protocol changes)
+     *    are applied safely while strictly preserving local credentials/passwords when incoming is blank,
+     *    and older incoming snapshots never overwrite newer local edits.
+     * 4. Equal-timestamp fallback to [enrichExistingDevice] for lossless legacy JSON merges.
      */
     fun smartMerge(
         existing: List<NetworkDevice>,
@@ -177,13 +185,25 @@ object DeviceBackupMerger {
         replaceExisting: Boolean = false,
         invalidCount: Int = 0,
         duplicateInFileCount: Int = 0,
-        networkName: String? = null
+        networkName: String? = null,
+        deletedTombstones: Map<String, Long> = emptyMap()
     ): DeviceMergeResult {
+        fun isSuppressedByTombstone(device: NetworkDevice): Boolean {
+            val delTs = deletedTombstones[device.id.trim()] ?: return false
+            if (delTs <= 0L) return false
+            return device.updatedAtEpochMs <= delTs
+        }
+
         if (replaceExisting) {
             val deduped = LinkedHashMap<String, NetworkDevice>()
             var dupes = duplicateInFileCount
             var invalid = invalidCount
+            var deleted = 0
             for (d in incoming) {
+                if (isSuppressedByTombstone(d)) {
+                    deleted++
+                    continue
+                }
                 val ip = d.ipAddress.trim()
                 if (!IpConflictGuard.isValidIpv4(ip)) {
                     invalid++
@@ -203,18 +223,38 @@ object DeviceBackupMerger {
                 skippedDuplicateCount = dupes,
                 invalidCount = invalid,
                 duplicateInFileCount = duplicateInFileCount,
+                deletedCount = deleted,
                 networkName = networkName
             )
         }
 
-        val existingList = existing.toMutableList()
-        val ipToIndex = LinkedHashMap<String, Int>()
-        existingList.forEachIndexed { idx, d ->
-            val ip = d.ipAddress.trim()
-            if (ip.isNotBlank() && !ipToIndex.containsKey(ip)) {
-                ipToIndex[ip] = idx
+        val existingList = mutableListOf<NetworkDevice>()
+        var deletedCount = 0
+        for (d in existing) {
+            if (isSuppressedByTombstone(d)) {
+                deletedCount++
+            } else {
+                existingList.add(d)
             }
         }
+
+        val idToIndex = LinkedHashMap<String, Int>()
+        val ipToIndex = LinkedHashMap<String, Int>()
+        fun rebuildIndexes() {
+            idToIndex.clear()
+            ipToIndex.clear()
+            existingList.forEachIndexed { idx, d ->
+                val cleanId = d.id.trim()
+                if (cleanId.isNotBlank() && !idToIndex.containsKey(cleanId)) {
+                    idToIndex[cleanId] = idx
+                }
+                val ip = d.ipAddress.trim()
+                if (ip.isNotBlank() && !ipToIndex.containsKey(ip)) {
+                    ipToIndex[ip] = idx
+                }
+            }
+        }
+        rebuildIndexes()
 
         val newlyAdded = mutableListOf<NetworkDevice>()
         var addedCount = 0
@@ -222,30 +262,85 @@ object DeviceBackupMerger {
         var skippedDuplicates = 0
         var invalid = invalidCount
 
+        val seenIncomingIds = HashSet<String>()
         val seenIncomingIps = HashSet<String>()
         for (rawInc in incoming) {
+            if (isSuppressedByTombstone(rawInc)) {
+                skippedDuplicates++
+                continue
+            }
+            val cleanIncId = rawInc.id.trim()
             val ip = rawInc.ipAddress.trim()
             if (!IpConflictGuard.isValidIpv4(ip)) {
                 invalid++
                 continue
             }
-            if (!seenIncomingIps.add(ip)) {
-                skippedDuplicates++
-                continue
-            }
-            val inc = rawInc.copy(ipAddress = ip)
-            val existingIdx = ipToIndex[ip]
-            if (existingIdx != null) {
-                val current = existingList[existingIdx]
-                val (enriched, changed) = enrichExistingDevice(current, inc)
-                if (changed) {
-                    existingList[existingIdx] = enriched
-                    enrichedCount++
-                } else {
-                    skippedDuplicates++
+            val idMatchIdx = if (cleanIncId.isNotBlank()) idToIndex[cleanIncId] else null
+            val ipMatchIdx = ipToIndex[ip]
+            val matchedIdx = idMatchIdx ?: ipMatchIdx
+
+            if (matchedIdx != null) {
+                if (cleanIncId.isNotBlank()) seenIncomingIds.add(cleanIncId)
+                seenIncomingIps.add(ip)
+
+                val current = existingList[matchedIdx]
+                val curTs = current.updatedAtEpochMs
+                val incTs = rawInc.updatedAtEpochMs
+                val inc = rawInc.copy(ipAddress = ip)
+
+                when {
+                    incTs > 0L && incTs > curTs -> {
+                        val updated = applyNewerSnapshotPreservingSecrets(
+                            older = current,
+                            newer = inc
+                        )
+                        // Guard against another older entry occupying the newly assigned IP
+                        val collidingOtherIdx = ipToIndex[ip]?.takeIf { it != matchedIdx }
+                        if (collidingOtherIdx != null) {
+                            val other = existingList[collidingOtherIdx]
+                            if (other.updatedAtEpochMs < incTs) {
+                                existingList[matchedIdx] = updated.copy(
+                                    password = updated.password.ifBlank { other.password },
+                                    credentials = updated.credentials.ifBlank { other.credentials }
+                                )
+                                existingList.removeAt(collidingOtherIdx)
+                                rebuildIndexes()
+                            } else {
+                                // Other device owns this IP more recently; only merge non-IP fields or skip
+                                skippedDuplicates++
+                                continue
+                            }
+                        } else {
+                            existingList[matchedIdx] = updated
+                            rebuildIndexes()
+                        }
+                        enrichedCount++
+                    }
+                    curTs > 0L && curTs > incTs -> {
+                        // Local edit is strictly newer -> preserve local edit untouched
+                        skippedDuplicates++
+                    }
+                    else -> {
+                        val (enriched, changed) = enrichExistingDevice(current, inc)
+                        if (changed) {
+                            existingList[matchedIdx] = enriched
+                            enrichedCount++
+                        } else {
+                            skippedDuplicates++
+                        }
+                    }
                 }
             } else {
-                newlyAdded.add(inc)
+                if ((cleanIncId.isNotBlank() && !seenIncomingIds.add(cleanIncId)) || !seenIncomingIps.add(ip)) {
+                    skippedDuplicates++
+                    continue
+                }
+                val finalNew = if (cleanIncId.isBlank()) {
+                    rawInc.copy(id = UUID.randomUUID().toString(), ipAddress = ip)
+                } else {
+                    rawInc.copy(ipAddress = ip)
+                }
+                newlyAdded.add(finalNew)
                 addedCount++
             }
         }
@@ -258,6 +353,7 @@ object DeviceBackupMerger {
             skippedDuplicateCount = skippedDuplicates,
             invalidCount = invalid,
             duplicateInFileCount = duplicateInFileCount,
+            deletedCount = deletedCount,
             networkName = networkName
         )
     }
@@ -385,12 +481,54 @@ object DeviceBackupMerger {
                 channelWidth = newChannelWidth,
                 subnet = newSubnet,
                 notes = newNotes,
-                vendor = newVendor
+                vendor = newVendor,
+                password = existing.password.ifBlank { incoming.password },
+                credentials = existing.credentials.ifBlank { incoming.credentials }
             )
         } else {
             existing
         }
         return merged to changed
+    }
+
+    /**
+     * Applies a strictly newer device snapshot over an older local record while
+     * strictly preserving locally stored sensitive credentials (`password`, and `credentials`
+     * if incoming omitted it) plus local ping telemetry when the IP did not change.
+     */
+    private fun applyNewerSnapshotPreservingSecrets(
+        older: NetworkDevice,
+        newer: NetworkDevice
+    ): NetworkDevice {
+        val sameIp = older.ipAddress.trim().equals(newer.ipAddress.trim(), ignoreCase = true)
+        return older.copy(
+            id = older.id,
+            name = newer.name.ifBlank { older.name },
+            ipAddress = newer.ipAddress.trim().ifBlank { older.ipAddress },
+            deviceType = newer.deviceType,
+            vendor = newer.vendor,
+            macAddress = newer.macAddress.ifBlank { older.macAddress },
+            towerLocation = newer.towerLocation,
+            interfaceName = newer.interfaceName,
+            frequency = newer.frequency,
+            channelWidth = newer.channelWidth,
+            status = when {
+                !sameIp -> DeviceStatus.UNCHECKED
+                older.status != DeviceStatus.UNCHECKED -> older.status
+                else -> newer.status
+            },
+            pingLatencyMs = if (sameIp) older.pingLatencyMs else null,
+            lastCheckedTime = if (sameIp) older.lastCheckedTime else "لم يُفحص بعد",
+            notes = newer.notes,
+            model = newer.model,
+            managementPort = newer.managementPort,
+            webManagementPort = newer.webManagementPort,
+            subnet = newer.subnet,
+            source = newer.source.ifBlank { older.source },
+            credentials = newer.credentials.ifBlank { older.credentials },
+            password = older.password.ifBlank { newer.password },
+            updatedAtEpochMs = maxOf(older.updatedAtEpochMs, newer.updatedAtEpochMs)
+        )
     }
 
     private fun parseSingleDeviceObject(
@@ -446,6 +584,7 @@ object DeviceBackupMerger {
 
         val managementPort = safeOptInt(obj, "managementPort", "mgmtPort") ?: vendor.defaultPort
         val webPort = safeOptInt(obj, "webManagementPort", "webPort", "httpPort") ?: 80
+        val updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L)
 
         return NetworkDevice(
             id = id,
@@ -464,7 +603,8 @@ object DeviceBackupMerger {
             interfaceName = iface,
             status = mappedStatus,
             source = source,
-            notes = rawNotes
+            notes = rawNotes,
+            updatedAtEpochMs = updatedAtEpochMs
         )
     }
 

@@ -56,7 +56,7 @@ class ReportsViewModel(
     application: Application,
     private val db: AppDatabase = AppDatabase.getInstance(application),
     private val repository: AccountingRepository = AccountingRepository(db),
-    private val networkRepository: NetworkRepository = NetworkRepository(application),
+    private val networkRepository: NetworkRepository = NetworkRepository.getInstance(application),
     val statementsUseCase: FinancialStatementsUseCase = FinancialStatementsUseCase(db),
     val statementOfAccountUseCase: StatementOfAccountUseCase = StatementOfAccountUseCase(db),
     val backupRestoreUseCase: BackupRestoreUseCase = BackupRestoreUseCase(
