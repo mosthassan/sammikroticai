@@ -23,7 +23,8 @@ object RemoteSpectrumProvider {
         band: WifiBand,
         activeRole: AppUserRole,
         mainRouterProfile: RouterConnectionProfile? = null,
-        httpTransport: LanHttpTransport = PrivateLanHttpClient
+        httpTransport: LanHttpTransport = PrivateLanHttpClient,
+        preferredInterfaceOverride: String? = null
     ): Result<RemoteSpectrumResult> {
         if (!RoleAccessPolicy.canAccessRemoteSpectrum(activeRole)) {
             return Result.failure(
@@ -38,18 +39,26 @@ object RemoteSpectrumProvider {
 
         return try {
             PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
+            val safeOverride = preferredInterfaceOverride?.trim()?.takeIf { it.isNotBlank() }?.let {
+                PrivateIpGuard.requireSafeInterfaceName(it)
+            }
+            val effectiveTarget = if (safeOverride != null) {
+                target.copy(preferredInterface = safeOverride)
+            } else {
+                target
+            }
 
-            val result = when (target.vendor) {
+            val result = when (effectiveTarget.vendor) {
                 DeviceVendorProtocol.MIKROTIK_ROUTEROS -> {
                     MikrotikRemoteSpectrumAdapter.scan(
-                        target = target,
+                        target = effectiveTarget,
                         band = band,
                         durationMs = 3_500L
                     )
                 }
                 DeviceVendorProtocol.OPENWRT_KASDA -> {
                     OpenWrtUbusSpectrumAdapter.scan(
-                        target = target,
+                        target = effectiveTarget,
                         band = band,
                         mainRouterProfile = mainRouterProfile,
                         httpTransport = httpTransport
@@ -57,7 +66,7 @@ object RemoteSpectrumProvider {
                 }
                 DeviceVendorProtocol.UBIQUITI_AIROS -> {
                     UbiquitiAirOsSpectrumAdapter.scan(
-                        target = target,
+                        target = effectiveTarget,
                         band = band,
                         mainRouterProfile = mainRouterProfile,
                         httpTransport = httpTransport

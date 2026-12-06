@@ -72,6 +72,21 @@ class WifiScannerManager(private val context: Context) {
     }
 
     /**
+     * Queries OS Wi-Fi scan throttling status on Android 11+ (API 30+), falling back safely.
+     */
+    fun isScanThrottleEnabledCompat(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                wifiManager?.isScanThrottleEnabled == true
+            } catch (_: Throwable) {
+                true
+            }
+        } else {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        }
+    }
+
+    /**
      * Scans for WiFi Access Points and returns an explicit ScanState.
      * Strictly uses real hardware scan results with zero mock or fake telemetry.
      */

@@ -15,15 +15,21 @@ import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterProfilesRepository
 import com.example.data.network.SubnetRange
+import com.example.data.wifi.ChannelChangeHistoryStore
+import com.example.data.wifi.ChannelChangeRecord
 import com.example.data.wifi.ChannelRecommendation
 import com.example.data.wifi.ChannelRecommendationEngine
 import com.example.data.wifi.CurrentWifiConnection
+import com.example.data.wifi.NeighborApFilter
+import com.example.data.wifi.NeighborApSort
 import com.example.data.wifi.ScanRefreshInterval
 import com.example.data.wifi.ScanState
 import com.example.data.wifi.SignalHistoryPoint
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
+import com.example.data.wifi.WifiFrequencyHelper
 import com.example.data.wifi.WifiScannerManager
+import com.example.data.wifi.remote.PrivateIpGuard
 import com.example.data.wifi.remote.RemoteNoiseFloorSnapshot
 import com.example.data.wifi.remote.RemoteScanTarget
 import com.example.data.wifi.remote.RemoteSecretSanitizer
@@ -110,7 +116,16 @@ data class WifiSpectrumUiState(
     val selectedRemoteTarget: RemoteScanTarget? = null,
     val isRemoteScanning: Boolean = false,
     val remoteNoiseFloor: RemoteNoiseFloorSnapshot? = null,
-    val remoteErrorMessage: String? = null
+    val remoteErrorMessage: String? = null,
+    // Upgraded Spectrum Controls & Safe History/Rollback State
+    val selectedChannelWidthMhz: Int = 20,
+    val availableRemoteInterfaces: List<String> = emptyList(),
+    val selectedRemoteInterface: String = "",
+    val neighborFilter: NeighborApFilter = NeighborApFilter.ALL,
+    val neighborSort: NeighborApSort = NeighborApSort.SIGNAL_DESC,
+    val inspectedChannel: Int? = null,
+    val channelChangeHistory: List<ChannelChangeRecord> = emptyList(),
+    val latestRollbackCandidate: ChannelChangeRecord? = null
 )
 
 enum class WifiSpectrumViewTab(val titleAr: String, val titleEn: String) {
@@ -126,6 +141,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private val licenseManager = com.example.util.LicenseManager.getInstance(application)
     private val networkRepository = NetworkRepository.getInstance(application)
     private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
+    private val historyStore = ChannelChangeHistoryStore.getInstance(application)
 
     val networkDevices: StateFlow<List<NetworkDevice>> = networkRepository.devices
     val configuredSubnets: StateFlow<List<SubnetRange>> = networkRepository.subnets
@@ -143,21 +159,23 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
     private val initialRole = resolveActiveRole()
     private val initialRemoteTargets = buildRemoteTargets()
+    private val initialHistory = historyStore.records.value
 
     private val _uiState = MutableStateFlow(
         WifiSpectrumUiState(
             hasPermissions = scannerManager.hasRequiredPermissions(),
             isWifiEnabled = scannerManager.isWifiEnabled(),
+            isScanThrottlingEnabled = scannerManager.isScanThrottleEnabledCompat(),
             refreshInterval = if (licenseManager.isPro()) ScanRefreshInterval.SECONDS_5 else ScanRefreshInterval.MANUAL,
             remainingFreeScans = licenseManager.remainingFreeSpectrumScans(),
             isFreeQuotaExhausted = !licenseManager.canPerformWifiSpectrumScan(),
-            availableSectors = DeviceSortingAndSearch.sortNetworkDevices(
-                networkRepository.devices.value.filter { it.deviceType == DeviceType.ACCESS_POINT }
-            ),
+            availableSectors = buildEligibleSectors(),
             canUseRemoteSpectrum = RoleAccessPolicy.canAccessRemoteSpectrum(initialRole),
             remoteTargets = initialRemoteTargets,
             filteredRemoteTargets = initialRemoteTargets,
-            selectedRemoteTarget = initialRemoteTargets.firstOrNull()
+            selectedRemoteTarget = initialRemoteTargets.firstOrNull(),
+            channelChangeHistory = initialHistory,
+            latestRollbackCandidate = initialHistory.firstOrNull { it.canRollback }
         )
     )
     val uiState: StateFlow<WifiSpectrumUiState> = _uiState.asStateFlow()
@@ -177,10 +195,28 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                     refreshSectors()
                 }
         }
+        viewModelScope.launch {
+            historyStore.records.collect { records ->
+                _uiState.update { current ->
+                    current.copy(
+                        channelChangeHistory = records,
+                        latestRollbackCandidate = records.firstOrNull { it.canRollback }
+                    )
+                }
+            }
+        }
         checkPermissionsAndScan()
         if (licenseManager.isPro()) {
             startAutoRefreshLoop()
         }
+    }
+
+    private fun buildEligibleSectors(): List<NetworkDevice> {
+        val eligible = networkRepository.devices.value.filter {
+            it.deviceType in RemoteScanTarget.WIRELESS_ELIGIBLE_TYPES && it.ipAddress.isNotBlank()
+        }
+        val sorted = DeviceSortingAndSearch.sortNetworkDevices(eligible, DeviceSortOption.IP_ASC)
+        return sorted.sortedBy { if (it.deviceType == DeviceType.ACCESS_POINT) 0 else 1 }
     }
 
     suspend fun saveEditedRemoteDevice(device: NetworkDevice): DeviceSaveResult {
@@ -229,9 +265,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun refreshSectors() {
-        val sectors = DeviceSortingAndSearch.sortNetworkDevices(
-            networkRepository.devices.value.filter { it.deviceType == DeviceType.ACCESS_POINT }
-        )
+        val sectors = buildEligibleSectors()
         val targets = buildRemoteTargets()
         val canUseRemote = RoleAccessPolicy.canAccessRemoteSpectrum(resolveActiveRole())
         _uiState.update { current ->
@@ -386,9 +420,25 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update {
                 it.copy(
                     selectedRemoteTarget = target,
+                    availableRemoteInterfaces = listOfNotNull(target.preferredInterface.takeIf { iface -> iface.isNotBlank() }),
+                    selectedRemoteInterface = target.preferredInterface,
                     remoteErrorMessage = null
                 )
             }
+        }
+    }
+
+    fun selectRemoteInterface(interfaceName: String) {
+        val clean = interfaceName.trim()
+        if (clean.isBlank()) return
+        _uiState.update {
+            it.copy(
+                selectedRemoteInterface = clean,
+                remoteErrorMessage = null
+            )
+        }
+        if (_uiState.value.scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+            performRemoteScan()
         }
     }
 
@@ -416,6 +466,8 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
         remoteScanJob?.cancel()
         val requestedBand = _uiState.value.selectedBand
+        val requestedInterface = _uiState.value.selectedRemoteInterface
+            .takeIf { it.isNotBlank() && it in _uiState.value.availableRemoteInterfaces }
         remoteScanJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -430,7 +482,8 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                     target = target,
                     band = requestedBand,
                     activeRole = activeRole,
-                    mainRouterProfile = resolveActiveMainRouter()
+                    mainRouterProfile = resolveActiveMainRouter(),
+                    preferredInterfaceOverride = requestedInterface
                 )
 
                 result.onSuccess { spectrumResult ->
@@ -480,16 +533,30 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     ) {
         val effectiveBand = result.band
         val rawAps = result.accessPoints
-        val query = _uiState.value.searchQuery
-        val filtered = filterAndSortAps(rawAps, effectiveBand, query)
+        val currentState = _uiState.value
+        val effectiveWidth = clampWidthForBand(effectiveBand, currentState.selectedChannelWidthMhz)
+        val filtered = filterAndSortAps(
+            all = rawAps,
+            band = effectiveBand,
+            query = currentState.searchQuery,
+            filter = currentState.neighborFilter,
+            sort = currentState.neighborSort,
+            referenceChannel = result.noiseFloor.currentChannel,
+            referenceWidthMhz = result.noiseFloor.channelWidthMhz ?: effectiveWidth
+        )
         val recommendation = ChannelRecommendationEngine.evaluateBand(
             accessPoints = rawAps,
             band = effectiveBand,
-            excludedBssid = null
+            excludedBssid = null,
+            targetWidthMhz = effectiveWidth,
+            remoteNoiseFloor = result.noiseFloor
         )
         val selectedMeter = filtered.firstOrNull()
         val now = result.noiseFloor.scannedAtEpochMs
         val initialHistory = selectedMeter?.let { listOf(SignalHistoryPoint(now, it.rssiDbm)) } ?: emptyList()
+        val detectedList = result.detectedInterfaces
+            .ifEmpty { listOfNotNull(result.noiseFloor.interfaceName.takeIf { it.isNotBlank() }) }
+            .distinct()
 
         _uiState.update { current ->
             val filteredTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
@@ -506,8 +573,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 selectedRemoteTarget = selectedTarget,
                 isRemoteScanning = false,
                 isScanning = false,
-                scanState = if (rawAps.isNotEmpty()) ScanState.Ready(rawAps) else ScanState.Ready(emptyList()),
+                scanState = ScanState.Ready(rawAps),
                 selectedBand = effectiveBand,
+                selectedChannelWidthMhz = effectiveWidth,
                 allAccessPoints = rawAps,
                 filteredAccessPoints = filtered,
                 recommendation = recommendation,
@@ -518,6 +586,11 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 avgRssiDbm = selectedMeter?.rssiDbm ?: -60,
                 lastScanTime = now,
                 remoteNoiseFloor = result.noiseFloor,
+                availableRemoteInterfaces = detectedList,
+                selectedRemoteInterface = result.noiseFloor.interfaceName.ifBlank {
+                    detectedList.firstOrNull().orEmpty()
+                },
+                inspectedChannel = null,
                 remoteErrorMessage = null
             )
         }
@@ -544,6 +617,27 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    private fun clampWidthForBand(band: WifiBand, requestedWidth: Int): Int {
+        return when (band) {
+            WifiBand.BAND_2_4_GHZ -> if (requestedWidth >= 40) 40 else 20
+            WifiBand.BAND_5_GHZ -> when {
+                requestedWidth >= 80 -> 80
+                requestedWidth >= 40 -> 40
+                else -> 20
+            }
+        }
+    }
+
+    private fun resolveReferenceChannelAndWidth(state: WifiSpectrumUiState): Pair<Int?, Int> {
+        return if (state.scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+            val nf = state.remoteNoiseFloor
+            nf?.currentChannel to (nf?.channelWidthMhz ?: state.selectedChannelWidthMhz)
+        } else {
+            val ch = state.currentConnection.takeIf { it.isConnected && it.channel > 0 }?.channel
+            ch to state.selectedChannelWidthMhz
+        }
+    }
+
     fun setSelectedBand(band: WifiBand) {
         val current = _uiState.value
         if (current.scanSource == SpectrumScanSource.REMOTE_DEVICE) {
@@ -566,12 +660,26 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             } else {
                 null
             }
+            val effectiveWidth = clampWidthForBand(band, currentState.selectedChannelWidthMhz)
             val recommendation = ChannelRecommendationEngine.evaluateBand(
                 accessPoints = currentState.allAccessPoints,
                 band = band,
-                excludedBssid = excludedBssid
+                excludedBssid = excludedBssid,
+                targetWidthMhz = effectiveWidth,
+                remoteNoiseFloor = if (currentState.scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+                    currentState.remoteNoiseFloor
+                } else null
             )
-            val filtered = filterAndSortAps(currentState.allAccessPoints, band, currentState.searchQuery)
+            val (refCh, refWidth) = resolveReferenceChannelAndWidth(currentState)
+            val filtered = filterAndSortAps(
+                all = currentState.allAccessPoints,
+                band = band,
+                query = currentState.searchQuery,
+                filter = currentState.neighborFilter,
+                sort = currentState.neighborSort,
+                referenceChannel = refCh,
+                referenceWidthMhz = refWidth
+            )
             val selectedMeterAp = if (currentState.selectedApForMeter?.band != band) {
                 filtered.firstOrNull()
             } else {
@@ -580,10 +688,42 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
             currentState.copy(
                 selectedBand = band,
+                selectedChannelWidthMhz = effectiveWidth,
                 recommendation = recommendation,
                 filteredAccessPoints = filtered,
-                selectedApForMeter = selectedMeterAp
+                selectedApForMeter = selectedMeterAp,
+                inspectedChannel = null
             )
+        }
+    }
+
+    fun setChannelWidthMhz(widthMhz: Int) {
+        _uiState.update { currentState ->
+            val effectiveWidth = clampWidthForBand(currentState.selectedBand, widthMhz)
+            val excludedBssid = if (currentState.scanSource == SpectrumScanSource.LOCAL_PHONE) {
+                currentState.currentConnection.bssid
+            } else {
+                null
+            }
+            val recommendation = ChannelRecommendationEngine.evaluateBand(
+                accessPoints = currentState.allAccessPoints,
+                band = currentState.selectedBand,
+                excludedBssid = excludedBssid,
+                targetWidthMhz = effectiveWidth,
+                remoteNoiseFloor = if (currentState.scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+                    currentState.remoteNoiseFloor
+                } else null
+            )
+            currentState.copy(
+                selectedChannelWidthMhz = effectiveWidth,
+                recommendation = recommendation
+            )
+        }
+    }
+
+    fun setInspectedChannel(channel: Int?) {
+        _uiState.update { current ->
+            current.copy(inspectedChannel = if (current.inspectedChannel == channel) null else channel)
         }
     }
 
@@ -596,9 +736,56 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
     fun setSearchQuery(query: String) {
         _uiState.update { currentState ->
-            val filtered = filterAndSortAps(currentState.allAccessPoints, currentState.selectedBand, query)
+            val (refCh, refWidth) = resolveReferenceChannelAndWidth(currentState)
+            val filtered = filterAndSortAps(
+                all = currentState.allAccessPoints,
+                band = currentState.selectedBand,
+                query = query,
+                filter = currentState.neighborFilter,
+                sort = currentState.neighborSort,
+                referenceChannel = refCh,
+                referenceWidthMhz = refWidth
+            )
             currentState.copy(
                 searchQuery = query,
+                filteredAccessPoints = filtered
+            )
+        }
+    }
+
+    fun setNeighborFilter(filter: NeighborApFilter) {
+        _uiState.update { currentState ->
+            val (refCh, refWidth) = resolveReferenceChannelAndWidth(currentState)
+            val filtered = filterAndSortAps(
+                all = currentState.allAccessPoints,
+                band = currentState.selectedBand,
+                query = currentState.searchQuery,
+                filter = filter,
+                sort = currentState.neighborSort,
+                referenceChannel = refCh,
+                referenceWidthMhz = refWidth
+            )
+            currentState.copy(
+                neighborFilter = filter,
+                filteredAccessPoints = filtered
+            )
+        }
+    }
+
+    fun setNeighborSort(sort: NeighborApSort) {
+        _uiState.update { currentState ->
+            val (refCh, refWidth) = resolveReferenceChannelAndWidth(currentState)
+            val filtered = filterAndSortAps(
+                all = currentState.allAccessPoints,
+                band = currentState.selectedBand,
+                query = currentState.searchQuery,
+                filter = currentState.neighborFilter,
+                sort = sort,
+                referenceChannel = refCh,
+                referenceWidthMhz = refWidth
+            )
+            currentState.copy(
+                neighborSort = sort,
                 filteredAccessPoints = filtered
             )
         }
@@ -659,18 +846,30 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 else -> _uiState.value.allAccessPoints
             }
 
+            val currentState = _uiState.value
+            val currentWidth = clampWidthForBand(currentBand, currentState.selectedChannelWidthMhz)
             val recommendation = if (rawAps.isNotEmpty() || hasPerms && wifiEnabled) {
                 ChannelRecommendationEngine.evaluateBand(
                     accessPoints = rawAps,
                     band = currentBand,
-                    excludedBssid = currentConn.bssid
+                    excludedBssid = currentConn.bssid,
+                    targetWidthMhz = currentWidth,
+                    remoteNoiseFloor = null
                 )
             } else {
-                _uiState.value.recommendation
+                currentState.recommendation
             }
-            val filtered = filterAndSortAps(rawAps, currentBand, _uiState.value.searchQuery)
+            val filtered = filterAndSortAps(
+                all = rawAps,
+                band = currentBand,
+                query = currentState.searchQuery,
+                filter = currentState.neighborFilter,
+                sort = currentState.neighborSort,
+                referenceChannel = currentConn.takeIf { it.isConnected && it.channel > 0 }?.channel,
+                referenceWidthMhz = currentWidth
+            )
 
-            val currentSelected = _uiState.value.selectedApForMeter
+            val currentSelected = currentState.selectedApForMeter
             val updatedSelected = if (currentSelected != null) {
                 rawAps.find { it.bssid == currentSelected.bssid } ?: currentSelected
             } else {
@@ -678,7 +877,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             }
 
             val now = System.currentTimeMillis()
-            val newHistory = _uiState.value.signalHistory.toMutableList()
+            val newHistory = currentState.signalHistory.toMutableList()
             if (updatedSelected != null) {
                 newHistory.add(SignalHistoryPoint(now, updatedSelected.rssiDbm))
                 while (newHistory.size > 25) {
@@ -692,7 +891,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
 
             val remainingAfter = licenseManager.remainingFreeSpectrumScans()
             val quotaExhausted = !licenseManager.isPro() && remainingAfter <= 0
-            val sectors = networkRepository.devices.value.filter { it.deviceType == DeviceType.ACCESS_POINT }
+            val sectors = buildEligibleSectors()
 
             _uiState.update {
                 it.copy(
@@ -700,6 +899,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                     isScanning = false,
                     hasPermissions = hasPerms,
                     isWifiEnabled = wifiEnabled,
+                    isScanThrottlingEnabled = scannerManager.isScanThrottleEnabledCompat(),
                     allAccessPoints = rawAps,
                     filteredAccessPoints = filtered,
                     recommendation = recommendation,
@@ -718,8 +918,43 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    private fun resolvePreviousChannelAndFreq(device: NetworkDevice): Pair<Int?, Int?> {
+        val currentState = _uiState.value
+        val nf = currentState.remoteNoiseFloor
+        val targetMatches = nf != null && (
+            currentState.selectedRemoteTarget?.sourceDevice?.id == device.id ||
+                currentState.selectedRemoteTarget?.ipAddress?.trim() == device.ipAddress.trim()
+            )
+        if (targetMatches && nf != null && nf.currentChannel != null && nf.currentFrequencyMhz != null) {
+            return nf.currentChannel to nf.currentFrequencyMhz
+        }
+        val parsed = WifiFrequencyHelper.parseChannelAndFrequency(device.frequency)
+        if (parsed.first != null && parsed.second != null) {
+            return parsed
+        }
+        val latest = historyStore.records.value.firstOrNull { it.deviceId == device.id }
+        if (latest != null) {
+            return latest.newChannel to latest.newFrequencyMhz
+        }
+        return null to null
+    }
+
     fun applyChannelToSector(device: NetworkDevice, channel: Int, frequencyMhz: Int) {
         viewModelScope.launch {
+            val activeRole = resolveActiveRole()
+            if (!RoleAccessPolicy.canAccessRemoteSpectrum(activeRole)) {
+                _uiState.update {
+                    it.copy(
+                        channelApplyState = ChannelApplyUiState.Error(
+                            messageArabic = "تعديل ترددات الأجهزة حصري لمالك الشبكة (NETWORK_OWNER) فقط.",
+                            webUrl = "",
+                            frequencyCopyText = "$frequencyMhz"
+                        )
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update {
                 it.copy(
                     channelApplyState = ChannelApplyUiState.Applying(
@@ -730,21 +965,190 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 )
             }
 
+            val currentState = _uiState.value
+            val (prevCh, prevFreq) = resolvePreviousChannelAndFreq(device)
+            val targetBand = WifiFrequencyHelper.getBandForChannel(channel)
+            val effectiveInterface = if (currentState.selectedRemoteTarget?.sourceDevice?.id == device.id &&
+                currentState.selectedRemoteInterface.isNotBlank()
+            ) {
+                currentState.selectedRemoteInterface
+            } else {
+                device.interfaceName.ifBlank { null }
+            }
             val mainProfile = resolveActiveMainRouter()
 
             val result = ChannelApplierService.applyChannel(
                 device = device,
                 channel = channel,
                 frequencyMhz = frequencyMhz,
-                mainRouterProfile = mainProfile
+                mainRouterProfile = mainProfile,
+                preferredInterfaceOverride = effectiveInterface,
+                band = targetBand
             )
 
             when (result) {
                 is ChannelApplyResult.Success -> {
                     networkRepository.updateDeviceFrequency(device.id, result.updatedFrequencyLabel)
+                    historyStore.recordChange(
+                        ChannelChangeRecord(
+                            deviceId = device.id,
+                            deviceName = device.name.ifBlank { device.ipAddress },
+                            deviceIp = device.ipAddress.trim(),
+                            vendor = device.vendor,
+                            interfaceName = effectiveInterface.orEmpty(),
+                            band = targetBand,
+                            previousChannel = prevCh,
+                            previousFrequencyMhz = prevFreq,
+                            newChannel = channel,
+                            newFrequencyMhz = frequencyMhz,
+                            channelWidthMhz = currentState.selectedChannelWidthMhz,
+                            isRollback = false,
+                            transportSummary = device.vendor.labelArabic,
+                            statusMessage = result.messageArabic
+                        )
+                    )
                     refreshSectors()
                     _uiState.update {
                         it.copy(channelApplyState = ChannelApplyUiState.Success(result.messageArabic))
+                    }
+                }
+                is ChannelApplyResult.RequiresWebFallback -> {
+                    _uiState.update {
+                        it.copy(
+                            channelApplyState = ChannelApplyUiState.WebFallback(
+                                reasonArabic = result.reasonArabic,
+                                webUrl = result.webUrl,
+                                frequencyCopyText = result.frequencyCopyText
+                            )
+                        )
+                    }
+                }
+                is ChannelApplyResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            channelApplyState = ChannelApplyUiState.Error(
+                                messageArabic = result.messageArabic,
+                                webUrl = result.webUrl,
+                                frequencyCopyText = result.frequencyCopyText
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun rollbackChannelChange(record: ChannelChangeRecord) {
+        viewModelScope.launch {
+            val activeRole = resolveActiveRole()
+            if (!RoleAccessPolicy.canAccessRemoteSpectrum(activeRole)) {
+                _uiState.update {
+                    it.copy(
+                        channelApplyState = ChannelApplyUiState.Error(
+                            messageArabic = "التراجع عن القناة حصري لمالك الشبكة (NETWORK_OWNER) فقط.",
+                            webUrl = "",
+                            frequencyCopyText = ""
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val prevChannel = record.previousChannel
+            val prevFreq = record.previousFrequencyMhz
+            if (!record.canRollback || prevChannel == null || prevFreq == null) {
+                _uiState.update {
+                    it.copy(
+                        channelApplyState = ChannelApplyUiState.Error(
+                            messageArabic = "لا تتوفر قناة سابقة صالحة للتراجع عن هذا التغيير.",
+                            webUrl = "",
+                            frequencyCopyText = ""
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val safeIp = try {
+                PrivateIpGuard.requirePrivateIpv4(record.deviceIp)
+            } catch (sec: SecurityException) {
+                _uiState.update {
+                    it.copy(
+                        channelApplyState = ChannelApplyUiState.Error(
+                            messageArabic = sec.message
+                                ?: "تم رفض التراجع أمنياً: عنوان الجهاز ليس ضمن الشبكة المحلية الخاصة (RFC1918).",
+                            webUrl = "",
+                            frequencyCopyText = "$prevFreq"
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val device = networkRepository.devices.value.firstOrNull { it.id == record.deviceId }
+                ?: networkRepository.devices.value.firstOrNull { it.ipAddress.trim() == safeIp }
+
+            if (device == null) {
+                _uiState.update {
+                    it.copy(
+                        channelApplyState = ChannelApplyUiState.Error(
+                            messageArabic = "تعذر العثور على الجهاز '${record.deviceName}' في قائمة الأجهزة الحالية لتنفيذ التراجع.",
+                            webUrl = "",
+                            frequencyCopyText = "$prevFreq"
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(
+                    channelApplyState = ChannelApplyUiState.Applying(
+                        deviceName = device.name,
+                        channel = prevChannel,
+                        frequencyMhz = prevFreq
+                    )
+                )
+            }
+
+            val result = ChannelApplierService.applyChannel(
+                device = device,
+                channel = prevChannel,
+                frequencyMhz = prevFreq,
+                mainRouterProfile = resolveActiveMainRouter(),
+                preferredInterfaceOverride = record.interfaceName.ifBlank { null },
+                band = record.band
+            )
+
+            when (result) {
+                is ChannelApplyResult.Success -> {
+                    networkRepository.updateDeviceFrequency(device.id, result.updatedFrequencyLabel)
+                    val rollbackRec = historyStore.recordChange(
+                        ChannelChangeRecord(
+                            deviceId = device.id,
+                            deviceName = device.name.ifBlank { safeIp },
+                            deviceIp = safeIp,
+                            vendor = device.vendor,
+                            interfaceName = record.interfaceName,
+                            band = record.band,
+                            previousChannel = record.newChannel,
+                            previousFrequencyMhz = record.newFrequencyMhz,
+                            newChannel = prevChannel,
+                            newFrequencyMhz = prevFreq,
+                            channelWidthMhz = record.channelWidthMhz,
+                            isRollback = true,
+                            transportSummary = "تراجع آمن • ${device.vendor.labelArabic}",
+                            statusMessage = "تمت استعادة القناة السابقة CH $prevChannel ($prevFreq MHz)"
+                        )
+                    )
+                    historyStore.markRolledBack(record.id, rollbackRec.id)
+                    refreshSectors()
+                    _uiState.update {
+                        it.copy(
+                            channelApplyState = ChannelApplyUiState.Success(
+                                "تم التراجع بنجاح وإعادة (${device.name}) إلى القناة السابقة CH $prevChannel ($prevFreq MHz)."
+                            )
+                        )
                     }
                 }
                 is ChannelApplyResult.RequiresWebFallback -> {
@@ -880,20 +1284,81 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private fun filterAndSortAps(
         all: List<WifiAccessPoint>,
         band: WifiBand,
-        query: String
+        query: String,
+        filter: NeighborApFilter = NeighborApFilter.ALL,
+        sort: NeighborApSort = NeighborApSort.SIGNAL_DESC,
+        referenceChannel: Int? = null,
+        referenceWidthMhz: Int = 20
     ): List<WifiAccessPoint> {
-        return all
+        val base = all
             .filter { it.band == band }
-            .filter {
+            .filter { ap ->
                 if (query.isBlank()) true
-                else it.ssid.contains(query, ignoreCase = true) ||
-                    it.bssid.contains(query, ignoreCase = true) ||
-                    it.channel.toString() == query.trim()
+                else ap.ssid.contains(query, ignoreCase = true) ||
+                    ap.bssid.contains(query, ignoreCase = true) ||
+                    ap.channel.toString() == query.trim()
             }
-            .sortedByDescending { it.rssiDbm }
+            .filter { ap ->
+                when (filter) {
+                    NeighborApFilter.ALL -> true
+                    NeighborApFilter.WIDE_CHANNEL -> ap.channelWidthMhz >= 40
+                    NeighborApFilter.INTERFERING_WITH_CURRENT -> {
+                        if (referenceChannel == null || referenceChannel <= 0) true
+                        else classifyApInterference(ap, referenceChannel, referenceWidthMhz) != ApInterferenceRelation.CLEAR
+                    }
+                }
+            }
+
+        return when (sort) {
+            NeighborApSort.SIGNAL_DESC -> base.sortedByDescending { it.rssiDbm }
+            NeighborApSort.CHANNEL_ASC -> base.sortedWith(
+                compareBy<WifiAccessPoint> { it.channel }.thenByDescending { it.rssiDbm }
+            )
+            NeighborApSort.INTERFERENCE_DESC -> base.sortedWith(
+                compareByDescending<WifiAccessPoint> { ap ->
+                    val relBoost = when (classifyApInterference(ap, referenceChannel, referenceWidthMhz)) {
+                        ApInterferenceRelation.CO_CHANNEL -> 200
+                        ApInterferenceRelation.ADJACENT -> 100
+                        ApInterferenceRelation.CLEAR -> 0
+                    }
+                    relBoost + ap.rssiDbm
+                }.thenByDescending { it.rssiDbm }
+            )
+        }
     }
 
     companion object {
+        enum class ApInterferenceRelation(val labelAr: String) {
+            CO_CHANNEL("تطابق قناة"),
+            ADJACENT("تداخل مجاور"),
+            CLEAR("")
+        }
+
+        fun classifyApInterference(
+            ap: WifiAccessPoint,
+            referenceChannel: Int?,
+            referenceWidthMhz: Int = 20
+        ): ApInterferenceRelation {
+            if (referenceChannel == null || referenceChannel <= 0) return ApInterferenceRelation.CLEAR
+            if (ap.channel == referenceChannel) return ApInterferenceRelation.CO_CHANNEL
+
+            return if (ap.band == WifiBand.BAND_2_4_GHZ) {
+                val span = if (referenceWidthMhz >= 40 || ap.channelWidthMhz >= 40) 6 else 4
+                if (kotlin.math.abs(ap.channel - referenceChannel) <= span) {
+                    ApInterferenceRelation.ADJACENT
+                } else {
+                    ApInterferenceRelation.CLEAR
+                }
+            } else {
+                val refSpan = WifiFrequencyHelper.getSpanned5GhzChannels(referenceChannel, referenceWidthMhz)
+                val apSpan = WifiFrequencyHelper.getSpanned5GhzChannels(ap.channel, ap.channelWidthMhz)
+                if (apSpan.any { it in refSpan } || (ap.channelWidthMhz >= 40 && kotlin.math.abs(ap.channel - referenceChannel) == 4)) {
+                    ApInterferenceRelation.ADJACENT
+                } else {
+                    ApInterferenceRelation.CLEAR
+                }
+            }
+        }
         /**
          * Builds a strictly sanitized RF analysis prompt for Firebase AI Logic.
          * Guarantees zero device IPs, passwords, usernames, cookies, or session tokens are ever included.

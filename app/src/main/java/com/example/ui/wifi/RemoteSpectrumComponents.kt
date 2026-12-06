@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.CheckCircle
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Lock
@@ -38,8 +41,10 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -48,6 +53,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
@@ -77,9 +83,17 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.DeviceVendorProtocol
+import com.example.data.wifi.ChannelChangeRecord
+import com.example.data.wifi.ChannelRecommendation
+import com.example.data.wifi.CurrentWifiConnection
 import com.example.data.wifi.WifiBand
+import com.example.data.wifi.WifiFrequencyHelper
 import com.example.data.wifi.remote.NoiseFloorQuality
+import com.example.data.wifi.remote.PrivateIpGuard
 import com.example.data.wifi.remote.RemoteNoiseFloorSnapshot
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.example.data.wifi.remote.RemoteScanTarget
 import com.example.data.wifi.remote.RemoteScanTransportPath
 import com.example.data.wifi.remote.SpectrumScanSource
@@ -93,6 +107,265 @@ import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
+
+/**
+ * Unified top Spectrum & Radio Health Hero Card.
+ * Displays spectrum health, active radio telemetry, switchable interface pills when a device
+ * exposes multiple wireless radios, best recommended channel + 1-tap apply, and quick access
+ * to Channel Change History & Safe Rollback.
+ */
+@Composable
+fun SpectrumOverviewHeroCard(
+    scanSource: SpectrumScanSource,
+    selectedBand: WifiBand,
+    selectedWidthMhz: Int,
+    recommendation: ChannelRecommendation?,
+    remoteNoiseFloor: RemoteNoiseFloorSnapshot?,
+    currentConnection: CurrentWifiConnection,
+    availableRemoteInterfaces: List<String>,
+    selectedRemoteInterface: String,
+    detectedApCount: Int,
+    canApplyOrManageHistory: Boolean,
+    latestRollbackCandidate: ChannelChangeRecord?,
+    historyCount: Int,
+    onSelectInterface: (String) -> Unit,
+    onQuickApplyRecommended: (channel: Int, frequencyMhz: Int) -> Unit,
+    onOpenHistory: () -> Unit,
+    onRequestQuickRollback: (ChannelChangeRecord) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val healthLabel = when {
+        recommendation != null && recommendation.overallHealthLabel.isNotBlank() -> recommendation.overallHealthLabel
+        remoteNoiseFloor != null -> remoteNoiseFloor.quality.labelAr
+        else -> "جاهز للتحليل"
+    }
+    val healthColor = when {
+        recommendation?.congestionScore != null && recommendation.congestionScore <= 15 -> SemanticIncomeGreen
+        recommendation?.congestionScore != null && recommendation.congestionScore <= 40 -> BrandCyanPrimary
+        recommendation?.congestionScore != null && recommendation.congestionScore <= 65 -> Color(0xFFF59E0B)
+        recommendation != null -> SemanticExpenseRed
+        else -> BrandCyanPrimary
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("card_spectrum_overview_hero"),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.2.dp, healthColor.copy(alpha = 0.48f))
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.GraphicEq,
+                        contentDescription = null,
+                        tint = healthColor,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Column {
+                        Text(
+                            text = if (scanSource == SpectrumScanSource.REMOTE_DEVICE && remoteNoiseFloor != null) {
+                                remoteNoiseFloor.deviceName
+                            } else if (currentConnection.isConnected) {
+                                currentConnection.ssid
+                            } else {
+                                "ملخص حالة الطيف"
+                            },
+                            color = TextPrimaryDark,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${selectedBand.title} • عرض ${selectedWidthMhz}MHz • $detectedApCount شبكة مرصودة",
+                            color = TextSecondaryDark,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = healthColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, healthColor.copy(alpha = 0.55f))
+                ) {
+                    Text(
+                        text = healthLabel,
+                        color = healthColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            // Active Radio Interface Switcher when device exposes multiple radios (wlan1 / wlan2 / phy0-ap0)
+            if (scanSource == SpectrumScanSource.REMOTE_DEVICE && availableRemoteInterfaces.size > 1) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("row_remote_interface_switcher")
+                ) {
+                    items(availableRemoteInterfaces, key = { it }) { iface ->
+                        val active = iface.equals(selectedRemoteInterface, ignoreCase = true)
+                        CompactFilterPill(
+                            label = "واجهة $iface",
+                            selected = active,
+                            onClick = { onSelectInterface(iface) },
+                            testTagName = "chip_iface_$iface"
+                        )
+                    }
+                }
+            }
+
+            // Key Telemetry Strip + Recommended Channel Quick Action
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val activeCh = if (scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+                    remoteNoiseFloor?.currentChannel
+                } else {
+                    currentConnection.takeIf { it.isConnected && it.channel > 0 }?.channel
+                }
+                val activeFreq = if (scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+                    remoteNoiseFloor?.currentFrequencyMhz
+                } else {
+                    currentConnection.takeIf { it.isConnected && it.frequencyMhz > 0 }?.frequencyMhz
+                }
+
+                NoiseMetricTile(
+                    label = "القناة الحالية",
+                    value = activeCh?.let { "CH $it" + (activeFreq?.let { f -> " ($f)" } ?: "") } ?: "--",
+                    modifier = Modifier.weight(1f)
+                )
+                NoiseMetricTile(
+                    label = if (scanSource == SpectrumScanSource.REMOTE_DEVICE) "التشويش الحقيقي" else "قوة الإشارة",
+                    value = if (scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+                        remoteNoiseFloor?.noiseFloorDbm?.let { "$it dBm" } ?: "--"
+                    } else {
+                        if (currentConnection.isConnected) "${currentConnection.rssiDbm} dBm" else "--"
+                    },
+                    modifier = Modifier.weight(0.85f)
+                )
+                NoiseMetricTile(
+                    label = "أفضل توصية",
+                    value = recommendation?.let { "CH ${it.recommendedChannel} (${it.topRecommendedChannels.firstOrNull()?.starRating ?: "-"}★)" } ?: "--",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // Quick Actions Footer: 1-Tap Apply Best Channel + Channel History / Rollback
+            if (canApplyOrManageHistory && (recommendation != null || historyCount > 0)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (recommendation != null) {
+                        Button(
+                            onClick = {
+                                onQuickApplyRecommended(
+                                    recommendation.recommendedChannel,
+                                    recommendation.recommendedFrequencyMhz
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SemanticIncomeGreen,
+                                contentColor = Color.Black
+                            ),
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 40.dp)
+                                .testTag("btn_hero_quick_apply")
+                        ) {
+                            Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "تطبيق الأفضل CH ${recommendation.recommendedChannel}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (latestRollbackCandidate != null) {
+                        OutlinedButton(
+                            onClick = { onRequestQuickRollback(latestRollbackCandidate) },
+                            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.75f)),
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 40.dp)
+                                .testTag("btn_hero_safe_rollback")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Undo,
+                                contentDescription = "تراجع آمن",
+                                tint = Color(0xFFF59E0B),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "تراجع CH ${latestRollbackCandidate.previousChannel}",
+                                color = Color(0xFFF59E0B),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onOpenHistory,
+                        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 40.dp)
+                            .testTag("btn_open_channel_history")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = "سجل القنوات",
+                            tint = BrandCyanPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        if (historyCount > 0) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "$historyCount",
+                                color = BrandCyanPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Smart Source Switcher placed inside WifiSpectrumScreen:
@@ -919,7 +1192,7 @@ fun RemoteDeviceSelectorCard(
 }
 
 @Composable
-private fun CompactFilterPill(
+internal fun CompactFilterPill(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -1440,3 +1713,392 @@ private fun NoiseMetricTile(
         }
     }
 }
+
+/**
+ * Modal bottom sheet presenting the chronological log of applied channel changes
+ * with per-record safe rollback actions for eligible records.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChannelChangeHistorySheet(
+    records: List<ChannelChangeRecord>,
+    onDismiss: () -> Unit,
+    onRequestRollback: (ChannelChangeRecord) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val dateFormatter = remember {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = CyberDarkSurface,
+        contentColor = TextPrimaryDark
+    ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 18.dp)
+                    .testTag("sheet_channel_change_history"),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = null,
+                            tint = BrandCyanPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "سجل تغييرات القنوات والتراجع الآمن",
+                                color = TextPrimaryDark,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = "${records.size} عملية مسجلة محلياً (بدون حفظ أي كلمات مرور)",
+                                color = TextSecondaryDark,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "إغلاق",
+                            tint = TextSecondaryDark
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = CyberBorder)
+
+                if (records.isEmpty()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, CyberBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = null,
+                                tint = BrandCyanPrimary.copy(alpha = 0.6f),
+                                modifier = Modifier.size(34.dp)
+                            )
+                            Text(
+                                text = "لا توجد تغييرات قنوات مسجلة بعد",
+                                color = TextPrimaryDark,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = "عند تطبيق قناة جديدة على أي جهاز برج أو سيكتور سيظهر هنا سجل التغيير مع إمكانية التراجع الفوري للقناة السابقة.",
+                                color = TextSecondaryDark,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 440.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(records, key = { it.id }) { rec ->
+                            val isRolledBack = !rec.rolledBackByRecordId.isNullOrBlank()
+                            val badgeColor = when {
+                                rec.isRollback -> Color(0xFFF59E0B)
+                                isRolledBack -> TextMutedDark
+                                else -> SemanticIncomeGreen
+                            }
+                            val badgeLabel = when {
+                                rec.isRollback -> "عملية تراجع"
+                                isRolledBack -> "تم التراجع عنها"
+                                else -> "تغيير مطبق"
+                            }
+
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.35f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("card_history_record_${rec.id}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = rec.deviceName.ifBlank { rec.deviceIp },
+                                                color = TextPrimaryDark,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append(rec.deviceIp)
+                                                    append(" • ")
+                                                    append(rec.vendor.labelArabic)
+                                                    if (rec.interfaceName.isNotBlank()) {
+                                                        append(" • ")
+                                                        append(rec.interfaceName)
+                                                    }
+                                                },
+                                                color = TextSecondaryDark,
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = badgeColor.copy(alpha = 0.16f),
+                                            border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.5f))
+                                        ) {
+                                            Text(
+                                                text = badgeLabel,
+                                                color = badgeColor,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        val prevText = rec.previousChannel?.let { "CH $it" } ?: "--"
+                                        Text(
+                                            text = "$prevText ➔ CH ${rec.newChannel} (${rec.newFrequencyMhz} MHz • ${rec.channelWidthMhz}MHz)",
+                                            color = BrandCyanPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp
+                                        )
+                                        Text(
+                                            text = dateFormatter.format(Date(rec.timestampEpochMs)),
+                                            color = TextMutedDark,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+
+                                    if (rec.statusMessage.isNotBlank()) {
+                                        Text(
+                                            text = rec.statusMessage,
+                                            color = TextSecondaryDark,
+                                            fontSize = 10.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    if (rec.canRollback) {
+                                        OutlinedButton(
+                                            onClick = { onRequestRollback(rec) },
+                                            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.8f)),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 38.dp)
+                                                .testTag("btn_history_rollback_${rec.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Undo,
+                                                contentDescription = null,
+                                                tint = Color(0xFFF59E0B),
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "تراجع آمن إلى القناة السابقة CH ${rec.previousChannel} (${rec.previousFrequencyMhz} MHz)",
+                                                color = Color(0xFFF59E0B),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Confirmation modal shown before executing any remote channel rollback,
+ * displaying PrivateIpGuard verification and optional DFS radar warning.
+ */
+@Composable
+fun SafeRollbackConfirmDialog(
+    record: ChannelChangeRecord,
+    onConfirmRollback: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isPrivateIp = remember(record.deviceIp) {
+        PrivateIpGuard.isPrivateRfc1918Ipv4(record.deviceIp)
+    }
+    val prevChannel = record.previousChannel ?: 0
+    val prevFreq = record.previousFrequencyMhz ?: 0
+    val isTargetDfs = WifiFrequencyHelper.getBandForChannel(prevChannel) == WifiBand.BAND_5_GHZ &&
+        WifiFrequencyHelper.isDfsChannel(prevChannel)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CyberDarkSurface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Undo,
+                    contentDescription = null,
+                    tint = Color(0xFFF59E0B),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "تأكيد التراجع الآمن للقناة السابقة",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "سيتم إعادة (${record.deviceName} - ${record.deviceIp}) من القناة الحالية CH ${record.newChannel} إلى القناة السابقة CH $prevChannel ($prevFreq MHz).",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 18.sp
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isPrivateIp) SemanticIncomeGreen.copy(alpha = 0.12f) else SemanticExpenseRed.copy(alpha = 0.15f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPrivateIp) SemanticIncomeGreen.copy(alpha = 0.5f) else SemanticExpenseRed
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isPrivateIp) Icons.Default.Shield else Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = if (isPrivateIp) SemanticIncomeGreen else SemanticExpenseRed,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isPrivateIp) {
+                                "تم التحقق عبر PrivateIpGuard: العنوان ضمن شبكة LAN الخاصة (RFC1918)."
+                            } else {
+                                "تحذير أمني: العنوان ${record.deviceIp} خارج نطاق الشبكة الخاصة وسيُرفض تنفيذ التراجع."
+                            },
+                            color = if (isPrivateIp) SemanticIncomeGreen else SemanticExpenseRed,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                if (isTargetDfs) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Radar,
+                                contentDescription = null,
+                                tint = Color(0xFFF59E0B),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "تنبيه DFS: القناة السابقة CH $prevChannel تتطلب فحص رادار (CAC) لمدة 60 ثانية قد ينقطع فيها البث مؤقتاً.",
+                                color = Color(0xFFF59E0B),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "تنبيه: سيتم إعادة تشغيل واجهة الوايرلس لـ 5 ثوانٍ عند التراجع.",
+                    color = TextSecondaryDark,
+                    fontSize = 11.sp
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirmRollback,
+                enabled = isPrivateIp,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFF59E0B),
+                    contentColor = Color.Black
+                ),
+                modifier = Modifier.testTag("btn_confirm_safe_rollback")
+            ) {
+                Text("تأكيد التراجع الآن", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("إلغاء", color = Color.LightGray)
+            }
+        }
+    )
+}
+

@@ -1,5 +1,8 @@
 package com.example.data.network
 
+import com.example.data.wifi.WifiBand
+import com.example.data.wifi.remote.PrivateIpGuard
+import com.example.data.wifi.remote.RemoteSecretSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -25,17 +28,43 @@ sealed interface ChannelApplyResult {
 /**
  * Remote channel/frequency applier engine for ISP sectors and Access Points.
  *
+ * Security invariants enforced unconditionally:
+ * - Strict RFC1918 IPv4 enforcement via [PrivateIpGuard.requirePrivateIpv4] on target and router.
+ * - Strict wireless interface name allowlist via [PrivateIpGuard.requireSafeInterfaceName].
+ * - Zero secrets exposed in UI/error messages via [RemoteSecretSanitizer].
+ *
  * Supported protocols:
  * 1. MikroTik RouterOS -> RouterOS API (`/interface/wireless/set` or `/interface/wifi/set`).
  * 2. Ubiquiti airOS -> SSH via main MikroTik `/system/ssh-exec` updating `/tmp/system.cfg` + `cfgmtd` + `rc.softrestart`.
- * 3. OpenWrt / Kasda -> SSH via main MikroTik `/system/ssh-exec` running `uci set wireless.radio0.channel` + `wifi reload`.
- * 4. Generic Web / Missing SSH credentials -> Safe browser fallback (`http://<IP>`) + auto-copy frequency to clipboard.
+ * 3. OpenWrt / Kasda -> SSH via main MikroTik `/system/ssh-exec` running `uci set wireless.<radio>.channel` + `wifi reload`.
+ * 4. Generic Web / Missing SSH credentials -> Safe browser fallback (`http://<LAN_IP>`) + auto-copy frequency to clipboard.
  */
 object ChannelApplierService {
 
+    private val SAFE_RADIO_SECTION_REGEX = Regex("^radio[0-3]$")
+
+    fun resolveOpenWrtRadioSection(
+        band: WifiBand? = null,
+        preferredInterface: String? = null
+    ): String {
+        val iface = preferredInterface?.trim().orEmpty().lowercase()
+        return when {
+            iface.contains("radio1") || iface.contains("phy1") || iface.contains("wlan1") || iface.contains("rai") -> "radio1"
+            iface.contains("radio2") || iface.contains("phy2") || iface.contains("wlan2") -> "radio2"
+            iface.contains("radio0") || iface.contains("phy0") || iface.contains("wlan0") -> "radio0"
+            band == WifiBand.BAND_5_GHZ -> "radio1"
+            else -> "radio0"
+        }
+    }
+
     fun buildOpenWrtChannelCommand(channel: Int): String {
+        return buildOpenWrtChannelCommand(channel = channel, radioSection = "radio0")
+    }
+
+    fun buildOpenWrtChannelCommand(channel: Int, radioSection: String): String {
         val safeChannel = channel.coerceIn(1, 196)
-        return "uci set wireless.radio0.channel='$safeChannel' && uci commit wireless && wifi reload"
+        val cleanSection = radioSection.trim().lowercase().takeIf { SAFE_RADIO_SECTION_REGEX.matches(it) } ?: "radio0"
+        return "uci set wireless.$cleanSection.channel='$safeChannel' && uci commit wireless && wifi reload"
     }
 
     fun buildUbiquitiAirOsFrequencyCommand(frequencyMhz: Int): String {
@@ -63,7 +92,9 @@ object ChannelApplierService {
         device: NetworkDevice,
         channel: Int,
         frequencyMhz: Int,
-        mainRouterProfile: RouterConnectionProfile?
+        mainRouterProfile: RouterConnectionProfile?,
+        preferredInterfaceOverride: String? = null,
+        band: WifiBand? = null
     ): ChannelApplyResult = withContext(Dispatchers.IO) {
         val webUrl = buildDeviceWebUrl(device)
         val freqLabel = formatFrequencyLabel(channel, frequencyMhz)
@@ -72,9 +103,40 @@ object ChannelApplierService {
         if (device.ipAddress.isBlank()) {
             return@withContext ChannelApplyResult.Error(
                 messageArabic = "عنوان IP غير محدد لهذا الجهاز.",
-                webUrl = webUrl,
+                webUrl = "",
                 frequencyCopyText = copyText
             )
+        }
+
+        val safeDeviceIp = try {
+            PrivateIpGuard.requirePrivateIpv4(device.ipAddress)
+        } catch (sec: SecurityException) {
+            return@withContext ChannelApplyResult.Error(
+                messageArabic = sec.message
+                    ?: "تم رفض التطبيق أمنياً: يُسمح بتعديل القنوات فقط على عناوين الشبكة المحلية الخاصة (RFC1918).",
+                webUrl = "",
+                frequencyCopyText = copyText
+            )
+        }
+
+        val rawCandidateInterface = preferredInterfaceOverride?.trim().orEmpty()
+            .ifBlank {
+                device.interfaceName.trim().takeIf {
+                    it.isNotBlank() && !it.startsWith("bridge", ignoreCase = true)
+                }.orEmpty()
+            }
+        val safeInterfaceName = if (rawCandidateInterface.isNotBlank()) {
+            try {
+                PrivateIpGuard.requireSafeInterfaceName(rawCandidateInterface)
+            } catch (sec: SecurityException) {
+                return@withContext ChannelApplyResult.Error(
+                    messageArabic = sec.message ?: "اسم الواجهة اللاسلكية غير صالح أمنياً.",
+                    webUrl = webUrl,
+                    frequencyCopyText = copyText
+                )
+            }
+        } else {
+            null
         }
 
         when (device.vendor) {
@@ -101,19 +163,17 @@ object ChannelApplierService {
                     )
                 }
 
-                val apiPort = device.managementPort.takeIf { it in 1..65535 } ?: 8728
+                val apiPort = PrivateIpGuard.requireValidPort(device.managementPort, 8728)
                 val client = MikrotikApiClient(
-                    host = device.ipAddress.trim(),
+                    host = safeDeviceIp,
                     apiPort = apiPort,
-                    httpPort = device.webManagementPort.takeIf { it in 1..65535 } ?: 80,
+                    httpPort = PrivateIpGuard.requireValidPort(device.webManagementPort, 80),
                     username = effectiveUser,
                     password = effectivePassword
                 )
                 client.setWirelessFrequency(
                     frequencyMhz = frequencyMhz,
-                    preferredInterface = device.interfaceName.takeIf {
-                        it.isNotBlank() && !it.startsWith("bridge", ignoreCase = true)
-                    }
+                    preferredInterface = safeInterfaceName
                 ).fold(
                     onSuccess = { msg ->
                         ChannelApplyResult.Success(
@@ -122,8 +182,12 @@ object ChannelApplierService {
                         )
                     },
                     onFailure = { err ->
+                        val sanitized = RemoteSecretSanitizer.sanitizeErrorMessage(
+                            err,
+                            listOfNotNull(effectivePassword.takeIf { it.isNotBlank() })
+                        )
                         ChannelApplyResult.Error(
-                            messageArabic = "تعذر تطبيق التردد عبر MikroTik API: ${err.localizedMessage ?: "فشل الاتصال"}",
+                            messageArabic = "تعذر تطبيق التردد عبر MikroTik API: $sanitized",
                             webUrl = webUrl,
                             frequencyCopyText = copyText
                         )
@@ -151,23 +215,38 @@ object ChannelApplierService {
                     )
                 }
 
+                val safeRouterHost = try {
+                    PrivateIpGuard.requirePrivateIpv4(mainRouterProfile.host)
+                } catch (sec: SecurityException) {
+                    return@withContext ChannelApplyResult.Error(
+                        messageArabic = sec.message
+                            ?: "تم رفض الاتصال أمنياً: عنوان الراوتر الرئيسي يجب أن يكون ضمن الشبكة المحلية الخاصة (RFC1918).",
+                        webUrl = webUrl,
+                        frequencyCopyText = copyText
+                    )
+                }
+
                 val sshCommand = if (device.vendor == DeviceVendorProtocol.OPENWRT_KASDA) {
-                    buildOpenWrtChannelCommand(channel)
+                    val radioSection = resolveOpenWrtRadioSection(
+                        band = band ?: if (frequencyMhz >= 4900 || channel > 14) WifiBand.BAND_5_GHZ else WifiBand.BAND_2_4_GHZ,
+                        preferredInterface = safeInterfaceName
+                    )
+                    buildOpenWrtChannelCommand(channel = channel, radioSection = radioSection)
                 } else {
                     buildUbiquitiAirOsFrequencyCommand(frequencyMhz)
                 }
 
                 val routerClient = MikrotikApiClient(
-                    host = mainRouterProfile.host.trim(),
-                    apiPort = mainRouterProfile.apiPort.takeIf { it in 1..65535 } ?: 8728,
-                    httpPort = mainRouterProfile.webPort.takeIf { it in 1..65535 } ?: 80,
+                    host = safeRouterHost,
+                    apiPort = PrivateIpGuard.requireValidPort(mainRouterProfile.apiPort, 8728),
+                    httpPort = PrivateIpGuard.requireValidPort(mainRouterProfile.webPort, 80),
                     username = mainRouterProfile.username.ifBlank { "admin" },
                     password = mainRouterProfile.password
                 )
 
-                val sshPort = device.managementPort.takeIf { it in 1..65535 } ?: 22
+                val sshPort = PrivateIpGuard.requireValidPort(device.managementPort, 22)
                 routerClient.executeSshExecOnRouter(
-                    targetHost = device.ipAddress.trim(),
+                    targetHost = safeDeviceIp,
                     targetPort = sshPort,
                     targetUser = sshUser,
                     targetPassword = sshPass,
@@ -180,8 +259,15 @@ object ChannelApplierService {
                         )
                     },
                     onFailure = { err ->
+                        val sanitized = RemoteSecretSanitizer.sanitizeErrorMessage(
+                            err,
+                            listOfNotNull(
+                                sshPass.takeIf { it.isNotBlank() },
+                                mainRouterProfile.password.takeIf { it.isNotBlank() }
+                            )
+                        )
                         ChannelApplyResult.Error(
-                            messageArabic = "فشل تنفيذ أمر SSH على (${device.name}): ${err.localizedMessage ?: "تعذر الاتصال"}",
+                            messageArabic = "فشل تنفيذ أمر SSH على (${device.name}): $sanitized",
                             webUrl = webUrl,
                             frequencyCopyText = copyText
                         )

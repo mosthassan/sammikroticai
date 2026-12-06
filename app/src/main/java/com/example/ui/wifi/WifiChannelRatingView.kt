@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,11 +25,15 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -52,19 +58,24 @@ import com.example.data.wifi.ChannelRecommendation
 import com.example.data.wifi.ChannelScore
 import com.example.data.wifi.CurrentWifiConnection
 import com.example.data.wifi.WifiBand
+import com.example.data.wifi.WifiBandWidthOption
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCardElevated
+import com.example.ui.theme.CyberDarkSurface
 import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 
 /**
  * Arabic-localized Channel Rating View with:
  * - Current connection banner (no bottom text clipping)
+ * - Bandwidth width selector (20 / 40 / 80 MHz)
+ * - Interactive Channel Occupancy Heatmap with DFS badges & active channel outline
+ * - DFS / CAC Radar warning notice when DFS channels (52..144) are inspected or recommended
  * - Top 3 recommended channels in green capsules + 1-tap "تطبيق القناة على السيكتور ⚡" button
  * - AI RF Advisor trigger button "تحليل الذكاء الاصطناعي للترددات 🤖"
  * - 10-star rating table color-coded: Green (8-10), Gold (5-7), Red (1-4)
- * - "شبكتك الحالية" badge highlighting the user's currently connected channel row
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WifiChannelRatingView(
     recommendation: ChannelRecommendation?,
@@ -73,7 +84,12 @@ fun WifiChannelRatingView(
     selectedBand: WifiBand,
     onApplyChannelClick: (channel: Int, frequencyMhz: Int) -> Unit = { _, _ -> },
     onAiAdvisorClick: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    targetWidthMhz: Int = 20,
+    onSelectWidthMhz: (Int) -> Unit = {},
+    remoteCurrentChannel: Int? = null,
+    inspectedChannel: Int? = null,
+    onChannelInspected: (Int?) -> Unit = {}
 ) {
     val scores = recommendation?.allChannelScores ?: emptyList()
     val top3 = remember(recommendation) {
@@ -84,6 +100,14 @@ fun WifiChannelRatingView(
 
     var selectedChannelForApply by remember(top3) {
         mutableStateOf(top3.firstOrNull())
+    }
+
+    val widthOptions = remember(selectedBand) {
+        if (selectedBand == WifiBand.BAND_2_4_GHZ) {
+            listOf(WifiBandWidthOption.WIDTH_20, WifiBandWidthOption.WIDTH_40)
+        } else {
+            listOf(WifiBandWidthOption.WIDTH_20, WifiBandWidthOption.WIDTH_40, WifiBandWidthOption.WIDTH_80)
+        }
     }
 
     Card(
@@ -99,13 +123,13 @@ fun WifiChannelRatingView(
                 .fillMaxWidth()
                 .padding(14.dp)
         ) {
-            // 1. Current Connection Header Banner (Arabic, generous padding, zero clipping)
+            // 1. Current Connection Header Banner (Local Wi-Fi telemetry)
             if (currentConnection.isConnected) {
                 CurrentConnectionBanner(currentConnection = currentConnection)
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // 2. Top 3 Recommended Channels Green Capsules + 1-Tap Apply & AI RF Advisor
+            // 2. Width Selector & Recommended Capsules
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -123,11 +147,44 @@ fun WifiChannelRatingView(
                         fontSize = 13.sp
                     )
                     Text(
-                        text = "${selectedBand.title} • 20 MHz",
+                        text = "${selectedBand.title} • ${targetWidthMhz} MHz",
                         color = BrandCyanPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp
                     )
+                }
+
+                // 20 / 40 / 80 MHz Bandwidth selector chips
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "عرض القناة:",
+                        color = Color.LightGray,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    widthOptions.forEach { opt ->
+                        val active = targetWidthMhz == opt.mhz
+                        FilterChip(
+                            selected = active,
+                            onClick = { onSelectWidthMhz(opt.mhz) },
+                            label = {
+                                Text(
+                                    text = opt.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = BrandCyanPrimary.copy(alpha = 0.22f),
+                                selectedLabelColor = BrandCyanPrimary
+                            ),
+                            modifier = Modifier.testTag("chip_width_${opt.mhz}")
+                        )
+                    }
                 }
 
                 if (top3.isNotEmpty()) {
@@ -151,7 +208,10 @@ fun WifiChannelRatingView(
                                     color = if (isSelected) Color(0xFF00E676) else SemanticIncomeGreen.copy(alpha = 0.65f)
                                 ),
                                 modifier = Modifier
-                                    .clickable { selectedChannelForApply = score }
+                                    .clickable {
+                                        selectedChannelForApply = score
+                                        onChannelInspected(score.channel)
+                                    }
                                     .testTag("pill_recommended_ch_${score.channel}")
                             ) {
                                 Row(
@@ -171,6 +231,14 @@ fun WifiChannelRatingView(
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 12.sp
                                     )
+                                    if (score.isDfs) {
+                                        Text(
+                                            text = "DFS",
+                                            color = Color(0xFFF59E0B),
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    }
                                     Text(
                                         text = "${score.starRating}/10",
                                         color = Color.White.copy(alpha = 0.85f),
@@ -179,6 +247,42 @@ fun WifiChannelRatingView(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                // DFS / CAC Notice when active selection or top recommendation uses DFS channels (52..144)
+                val showDfsNotice = selectedBand == WifiBand.BAND_5_GHZ && (
+                    selectedChannelForApply?.isDfs == true ||
+                        recommendation?.hasDfsRecommendation == true
+                    )
+                if (showDfsNotice) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFF59E0B).copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("banner_dfs_radar_notice")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Radar,
+                                contentDescription = null,
+                                tint = Color(0xFFF59E0B),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = recommendation?.dfsNoticeArabic
+                                    ?: "قنوات DFS (52-144) تتطلب فحص رادار (CAC 60 ثانية) قبل عودة البث عند التطبيق.",
+                                color = Color(0xFFFFD54F),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
                         }
                     }
                 }
@@ -214,7 +318,11 @@ fun WifiChannelRatingView(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "تطبيق القناة على السيكتور ⚡",
+                            text = if (targetToApply != null) {
+                                "تطبيق CH ${targetToApply.channel} ⚡"
+                            } else {
+                                "تطبيق القناة على السيكتور ⚡"
+                            },
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -247,6 +355,88 @@ fun WifiChannelRatingView(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+            }
+
+            // 2.5. Interactive Channel Occupancy Heatmap
+            if (scores.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "خريطة إشغال القنوات الحرارية (اضغط لاختيار قناة)",
+                    color = Color.LightGray,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("channel_occupancy_heatmap")
+                ) {
+                    scores.forEach { score ->
+                        val isActiveChannel = (currentConnection.isConnected && currentConnection.channel == score.channel) ||
+                            (remoteCurrentChannel != null && remoteCurrentChannel == score.channel)
+                        val isSelected = selectedChannelForApply?.channel == score.channel ||
+                            inspectedChannel == score.channel
+
+                        val heatColor = when {
+                            score.starRating >= 8 -> SemanticIncomeGreen
+                            score.starRating >= 5 -> Color(0xFFF59E0B)
+                            else -> SemanticExpenseRed
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = heatColor.copy(alpha = if (isSelected) 0.28f else 0.14f),
+                            border = BorderStroke(
+                                width = if (isSelected || isActiveChannel) 1.5.dp else 1.dp,
+                                color = when {
+                                    isActiveChannel -> BrandCyanPrimary
+                                    isSelected -> Color.White
+                                    else -> heatColor.copy(alpha = 0.5f)
+                                }
+                            ),
+                            modifier = Modifier
+                                .clickable {
+                                    selectedChannelForApply = score
+                                    onChannelInspected(score.channel)
+                                }
+                                .testTag("heatmap_ch_${score.channel}")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = "${score.channel}",
+                                        color = if (isActiveChannel) BrandCyanPrimary else Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    )
+                                    if (score.isDfs) {
+                                        Text(
+                                            text = "DFS",
+                                            color = Color(0xFFF59E0B),
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 8.sp
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (score.coChannelCount > 0) "${score.coChannelCount} شبك" else "${score.starRating}★",
+                                    color = heatColor,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -306,7 +496,7 @@ fun WifiChannelRatingView(
                     color = Color.LightGray,
                     fontWeight = FontWeight.Bold,
                     fontSize = 11.sp,
-                    modifier = Modifier.width(96.dp)
+                    modifier = Modifier.width(102.dp)
                 )
 
                 Spacer(modifier = Modifier.width(6.dp))
@@ -330,12 +520,21 @@ fun WifiChannelRatingView(
 
             // 5. Channel Rating Rows
             scores.forEach { score ->
-                val isCurrentNetworkChannel = currentConnection.isConnected &&
+                val isLocalCurrent = currentConnection.isConnected &&
                     currentConnection.channel == score.channel
+                val isRemoteCurrent = remoteCurrentChannel != null &&
+                    remoteCurrentChannel == score.channel
+                val isRowSelected = selectedChannelForApply?.channel == score.channel
+
                 ChannelRatingRowItem(
                     score = score,
-                    isCurrentNetworkChannel = isCurrentNetworkChannel,
-                    onClick = { selectedChannelForApply = score }
+                    isCurrentNetworkChannel = isLocalCurrent || isRemoteCurrent,
+                    currentBadgeLabel = if (isRemoteCurrent && !isLocalCurrent) "قناة الجهاز" else "شبكتك الحالية",
+                    isSelectedForApply = isRowSelected,
+                    onClick = {
+                        selectedChannelForApply = score
+                        onChannelInspected(score.channel)
+                    }
                 )
             }
         }
@@ -441,7 +640,7 @@ private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
                 )
             }
 
-            // Line 3: IP Address & Link Speed (padded cleanly to prevent clipping)
+            // Line 3: IP Address & Link Speed
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -482,6 +681,8 @@ private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
 private fun ChannelRatingRowItem(
     score: ChannelScore,
     isCurrentNetworkChannel: Boolean,
+    currentBadgeLabel: String = "شبكتك الحالية",
+    isSelectedForApply: Boolean = false,
     onClick: () -> Unit
 ) {
     val starColor = when {
@@ -490,10 +691,10 @@ private fun ChannelRatingRowItem(
         else -> SemanticExpenseRed
     }
 
-    val rowBackground = if (isCurrentNetworkChannel) {
-        BrandCyanPrimary.copy(alpha = 0.12f)
-    } else {
-        Color.Transparent
+    val rowBackground = when {
+        isCurrentNetworkChannel -> BrandCyanPrimary.copy(alpha = 0.14f)
+        isSelectedForApply -> Color.White.copy(alpha = 0.06f)
+        else -> Color.Transparent
     }
 
     Row(
@@ -516,12 +717,12 @@ private fun ChannelRatingRowItem(
 
         Spacer(modifier = Modifier.width(6.dp))
 
-        // 2. Channel Number + optional "شبكتك الحالية" badge
-        Column(modifier = Modifier.width(96.dp)) {
+        // 2. Channel Number + optional "شبكتك الحالية" / "DFS" badge
+        Column(modifier = Modifier.width(102.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "${score.channelWidthMhz}MHz",
-                    color = Color.White.copy(alpha = 0.78f),
+                    text = "${score.channelWidthMhz}M",
+                    color = Color.White.copy(alpha = 0.72f),
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -532,6 +733,15 @@ private fun ChannelRatingRowItem(
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.sp
                 )
+                if (score.isDfs) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "DFS",
+                        color = Color(0xFFF59E0B),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
             }
             if (isCurrentNetworkChannel) {
                 Spacer(modifier = Modifier.height(2.dp))
@@ -542,7 +752,7 @@ private fun ChannelRatingRowItem(
                     modifier = Modifier.testTag("badge_current_network_channel")
                 ) {
                     Text(
-                        text = "شبكتك الحالية",
+                        text = currentBadgeLabel,
                         color = BrandCyanPrimary,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,

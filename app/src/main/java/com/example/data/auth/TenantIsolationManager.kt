@@ -59,7 +59,9 @@ object TenantIsolationManager {
         "card_templates.json.bak",
         "card_batches.json",
         "card_batches.json.bak",
-        "card_batch_injection_state.log"
+        "card_batch_injection_state.log",
+        "channel_change_history.json",
+        "channel_change_history.json.bak"
     )
 
     private val TENANT_DIRS = listOf(
@@ -219,6 +221,7 @@ object TenantIsolationManager {
         runCatching { routerProfilesRepository?.resetForNewTenant() }
         runCatching { cardStudioRepository?.resetForNewTenant() }
         runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
+        runCatching { com.example.data.wifi.ChannelChangeHistoryStore.peekInstanceOrNull()?.clearAllForTenant() }
 
         // 4. Delete any leftover tenant JSON files and directories
         TENANT_JSON_FILES.forEach { fileName ->

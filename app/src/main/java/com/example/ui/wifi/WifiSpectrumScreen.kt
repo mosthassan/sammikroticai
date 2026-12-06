@@ -15,6 +15,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -36,9 +40,11 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
@@ -51,6 +57,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiFind
 import com.example.data.network.NetworkDevice
+import com.example.data.network.OuiVendorLookup
 import com.example.data.wifi.ScanState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -92,10 +99,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.network.DeviceSaveResult
+import com.example.data.wifi.ChannelChangeRecord
 import com.example.data.wifi.ChannelRating
+import com.example.data.wifi.NeighborApFilter
+import com.example.data.wifi.NeighborApSort
 import com.example.data.wifi.ScanRefreshInterval
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
+import com.example.data.wifi.WifiFrequencyHelper
 import com.example.data.wifi.WifiSecurityType
 import com.example.data.wifi.remote.SpectrumScanSource
 import com.example.ui.components.AddEditDeviceDialog
@@ -129,8 +140,17 @@ fun WifiSpectrumScreen(
     var showSectorPickerDialog by remember { mutableStateOf(false) }
     var selectedSectorForConfirm by remember { mutableStateOf<NetworkDevice?>(null) }
     var deviceToQuickEdit by remember { mutableStateOf<NetworkDevice?>(null) }
+    var showChannelHistorySheet by remember { mutableStateOf(false) }
+    var pendingRollbackRecord by remember { mutableStateOf<ChannelChangeRecord?>(null) }
 
     val isRemoteMode = uiState.scanSource == SpectrumScanSource.REMOTE_DEVICE && uiState.canUseRemoteSpectrum
+    val activeReferenceChannel = remember(isRemoteMode, uiState.remoteNoiseFloor, uiState.currentConnection) {
+        if (isRemoteMode) {
+            uiState.remoteNoiseFloor?.currentChannel
+        } else {
+            uiState.currentConnection.takeIf { it.isConnected && it.channel > 0 }?.channel
+        }
+    }
     val remainingFreeScans = if (isPro) Int.MAX_VALUE else licenseManager.remainingFreeSpectrumScans()
     val isBlurLocked = !isRemoteMode && !isPro && remainingFreeScans <= 0 && !uiState.isScanning
 
@@ -175,6 +195,32 @@ fun WifiSpectrumScreen(
                     onSelectSource = { viewModel.setScanSource(it) }
                 )
             }
+        }
+
+        // 0.25 Unified Spectrum & Radio Health Overview Hero Card
+        item {
+            SpectrumOverviewHeroCard(
+                scanSource = uiState.scanSource,
+                selectedBand = uiState.selectedBand,
+                selectedWidthMhz = uiState.selectedChannelWidthMhz,
+                recommendation = uiState.recommendation,
+                remoteNoiseFloor = if (isRemoteMode) uiState.remoteNoiseFloor else null,
+                currentConnection = uiState.currentConnection,
+                availableRemoteInterfaces = if (isRemoteMode) uiState.availableRemoteInterfaces else emptyList(),
+                selectedRemoteInterface = uiState.selectedRemoteInterface,
+                detectedApCount = uiState.filteredAccessPoints.size,
+                canApplyOrManageHistory = uiState.canUseRemoteSpectrum,
+                latestRollbackCandidate = uiState.latestRollbackCandidate,
+                historyCount = uiState.channelChangeHistory.size,
+                onSelectInterface = { viewModel.selectRemoteInterface(it) },
+                onQuickApplyRecommended = { ch, freqMhz ->
+                    pendingApplyChannel = ch to freqMhz
+                    viewModel.refreshSectors()
+                    showSectorPickerDialog = true
+                },
+                onOpenHistory = { showChannelHistorySheet = true },
+                onRequestQuickRollback = { record -> pendingRollbackRecord = record }
+            )
         }
 
         // 0.5. Remote Device Selector & Real Noise Floor Card when Remote Mode is active
@@ -556,7 +602,7 @@ fun WifiSpectrumScreen(
             }
         }
 
-        // View 1: Channel Rating View (Arabic localized + 1-Tap Apply + AI RF Advisor)
+        // View 1: Channel Rating View (Arabic localized + 1-Tap Apply + AI RF Advisor + Heatmap + Width Selector)
         if (uiState.selectedViewTab == WifiSpectrumViewTab.CHANNEL_RATING) {
             item {
                 WifiChannelRatingView(
@@ -571,7 +617,12 @@ fun WifiSpectrumScreen(
                     },
                     onAiAdvisorClick = {
                         viewModel.analyzeSpectrumWithAi()
-                    }
+                    },
+                    targetWidthMhz = uiState.selectedChannelWidthMhz,
+                    onSelectWidthMhz = { width -> viewModel.setChannelWidthMhz(width) },
+                    remoteCurrentChannel = if (isRemoteMode) uiState.remoteNoiseFloor?.currentChannel else null,
+                    inspectedChannel = uiState.inspectedChannel,
+                    onChannelInspected = { ch -> viewModel.setInspectedChannel(ch) }
                 )
             }
         }
@@ -703,6 +754,10 @@ fun WifiSpectrumScreen(
                         band = uiState.selectedBand,
                         recommendation = uiState.recommendation,
                         selectedAp = uiState.selectedApForMeter,
+                        noiseFloorDbm = if (isRemoteMode) uiState.remoteNoiseFloor?.noiseFloorDbm else null,
+                        currentChannel = activeReferenceChannel,
+                        inspectedChannel = uiState.inspectedChannel,
+                        onSelectChannel = { ch -> viewModel.setInspectedChannel(ch) },
                         modifier = Modifier.testTag("wifi_spectrum_canvas")
                     )
                 }
@@ -751,9 +806,9 @@ fun WifiSpectrumScreen(
         // View 4 or General Search Bar & Detected APs List
         if (uiState.selectedViewTab == WifiSpectrumViewTab.ACCESS_POINTS || uiState.selectedViewTab == WifiSpectrumViewTab.CHANNEL_RATING) {
 
-        // 6. Search Bar & AP Scan List
+        // 6. Search Bar, Interference Filters, Sort Pills & AP Scan List
         item {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -773,9 +828,33 @@ fun WifiSpectrumScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                    if (uiState.canUseRemoteSpectrum) {
+                        OutlinedButton(
+                            onClick = { showChannelHistorySheet = true },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .heightIn(min = 32.dp)
+                                .testTag("btn_ap_header_history")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = null,
+                                tint = BrandCyanPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "سجل القنوات (${uiState.channelChangeHistory.size})",
+                                color = BrandCyanPrimary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
 
                 OutlinedTextField(
                     value = uiState.searchQuery,
@@ -794,6 +873,49 @@ fun WifiSpectrumScreen(
                         .fillMaxWidth()
                         .testTag("input_search_wifi_aps")
                 )
+
+                // Quick Interference & Channel Width Filter Pills
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("row_neighbor_ap_filters")
+                ) {
+                    items(NeighborApFilter.entries, key = { it.name }) { filterOption ->
+                        CompactFilterPill(
+                            label = filterOption.labelAr,
+                            selected = uiState.neighborFilter == filterOption,
+                            onClick = { viewModel.setNeighborFilter(filterOption) },
+                            testTagName = "chip_ap_filter_${filterOption.name.lowercase()}"
+                        )
+                    }
+                }
+
+                // Neighbor AP Sort Pills
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("row_neighbor_ap_sort")
+                ) {
+                    item {
+                        Icon(
+                            imageVector = Icons.Default.FilterList,
+                            contentDescription = "ترتيب",
+                            tint = Color.LightGray,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    items(NeighborApSort.entries, key = { it.name }) { sortOption ->
+                        CompactFilterPill(
+                            label = sortOption.labelAr,
+                            selected = uiState.neighborSort == sortOption,
+                            onClick = { viewModel.setNeighborSort(sortOption) },
+                            testTagName = "chip_ap_sort_${sortOption.name.lowercase()}"
+                        )
+                    }
+                }
             }
         }
 
@@ -824,6 +946,8 @@ fun WifiSpectrumScreen(
                         Text(
                             text = if (uiState.searchQuery.isNotBlank())
                                 "لا توجد شبكات مطابقة لعبارة البحث \"${uiState.searchQuery}\""
+                            else if (uiState.neighborFilter != NeighborApFilter.ALL)
+                                "لا توجد شبكات ضمن فلتر \"${uiState.neighborFilter.labelAr}\""
                             else
                                 "لم يتم العثور على أي شبكات لاسلكية محيطة في نطاق ${uiState.selectedBand.title}",
                             style = MaterialTheme.typography.bodyMedium,
@@ -837,15 +961,25 @@ fun WifiSpectrumScreen(
                             fontSize = 11.sp,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
-                        Button(
-                            onClick = { viewModel.performScan() },
-                            colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.testTag("btn_empty_rescan")
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("إعادة الفحص المباشر", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        if (uiState.neighborFilter != NeighborApFilter.ALL) {
+                            OutlinedButton(
+                                onClick = { viewModel.setNeighborFilter(NeighborApFilter.ALL) },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, BrandCyanPrimary)
+                            ) {
+                                Text("عرض جميع الشبكات", color = BrandCyanPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Button(
+                                onClick = { viewModel.performScan() },
+                                colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.testTag("btn_empty_rescan")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("إعادة الفحص المباشر", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -853,11 +987,23 @@ fun WifiSpectrumScreen(
         } else {
             items(
                 items = uiState.filteredAccessPoints,
-                key = { it.bssid }
+                key = { "${it.bssid}_${it.frequencyMhz}" }
             ) { ap ->
+                val isOccupancyMarker = WifiFrequencyHelper.isMikrotikOccupancyMarker(ap)
+                val vendorName = if (!isOccupancyMarker) {
+                    OuiVendorLookup.lookupVendor(ap.bssid).takeIf { it != OuiVendorLookup.UNKNOWN_VENDOR_AR }
+                } else null
+                val interferenceRelation = WifiSpectrumViewModel.classifyApInterference(
+                    ap = ap,
+                    referenceChannel = activeReferenceChannel,
+                    referenceWidthMhz = uiState.selectedChannelWidthMhz
+                )
                 AccessPointCard(
                     ap = ap,
-                    isSelected = uiState.selectedApForMeter?.bssid == ap.bssid,
+                    isSelected = uiState.selectedApForMeter?.bssid == ap.bssid && uiState.selectedApForMeter?.frequencyMhz == ap.frequencyMhz,
+                    vendorName = vendorName,
+                    interferenceRelation = interferenceRelation,
+                    isMikrotikOccupancyMarker = isOccupancyMarker,
                     onSelectForMeter = { viewModel.selectApForMeter(ap) }
                 )
             }
@@ -1099,10 +1245,12 @@ fun WifiSpectrumScreen(
         )
     }
 
-    // 2. Confirmation Warning Dialog ("سيتم إعادة تشغيل الوايرلس لـ 5 ثوانٍ")
+    // 2. Confirmation Warning Dialog ("سيتم إعادة تشغيل الوايرلس لـ 5 ثوانٍ" + DFS CAC notice)
     val confirmSector = selectedSectorForConfirm
     if (confirmSector != null && applyTarget != null) {
         val (targetCh, targetFreq) = applyTarget
+        val isTargetDfs = WifiFrequencyHelper.getBandForChannel(targetCh) == WifiBand.BAND_5_GHZ &&
+            WifiFrequencyHelper.isDfsChannel(targetCh)
         AlertDialog(
             onDismissRequest = { selectedSectorForConfirm = null },
             containerColor = CyberDarkSurface,
@@ -1136,6 +1284,34 @@ fun WifiSpectrumScreen(
                         color = Color.LightGray,
                         fontSize = 12.sp
                     )
+                    if (isTargetDfs) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Radar,
+                                    contentDescription = null,
+                                    tint = Color(0xFFF59E0B),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "تحذير DFS: القناة $targetCh تتطلب فحص رادار CAC لمدة 60 ثانية قد ينقطع فيها البث مؤقتاً قبل عودة العميل.",
+                                    color = Color(0xFFF59E0B),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1461,12 +1637,41 @@ fun WifiSpectrumScreen(
             onDismiss = { deviceToQuickEdit = null }
         )
     }
+
+    // 6. Channel Change History Sheet
+    if (showChannelHistorySheet) {
+        ChannelChangeHistorySheet(
+            records = uiState.channelChangeHistory,
+            onDismiss = { showChannelHistorySheet = false },
+            onRequestRollback = { rec ->
+                showChannelHistorySheet = false
+                pendingRollbackRecord = rec
+            }
+        )
+    }
+
+    // 7. Safe Rollback Confirmation Dialog (PrivateIpGuard + DFS notice)
+    pendingRollbackRecord?.let { rollbackRec ->
+        SafeRollbackConfirmDialog(
+            record = rollbackRec,
+            onConfirmRollback = {
+                val targetRec = rollbackRec
+                pendingRollbackRecord = null
+                viewModel.rollbackChannelChange(targetRec)
+            },
+            onDismiss = { pendingRollbackRecord = null }
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AccessPointCard(
     ap: WifiAccessPoint,
     isSelected: Boolean,
+    vendorName: String?,
+    interferenceRelation: WifiSpectrumViewModel.Companion.ApInterferenceRelation,
+    isMikrotikOccupancyMarker: Boolean,
     onSelectForMeter: () -> Unit
 ) {
     val signalColor = when {
@@ -1474,6 +1679,11 @@ private fun AccessPointCard(
         ap.rssiDbm >= -70 -> BrandCyanPrimary
         ap.rssiDbm >= -82 -> Color(0xFFFFB300)
         else -> SemanticExpenseRed
+    }
+    val borderColor = when {
+        isSelected -> signalColor
+        isMikrotikOccupancyMarker -> Color(0xFFF59E0B).copy(alpha = 0.45f)
+        else -> BrandCyanPrimary.copy(alpha = 0.15f)
     }
 
     Card(
@@ -1485,10 +1695,7 @@ private fun AccessPointCard(
             containerColor = if (isSelected) CyberDarkCardElevated.copy(alpha = 0.9f) else CyberDarkCardElevated
         ),
         shape = RoundedCornerShape(12.dp),
-        border = androidx.compose.foundation.BorderStroke(
-            if (isSelected) 1.5.dp else 1.dp,
-            if (isSelected) signalColor else BrandCyanPrimary.copy(alpha = 0.15f)
-        )
+        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor)
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
@@ -1504,13 +1711,16 @@ private fun AccessPointCard(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
-                            .background(signalColor.copy(alpha = 0.15f)),
+                            .background(
+                                if (isMikrotikOccupancyMarker) Color(0xFFF59E0B).copy(alpha = 0.15f)
+                                else signalColor.copy(alpha = 0.15f)
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Wifi,
+                            imageVector = if (isMikrotikOccupancyMarker) Icons.Default.Sensors else Icons.Default.Wifi,
                             contentDescription = null,
-                            tint = signalColor,
+                            tint = if (isMikrotikOccupancyMarker) Color(0xFFF59E0B) else signalColor,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -1535,11 +1745,13 @@ private fun AccessPointCard(
                             )
                         }
                         Text(
-                            text = ap.bssid,
+                            text = if (vendorName != null) "${ap.bssid} • $vendorName" else ap.bssid,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -1562,18 +1774,36 @@ private fun AccessPointCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Badges row: Channel, Frequency, Width, Security
+            // Wrapping Badges + Action Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Bottom
             ) {
-                ApBadge(text = "القناة ${ap.channel}", color = BrandCyanPrimary)
-                ApBadge(text = "${ap.frequencyMhz} MHz", color = Color(0xFF80D8FF))
-                ApBadge(text = "${ap.channelWidthMhz} MHz", color = Color(0xFFB388FF))
-                ApBadge(text = ap.securityType.displayName, color = Color(0xFFFFAB40))
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    ApBadge(text = "القناة ${ap.channel}", color = BrandCyanPrimary)
+                    ApBadge(text = "${ap.frequencyMhz} MHz", color = Color(0xFF80D8FF))
+                    ApBadge(text = "${ap.channelWidthMhz} MHz", color = Color(0xFFB388FF))
+                    if (isMikrotikOccupancyMarker) {
+                        ApBadge(text = "قياس إشغال MikroTik", color = Color(0xFFF59E0B))
+                    } else {
+                        ApBadge(text = ap.securityType.displayName, color = Color(0xFFFFAB40))
+                    }
+                    if (!vendorName.isNullOrBlank()) {
+                        ApBadge(text = vendorName, color = Color(0xFF4DD0E1))
+                    }
+                    if (interferenceRelation == WifiSpectrumViewModel.Companion.ApInterferenceRelation.CO_CHANNEL) {
+                        ApBadge(text = interferenceRelation.labelAr, color = SemanticExpenseRed)
+                    } else if (interferenceRelation == WifiSpectrumViewModel.Companion.ApInterferenceRelation.ADJACENT) {
+                        ApBadge(text = interferenceRelation.labelAr, color = Color(0xFFF59E0B))
+                    }
+                }
 
-                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Button(
                     onClick = onSelectForMeter,
@@ -1581,8 +1811,9 @@ private fun AccessPointCard(
                         containerColor = if (isSelected) signalColor else CyberDarkSurface
                     ),
                     shape = RoundedCornerShape(6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier
-                        .height(28.dp)
+                        .heightIn(min = 32.dp)
                         .testTag("btn_select_meter_${ap.bssid.replace(":", "")}")
                 ) {
                     Text(

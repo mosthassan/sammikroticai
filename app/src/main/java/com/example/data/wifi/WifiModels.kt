@@ -59,6 +59,24 @@ enum class ChannelRating(val label: String) {
     CONGESTED("مزدحمة - تداخل مرتفع")
 }
 
+enum class WifiBandWidthOption(val mhz: Int, val label: String) {
+    WIDTH_20(20, "20 MHz"),
+    WIDTH_40(40, "40 MHz"),
+    WIDTH_80(80, "80 MHz")
+}
+
+enum class NeighborApFilter(val labelAr: String) {
+    ALL("الكل"),
+    INTERFERING_WITH_CURRENT("متداخلة مع قناتي"),
+    WIDE_CHANNEL("عرض 40+ MHz")
+}
+
+enum class NeighborApSort(val labelAr: String) {
+    SIGNAL_DESC("الأقوى إشارة"),
+    CHANNEL_ASC("رقم القناة"),
+    INTERFERENCE_DESC("الأكثر تأثيراً")
+}
+
 /**
  * Evaluation score for an individual channel
  */
@@ -73,7 +91,10 @@ data class ChannelScore(
     val rating: ChannelRating,
     val starRating: Int = 10,
     val channelWidthMhz: Int = 20,
-    val bestChannelRecommendation: Boolean = false
+    val bestChannelRecommendation: Boolean = false,
+    val isDfs: Boolean = false,
+    val segmentLabel: String = "",
+    val effectiveNoiseFloorDbm: Int? = null
 ) {
     val totalApCount: Int
         get() = coChannelCount
@@ -90,7 +111,11 @@ data class ChannelRecommendation(
     val congestionScore: Int, // 0 to 100% (lower is cleaner)
     val rationale: String,
     val allChannelScores: List<ChannelScore>,
-    val topRecommendedChannels: List<ChannelScore> = emptyList()
+    val topRecommendedChannels: List<ChannelScore> = emptyList(),
+    val targetWidthMhz: Int = 20,
+    val hasDfsRecommendation: Boolean = false,
+    val dfsNoticeArabic: String? = null,
+    val overallHealthLabel: String = ""
 )
 
 /**
