@@ -288,7 +288,7 @@ object QrCodeGenerator {
                 writeVersionInfo(candidate, dim, spec.version)
             }
             val penalty = computeMaskPenalty(candidate)
-            if (penalty < bestPenalty) {
+            if (bestMatrix == null || penalty < bestPenalty) {
                 bestPenalty = penalty
                 bestMask = mask
                 bestMatrix = candidate
@@ -300,7 +300,7 @@ object QrCodeGenerator {
             size = dim,
             maskPattern = bestMask,
             quietZoneModules = quietZoneModules.coerceAtLeast(ISO_QUIET_ZONE_MODULES),
-            modules = bestMatrix!!
+            modules = bestMatrix ?: throw IllegalStateException("Failed to build QR bit matrix")
         )
     }
 

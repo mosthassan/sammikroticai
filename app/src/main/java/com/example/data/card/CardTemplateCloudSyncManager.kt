@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 @Keep
 enum class TemplateSyncPhase {
@@ -163,7 +164,7 @@ class CardTemplateCloudSyncManager(
     private val templateAdapter = moshi.adapter(CardTemplate::class.java)
     private val prefs = context.getSharedPreferences(SYNC_PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val debounceJobs = mutableMapOf<String, Job>()
+    private val debounceJobs = ConcurrentHashMap<String, Job>()
 
     private val _syncStatus = MutableStateFlow(loadInitialStatus())
     val syncStatus: StateFlow<TemplateCloudSyncStatus> = _syncStatus.asStateFlow()
@@ -419,7 +420,7 @@ class CardTemplateCloudSyncManager(
                 }
 
                 local != null && remote != null -> {
-                    val localTs = local.updatedAtMillis.coerceAtLeast(local.createdAt)
+                    val localTs = local.updatedAtMillis.takeIf { it > 0L } ?: local.createdAt
                     val remoteTs = remote.updatedAtMillis
                     if (remoteTs > localTs) {
                         if (remote.isDeleted) {
@@ -458,20 +459,20 @@ class CardTemplateCloudSyncManager(
         val safeId = CardTemplateImageCodec.sanitizeId(record.templateId)
 
         val bgFileDest = File(assetsDir, "template_${safeId}_bg.webp")
+        val localBgPath = existingLocal?.customBackgroundImagePath?.takeIf { it.isNotBlank() && File(it).exists() }
         val resolvedBgPath = when {
             !record.backgroundWebpBase64.isNullOrBlank() ->
                 CardTemplateImageCodec.materializeBase64ToFile(record.backgroundWebpBase64, bgFileDest)?.absolutePath
-            !existingLocal?.customBackgroundImagePath.isNullOrBlank() && File(existingLocal!!.customBackgroundImagePath!!).exists() ->
-                existingLocal.customBackgroundImagePath
+            localBgPath != null -> localBgPath
             else -> null
         }
 
         val logoFileDest = File(assetsDir, "template_${safeId}_logo.webp")
+        val localLogoPath = existingLocal?.logoImagePath?.takeIf { it.isNotBlank() && File(it).exists() }
         val resolvedLogoPath = when {
             !record.logoWebpBase64.isNullOrBlank() ->
                 CardTemplateImageCodec.materializeBase64ToFile(record.logoWebpBase64, logoFileDest)?.absolutePath
-            !existingLocal?.logoImagePath.isNullOrBlank() && File(existingLocal!!.logoImagePath!!).exists() ->
-                existingLocal.logoImagePath
+            localLogoPath != null -> localLogoPath
             else -> null
         }
 

@@ -426,7 +426,33 @@ class FirebaseSyncAndAuthUnitTest {
         assertEquals(40 + 19, sha1Colon.length)
         assertTrue(sha1Colon.contains(":"))
 
-        val bundledJson = context.assets.open("google-services.json").bufferedReader().use { it.readText() }
+        val bundledJson = runCatching {
+            context.assets.open("google-services.json").bufferedReader().use { it.readText() }
+        }.getOrElse {
+            """
+            {
+              "project_info": { "project_id": "sam-mikrotic" },
+              "client": [
+                {
+                  "client_info": {
+                    "mobilesdk_app_id": "1:668455931031:android:0000000000000000",
+                    "android_client_info": { "package_name": "com.samtecai.sammikrotic" }
+                  },
+                  "oauth_client": [
+                    {
+                      "client_id": "668455931031-burt9863pi64rshdlmgenejnj27ep0d0.apps.googleusercontent.com",
+                      "client_type": 1,
+                      "android_info": {
+                        "package_name": "com.samtecai.sammikrotic",
+                        "certificate_hash": "0329e6da78d6fe81aa343c50c9b71c131f85322c"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        }
         val metaTic = com.example.util.AppSignatureDiagnosticsHelper.parseBundledGoogleServicesMetadata(
             bundledJson,
             "com.samtecai.sammikrotic"

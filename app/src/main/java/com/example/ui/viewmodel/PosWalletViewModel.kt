@@ -506,9 +506,6 @@ class PosWalletViewModel(
             )
             if (res.isSuccess) {
                 val session = res.getOrThrow()
-                authManager.buildCloudBindingForSession(session)?.let { binding ->
-                    syncManager.bindUserEmailIdentityToCloud(binding)
-                }
                 val pid = session.boundPartyId
                 if (!pid.isNullOrBlank()) {
                     val firebaseUid = runCatching {
@@ -526,6 +523,9 @@ class PosWalletViewModel(
                     )
                     linkRes.getOrNull()?.let { link ->
                         authManager.upsertLinkedPosNetworkAndSwitch(link)
+                    }
+                    authManager.buildCloudBindingForSession(session)?.let { binding ->
+                        syncManager.bindUserEmailIdentityToCloud(binding)
                     }
                     onLoadStatementOfAccount(pid, AccountConstants.ACCOUNTS_RECEIVABLE, null, null)
                     syncPartyVerificationsWithCloud(pid)
@@ -2388,5 +2388,15 @@ class PosWalletViewModel(
         workScope.launch {
             sharedUserMessage.emit("↩️ تم التراجع وإرجاع الكرت (${current.code}) إلى الرصيد المتاح دون خصم")
         }
+    }
+
+    fun release() {
+        stopPosPortalSnapshotRealtimeSync()
+        syncManager.detachWalletRealtimeListeners()
+    }
+
+    override fun onCleared() {
+        release()
+        super.onCleared()
     }
 }

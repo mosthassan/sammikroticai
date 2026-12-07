@@ -10,9 +10,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import androidx.core.util.AtomicFile
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 @Keep
@@ -316,7 +318,17 @@ class RouterProfilesRepository(context: Context) {
             }
             array.put(obj)
         }
-        profilesFile.writeText(array.toString(2))
+        val atomic = AtomicFile(profilesFile)
+        var fos: java.io.FileOutputStream? = null
+        try {
+            fos = atomic.startWrite()
+            fos.write(array.toString(2).toByteArray(StandardCharsets.UTF_8))
+            fos.flush()
+            atomic.finishWrite(fos)
+        } catch (e: Exception) {
+            if (fos != null) atomic.failWrite(fos)
+            throw e
+        }
     }
 
     companion object {

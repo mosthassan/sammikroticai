@@ -290,10 +290,21 @@ class RulesSimulatingFirestoreAdapter(
                     val reqRole = merged["role"] as? String ?: ""
                     val reqNet = merged["networkId"] as? String ?: ""
                     val netUnclaimedOrSelf = docs.keys.none { it.startsWith("users/$reqNet/") } || reqNet == uid
+                    val posCode = merged["posCode"] as? String ?: ""
+                    val codeDoc = if (posCode.isNotBlank()) docs["access_codes_index/$posCode"] else null
+                    val validPosCode = codeDoc != null &&
+                        (codeDoc["isActive"] as? Boolean) == true &&
+                        codeDoc["role"]?.toString() == "POS_MERCHANT" &&
+                        codeDoc["networkId"]?.toString() == reqNet &&
+                        codeDoc["partyId"]?.toString() == (merged["partyId"] as? String ?: "")
+                    val reqParty = merged["partyId"] as? String ?: ""
                     val roleAllowed = when (reqRole) {
                         "NETWORK_OWNER" -> !isCallerSubordinateRole() && netUnclaimedOrSelf
                         "DISTRIBUTOR_AGENT" -> isAuthorizedAgentOfNetwork(reqNet)
-                        "POS_MERCHANT" -> true
+                        "POS_MERCHANT" -> isLinkedPosForParty(reqNet, reqParty) ||
+                            uid == reqNet ||
+                            isAuthorizedAgentOfNetwork(reqNet) ||
+                            validPosCode
                         else -> false
                     }
                     if (sanitized != emailKey || tokenEmail == null || tokenEmail != docEmail || !roleAllowed) {
@@ -321,7 +332,26 @@ class RulesSimulatingFirestoreAdapter(
                 val targetUid = segments[1]
                 val netId = segments[3]
                 val uid = authUid ?: throw SecurityException("PERMISSION_DENIED: unauthenticated write to $cleanPath")
-                if (uid != targetUid || merged["networkId"] != netId) {
+                val reqParty = merged["partyId"] as? String ?: ""
+                val reqCode = merged["accessCode"] as? String ?: ""
+                val codeDoc = if (reqCode.isNotBlank()) docs["access_codes_index/$reqCode"] else null
+                val validByCode = codeDoc != null &&
+                    (codeDoc["isActive"] as? Boolean) == true &&
+                    codeDoc["role"]?.toString() == "POS_MERCHANT" &&
+                    codeDoc["networkId"]?.toString() == netId &&
+                    codeDoc["partyId"]?.toString() == reqParty
+                val email = authEmailLower()
+                val dirDoc = if (email != null) docs["global_role_directory/$email"] else null
+                val validByDir = dirDoc != null &&
+                    (dirDoc["isActive"] as? Boolean) == true &&
+                    dirDoc["role"]?.toString() == "POS_MERCHANT" &&
+                    dirDoc["networkId"]?.toString() == netId &&
+                    dirDoc["partyId"]?.toString() == reqParty
+                val validDeactivate = existing != null &&
+                    (merged["isActive"] as? Boolean) == false &&
+                    merged["networkId"] == existing["networkId"] &&
+                    merged["partyId"] == existing["partyId"]
+                if (uid != targetUid || merged["networkId"] != netId || reqParty.isBlank() || (!validByCode && !validByDir && !validDeactivate)) {
                     throw SecurityException("PERMISSION_DENIED: linked_pos_networks write rule failed for $cleanPath")
                 }
             }

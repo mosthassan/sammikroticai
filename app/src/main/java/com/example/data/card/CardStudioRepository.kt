@@ -208,17 +208,20 @@ class CardStudioRepository(
                     logoImageBase64 = null
                 )
             }
-        } else if (!resolved.logoImagePath.isNullOrBlank()) {
-            val currentLogo = File(resolved.logoImagePath!!)
-            if (!currentLogo.exists()) {
-                resolved = if (expectedLogoFile.exists() && expectedLogoFile.length() > 0L) {
-                    resolved.copy(logoImagePath = expectedLogoFile.absolutePath)
-                } else {
-                    resolved.copy(logoImagePath = null)
+        } else {
+            val existingLogoPath = resolved.logoImagePath?.takeIf { it.isNotBlank() }
+            if (existingLogoPath != null) {
+                val currentLogo = File(existingLogoPath)
+                if (!currentLogo.exists()) {
+                    resolved = if (expectedLogoFile.exists() && expectedLogoFile.length() > 0L) {
+                        resolved.copy(logoImagePath = expectedLogoFile.absolutePath)
+                    } else {
+                        resolved.copy(logoImagePath = null)
+                    }
                 }
+            } else if (expectedLogoFile.exists() && expectedLogoFile.length() > 0L) {
+                resolved = resolved.copy(logoImagePath = expectedLogoFile.absolutePath)
             }
-        } else if (expectedLogoFile.exists() && expectedLogoFile.length() > 0L) {
-            resolved = resolved.copy(logoImagePath = expectedLogoFile.absolutePath)
         }
 
         return resolved

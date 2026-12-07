@@ -1,7 +1,7 @@
 # Google Play Data Safety Declaration & Permissions Mapping
 **Application Name:** SamMikrotik (سام ميكروتك)  
-**Package:** `com.aistudio.sammikrotik.main` / `com.example`  
-**Last Updated:** November 2026
+**Package:** `com.samtecai.sammikrotic` (namespace `com.example`)  
+**Last Updated:** December 2026
 
 ---
 
@@ -9,7 +9,7 @@
 
 | Permission | Android API Purpose | App Feature / Usage | Leaves Device? | Notes / Security Controls |
 | :--- | :--- | :--- | :---: | :--- |
-| `android.permission.INTERNET` | Network communication | • Optional chunked cloud backup to Google Firebase Firestore.<br>• Optional AI Assistant queries via user API key.<br>• Google Sign-In authentication. | **Yes** (Only when initiated by user) | Encrypted in transit via HTTPS / TLS 1.3. Cloud backups are pre-encrypted client-side (AES-256-GCM). |
+| `android.permission.INTERNET` | Network communication | • Optional chunked cloud backup & Digital Transparency Portal sync via Firebase Firestore.<br>• Smart assistant queries via Firebase AI Logic + App Check.<br>• Google Sign-In authentication & Firebase Cloud Messaging.<br>• Local LAN router/AP communication (MikroTik API / REST / OpenWrt / Ubiquiti). | **Yes** (Only when initiated by user) | Encrypted in transit via HTTPS / TLS 1.3 for all cloud endpoints; cleartext globally disabled (`usesCleartextTraffic="false"`) except explicitly listed LAN gateway hosts. Cloud backups are pre-encrypted client-side (AES-256-GCM). |
 | `android.permission.ACCESS_NETWORK_STATE` | Check connectivity state | Pre-flight validation before initiating cloud backup or AI queries to give clear offline error messages. | **No** | Stays on device entirely. |
 | `android.permission.ACCESS_WIFI_STATE` | Read Wi-Fi connection info | Query active Wi-Fi link speed, frequency, and connection parameters for network management. | **No** | Stays on device entirely. |
 | `android.permission.CHANGE_WIFI_STATE` | Trigger Wi-Fi scan | Request Wi-Fi scan results from Android `WifiManager` for the spectrum analyzer screen. | **No** | Stays on device entirely. |
@@ -58,12 +58,12 @@
 - **Shared:** **No** (Handled directly by Google Identity / Credential Manager).
 - **Purpose:** **Account management & Cloud Backup ownership**.
 
-#### D. Messages / Content (AI Assistant)
-- **Data Type:** User-provided query text.
-- **Collected:** **Yes** (Only when the user opens the AI Assistant and sends an explicit question).
-- **Shared:** **Yes** (Sent directly to the user's chosen AI provider endpoint: Google Gemini, OpenAI, or DeepSeek, authenticated with the user's personal API key).
-- **Purpose:** **App functionality** (Answering ISP operational queries).
-- **Is collection optional?** **Yes** (The AI Assistant is entirely optional).
+#### D. Messages / Content (AI Assistant & POS Support)
+- **Data Type:** User-provided assistant queries, sanitized optional training feedback, and POS restock/support messages.
+- **Collected:** **Yes** (Only when the user uses the AI Assistant or sends POS/Agent portal messages).
+- **Shared:** **Yes** (Assistant prompts are processed through Google Firebase AI Logic protected by Firebase App Check / Play Integrity after PII/secret stripping via `AiPiiSanitizer`).
+- **Purpose:** **App functionality** (Answering network/ERP queries and coordinating agent/POS card restock orders).
+- **Is collection optional?** **Yes** (Both AI Assistant and cloud portal messaging are optional).
 
 #### E. Location Data
 - **Collected:** **No**.

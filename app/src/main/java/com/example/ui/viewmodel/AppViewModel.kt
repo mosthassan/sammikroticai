@@ -1071,6 +1071,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         routerMonitoringViewModel.release()
         cloudAuthViewModel.release()
+        posWalletViewModel.release()
         super.onCleared()
     }
 }

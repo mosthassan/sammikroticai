@@ -43,6 +43,29 @@ class MikrotikApiClient(
         const val LIVE_POLL_READ_TIMEOUT_MS = 5_000
         const val API_CONNECT_TIMEOUT_MS = 3_000
         const val MAX_API_WORD_LENGTH = 16 * 1024 * 1024
+        const val API_SSL_PORT = 8729
+    }
+
+    private fun openConnectedApiSocket(
+        connectTimeoutMs: Int = API_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = BULK_API_READ_TIMEOUT_MS
+    ): Socket {
+        if (apiPort == API_SSL_PORT) {
+            val sslSocket = javax.net.ssl.SSLSocketFactory.getDefault().createSocket() as javax.net.ssl.SSLSocket
+            try {
+                sslSocket.connect(InetSocketAddress(host, apiPort), connectTimeoutMs)
+                sslSocket.soTimeout = readTimeoutMs
+                sslSocket.startHandshake()
+                return sslSocket
+            } catch (e: Exception) {
+                runCatching { sslSocket.close() }
+                throw e
+            }
+        }
+        return Socket().apply {
+            connect(InetSocketAddress(host, apiPort), connectTimeoutMs)
+            soTimeout = readTimeoutMs
+        }
     }
 
     suspend fun fetchHotspotUsers(): Result<List<HotspotUser>> = withContext(Dispatchers.IO) {
@@ -67,10 +90,12 @@ class MikrotikApiClient(
         onSample: (Pair<Double, Double>) -> Unit,
         onFailure: (Exception) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val socket = Socket()
+        var socket: Socket? = null
         try {
-            socket.connect(InetSocketAddress(host, apiPort), API_CONNECT_TIMEOUT_MS)
-            socket.soTimeout = LIVE_POLL_READ_TIMEOUT_MS
+            socket = openConnectedApiSocket(
+                connectTimeoutMs = API_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = LIVE_POLL_READ_TIMEOUT_MS
+            )
             val input = socket.getInputStream()
             val output = socket.getOutputStream()
             loginRouterOs(input, output)
@@ -96,7 +121,7 @@ class MikrotikApiClient(
         } catch (e: Exception) {
             onFailure(e)
         } finally {
-            runCatching { socket.close() }
+            runCatching { socket?.close() }
         }
     }
 
@@ -110,10 +135,9 @@ class MikrotikApiClient(
                 "لم يتم تحديد كروت ذات معرفات صالحة للحذف."
             }
 
-            val socket = Socket()
+            var socket: Socket? = null
             try {
-                socket.connect(InetSocketAddress(host, apiPort), 2500)
-                socket.soTimeout = 5000
+                socket = openConnectedApiSocket(connectTimeoutMs = 2500, readTimeoutMs = 5000)
                 val input = socket.getInputStream()
                 val output = socket.getOutputStream()
                 loginRouterOs(input, output)
@@ -121,17 +145,15 @@ class MikrotikApiClient(
             } catch (e: java.net.ConnectException) {
                 deleteExpiredUsersWithRestApi(profileName, expectedIds)
             } catch (e: java.net.SocketTimeoutException) {
-                if (!socket.isConnected) deleteExpiredUsersWithRestApi(profileName, expectedIds) else throw e
+                if (socket?.isConnected != true) deleteExpiredUsersWithRestApi(profileName, expectedIds) else throw e
             } finally {
-                runCatching { socket.close() }
+                runCatching { socket?.close() }
             }
         }
     }
 
     private fun fetchHotspotUsersViaApiSocket(): List<HotspotUser> {
-        val socket = Socket()
-        socket.connect(InetSocketAddress(host, apiPort), 2500)
-        socket.soTimeout = 5000
+        val socket = openConnectedApiSocket(connectTimeoutMs = 2500, readTimeoutMs = 5000)
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
         try {
@@ -287,11 +309,12 @@ class MikrotikApiClient(
     suspend fun quickVerifyLogin(): Result<QuickVerifyResult> = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
 
-        // 1. Try Native RouterOS API Socket (Port 8728)
+        // 1. Try Native RouterOS API Socket (Port 8728 / TLS 8729)
         val socketResult = try {
-            val socket = Socket()
-            socket.connect(InetSocketAddress(host, apiPort), 3000)
-            socket.soTimeout = QUICK_VERIFY_READ_TIMEOUT_MS
+            val socket = openConnectedApiSocket(
+                connectTimeoutMs = 3000,
+                readTimeoutMs = QUICK_VERIFY_READ_TIMEOUT_MS
+            )
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             try {
@@ -359,9 +382,7 @@ class MikrotikApiClient(
      */
     suspend fun checkHotspotProfileExists(profileName: String): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
-            val socket = Socket()
-            socket.connect(InetSocketAddress(host, apiPort), 2500)
-            socket.soTimeout = 3000
+            val socket = openConnectedApiSocket(connectTimeoutMs = 2500, readTimeoutMs = 3000)
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             try {
@@ -392,9 +413,7 @@ class MikrotikApiClient(
                 "يجب أن يكون تعليق الدفعة المرسل للراوتر ASCII فقط"
             }
             if (cards.isEmpty()) return@runCatching 0
-            val socket = Socket()
-            socket.connect(InetSocketAddress(host, apiPort), 3000)
-            socket.soTimeout = 8000
+            val socket = openConnectedApiSocket(connectTimeoutMs = 3000, readTimeoutMs = 8000)
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             var injectedCount = 0
@@ -459,9 +478,7 @@ class MikrotikApiClient(
                 "يجب أن يكون تعليق الدفعة المرسل للراوتر ASCII فقط"
             }
             if (cards.isEmpty()) return@runCatching 0
-            val socket = Socket()
-            socket.connect(InetSocketAddress(host, apiPort), 3000)
-            socket.soTimeout = 8000
+            val socket = openConnectedApiSocket(connectTimeoutMs = 3000, readTimeoutMs = 8000)
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             var injectedCount = 0
@@ -570,9 +587,10 @@ class MikrotikApiClient(
      * Official RouterOS API Protocol implementation over raw TCP Socket (Port 8728)
      */
     private fun fetchViaRouterOsApiSocket(): RealRouterData {
-        val socket = Socket()
-        socket.connect(InetSocketAddress(host, apiPort), 1800)
-        socket.soTimeout = BULK_API_READ_TIMEOUT_MS
+        val socket = openConnectedApiSocket(
+            connectTimeoutMs = 1800,
+            readTimeoutMs = BULK_API_READ_TIMEOUT_MS
+        )
 
         val inStream = socket.getInputStream()
         val outStream = socket.getOutputStream()
@@ -776,10 +794,9 @@ class MikrotikApiClient(
      * Real-time traffic monitoring of a single interface via RouterOS API (/interface/monitor-traffic)
      */
     suspend fun monitorSingleInterface(interfaceName: String): Pair<Double, Double> = withContext(Dispatchers.IO) {
-        val socket = Socket()
+        var socket: Socket? = null
         try {
-            socket.connect(InetSocketAddress(host, apiPort), 1800)
-            socket.soTimeout = 2500
+            socket = openConnectedApiSocket(connectTimeoutMs = 1800, readTimeoutMs = 2500)
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             loginRouterOs(inStream, outStream)
@@ -797,7 +814,7 @@ class MikrotikApiClient(
         } catch (_: Exception) {
             Pair(0.0, 0.0)
         } finally {
-            runCatching { socket.close() }
+            runCatching { socket?.close() }
         }
     }
 
@@ -1609,9 +1626,10 @@ class MikrotikApiClient(
         readTimeoutMs: Int = BULK_API_READ_TIMEOUT_MS,
         block: (InputStream, OutputStream) -> T
     ): T {
-        val socket = Socket()
-        socket.connect(InetSocketAddress(host, apiPort), API_CONNECT_TIMEOUT_MS)
-        socket.soTimeout = readTimeoutMs
+        val socket = openConnectedApiSocket(
+            connectTimeoutMs = API_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = readTimeoutMs
+        )
         val inStream = socket.getInputStream()
         val outStream = socket.getOutputStream()
         try {
@@ -1744,9 +1762,7 @@ class MikrotikApiClient(
     ): Result<com.example.data.wifi.remote.RawMikrotikSpectrumPayload> = withContext(Dispatchers.IO) {
         val safeDurationMs = durationMs.coerceIn(3_000L, 4_000L)
         runCatching {
-            val socket = Socket()
-            socket.connect(InetSocketAddress(host, apiPort), API_CONNECT_TIMEOUT_MS)
-            socket.soTimeout = 10_000
+            val socket = openConnectedApiSocket(connectTimeoutMs = API_CONNECT_TIMEOUT_MS, readTimeoutMs = 10_000)
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             var activeStreamTag: String? = null
@@ -2136,14 +2152,16 @@ class MikrotikApiClient(
         if (host.isBlank()) {
             return@withContext Result.failure(IllegalStateException("لم يتم تحديد عنوان IP للراوتر النشط."))
         }
-        val socket = Socket()
+        val socket = runCatching {
+            openConnectedApiSocket(connectTimeoutMs = 6_000, readTimeoutMs = 6_000)
+        }.getOrElse { e ->
+            return@withContext Result.failure(e)
+        }
         val writeLock = Any()
         val cancelRequested = java.util.concurrent.atomic.AtomicBoolean(false)
         val cancelSent = java.util.concurrent.atomic.AtomicBoolean(false)
 
         try {
-            socket.connect(InetSocketAddress(host, apiPort), 6_000)
-            socket.soTimeout = 6_000
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
 

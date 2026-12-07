@@ -314,8 +314,10 @@ object StartupCrashGuard {
     private fun findRootCause(t: Throwable): Throwable {
         var current: Throwable = t
         var depth = 0
-        while (current.cause != null && current.cause !== current && depth < 10) {
-            current = current.cause!!
+        while (depth < 10) {
+            val next = current.cause ?: break
+            if (next === current) break
+            current = next
             depth++
         }
         return current

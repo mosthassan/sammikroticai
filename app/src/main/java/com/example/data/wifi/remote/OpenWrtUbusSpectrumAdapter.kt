@@ -321,11 +321,9 @@ object OpenWrtUbusSpectrumAdapter {
             if (directAttempt.isSuccess) return@withContext directAttempt.getOrThrow()
 
             // Automatic fallback via main MikroTik router when AP is in an isolated management subnet
-            val canUseFallback = sshFallbackExecutor != null ||
-                (mainRouterProfile != null && mainRouterProfile.host.isNotBlank())
-            if (canUseFallback) {
-                val fallbackExecutor: suspend (String) -> Result<String> = sshFallbackExecutor ?: { cmd ->
-                    val router = mainRouterProfile!!
+            val routerSnapshot = mainRouterProfile?.takeIf { it.host.isNotBlank() }
+            val fallbackExecutor: (suspend (String) -> Result<String>)? = sshFallbackExecutor ?: routerSnapshot?.let { router ->
+                val block: suspend (String) -> Result<String> = { cmd ->
                     val routerHost = PrivateIpGuard.requirePrivateIpv4(router.host)
                     val routerClient = MikrotikApiClient(
                         host = routerHost,
@@ -342,7 +340,9 @@ object OpenWrtUbusSpectrumAdapter {
                         command = cmd
                     )
                 }
-
+                block
+            }
+            if (fallbackExecutor != null) {
                 val fallbackAttempt = runCatching {
                     scanViaRouterSshFallback(
                         target = target,
@@ -354,15 +354,15 @@ object OpenWrtUbusSpectrumAdapter {
                 if (fallbackErr is CancellationException) throw fallbackErr
                 if (fallbackAttempt.isSuccess) return@withContext fallbackAttempt.getOrThrow()
 
+                val directMsg = directErr?.let { RemoteSecretSanitizer.sanitizeErrorMessage(it, sensitive) } ?: "خطأ غير معروف"
+                val fallbackMsg = fallbackErr?.let { RemoteSecretSanitizer.sanitizeErrorMessage(it, sensitive) } ?: "خطأ غير معروف"
                 throw IllegalStateException(
-                    "تعذر فحص OpenWrt مباشرة (${RemoteSecretSanitizer.sanitizeErrorMessage(directErr!!, sensitive)}) " +
-                        "وكذلك عبر الميكروتك (${RemoteSecretSanitizer.sanitizeErrorMessage(fallbackErr!!, sensitive)})."
+                    "تعذر فحص OpenWrt مباشرة ($directMsg) وكذلك عبر الميكروتك ($fallbackMsg)."
                 )
             }
 
-            throw IllegalStateException(
-                RemoteSecretSanitizer.sanitizeErrorMessage(directErr!!, sensitive)
-            )
+            val directMsg = directErr?.let { RemoteSecretSanitizer.sanitizeErrorMessage(it, sensitive) } ?: "خطأ غير معروف"
+            throw IllegalStateException(directMsg)
         } finally {
             RemoteSecretSanitizer.wipeChars(passwordChars)
         }

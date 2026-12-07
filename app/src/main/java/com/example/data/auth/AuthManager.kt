@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -1882,12 +1883,18 @@ class AuthManager(private val context: Context) {
      */
     suspend fun signOut(preserveLocalRoleCodesForSameDeviceSwitch: Boolean = false) = withContext(Dispatchers.IO) {
         val preservedCodesJson = if (preserveLocalRoleCodesForSameDeviceSwitch) prefs.getString(KEY_ACCESS_CODES_JSON, null) else null
-        try {
-            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+        runCatching {
             if (FirebaseApp.getApps(context).isNotEmpty()) {
                 FirebaseAuth.getInstance().signOut()
             }
-        } catch (e: Exception) {
+        }.onFailure { e ->
+            Log.w("AuthManager", "Error signing out FirebaseAuth: ${e.message}")
+        }
+        runCatching {
+            withTimeoutOrNull(2_000L) {
+                CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+            }
+        }.onFailure { e ->
             Log.w("AuthManager", "Error clearing credentials: ${e.message}")
         }
         prefs.edit().clear().commit()

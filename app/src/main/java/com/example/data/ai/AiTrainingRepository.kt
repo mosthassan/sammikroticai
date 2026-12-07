@@ -484,11 +484,11 @@ class AiTrainingRepository(
     }
 
     private fun requireSystemAdmin(): String {
-        val email = FirebaseAuth.getInstance().currentUser?.email
-        if (!AdminAuthPolicy.isAdmin(email)) {
+        val email = FirebaseAuth.getInstance().currentUser?.email?.trim()?.lowercase()
+        if (email.isNullOrBlank() || !AdminAuthPolicy.isAdmin(email)) {
             throw SecurityException("هذه الصلاحية محصورة بالمسؤول الأعلى للنظام فقط.")
         }
-        return email!!.trim().lowercase()
+        return email
     }
 
     private fun knowledgeRuleToMap(rule: AiKnowledgeRule): Map<String, Any?> = mapOf(

@@ -160,7 +160,7 @@ fun AddEditDeviceDialog(
     var notes by remember { mutableStateOf(device?.notes.orEmpty()) }
     var status by remember {
         mutableStateOf(
-            if (isCloning || !isEditingExisting) DeviceStatus.UNCHECKED else device!!.status
+            if (isCloning || !isEditingExisting) DeviceStatus.UNCHECKED else (device?.status ?: DeviceStatus.UNCHECKED)
         )
     }
     var suggestErrorHint by remember { mutableStateOf<String?>(null) }
@@ -907,8 +907,9 @@ fun AddEditDeviceDialog(
                     Button(
                         onClick = {
                             if (isFormValid) {
-                                val targetId = if (!isEditingExisting) UUID.randomUUID().toString() else device!!.id
-                                val isNewOrIpChanged = !isEditingExisting || !device!!.ipAddress.trim().equals(ip.trim(), ignoreCase = true)
+                                val existingDevice = if (isEditingExisting) device else null
+                                val targetId = existingDevice?.id ?: UUID.randomUUID().toString()
+                                val isNewOrIpChanged = existingDevice == null || !existingDevice.ipAddress.trim().equals(ip.trim(), ignoreCase = true)
                                 val savedDevice = NetworkDevice(
                                     id = targetId,
                                     name = name.trim(),

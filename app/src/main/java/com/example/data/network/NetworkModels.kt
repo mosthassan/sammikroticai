@@ -630,9 +630,14 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
 
     suspend fun overwriteAllDevices(devices: List<NetworkDevice>) = withContext(Dispatchers.IO) {
         synchronized(deviceWriteLock) {
-            saveDevicesInternal(devices)
-            _devices.value = devices
-            refreshDiscoveryRegistrationFlags(devices)
+            saveDeletedTombstonesLocked(emptyMap())
+            val now = System.currentTimeMillis()
+            val stamped = devices.map { d ->
+                if (d.updatedAtEpochMs > 0L) d else d.copy(updatedAtEpochMs = now)
+            }
+            saveDevicesInternal(stamped)
+            _devices.value = stamped
+            refreshDiscoveryRegistrationFlags(stamped)
         }
     }
 

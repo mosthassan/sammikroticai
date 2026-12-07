@@ -46,7 +46,9 @@ object TenantIsolationManager {
         "sam_router_terminal_prefs",
         "sam_pos_wallet_pending_dispatch",
         "sammikrotik_outage_watchdog_prefs",
-        "sammikrotik_card_template_sync_prefs"
+        "sammikrotik_card_template_sync_prefs",
+        "sam_ai_encrypted_prefs",
+        "sam_ai_prefs_fallback"
     )
 
     private val TENANT_JSON_FILES = listOf(

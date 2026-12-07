@@ -107,8 +107,8 @@ class AppHardeningUnitTest {
         val removedSigner = File(projectRoot, "app/src/main/java/com/example/util/AdminLicenseSigner.kt")
         assertFalse("AdminLicenseSigner.kt must be removed from client APK", removedSigner.exists())
 
-        val archivedRef = File(projectRoot, "admin-panel/AdminLicenseSigner.reference.kt")
-        assertTrue("AdminLicenseSigner reference should exist in admin-panel/", archivedRef.exists())
+        val gitignoreText = File(projectRoot, ".gitignore").readText()
+        assertTrue("admin-panel/ must be gitignored out of mobile repo", gitignoreText.contains("admin-panel/"))
 
         val dupJpg = File(projectRoot, "app/src/main/res/drawable/sammikrotik_ai_logo_1791682432718.jpg")
         val dupPng = File(projectRoot, "app/src/main/res/drawable/ic_sammikrotik_logo.png")

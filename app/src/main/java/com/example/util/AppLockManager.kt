@@ -46,6 +46,11 @@ class AppLockManager @VisibleForTesting internal constructor(
 
     private val appContext: Context = context.applicationContext
 
+    @Volatile
+    private var _usingEncryptedStorage: Boolean = customPrefs != null
+    val isUsingEncryptedStorage: Boolean
+        get() = _usingEncryptedStorage
+
     private val prefs: SharedPreferences by lazy {
         customPrefs ?: initEncryptedPrefs(appContext)
     }
@@ -70,24 +75,44 @@ class AppLockManager @VisibleForTesting internal constructor(
     private val isBiometricPromptActive = AtomicBoolean(false)
     private val lifecycleRegistered = AtomicBoolean(false)
 
+    private fun openEncryptedPrefs(ctx: Context): SharedPreferences {
+        val masterKey = MasterKey.Builder(ctx)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        val encrypted = EncryptedSharedPreferences.create(
+            ctx,
+            ENCRYPTED_PREFS_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+        // Probe decryption health so corrupted KeyStore entries are detected immediately
+        encrypted.getBoolean(KEY_APP_LOCK_ENABLED, false)
+        return encrypted
+    }
+
     private fun initEncryptedPrefs(ctx: Context): SharedPreferences {
         return try {
-            val masterKey = MasterKey.Builder(ctx)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-
-            val encrypted = EncryptedSharedPreferences.create(
-                ctx,
-                ENCRYPTED_PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-            // Probe decryption health so corrupted KeyStore entries fall back cleanly on upgrade
-            encrypted.getBoolean(KEY_APP_LOCK_ENABLED, false)
-            encrypted
+            val prefs = openEncryptedPrefs(ctx)
+            _usingEncryptedStorage = true
+            prefs
         } catch (_: Throwable) {
-            ctx.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
+            // One-time recovery if KeyStore entry was invalidated during backup/restore or OS update
+            runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                    ctx.deleteSharedPreferences(ENCRYPTED_PREFS_NAME)
+                } else {
+                    java.io.File(ctx.applicationInfo.dataDir, "shared_prefs/$ENCRYPTED_PREFS_NAME.xml").delete()
+                }
+            }
+            try {
+                val recovered = openEncryptedPrefs(ctx)
+                _usingEncryptedStorage = true
+                recovered
+            } catch (_: Throwable) {
+                _usingEncryptedStorage = false
+                ctx.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
+            }
         }
     }
 

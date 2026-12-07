@@ -7,6 +7,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.dao.DeviceDao
 import com.example.data.network.DeviceStatus
 import com.example.data.network.DeviceType
+import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.NetworkDevice
 import com.example.data.network.NetworkRepository
 import com.example.data.network.toBackupDto
@@ -117,6 +118,7 @@ class BackupRestoreUseCase(
             obj.put("creditLimitMinor", p.creditLimitMinor)
             obj.put("isActive", p.isActive)
             obj.put("createdAt", p.createdAt)
+            obj.put("assignedAgentId", p.assignedAgentId ?: "")
             partiesArr.put(obj)
         }
         root.put("parties", partiesArr)
@@ -349,6 +351,12 @@ class BackupRestoreUseCase(
             obj.put("managementPort", d.managementPort)
             obj.put("subnet", d.subnet)
             obj.put("credentials", d.credentials)
+            obj.put("vendor", d.vendor.name)
+            obj.put("webManagementPort", d.webManagementPort)
+            obj.put("interfaceName", d.interfaceName)
+            obj.put("source", d.source)
+            if (d.arpStatusText.isNotBlank()) obj.put("arpStatusText", d.arpStatusText)
+            if (d.updatedAtEpochMs > 0L) obj.put("updatedAtEpochMs", d.updatedAtEpochMs)
             devArr.put(obj)
         }
         root.put("network_devices", devArr)
@@ -513,8 +521,8 @@ class BackupRestoreUseCase(
             val partiesArr = root.optJSONArray("parties") ?: JSONArray()
             val partyStmt = sdb.compileStatement("""
                 INSERT OR REPLACE INTO parties 
-                (id, name, phone, isCustomer, isVendor, isPartner, equityPercentageBasisPoints, creditLimitMinor, isActive, createdAt)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, name, phone, isCustomer, isVendor, isPartner, equityPercentageBasisPoints, creditLimitMinor, isActive, createdAt, assignedAgentId)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent())
             for (i in 0 until partiesArr.length()) {
                 val p = partiesArr.getJSONObject(i)
@@ -529,6 +537,12 @@ class BackupRestoreUseCase(
                 partyStmt.bindLong(8, p.optLong("creditLimitMinor", 0L))
                 partyStmt.bindLong(9, if (p.optBoolean("isActive", true)) 1L else 0L)
                 partyStmt.bindLong(10, p.optLong("createdAt", System.currentTimeMillis()))
+                val assignedAgentId = p.optString("assignedAgentId", "").trim().takeIf { it.isNotBlank() }
+                if (assignedAgentId != null) {
+                    partyStmt.bindString(11, assignedAgentId)
+                } else {
+                    partyStmt.bindNull(11)
+                }
                 partyStmt.executeInsert()
             }
             partyStmt.close()
@@ -825,6 +839,7 @@ class BackupRestoreUseCase(
                 for (i in 0 until devJsonArr.length()) {
                     val dObj = devJsonArr.getJSONObject(i)
                     val typeStr = dObj.optString("deviceType", DeviceType.ACCESS_POINT.name)
+                    val vendorStr = dObj.optString("vendor", DeviceVendorProtocol.MIKROTIK_ROUTEROS.name)
                     val statusStr = dObj.optString("status", DeviceStatus.ONLINE.name)
                     restoredDevices.add(
                         NetworkDevice(
@@ -832,6 +847,7 @@ class BackupRestoreUseCase(
                             name = dObj.optString("name", "جهاز ${i + 1}"),
                             ipAddress = dObj.optString("ipAddress", "0.0.0.0"),
                             deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
+                            vendor = runCatching { DeviceVendorProtocol.valueOf(vendorStr) }.getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS),
                             macAddress = dObj.optString("macAddress", ""),
                             towerLocation = dObj.optString("towerLocation", "البرج الرئيسي"),
                             frequency = dObj.optString("frequency", "5500 MHz"),
@@ -841,12 +857,22 @@ class BackupRestoreUseCase(
                             model = dObj.optString("model", "MikroTik RouterBOARD"),
                             managementPort = dObj.optInt("managementPort", 8728),
                             subnet = dObj.optString("subnet", "10.10.1.0/24"),
-                            credentials = dObj.optString("credentials", "admin")
+                            credentials = dObj.optString("credentials", "admin"),
+                            webManagementPort = dObj.optInt("webManagementPort", 80),
+                            interfaceName = dObj.optString("interfaceName", ""),
+                            source = dObj.optString("source", "MANUAL"),
+                            arpStatusText = dObj.optString("arpStatusText", ""),
+                            updatedAtEpochMs = dObj.optLong("updatedAtEpochMs", System.currentTimeMillis())
                         )
                     )
                 }
-                effectiveDeviceDao?.deleteAllDevices()
-                effectiveDeviceDao?.insertAll(restoredDevices)
+                val repoDao = effectiveDeviceDao as? NetworkRepository
+                if (repoDao != null) {
+                    repoDao.overwriteAllDevices(restoredDevices)
+                } else {
+                    effectiveDeviceDao?.deleteAllDevices()
+                    effectiveDeviceDao?.insertAll(restoredDevices)
+                }
             }
 
             // 16. Restore Network Profile & FX Configuration

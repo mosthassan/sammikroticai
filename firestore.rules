@@ -140,11 +140,39 @@ service cloud.firestore {
       allow read, write: if signedIn() && request.auth.uid == userId;
     }
 
-    // Private User Backups, Network Profiles, Config & Linked POS Networks (Owner Only)
+    // Private User Backups, Network Profiles & Config (Owner Only; linked_pos_networks is gated separately below)
     match /users/{userId}/{subcollection}/{docId} {
       allow read, write: if signedIn()
         && request.auth.uid == userId
-        && !(subcollection in ['subscription', 'notifications', 'fcmTokens', 'router_backups']);
+        && !(subcollection in ['subscription', 'notifications', 'fcmTokens', 'router_backups', 'linked_pos_networks']);
+    }
+
+    // 1e. Multi-Network POS Portal Links (Verified strictly against an active POS access code or role directory)
+    match /users/{userId}/linked_pos_networks/{netId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+      allow create, update: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.get('networkId', '') == netId
+        && request.resource.data.get('partyId', '') != ''
+        && (
+          (request.resource.data.get('accessCode', '') != ''
+            && exists(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('accessCode', '')))
+            && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('accessCode', ''))).data.get('isActive', false) == true
+            && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('accessCode', ''))).data.get('role', '') == 'POS_MERCHANT'
+            && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('accessCode', ''))).data.get('networkId', '') == netId
+            && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('accessCode', ''))).data.get('partyId', '') == request.resource.data.get('partyId', ''))
+          || (tokenEmailLower() != ''
+            && exists(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower()))
+            && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('isActive', false) == true
+            && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('role', '') == 'POS_MERCHANT'
+            && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('networkId', '') == netId
+            && get(/databases/$(database)/documents/global_role_directory/$(tokenEmailLower())).data.get('partyId', '') == request.resource.data.get('partyId', ''))
+          || (resource != null
+            && request.resource.data.get('isActive', false) == false
+            && request.resource.data.get('networkId', '') == resource.data.get('networkId', '')
+            && request.resource.data.get('partyId', '') == resource.data.get('partyId', ''))
+        );
+      allow delete: if signedIn() && request.auth.uid == userId;
     }
 
     match /users/{userId}/backups/{backupId}/chunks/{chunkId} {
@@ -261,7 +289,18 @@ service cloud.firestore {
                 || request.resource.data.get('networkId', '') == request.auth.uid))
           || (request.resource.data.get('role', '') == 'DISTRIBUTOR_AGENT'
             && isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', '')))
-          || request.resource.data.get('role', '') == 'POS_MERCHANT'
+          || (request.resource.data.get('role', '') == 'POS_MERCHANT'
+            && (
+              isLinkedPosForParty(request.resource.data.get('networkId', ''), request.resource.data.get('partyId', ''))
+              || request.auth.uid == request.resource.data.get('networkId', '')
+              || isAuthorizedAgentOfNetwork(request.resource.data.get('networkId', ''))
+              || (request.resource.data.get('posCode', '') != ''
+                  && exists(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('posCode', '')))
+                  && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('posCode', ''))).data.get('isActive', false) == true
+                  && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('posCode', ''))).data.get('role', '') == 'POS_MERCHANT'
+                  && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('posCode', ''))).data.get('networkId', '') == request.resource.data.get('networkId', '')
+                  && get(/databases/$(database)/documents/access_codes_index/$(request.resource.data.get('posCode', ''))).data.get('partyId', '') == request.resource.data.get('partyId', ''))
+            ))
         );
 
       allow update: if signedIn()
@@ -599,22 +638,38 @@ service cloud.firestore {
           && request.resource.data.get('commissionPercent', 0) == resource.data.get('commissionPercent', 0)
           && request.resource.data.get('totalSoldCount', 0) == resource.data.get('totalSoldCount', 0) + 1
           && request.resource.data.get('totalSoldAmount', 0) >= resource.data.get('totalSoldAmount', 0)
+          && request.resource.data.get('totalCommissionEarned', 0) >= resource.data.get('totalCommissionEarned', 0)
           && request.resource.data.get('unsettledBalanceDue', 0) >= resource.data.get('unsettledBalanceDue', 0)
           && request.resource.data.get('quotas', {}).get('PRO_3M', 0) <= resource.data.get('quotas', {}).get('PRO_3M', 0)
           && request.resource.data.get('quotas', {}).get('PRO_6M', 0) <= resource.data.get('quotas', {}).get('PRO_6M', 0)
           && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) <= resource.data.get('quotas', {}).get('PRO_1Y', 0)
           && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) <= resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0)
+          && request.resource.data.get('quotas', {}).get('PRO_3M', 0) >= resource.data.get('quotas', {}).get('PRO_3M', 0) - 1
+          && request.resource.data.get('quotas', {}).get('PRO_6M', 0) >= resource.data.get('quotas', {}).get('PRO_6M', 0) - 1
+          && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) >= resource.data.get('quotas', {}).get('PRO_1Y', 0) - 1
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) >= resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) - 1
           && request.resource.data.get('quotas', {}).get('PRO_3M', 0) >= 0
           && request.resource.data.get('quotas', {}).get('PRO_6M', 0) >= 0
           && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) >= 0
           && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) >= 0
+          && (
+            request.resource.data.get('quotas', {}).get('PRO_3M', 0)
+            + request.resource.data.get('quotas', {}).get('PRO_6M', 0)
+            + request.resource.data.get('quotas', {}).get('PRO_1Y', 0)
+            + request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0)
+          ) == (
+            resource.data.get('quotas', {}).get('PRO_3M', 0)
+            + resource.data.get('quotas', {}).get('PRO_6M', 0)
+            + resource.data.get('quotas', {}).get('PRO_1Y', 0)
+            + resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0)
+          ) - 1
         );
     }
 
     // 11. Reseller Activation Vouchers (`activation_vouchers/{voucherCode}`)
     // - Get: Signed-in users (to verify voucher code during activation).
     // - List: System Admin or issuing reseller.
-    // - Create: Active reseller with sufficient quota >= 1 for the requested quotaKey, or System Admin.
+    // - Create: Active reseller with atomic quota decrement via getAfter() in the same transaction, or System Admin.
     // - Update: Single-use transition strictly from UNUSED -> USED without modifying tier, durationMonths, quotaKey, or issuer.
     match /activation_vouchers/{voucherCode} {
       allow get: if signedIn();
@@ -630,6 +685,12 @@ service cloud.firestore {
           && request.resource.data.get('quotaKey', '') in ['PRO_3M', 'PRO_6M', 'PRO_1Y', 'ENTERPRISE_1Y']
           && request.resource.data.get('status', '') in ['UNUSED', 'USED']
           && get(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('quotas', {}).get(request.resource.data.get('quotaKey', ''), 0) >= 1
+          && getAfter(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('quotas', {}).get(request.resource.data.get('quotaKey', ''), 0)
+             == get(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('quotas', {}).get(request.resource.data.get('quotaKey', ''), 0) - 1
+          && getAfter(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('totalSoldCount', 0)
+             == get(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('totalSoldCount', 0) + 1
+          && getAfter(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('unsettledBalanceDue', 0)
+             >= get(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('unsettledBalanceDue', 0)
         );
       allow update: if isSystemAdmin()
         || (
@@ -658,6 +719,10 @@ service cloud.firestore {
         || (
           isActiveAppReseller(request.auth.uid)
           && request.resource.data.get('resellerUid', '') == request.auth.uid
+          && request.resource.data.get('voucherCode', '') != ''
+          && existsAfter(/databases/$(database)/documents/activation_vouchers/$(request.resource.data.get('voucherCode', '')))
+          && getAfter(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('totalSoldCount', 0)
+             == get(/databases/$(database)/documents/app_resellers/$(request.auth.uid)).data.get('totalSoldCount', 0) + 1
         );
       allow update, delete: if isSystemAdmin();
     }

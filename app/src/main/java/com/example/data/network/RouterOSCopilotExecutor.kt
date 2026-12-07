@@ -290,10 +290,11 @@ object RouterOSCopilotExecutor {
         val removedCount = client.withAuthenticatedApiSocket { input, output ->
             val existing = client.runApiCommand(input, output, listOf("/ip/hotspot/walled-garden/print"))
             val targets = existing.filter { entry ->
-                val hostVal = entry["dst-host"].orEmpty().lowercase(Locale.ROOT)
-                hostVal == dstHost.lowercase(Locale.ROOT) ||
-                    hostVal.trim('*') == cleanTarget ||
-                    hostVal.contains(cleanTarget)
+                isWalledGardenHostMatch(
+                    entryDstHost = entry["dst-host"].orEmpty(),
+                    expectedDstHostPattern = dstHost,
+                    cleanDomain = cleanTarget
+                )
             }
             if (targets.isEmpty()) {
                 throw IllegalStateException("لم يتم العثور على النطاق `$displayDomain` ضمن قائمة Walled Garden.")
@@ -854,6 +855,22 @@ object RouterOSCopilotExecutor {
             safe >= 1_024L -> String.format(Locale.US, "%.1f KB", safe / 1_024.0)
             else -> "$safe B"
         }
+    }
+
+    internal fun isWalledGardenHostMatch(
+        entryDstHost: String,
+        expectedDstHostPattern: String,
+        cleanDomain: String
+    ): Boolean {
+        val cleanNormalized = cleanDomain.trim().lowercase(Locale.ROOT).trim('*').trimStart('.')
+        if (cleanNormalized.isBlank()) return false
+        val dstHostLower = expectedDstHostPattern.trim().lowercase(Locale.ROOT)
+        val hostVal = entryDstHost.trim().lowercase(Locale.ROOT)
+        if (hostVal.isBlank()) return false
+        val normalizedEntry = hostVal.trim('*').trimStart('.')
+        return (dstHostLower.isNotBlank() && hostVal == dstHostLower) ||
+            normalizedEntry == cleanNormalized ||
+            normalizedEntry.endsWith(".$cleanNormalized")
     }
 
     private data class ActiveConsumerRow(

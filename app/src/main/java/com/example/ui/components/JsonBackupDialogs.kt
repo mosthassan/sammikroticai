@@ -568,7 +568,7 @@ fun DeviceJsonBackupDialog(
                                 }
                             }
                         },
-                        enabled = !isImporting && mergePreview != null && (mergePreview!!.addedCount > 0 || mergePreview!!.enrichedCount > 0),
+                        enabled = !isImporting && mergePreview?.let { it.addedCount > 0 || it.enrichedCount > 0 } == true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = StatusOnline)
                     ) {
