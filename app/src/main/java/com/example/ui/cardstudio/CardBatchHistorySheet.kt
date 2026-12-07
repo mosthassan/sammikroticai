@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -68,12 +69,13 @@ fun CardBatchHistorySheet(
     isGeneratingPdf: Boolean,
     pdfProgress: Pair<Int, Int>?,
     onExportBatchPdf: (CardBatch) -> Unit,
+    onSaveBatchPdf: ((CardBatch) -> Unit)? = null,
     onShareBatchScript: (CardBatch) -> Unit,
     onDeleteBatch: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var pendingExternalWalletPrint by remember { mutableStateOf<CardBatch?>(null) }
+    var pendingExternalWalletPrint by remember { mutableStateOf<Pair<CardBatch, Boolean>?>(null) }
     var pendingDeleteBatch by remember { mutableStateOf<CardBatch?>(null) }
 
     ModalBottomSheet(
@@ -161,11 +163,20 @@ fun CardBatchHistorySheet(
                             isGeneratingPdf = isGeneratingPdf,
                             onPrintClick = {
                                 if (batch.exportDestination == CardBatchExportDestination.EXTERNAL_WALLET) {
-                                    pendingExternalWalletPrint = batch
+                                    pendingExternalWalletPrint = batch to false
                                 } else {
                                     onExportBatchPdf(batch)
                                 }
                             },
+                            onSavePdfClick = if (onSaveBatchPdf != null) {
+                                {
+                                    if (batch.exportDestination == CardBatchExportDestination.EXTERNAL_WALLET) {
+                                        pendingExternalWalletPrint = batch to true
+                                    } else {
+                                        onSaveBatchPdf(batch)
+                                    }
+                                }
+                            } else null,
                             onShareScriptClick = { onShareBatchScript(batch) },
                             onDeleteClick = { pendingDeleteBatch = batch }
                         )
@@ -176,7 +187,7 @@ fun CardBatchHistorySheet(
     }
 
     // Accidental Double-Print Warning for External Digital Wallet Batches
-    pendingExternalWalletPrint?.let { walletBatch ->
+    pendingExternalWalletPrint?.let { (walletBatch, isSaveToDevice) ->
         AlertDialog(
             onDismissRequest = { pendingExternalWalletPrint = null },
             icon = {
@@ -192,11 +203,15 @@ fun CardBatchHistorySheet(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onExportBatchPdf(walletBatch)
+                        if (isSaveToDevice) {
+                            onSaveBatchPdf?.invoke(walletBatch)
+                        } else {
+                            onExportBatchPdf(walletBatch)
+                        }
                         pendingExternalWalletPrint = null
                     }
                 ) {
-                    Text("متابعة الطباعة", color = SemanticWarningAmber, fontWeight = FontWeight.Bold)
+                    Text("متابعة", color = SemanticWarningAmber, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -238,6 +253,7 @@ private fun BatchHistoryRowCard(
     batch: CardBatch,
     isGeneratingPdf: Boolean,
     onPrintClick: () -> Unit,
+    onSavePdfClick: (() -> Unit)?,
     onShareScriptClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
@@ -337,7 +353,21 @@ private fun BatchHistoryRowCard(
                 ) {
                     Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("تصدير PDF", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("طباعة / مشاركة", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+                if (onSavePdfClick != null) {
+                    OutlinedButton(
+                        onClick = onSavePdfClick,
+                        enabled = !isGeneratingPdf,
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_batch_save_pdf_${batch.batchNumber}")
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("حفظ PDF", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
                 OutlinedButton(
                     onClick = onShareScriptClick,

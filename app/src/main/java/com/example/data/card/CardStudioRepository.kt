@@ -351,7 +351,87 @@ class CardStudioRepository(
         }
     }
 
-    suspend fun saveTemplate(template: CardTemplate, syncToCloud: Boolean = true) = withContext(ioDispatcher) {
+    fun isAssetPathShared(path: String?, excludingTemplateId: String): Boolean {
+        if (path.isNullOrBlank()) return false
+        return _templates.value.any { tpl ->
+            tpl.id != excludingTemplateId &&
+                (tpl.customBackgroundImagePath == path || tpl.logoImagePath == path)
+        }
+    }
+
+    fun cloneTemplateAssets(source: CardTemplate, newTemplateId: String): CardTemplate {
+        val dir = File(context.filesDir, "card_templates").apply { mkdirs() }
+        val safeId = CardTemplateImageCodec.sanitizeId(newTemplateId)
+
+        var clonedBgPath: String? = null
+        var clonedBgBase64: String? = source.customBackgroundImageBase64
+        val sourceBgFile = source.customBackgroundImagePath
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+            ?.takeIf { it.exists() && it.length() > 0L }
+
+        if (sourceBgFile != null) {
+            val destBg = File(dir, "template_${safeId}_bg.webp")
+            val copied = runCatching {
+                sourceBgFile.copyTo(destBg, overwrite = true)
+                destBg.exists() && destBg.length() > 0L
+            }.getOrDefault(false)
+            if (copied) {
+                clonedBgPath = destBg.absolutePath
+                clonedBgBase64 = if (destBg.length() <= MAX_INLINE_BACKUP_BG_BYTES.toLong()) {
+                    runCatching {
+                        android.util.Base64.encodeToString(destBg.readBytes(), android.util.Base64.NO_WRAP)
+                    }.getOrNull()
+                } else null
+            }
+        } else if (!source.customBackgroundImageBase64.isNullOrBlank()) {
+            val destBg = File(dir, "template_${safeId}_bg.webp")
+            val materialized = CardTemplateImageCodec.materializeBase64ToFile(
+                source.customBackgroundImageBase64,
+                destBg
+            )
+            if (materialized != null && materialized.exists() && materialized.length() > 0L) {
+                clonedBgPath = materialized.absolutePath
+            }
+        }
+
+        var clonedLogoPath: String? = null
+        val sourceLogoFile = source.logoImagePath
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+            ?.takeIf { it.exists() && it.length() > 0L }
+
+        if (sourceLogoFile != null) {
+            val destLogo = File(dir, "template_${safeId}_logo.webp")
+            val copied = runCatching {
+                sourceLogoFile.copyTo(destLogo, overwrite = true)
+                destLogo.exists() && destLogo.length() > 0L
+            }.getOrDefault(false)
+            if (copied) {
+                clonedLogoPath = destLogo.absolutePath
+            }
+        } else if (!source.logoImageBase64.isNullOrBlank()) {
+            val destLogo = File(dir, "template_${safeId}_logo.webp")
+            val materialized = CardTemplateImageCodec.materializeBase64ToFile(
+                source.logoImageBase64,
+                destLogo
+            )
+            if (materialized != null && materialized.exists() && materialized.length() > 0L) {
+                clonedLogoPath = materialized.absolutePath
+            }
+        }
+
+        return source.copy(
+            id = newTemplateId,
+            customBackgroundImagePath = clonedBgPath,
+            customBackgroundImageUri = null,
+            customBackgroundImageBase64 = clonedBgBase64,
+            logoImagePath = clonedLogoPath,
+            logoImageBase64 = null
+        )
+    }
+
+    private fun persistTemplateInternal(template: CardTemplate, syncToCloud: Boolean): CardTemplate {
         val stamped = template.copy(
             updatedAtMillis = System.currentTimeMillis(),
             isDeleted = false
@@ -369,6 +449,31 @@ class CardStudioRepository(
         if (syncToCloud) {
             cloudSyncManager.scheduleDebouncedUpload(lightweight)
         }
+        return lightweight
+    }
+
+    suspend fun saveTemplate(template: CardTemplate, syncToCloud: Boolean = true) = withContext(ioDispatcher) {
+        persistTemplateInternal(template, syncToCloud)
+    }
+
+    suspend fun duplicateTemplateIsolated(
+        source: CardTemplate,
+        customName: String? = null,
+        syncToCloud: Boolean = true
+    ): CardTemplate = withContext(ioDispatcher) {
+        val newId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val cloned = cloneTemplateAssets(
+            source = source.copy(
+                id = newId,
+                name = customName?.trim()?.takeIf { it.isNotBlank() } ?: "${source.name} (نسخة)",
+                createdAt = now,
+                updatedAtMillis = now,
+                isDeleted = false
+            ),
+            newTemplateId = newId
+        )
+        persistTemplateInternal(cloned, syncToCloud)
     }
 
     suspend fun resetToDefaultTemplates() = withContext(ioDispatcher) {
@@ -382,9 +487,17 @@ class CardStudioRepository(
         val current = _templates.value.filterNot { it.id == templateId }
         _templates.value = current
         saveTemplatesSync(current)
-        // Clean local asset files for the deleted template
-        existing?.customBackgroundImagePath?.let { path -> runCatching { File(path).delete() } }
-        existing?.logoImagePath?.let { path -> runCatching { File(path).delete() } }
+        // Clean local asset files ONLY when no other remaining template references the exact same file path
+        existing?.customBackgroundImagePath?.takeIf { it.isNotBlank() }?.let { path ->
+            if (current.none { it.customBackgroundImagePath == path || it.logoImagePath == path }) {
+                runCatching { File(path).delete() }
+            }
+        }
+        existing?.logoImagePath?.takeIf { it.isNotBlank() }?.let { path ->
+            if (current.none { it.logoImagePath == path || it.customBackgroundImagePath == path }) {
+                runCatching { File(path).delete() }
+            }
+        }
         if (syncToCloud) {
             cloudSyncManager.uploadSoftDelete(templateId)
         }

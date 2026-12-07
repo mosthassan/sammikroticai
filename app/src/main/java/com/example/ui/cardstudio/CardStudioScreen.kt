@@ -69,10 +69,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.card.CardBatch
 import com.example.data.card.TemplateSyncPhase
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.StatusOnline
+import com.example.util.CardPdfDocumentGenerator
 import com.example.util.PrintGridCalculator
 
 /**
@@ -94,6 +96,7 @@ fun CardStudioScreen(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val savedTemplates by viewModel.templates.collectAsStateWithLifecycle()
+    val availablePackages by viewModel.availablePackages.collectAsStateWithLifecycle()
     val batches by viewModel.batches.collectAsStateWithLifecycle()
     val syncStatus by viewModel.templateSyncStatus.collectAsStateWithLifecycle()
 
@@ -131,6 +134,16 @@ fun CardStudioScreen(
     ) { uri ->
         if (uri != null) {
             viewModel.setLogoImage(uri, context)
+        }
+    }
+    var pendingSavePdfBatch by remember { mutableStateOf<CardBatch?>(null) }
+    val savePdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val targetBatch = pendingSavePdfBatch
+        pendingSavePdfBatch = null
+        if (uri != null && targetBatch != null) {
+            viewModel.saveBatchPdfToUri(context, uri, targetBatch, uiState.selectedPrintFormat)
         }
     }
 
@@ -482,8 +495,35 @@ fun CardStudioScreen(
             CardTemplateGallerySheet(
                 savedTemplates = savedTemplates,
                 activeTemplateId = template.id,
+                availablePackages = availablePackages,
                 onSelectSavedTemplate = { viewModel.selectTemplate(it) },
                 onCreateFromStarter = { viewModel.createStarterTemplate(it) },
+                onCreateNewTemplate = { name, priceText, quotaText, validityText, networkName, supportPhone, profile, targetPackageName, themePreset ->
+                    viewModel.createNewTemplate(
+                        name = name,
+                        priceText = priceText,
+                        quotaText = quotaText,
+                        validityText = validityText,
+                        networkName = networkName,
+                        supportPhone = supportPhone,
+                        profile = profile,
+                        targetPackageName = targetPackageName,
+                        themePreset = themePreset
+                    )
+                },
+                onUpdateTemplateMetadata = { templateId, name, priceText, quotaText, validityText, networkName, supportPhone, profile, targetPackageName ->
+                    viewModel.updateTemplateMetadata(
+                        templateId = templateId,
+                        name = name,
+                        priceText = priceText,
+                        quotaText = quotaText,
+                        validityText = validityText,
+                        networkName = networkName,
+                        supportPhone = supportPhone,
+                        profile = profile,
+                        targetPackageName = targetPackageName
+                    )
+                },
                 onDuplicateTemplate = { viewModel.duplicateTemplate(it) },
                 onDeleteTemplate = { viewModel.deleteTemplate(it) },
                 onImportPhotoshopImage = {
@@ -588,6 +628,10 @@ fun CardStudioScreen(
             pdfProgress = uiState.pdfProgress,
             onExportBatchPdf = { batch ->
                 viewModel.exportAndSharePdf(context, batch, uiState.selectedPrintFormat)
+            },
+            onSaveBatchPdf = { batch ->
+                pendingSavePdfBatch = batch
+                savePdfLauncher.launch(CardPdfDocumentGenerator.suggestedBatchPdfFileName(batch))
             },
             onShareBatchScript = { batch ->
                 viewModel.shareMikrotikScript(context, batch)

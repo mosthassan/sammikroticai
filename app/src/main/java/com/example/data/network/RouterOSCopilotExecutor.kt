@@ -61,6 +61,25 @@ object RouterOSCopilotExecutor {
         }
     }
 
+    private fun findUserManagerRecords(
+        client: MikrotikApiClient,
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        code: String
+    ): Pair<UserManagerVersion, List<Map<String, String>>>? {
+        val v7 = runCatching {
+            client.runApiCommand(input, output, listOf("/user-manager/user/print", "?=name=$code"))
+        }.getOrNull().orEmpty()
+        if (v7.isNotEmpty()) return UserManagerVersion.V7 to v7
+
+        val v6 = runCatching {
+            client.runApiCommand(input, output, listOf("/tool/user-manager/user/print", "?=username=$code"))
+        }.getOrNull().orEmpty()
+        if (v6.isNotEmpty()) return UserManagerVersion.V6 to v6
+
+        return null
+    }
+
     private fun executeDisableUser(
         client: MikrotikApiClient,
         routerLabel: String,
@@ -69,28 +88,47 @@ object RouterOSCopilotExecutor {
         val code = plan.voucherCode?.trim().orEmpty()
         require(code.isNotBlank()) { "رمز الكرت غير محدد." }
 
-        val (disabledCount, kickedCount) = client.withAuthenticatedApiSocket { input, output ->
+        val (targetSystemLabel, disabledCount, kickedCount) = client.withAuthenticatedApiSocket { input, output ->
             val users = client.runApiCommand(
                 input,
                 output,
                 listOf("/ip/hotspot/user/print", "?=name=$code")
             )
-            if (users.isEmpty()) {
-                throw IllegalStateException("لم يتم العثور على الكرت `$code` في قائمة مستخدمي الهوتسبوت.")
-            }
+            var systemLabel = "الهوتسبوت"
             var disabled = 0
-            for (u in users) {
-                val id = u[".id"].orEmpty()
-                if (id.isNotBlank()) {
-                    client.runApiCommand(input, output, listOf("/ip/hotspot/user/disable", "=.id=$id"))
-                    disabled++
+            if (users.isNotEmpty()) {
+                for (u in users) {
+                    val id = u[".id"].orEmpty()
+                    if (id.isNotBlank()) {
+                        client.runApiCommand(input, output, listOf("/ip/hotspot/user/disable", "=.id=$id"))
+                        disabled++
+                    }
+                }
+            } else {
+                val umMatch = findUserManagerRecords(client, input, output, code)
+                    ?: throw IllegalStateException("لم يتم العثور على الكرت `$code` في الهوتسبوت أو اليوزرمانجر.")
+                val (umVer, umUsers) = umMatch
+                systemLabel = if (umVer == UserManagerVersion.V7) "اليوزرمانجر v7" else "اليوزرمانجر v6"
+                val disablePath = if (umVer == UserManagerVersion.V7) {
+                    "/user-manager/user/disable"
+                } else {
+                    "/tool/user-manager/user/disable"
+                }
+                for (u in umUsers) {
+                    val id = u[".id"].orEmpty()
+                    if (id.isNotBlank()) {
+                        client.runApiCommand(input, output, listOf(disablePath, "=.id=$id"))
+                        disabled++
+                    }
                 }
             }
-            val activeSessions = client.runApiCommand(
-                input,
-                output,
-                listOf("/ip/hotspot/active/print", "?=user=$code")
-            )
+            val activeSessions = runCatching {
+                client.runApiCommand(
+                    input,
+                    output,
+                    listOf("/ip/hotspot/active/print", "?=user=$code")
+                )
+            }.getOrDefault(emptyList())
             var kicked = 0
             for (session in activeSessions) {
                 val activeId = session[".id"].orEmpty()
@@ -99,14 +137,15 @@ object RouterOSCopilotExecutor {
                     kicked++
                 }
             }
-            disabled to kicked
+            Triple(systemLabel, disabled, kicked)
         }
 
         return CopilotExecutionReport(
             routerLabel = routerLabel,
-            summaryArabic = "تم إيقاف الكرت $code وفصل جلساته بنجاح.",
+            summaryArabic = "تم إيقاف الكرت $code ($targetSystemLabel) وفصل جلساته بنجاح.",
             detailsMarkdown = """
                 * **الكرت:** `$code`
+                * **النظام:** $targetSystemLabel
                 * **حالة الحساب:** معطل (`disabled=yes`) — تم تحديث $disabledCount سجل
                 * **الجلسات المفصولة:** $kickedCount جلسة نشطة
             """.trimIndent()
@@ -121,31 +160,50 @@ object RouterOSCopilotExecutor {
         val code = plan.voucherCode?.trim().orEmpty()
         require(code.isNotBlank()) { "رمز الكرت غير محدد." }
 
-        val enabledCount = client.withAuthenticatedApiSocket { input, output ->
+        val (targetSystemLabel, enabledCount) = client.withAuthenticatedApiSocket { input, output ->
             val users = client.runApiCommand(
                 input,
                 output,
                 listOf("/ip/hotspot/user/print", "?=name=$code")
             )
-            if (users.isEmpty()) {
-                throw IllegalStateException("لم يتم العثور على الكرت `$code` في قائمة مستخدمي الهوتسبوت.")
-            }
-            var enabled = 0
-            for (u in users) {
-                val id = u[".id"].orEmpty()
-                if (id.isNotBlank()) {
-                    client.runApiCommand(input, output, listOf("/ip/hotspot/user/enable", "=.id=$id"))
-                    enabled++
+            if (users.isNotEmpty()) {
+                var enabled = 0
+                for (u in users) {
+                    val id = u[".id"].orEmpty()
+                    if (id.isNotBlank()) {
+                        client.runApiCommand(input, output, listOf("/ip/hotspot/user/enable", "=.id=$id"))
+                        enabled++
+                    }
                 }
+                "الهوتسبوت" to enabled
+            } else {
+                val umMatch = findUserManagerRecords(client, input, output, code)
+                    ?: throw IllegalStateException("لم يتم العثور على الكرت `$code` في الهوتسبوت أو اليوزرمانجر.")
+                val (umVer, umUsers) = umMatch
+                val enablePath = if (umVer == UserManagerVersion.V7) {
+                    "/user-manager/user/enable"
+                } else {
+                    "/tool/user-manager/user/enable"
+                }
+                var enabled = 0
+                for (u in umUsers) {
+                    val id = u[".id"].orEmpty()
+                    if (id.isNotBlank()) {
+                        client.runApiCommand(input, output, listOf(enablePath, "=.id=$id"))
+                        enabled++
+                    }
+                }
+                val label = if (umVer == UserManagerVersion.V7) "اليوزرمانجر v7" else "اليوزرمانجر v6"
+                label to enabled
             }
-            enabled
         }
 
         return CopilotExecutionReport(
             routerLabel = routerLabel,
-            summaryArabic = "تم تفعيل الكرت $code بنجاح.",
+            summaryArabic = "تم تفعيل الكرت $code ($targetSystemLabel) بنجاح.",
             detailsMarkdown = """
                 * **الكرت:** `$code`
+                * **النظام:** $targetSystemLabel
                 * **حالة الحساب:** مفعل ونشط (`disabled=no`) — تم تحديث $enabledCount سجل
             """.trimIndent()
         )
@@ -165,15 +223,61 @@ object RouterOSCopilotExecutor {
                 output,
                 listOf("/ip/hotspot/user/print", "?=name=$code")
             )
-            val userRecord = users.firstOrNull()
-                ?: throw IllegalStateException("لم يتم العثور على الكرت `$code` في الراوتر.")
-
-            val activeSessions = client.runApiCommand(
-                input,
-                output,
-                listOf("/ip/hotspot/active/print", "?=user=$code")
-            )
+            val activeSessions = runCatching {
+                client.runApiCommand(
+                    input,
+                    output,
+                    listOf("/ip/hotspot/active/print", "?=user=$code")
+                )
+            }.getOrDefault(emptyList())
             val activeSession = activeSessions.firstOrNull()
+
+            val userRecord = users.firstOrNull()
+            if (userRecord == null) {
+                val umMatch = findUserManagerRecords(client, input, output, code)
+                    ?: throw IllegalStateException("لم يتم العثور على الكرت `$code` في الراوتر (الهوتسبوت أو اليوزرمانجر).")
+                val (umVer, umUsers) = umMatch
+                val activeUsernames = activeSessions.mapNotNull { it["user"] }.toSet()
+                val parsed = if (umVer == UserManagerVersion.V7) {
+                    val profiles = runCatching {
+                        client.runApiCommand(input, output, listOf("/user-manager/user-profile/print", "?=user=$code"))
+                    }.getOrDefault(emptyList())
+                    val sessions = runCatching {
+                        client.runApiCommand(input, output, listOf("/user-manager/session/print", "?=user=$code"))
+                    }.getOrDefault(emptyList())
+                    UserManagerRouterOsProtocol.parseV7Users(umUsers, profiles, sessions, activeUsernames).first()
+                } else {
+                    val sessions = runCatching {
+                        client.runApiCommand(input, output, listOf("/tool/user-manager/session/print", "?=user=$code"))
+                    }.getOrDefault(emptyList())
+                    UserManagerRouterOsProtocol.parseV6Users(umUsers, sessions, activeUsernames).first()
+                }
+                val sysLabel = if (umVer == UserManagerVersion.V7) "اليوزرمانجر v7" else "اليوزرمانجر v6"
+                val umStateText = when {
+                    parsed.disabled -> "موقوف / معطل"
+                    activeSession != null -> "متصل الآن (${activeSession["address"].orEmpty()})"
+                    parsed.profileState.isNotBlank() -> "${parsed.status.labelArabic} (${parsed.profileState})"
+                    else -> parsed.status.labelArabic
+                }
+                val activeLine = if (activeSession != null) {
+                    val aIn = activeSession["bytes-in"]?.toLongOrNull() ?: 0L
+                    val aOut = activeSession["bytes-out"]?.toLongOrNull() ?: 0L
+                    "\n* **الجلسة الحالية:** IP `${activeSession["address"].orEmpty()}` • MAC `${activeSession["mac-address"].orEmpty()}` • استهلاك الجلسة `${formatBytes(aIn + aOut)}`"
+                } else ""
+
+                return@withAuthenticatedApiSocket CopilotExecutionReport(
+                    routerLabel = routerLabel,
+                    summaryArabic = "تفاصيل رصيد وحالة الكرت $code ($sysLabel)",
+                    detailsMarkdown = """
+                        * **الكرت:** `$code`
+                        * **النظام:** $sysLabel
+                        * **الحالة:** $umStateText
+                        * **الباقة (Profile):** `${parsed.profile}`
+                        * **إجمالي الاستهلاك المسجل:** ${formatBytes(parsed.totalBytesUsed)} (تنزيل ${formatBytes(parsed.bytesOut)} / رفع ${formatBytes(parsed.bytesIn)})
+                        * **مدة الاستخدام:** ${parsed.uptimeSeconds}s$activeLine
+                    """.trimIndent()
+                )
+            }
 
             val isDisabled = userRecord["disabled"] == "true"
             val profile = userRecord["profile"].orEmpty().ifBlank { "default" }

@@ -59,6 +59,8 @@ import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterConnectionProfile
 import com.example.data.network.SafeFixActionType
 import com.example.data.network.SmartEngineerToolType
+import com.example.data.network.UserManagerUser
+import com.example.data.network.UserManagerVersion
 import com.example.data.notifications.AppNotification
 import com.example.data.notifications.NotificationRepository
 import com.example.data.repository.AccountingRepository
@@ -477,6 +479,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun fetchHotspotUsers(): Result<List<HotspotUser>> = routerMonitoringViewModel.fetchHotspotUsers()
     suspend fun safelyDeleteExpiredHotspotUsers(profileName: String, expectedIds: Set<String>): Result<Int> =
         routerMonitoringViewModel.safelyDeleteExpiredHotspotUsers(profileName, expectedIds)
+    suspend fun fetchUserManagerUsers(): Result<List<UserManagerUser>> = routerMonitoringViewModel.fetchUserManagerUsers()
+    suspend fun toggleUserManagerUserDisabled(
+        userId: String,
+        username: String,
+        version: UserManagerVersion,
+        disable: Boolean
+    ): Result<Unit> = routerMonitoringViewModel.toggleUserManagerUserDisabled(userId, username, version, disable)
+    suspend fun safelyDeleteExpiredUserManagerUsers(profileName: String, expectedIds: Set<String>): Result<Int> =
+        routerMonitoringViewModel.safelyDeleteExpiredUserManagerUsers(profileName, expectedIds)
     fun selectActiveRouter(profileId: String, onConnected: () -> Unit = {}) =
         routerMonitoringViewModel.selectActiveRouter(profileId, onConnected)
     fun selectTrafficInterface(interfaceId: String) = routerMonitoringViewModel.selectTrafficInterface(interfaceId)

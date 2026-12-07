@@ -278,6 +278,263 @@ class MikrotikApiClient(
         return deletedCount
     }
 
+    suspend fun fetchUserManagerProfiles(): Result<List<UserManagerProfileOption>> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 5_000) { inStream, outStream ->
+                val version = detectUserManagerVersionOrThrow(inStream, outStream)
+                val cmd = if (version == UserManagerVersion.V7) {
+                    listOf("/user-manager/profile/print")
+                } else {
+                    listOf("/tool/user-manager/profile/print")
+                }
+                executeCommand(inStream, outStream, cmd).mapNotNull { row ->
+                    val name = row["name"]?.trim().orEmpty()
+                    if (name.isBlank()) return@mapNotNull null
+                    UserManagerProfileOption(
+                        id = row[".id"].orEmpty(),
+                        name = name,
+                        price = row["price"].orEmpty(),
+                        validity = row["validity"].orEmpty(),
+                        startsWhen = row["starts-when"].orEmpty()
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun checkUserManagerProfileExists(profileName: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val profiles = fetchUserManagerProfiles().getOrThrow()
+            profiles.any { it.name.equals(profileName.trim(), ignoreCase = true) }
+        }
+    }
+
+    suspend fun fetchUserManagerUsers(): Result<List<UserManagerUser>> = withContext(Dispatchers.IO) {
+        val socketResult = runCatching { fetchUserManagerUsersViaApiSocket() }
+        if (socketResult.isSuccess) return@withContext Result.success(socketResult.getOrThrow())
+
+        val restResult = runCatching { fetchUserManagerUsersViaRestApi() }
+        if (restResult.isSuccess) return@withContext Result.success(restResult.getOrThrow())
+
+        Result.failure(
+            Exception(
+                "تعذر قراءة مستخدمي اليوزرمانجر عبر API أو REST: " +
+                    "${socketResult.exceptionOrNull()?.message ?: "فشل اتصال API"}؛ " +
+                    "${restResult.exceptionOrNull()?.message ?: "فشل اتصال REST"}"
+            )
+        )
+    }
+
+    suspend fun toggleUserManagerUserDisabled(
+        userId: String,
+        username: String,
+        version: UserManagerVersion,
+        disable: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(userId.isNotBlank() || username.isNotBlank()) { "معرف المستخدم غير صالح." }
+            withAuthenticatedApiSocket(readTimeoutMs = 6_000) { inStream, outStream ->
+                val effectiveVersion = runCatching { detectUserManagerVersionOrThrow(inStream, outStream) }
+                    .getOrDefault(version)
+                val basePath = if (effectiveVersion == UserManagerVersion.V7) {
+                    "/user-manager/user"
+                } else {
+                    "/tool/user-manager/user"
+                }
+                val resolvedId = if (userId.isNotBlank()) {
+                    userId
+                } else {
+                    val query = if (effectiveVersion == UserManagerVersion.V7) {
+                        listOf("$basePath/print", "?=name=$username")
+                    } else {
+                        listOf("$basePath/print", "?=username=$username")
+                    }
+                    executeCommand(inStream, outStream, query).firstOrNull()?.get(".id")
+                        ?: error("لم يتم العثور على الكرت '$username' في اليوزرمانجر.")
+                }
+                val action = if (disable) "disable" else "enable"
+                executeCommand(inStream, outStream, listOf("$basePath/$action", "=.id=$resolvedId"))
+                if (disable && username.isNotBlank()) {
+                    val activeSessions = runCatching {
+                        executeCommand(inStream, outStream, listOf("/ip/hotspot/active/print", "?=user=$username"))
+                    }.getOrDefault(emptyList())
+                    for (session in activeSessions) {
+                        val activeId = session[".id"].orEmpty()
+                        if (activeId.isNotBlank()) {
+                            runCatching {
+                                executeCommand(inStream, outStream, listOf("/ip/hotspot/active/remove", "=.id=$activeId"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun safelyDeleteExpiredUserManagerUsers(
+        profileName: String,
+        expectedIds: Set<String>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(profileName.isNotBlank()) { "اسم البروفايل غير صالح." }
+            require(expectedIds.isNotEmpty() && expectedIds.none(String::isBlank)) {
+                "لم يتم تحديد كروت ذات معرفات صالحة للحذف."
+            }
+            withAuthenticatedApiSocket(readTimeoutMs = 8_000) { inStream, outStream ->
+                val version = detectUserManagerVersionOrThrow(inStream, outStream)
+                val initialUsers = readUserManagerUsersFromApi(inStream, outStream, version)
+                val candidates = initialUsers.filter {
+                    it.profile == profileName && it.status == UserManagerUserStatus.EXPIRED
+                }
+                check(candidates.map { it.id }.toSet() == expectedIds && candidates.all { it.id.isNotBlank() }) {
+                    "تغيرت بيانات باقة اليوزرمانجر منذ الفحص؛ لم يُحذف أي كرت. حدّث القائمة وأعد المحاولة."
+                }
+
+                val removePath = if (version == UserManagerVersion.V7) {
+                    "/user-manager/user/remove"
+                } else {
+                    "/tool/user-manager/user/remove"
+                }
+
+                var deletedCount = 0
+                for (id in expectedIds) {
+                    val latestUser = readUserManagerUsersFromApi(inStream, outStream, version)
+                        .firstOrNull { it.id == id }
+                        ?: error("تعذر إعادة التحقق من أحد كروت اليوزرمانجر؛ تم إيقاف التنظيف.")
+                    check(latestUser.profile == profileName && latestUser.status == UserManagerUserStatus.EXPIRED && !latestUser.isOnline) {
+                        "تغيرت حالة أحد الكروت أو اتصاله؛ تم إيقاف التنظيف عند $deletedCount كرت."
+                    }
+                    executeCommand(inStream, outStream, listOf(removePath, "=.id=$id"))
+                    check(readUserManagerUsersFromApi(inStream, outStream, version).none { it.id == id }) {
+                        "لم يؤكد الراوتر حذف الكرت ${latestUser.username}."
+                    }
+                    deletedCount++
+                }
+                deletedCount
+            }
+        }
+    }
+
+    private fun detectUserManagerVersionOrThrow(
+        inStream: InputStream,
+        outStream: OutputStream
+    ): UserManagerVersion {
+        val resourceRow = runCatching {
+            executeCommand(inStream, outStream, listOf("/system/resource/print"))
+                .firstOrNull().orEmpty()
+        }.getOrDefault(emptyMap())
+        val guessed = UserManagerRouterOsProtocol.detectVersion(resourceRow["version"])
+        if (guessed == UserManagerVersion.V7) {
+            val v7Check = runCatching {
+                executeCommand(inStream, outStream, listOf("/user-manager/profile/print", "=.proplist=.id,name"))
+            }
+            if (v7Check.isSuccess) return UserManagerVersion.V7
+            val v6Fallback = runCatching {
+                executeCommand(inStream, outStream, listOf("/tool/user-manager/profile/print", "=.proplist=.id,name"))
+            }
+            if (v6Fallback.isSuccess) return UserManagerVersion.V6
+            val reason = v7Check.exceptionOrNull()?.message.orEmpty()
+            if (reason.contains("no such command", ignoreCase = true) ||
+                reason.contains("bad command", ignoreCase = true)
+            ) {
+                throw IllegalStateException("حزمة User Manager غير مثبّتة أو غير مفعّلة على هذا الراوتر (RouterOS v7).")
+            }
+            return UserManagerVersion.V7
+        } else {
+            val v6Check = runCatching {
+                executeCommand(inStream, outStream, listOf("/tool/user-manager/profile/print", "=.proplist=.id,name"))
+            }
+            if (v6Check.isSuccess) return UserManagerVersion.V6
+            val v7Fallback = runCatching {
+                executeCommand(inStream, outStream, listOf("/user-manager/profile/print", "=.proplist=.id,name"))
+            }
+            if (v7Fallback.isSuccess) return UserManagerVersion.V7
+            val reason = v6Check.exceptionOrNull()?.message.orEmpty()
+            if (reason.contains("no such command", ignoreCase = true) ||
+                reason.contains("bad command", ignoreCase = true)
+            ) {
+                throw IllegalStateException("حزمة User Manager غير مثبّتة أو غير مفعّلة على هذا الراوتر (RouterOS v6).")
+            }
+            return UserManagerVersion.V6
+        }
+    }
+
+    private fun fetchUserManagerUsersViaApiSocket(): List<UserManagerUser> {
+        return withAuthenticatedApiSocket(readTimeoutMs = 8_000) { inStream, outStream ->
+            val version = detectUserManagerVersionOrThrow(inStream, outStream)
+            readUserManagerUsersFromApi(inStream, outStream, version)
+        }
+    }
+
+    private fun readUserManagerUsersFromApi(
+        inStream: InputStream,
+        outStream: OutputStream,
+        version: UserManagerVersion
+    ): List<UserManagerUser> {
+        val activeHotspotUsernames = runCatching {
+            executeCommand(inStream, outStream, listOf("/ip/hotspot/active/print", "=.proplist=user"))
+                .mapNotNull { it["user"] }
+                .toSet()
+        }.getOrDefault(emptySet())
+
+        return if (version == UserManagerVersion.V7) {
+            val users = executeCommand(inStream, outStream, listOf("/user-manager/user/print"))
+            val userProfiles = runCatching {
+                executeCommand(inStream, outStream, listOf("/user-manager/user-profile/print"))
+            }.getOrDefault(emptyList())
+            val sessions = runCatching {
+                executeCommand(inStream, outStream, listOf("/user-manager/session/print"))
+            }.getOrDefault(emptyList())
+            UserManagerRouterOsProtocol.parseV7Users(
+                userRows = users,
+                userProfileRows = userProfiles,
+                sessionRows = sessions,
+                hotspotActiveUsernames = activeHotspotUsernames
+            )
+        } else {
+            val users = executeCommand(inStream, outStream, listOf("/tool/user-manager/user/print"))
+            val sessions = runCatching {
+                executeCommand(inStream, outStream, listOf("/tool/user-manager/session/print"))
+            }.getOrDefault(emptyList())
+            UserManagerRouterOsProtocol.parseV6Users(
+                userRows = users,
+                sessionRows = sessions,
+                hotspotActiveUsernames = activeHotspotUsernames
+            )
+        }
+    }
+
+    private fun fetchUserManagerUsersViaRestApi(): List<UserManagerUser> {
+        val authHeader = basicAuthHeader()
+        val userArr = httpGetJsonArray("/rest/user-manager/user", authHeader)
+        val userProfileArr = runCatching { httpGetJsonArray("/rest/user-manager/user-profile", authHeader) }.getOrDefault(JSONArray())
+        val sessionArr = runCatching { httpGetJsonArray("/rest/user-manager/session", authHeader) }.getOrDefault(JSONArray())
+        val activeArr = runCatching { httpGetJsonArray("/rest/ip/hotspot/active", authHeader) }.getOrDefault(JSONArray())
+
+        fun jsonArrayToMaps(arr: JSONArray): List<Map<String, String>> = (0 until arr.length()).mapNotNull { idx ->
+            val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "")
+                    if (v.isNotEmpty() && v != "null") put(k, v)
+                }
+            }
+        }
+
+        val activeHotspotUsernames = (0 until activeArr.length()).mapNotNull { idx ->
+            activeArr.optJSONObject(idx)?.optString("user")?.takeIf(String::isNotBlank)
+        }.toSet()
+
+        return UserManagerRouterOsProtocol.parseV7Users(
+            userRows = jsonArrayToMaps(userArr),
+            userProfileRows = jsonArrayToMaps(userProfileArr),
+            sessionRows = jsonArrayToMaps(sessionArr),
+            hotspotActiveUsernames = activeHotspotUsernames
+        )
+    }
+
     private fun basicAuthHeader(): String =
         "Basic " + Base64.encodeToString("$username:$password".toByteArray(), Base64.NO_WRAP)
 
@@ -471,6 +728,7 @@ class MikrotikApiClient(
         cards: List<GeneratedCard>,
         plan: NetworkPlanSpec,
         batchComment: String,
+        preferredCustomer: String = "admin",
         onProgress: suspend (injected: Int, total: Int) -> Unit
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
@@ -478,61 +736,158 @@ class MikrotikApiClient(
                 "يجب أن يكون تعليق الدفعة المرسل للراوتر ASCII فقط"
             }
             if (cards.isEmpty()) return@runCatching 0
+            val targetProfile = plan.profileName.trim()
+            require(targetProfile.isNotBlank()) {
+                "يجب تحديد اسم البروفايل في اليوزرمانجر قبل الحقن."
+            }
             val socket = openConnectedApiSocket(connectTimeoutMs = 3000, readTimeoutMs = 8000)
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             var injectedCount = 0
             try {
                 loginRouterOs(inStream, outStream)
-                val existingUsers = try {
-                    executeCommand(
-                        inStream,
-                        outStream,
-                        listOf("/user-manager/user/print", "=.proplist=name,username,comment", "?comment=$batchComment")
-                    )
-                } catch (_: Exception) {
-                    executeCommand(
-                        inStream,
-                        outStream,
-                        listOf("/tool/user-manager/user/print", "=.proplist=name,username,comment", "?comment=$batchComment")
-                    )
-                }
-                val existingUsernames = existingUsers.asSequence()
-                    .filter { it["comment"] == batchComment }
-                    .mapNotNull { it["name"] ?: it["username"] }
-                    .toMutableSet()
+                val version = detectUserManagerVersionOrThrow(inStream, outStream)
                 val chunks = cards.chunked(50)
-                for (chunk in chunks) {
-                    for (card in chunk) {
-                        if (card.username in existingUsernames) {
+
+                if (version == UserManagerVersion.V7) {
+                    val existingUsers = executeCommand(
+                        inStream,
+                        outStream,
+                        listOf("/user-manager/user/print", "=.proplist=.id,name,username,comment")
+                    )
+                    val existingUsernames = existingUsers.asSequence()
+                        .mapNotNull { it["name"] ?: it["username"] }
+                        .toMutableSet()
+                    val existingBatchUsernames = existingUsers.asSequence()
+                        .filter { it["comment"] == batchComment }
+                        .mapNotNull { it["name"] ?: it["username"] }
+                        .toMutableSet()
+                    val existingBindings = executeCommand(
+                        inStream,
+                        outStream,
+                        listOf("/user-manager/user-profile/print", "=.proplist=.id,user,profile")
+                    ).toMutableList()
+
+                    for (chunk in chunks) {
+                        for (card in chunk) {
+                            val alreadyInBatch = card.username in existingBatchUsernames
+                            val userExistsAny = card.username in existingUsernames
+                            val hasProfile = UserManagerRouterOsProtocol.hasV7ProfileBinding(
+                                userProfileRows = existingBindings,
+                                username = card.username,
+                                profileName = targetProfile
+                            )
+                            if (alreadyInBatch && hasProfile) {
+                                injectedCount++
+                                onProgress(injectedCount, cards.size)
+                                continue
+                            }
+                            if (!userExistsAny) {
+                                executeCommandWithRet(
+                                    inStream,
+                                    outStream,
+                                    UserManagerRouterOsProtocol.buildV7UserAddWords(
+                                        username = card.username,
+                                        password = card.password,
+                                        comment = batchComment
+                                    )
+                                )
+                                existingUsernames.add(card.username)
+                                existingBatchUsernames.add(card.username)
+                            }
+                            if (!hasProfile) {
+                                executeCommandWithRet(
+                                    inStream,
+                                    outStream,
+                                    UserManagerRouterOsProtocol.buildV7UserProfileAddWords(
+                                        username = card.username,
+                                        profileName = targetProfile
+                                    )
+                                )
+                                existingBindings.add(mapOf("user" to card.username, "profile" to targetProfile))
+                            }
                             injectedCount++
                             onProgress(injectedCount, cards.size)
-                            continue
                         }
-                        // Try v7 user-manager command
-                        val words = mutableListOf(
-                            "/user-manager/user/add",
-                            "=name=${card.username}",
-                            "=password=${card.password}",
-                            "=comment=$batchComment"
-                        )
-                        val res = runCatching { executeCommand(inStream, outStream, words) }
-                        if (res.isFailure) {
-                            // Fallback to RouterOS v6 /tool/user-manager syntax
-                            val v6Words = mutableListOf(
-                                "/tool/user-manager/user/add",
-                                "=username=${card.username}",
-                                "=password=${card.password}",
-                                "=customer=admin",
-                                "=comment=$batchComment"
-                            )
-                            executeCommand(inStream, outStream, v6Words)
-                        }
-                        existingUsernames.add(card.username)
-                        injectedCount++
-                        onProgress(injectedCount, cards.size)
+                        kotlinx.coroutines.delay(40)
                     }
-                    kotlinx.coroutines.delay(40)
+                } else {
+                    val customerRows = runCatching {
+                        executeCommand(inStream, outStream, listOf("/tool/user-manager/customer/print"))
+                    }.getOrDefault(emptyList())
+                    val resolvedCustomer = UserManagerRouterOsProtocol.resolveV6CustomerName(
+                        customerRows = customerRows,
+                        preferredCustomer = preferredCustomer
+                    )
+
+                    val existingUsers = executeCommand(
+                        inStream,
+                        outStream,
+                        listOf("/tool/user-manager/user/print", "=.proplist=.id,username,name,actual-profile,comment")
+                    )
+                    val userByName = existingUsers.mapNotNull { row ->
+                        val name = row["username"]?.takeIf(String::isNotBlank) ?: row["name"]
+                        if (name.isNullOrBlank()) null else name to row
+                    }.toMap().toMutableMap()
+
+                    for (chunk in chunks) {
+                        for (card in chunk) {
+                            val existing = userByName[card.username]
+                            if (existing != null &&
+                                existing["comment"] == batchComment &&
+                                existing["actual-profile"].equals(targetProfile, ignoreCase = true)
+                            ) {
+                                injectedCount++
+                                onProgress(injectedCount, cards.size)
+                                continue
+                            }
+
+                            val targetNumber = if (existing == null) {
+                                val (_, retId) = executeCommandWithRet(
+                                    inStream,
+                                    outStream,
+                                    UserManagerRouterOsProtocol.buildV6UserAddWords(
+                                        username = card.username,
+                                        password = card.password,
+                                        customer = resolvedCustomer,
+                                        comment = batchComment
+                                    )
+                                )
+                                retId?.takeIf { it.isNotBlank() }
+                                    ?: executeCommand(
+                                        inStream,
+                                        outStream,
+                                        listOf("/tool/user-manager/user/print", "=.proplist=.id,username", "?username=${card.username}")
+                                    ).firstOrNull()?.get(".id")
+                                    ?: card.username
+                            } else {
+                                existing[".id"]?.takeIf(String::isNotBlank) ?: card.username
+                            }
+
+                            val alreadyHasProfile = existing?.get("actual-profile")
+                                ?.equals(targetProfile, ignoreCase = true) == true
+                            if (!alreadyHasProfile) {
+                                executeCommand(
+                                    inStream,
+                                    outStream,
+                                    UserManagerRouterOsProtocol.buildV6ActivateProfileWords(
+                                        userIdOrName = targetNumber,
+                                        customer = resolvedCustomer,
+                                        profileName = targetProfile
+                                    )
+                                )
+                            }
+                            userByName[card.username] = mapOf(
+                                ".id" to targetNumber,
+                                "username" to card.username,
+                                "actual-profile" to targetProfile,
+                                "comment" to batchComment
+                            )
+                            injectedCount++
+                            onProgress(injectedCount, cards.size)
+                        }
+                        kotlinx.coroutines.delay(40)
+                    }
                 }
                 injectedCount
             } finally {
@@ -1294,15 +1649,25 @@ class MikrotikApiClient(
      * Executes a command sentence and returns responses
      */
     private fun executeCommand(inStream: InputStream, outStream: OutputStream, words: List<String>): List<Map<String, String>> {
+        return executeCommandWithRet(inStream, outStream, words).first
+    }
+
+    private fun executeCommandWithRet(
+        inStream: InputStream,
+        outStream: OutputStream,
+        words: List<String>
+    ): Pair<List<Map<String, String>>, String?> {
         writeSentence(outStream, words)
         val list = mutableListOf<Map<String, String>>()
         var trapMsg: String? = null
+        var retValue: String? = null
         var completed = false
         while (!completed) {
             val sentence = readSentence(inStream)
             if (sentence.isEmpty()) throw EOFException("أرسل RouterOS استجابة API فارغة قبل اكتمال الأمر.")
             val type = sentence.firstOrNull() ?: ""
             if (type == "!done") {
+                retValue = sentence.find { it.startsWith("=ret=") }?.removePrefix("=ret=")
                 completed = true
                 continue
             }
@@ -1328,7 +1693,7 @@ class MikrotikApiClient(
         if (trapMsg != null) {
             throw Exception("خطأ من الراوتر: $trapMsg")
         }
-        return list
+        return list to retValue
     }
 
     private fun writeSentence(out: OutputStream, words: List<String>) {
@@ -1478,6 +1843,9 @@ class MikrotikApiClient(
         // 5. Active users
         val activeArray = runCatching { httpGetJsonArray("/rest/ip/hotspot/active", authHeader) }.getOrDefault(JSONArray())
 
+        // 5b. User Manager Users (RouterOS v7 REST API)
+        val umArray = runCatching { httpGetJsonArray("/rest/user-manager/user", authHeader) }.getOrDefault(JSONArray())
+
         // 6. ARP
         val arpArray = runCatching { httpGetJsonArray("/rest/ip/arp", authHeader) }.getOrDefault(JSONArray())
         val arpRows = (0 until arpArray.length()).mapNotNull { i ->
@@ -1518,7 +1886,7 @@ class MikrotikApiClient(
             remainingQuotaMb = 0L,
             onlineUsersNow = activeArray.length(),
             hotspotUsers = userArray.length(),
-            userManagerUsers = 0
+            userManagerUsers = umArray.length()
         )
 
         return RealRouterData(
@@ -2021,6 +2389,23 @@ class MikrotikApiClient(
             val hotspotUserProfiles = safeCmd(listOf("/ip/hotspot/user/profile/print"))
             val hotspotUsers = safeCmd(listOf("/ip/hotspot/user/print"))
 
+            val umVersion = UserManagerRouterOsProtocol.detectVersion(routerOsVersion)
+            val umProfiles = if (umVersion == UserManagerVersion.V7) {
+                safeCmd(listOf("/user-manager/profile/print"))
+            } else {
+                safeCmd(listOf("/tool/user-manager/profile/print"))
+            }
+            val umUsers = if (umVersion == UserManagerVersion.V7) {
+                safeCmd(listOf("/user-manager/user/print"))
+            } else {
+                safeCmd(listOf("/tool/user-manager/user/print"))
+            }
+            val umUserProfiles = if (umVersion == UserManagerVersion.V7) {
+                safeCmd(listOf("/user-manager/user-profile/print"))
+            } else {
+                emptyList()
+            }
+
             val rscScript = RouterBackupScriptBuilder.buildRscBackupScript(
                 identity = identity,
                 boardName = boardName,
@@ -2039,7 +2424,11 @@ class MikrotikApiClient(
                 hotspotServers = hotspotServers,
                 hotspotServerProfiles = hotspotServerProfiles,
                 hotspotUserProfiles = hotspotUserProfiles,
-                hotspotUsers = hotspotUsers
+                hotspotUsers = hotspotUsers,
+                userManagerVersion = umVersion,
+                userManagerProfiles = umProfiles,
+                userManagerUsers = umUsers,
+                userManagerUserProfiles = umUserProfiles
             )
 
             RouterConfigurationBackup(
@@ -2051,7 +2440,9 @@ class MikrotikApiClient(
                 hotspotUsersCount = hotspotUsers.size,
                 hotspotProfilesCount = hotspotUserProfiles.size,
                 rscScript = rscScript,
-                sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size
+                sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size,
+                userManagerUsersCount = umUsers.size,
+                userManagerProfilesCount = umProfiles.size
             )
         }
     }
@@ -2103,6 +2494,9 @@ class MikrotikApiClient(
         val hotspotServerProfiles = safeRestList("/rest/ip/hotspot/profile")
         val hotspotUserProfiles = safeRestList("/rest/ip/hotspot/user/profile")
         val hotspotUsers = safeRestList("/rest/ip/hotspot/user")
+        val umProfiles = safeRestList("/rest/user-manager/profile")
+        val umUsers = safeRestList("/rest/user-manager/user")
+        val umUserProfiles = safeRestList("/rest/user-manager/user-profile")
 
         val rscScript = RouterBackupScriptBuilder.buildRscBackupScript(
             identity = identity,
@@ -2122,7 +2516,11 @@ class MikrotikApiClient(
             hotspotServers = hotspotServers,
             hotspotServerProfiles = hotspotServerProfiles,
             hotspotUserProfiles = hotspotUserProfiles,
-            hotspotUsers = hotspotUsers
+            hotspotUsers = hotspotUsers,
+            userManagerVersion = UserManagerVersion.V7,
+            userManagerProfiles = umProfiles,
+            userManagerUsers = umUsers,
+            userManagerUserProfiles = umUserProfiles
         )
 
         return RouterConfigurationBackup(
@@ -2134,7 +2532,9 @@ class MikrotikApiClient(
             hotspotUsersCount = hotspotUsers.size,
             hotspotProfilesCount = hotspotUserProfiles.size,
             rscScript = rscScript,
-            sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size
+            sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size,
+            userManagerUsersCount = umUsers.size,
+            userManagerProfilesCount = umProfiles.size
         )
     }
 
@@ -2468,26 +2868,27 @@ class MikrotikApiClient(
     }
 
     /**
-     * Creates a User Manager database backup (.umb), supporting RouterOS v7 and v6 automatically.
+     * Creates a User Manager database backup (.sqlite on RouterOS v7, .umb on RouterOS v6).
      */
     suspend fun createUserManagerBackup(targetPathNoExt: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             withAuthenticatedApiSocket(readTimeoutMs = 35_000) { inStream, outStream ->
-                val v7Result = runCatching {
+                val version = detectUserManagerVersionOrThrow(inStream, outStream)
+                if (version == UserManagerVersion.V7) {
                     executeCommand(
                         inStream,
                         outStream,
                         listOf("/user-manager/database/save", "=name=$targetPathNoExt")
                     )
-                }
-                if (v7Result.isFailure) {
+                    "$targetPathNoExt.sqlite"
+                } else {
                     executeCommand(
                         inStream,
                         outStream,
                         listOf("/tool/user-manager/database/save", "=name=$targetPathNoExt")
                     )
+                    "$targetPathNoExt.umb"
                 }
-                "$targetPathNoExt.umb"
             }
         }
     }
@@ -2685,14 +3086,18 @@ object RouterBackupScriptBuilder {
         hotspotServers: List<Map<String, String>> = emptyList(),
         hotspotServerProfiles: List<Map<String, String>> = emptyList(),
         hotspotUserProfiles: List<Map<String, String>> = emptyList(),
-        hotspotUsers: List<Map<String, String>> = emptyList()
+        hotspotUsers: List<Map<String, String>> = emptyList(),
+        userManagerVersion: UserManagerVersion = UserManagerVersion.V7,
+        userManagerProfiles: List<Map<String, String>> = emptyList(),
+        userManagerUsers: List<Map<String, String>> = emptyList(),
+        userManagerUserProfiles: List<Map<String, String>> = emptyList()
     ): String {
         val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", java.util.Locale.US).apply {
             timeZone = java.util.TimeZone.getTimeZone("UTC")
         }
         val sb = StringBuilder(4096)
         sb.appendLine("# =======================================================================")
-        sb.appendLine("# SamMikrotik - MikroTik RouterOS Configuration & Hotspot Vouchers Backup")
+        sb.appendLine("# SamMikrotik - MikroTik RouterOS Configuration & Vouchers Backup")
         sb.appendLine("# Identity        : ${escapeRsc(identity)}")
         sb.appendLine("# Board / Model   : ${escapeRsc(boardName)}")
         sb.appendLine("# RouterOS Version: ${escapeRsc(routerOsVersion)}")
@@ -2700,6 +3105,10 @@ object RouterBackupScriptBuilder {
         sb.appendLine("# Exported At     : ${sdf.format(java.util.Date(timestampEpochMs))}")
         sb.appendLine("# Hotspot Profiles: ${hotspotUserProfiles.size}")
         sb.appendLine("# Hotspot Vouchers: ${hotspotUsers.size}")
+        if (userManagerProfiles.isNotEmpty() || userManagerUsers.isNotEmpty()) {
+            sb.appendLine("# UserMgr Profiles: ${userManagerProfiles.size}")
+            sb.appendLine("# UserMgr Vouchers: ${userManagerUsers.size}")
+        }
         sb.appendLine("# =======================================================================")
         sb.appendLine()
         sb.appendLine("/system identity set name=\"${escapeRsc(identity)}\"")
@@ -2822,6 +3231,50 @@ object RouterBackupScriptBuilder {
             sb.appendLine()
         }
 
+        if (userManagerVersion == UserManagerVersion.V7) {
+            if (userManagerProfiles.isNotEmpty()) {
+                sb.appendLine("/user-manager profile")
+                userManagerProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("name", "name-for-users", "validity", "starts-when", "price", "override-shared-users"))
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+            if (userManagerUsers.isNotEmpty()) {
+                sb.appendLine("/user-manager user")
+                userManagerUsers.forEach { row ->
+                    val params = formatParams(row, listOf("name", "password", "group", "shared-users", "disabled", "comment"))
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+            if (userManagerUserProfiles.isNotEmpty()) {
+                sb.appendLine("/user-manager user-profile")
+                userManagerUserProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("user", "profile"))
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        } else {
+            if (userManagerProfiles.isNotEmpty()) {
+                sb.appendLine("/tool user-manager profile")
+                userManagerProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("name", "name-for-users", "validity", "starts-when", "price", "owner"))
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+            if (userManagerUsers.isNotEmpty()) {
+                sb.appendLine("/tool user-manager user")
+                userManagerUsers.forEach { row ->
+                    val params = formatParams(row, listOf("username", "password", "customer", "shared-users", "disabled", "comment"))
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
         return sb.toString()
     }
 }
@@ -2842,7 +3295,7 @@ data class TerminalCommandExecutionSummary(
 )
 
 /**
- * Snapshot of a MikroTik RouterOS configuration and Hotspot vouchers `.rsc` export.
+ * Snapshot of a MikroTik RouterOS configuration, Hotspot & User Manager vouchers `.rsc` export.
  */
 data class RouterConfigurationBackup(
     val identity: String,
@@ -2853,7 +3306,9 @@ data class RouterConfigurationBackup(
     val hotspotUsersCount: Int,
     val hotspotProfilesCount: Int,
     val rscScript: String,
-    val sizeBytes: Int
+    val sizeBytes: Int,
+    val userManagerUsersCount: Int = 0,
+    val userManagerProfilesCount: Int = 0
 )
 
 

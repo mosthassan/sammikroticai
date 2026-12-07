@@ -1,5 +1,7 @@
 package com.example.util
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.RectF
@@ -30,13 +32,6 @@ data class PdfGenerationResult(
 
 /**
  * High-Resolution (300 DPI) Multi-Card PDF Generator powered by the unified [CardVisualRenderer].
- *
- * Key upgrades:
- * - Automatic memory-safe chunking: max 20 pages per PDF file (prevents OOM/ANR up to 10,000+ cards)
- * - 100% WYSIWYG parity via [CardVisualRenderer] (Cairo/Inter fonts, all CodeBoxStyles, Logo, auto separate password)
- * - Zero-Bitmap Vector ISO/IEC 18004 QR codes (sharp at any print zoom, zero GC pressure)
- * - Single downsampled background & logo decode per batch
- * - Supports all 9 presets (42, 24, 30, 40, 50, 18, 10 VIP, 58mm & 80mm thermal) + CUSTOM_GRID & CUSTOM_MM
  */
 object CardPdfDocumentGenerator {
 
@@ -47,6 +42,14 @@ object CardPdfDocumentGenerator {
     private const val POINTS_PER_MM = POINTS_PER_INCH / 25.4f
 
     const val DEFAULT_MAX_PAGES_PER_PART = PrintGridCalculator.DEFAULT_MAX_PAGES_PER_PDF_PART
+
+    fun suggestedBatchPdfFileName(batch: CardBatch): String {
+        val safeProfile = batch.profileName
+            .replace(Regex("[^A-Za-z0-9_-]"), "_")
+            .trim('_')
+            .ifBlank { "cards" }
+        return "cards_batch_${batch.batchNumber}_${safeProfile}.pdf"
+    }
 
     /**
      * Backward-compatible single-file entry point returning the primary generated PDF file.
@@ -202,6 +205,10 @@ object CardPdfDocumentGenerator {
                     val outFile = File(cacheDir, fileName)
                     FileOutputStream(outFile).use { out ->
                         document.writeTo(out)
+                        out.flush()
+                    }
+                    check(outFile.exists() && outFile.length() > 0L) {
+                        "تعذر كتابة ملف PDF على الذاكرة المؤقتة"
                     }
                     outputFiles.add(outFile)
                 } finally {
@@ -221,15 +228,59 @@ object CardPdfDocumentGenerator {
         )
     }
 
+    fun savePdfToUri(context: Context, sourceFile: File, destUri: Uri): Result<Unit> = runCatching {
+        require(sourceFile.exists() && sourceFile.length() > 0L) {
+            "ملف PDF المصدر غير موجود أو فارغ"
+        }
+        val out = context.contentResolver.openOutputStream(destUri)
+            ?: error("تعذر فتح وجهة الحفظ المختارة على الجهاز")
+        out.use { output ->
+            sourceFile.inputStream().use { input ->
+                input.copyTo(output)
+            }
+            output.flush()
+        }
+    }
+
+    private fun resolveShareUri(context: Context, file: File): Uri {
+        require(file.exists() && file.length() > 0L) {
+            "ملف PDF غير موجود أو فارغ"
+        }
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }
+
+    private fun buildUriClipData(uris: List<Uri>): ClipData? {
+        if (uris.isEmpty()) return null
+        val clip = ClipData.newRawUri("PDF", uris.first())
+        for (i in 1 until uris.size) {
+            clip.addItem(ClipData.Item(uris[i]))
+        }
+        return clip
+    }
+
+    private fun launchChooser(context: Context, intent: Intent, chooserTitle: String) {
+        val chooser = Intent.createChooser(intent, chooserTitle).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        context.startActivity(chooser)
+    }
+
     fun sharePdfFile(context: Context, file: File, title: String = "كروت الميكروتك جاهزة للطباعة") {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = resolveShareUri(context, file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, title)
+            clipData = buildUriClipData(listOf(uri))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
-        context.startActivity(Intent.createChooser(intent, title))
+        launchChooser(context, intent, title)
     }
 
     /**
@@ -243,35 +294,43 @@ object CardPdfDocumentGenerator {
         }
         val uris = ArrayList<Uri>(files.size)
         files.forEach { file ->
-            uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file))
+            uris.add(resolveShareUri(context, file))
         }
         val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "application/pdf"
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             putExtra(Intent.EXTRA_SUBJECT, "$title (${files.size} أجزاء)")
+            clipData = buildUriClipData(uris)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
-        context.startActivity(Intent.createChooser(intent, "$title (${files.size} ملفات PDF)"))
+        launchChooser(context, intent, "$title (${files.size} ملفات PDF)")
     }
 
     fun openOrSharePdfFile(context: Context, file: File, title: String = "معاينة كروت الميكروتك") {
-        try {
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/pdf")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val uri = resolveShareUri(context, file)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/pdf")
+            clipData = buildUriClipData(listOf(uri))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is Activity) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+        }
+        val launchedView = runCatching {
             val pm = context.packageManager
             if (viewIntent.resolveActivity(pm) != null) {
                 context.startActivity(viewIntent)
-                return
+                true
+            } else {
+                false
             }
+        }.getOrDefault(false)
+
+        if (!launchedView) {
             sharePdfFile(context, file, title)
-        } catch (_: Exception) {
-            try {
-                sharePdfFile(context, file, title)
-            } catch (_: Exception) {}
         }
     }
 }

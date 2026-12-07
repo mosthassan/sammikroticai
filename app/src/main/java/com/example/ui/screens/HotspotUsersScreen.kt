@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,10 +22,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -56,9 +60,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -68,6 +74,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.HotspotUser
 import com.example.data.network.HotspotUserStatus
+import com.example.data.network.UserManagerUser
+import com.example.data.network.UserManagerUserStatus
+import com.example.data.network.UserManagerVersion
+import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
@@ -84,11 +94,17 @@ import com.example.ui.viewmodel.AppViewModel
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+enum class RouterUsersMode {
+    HOTSPOT,
+    USER_MANAGER
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HotspotUsersScreen(
     viewModel: AppViewModel,
     onNavigateBack: () -> Unit,
+    initialMode: RouterUsersMode = RouterUsersMode.HOTSPOT,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onNavigateBack)
@@ -97,41 +113,62 @@ fun HotspotUsersScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val activeProfile by viewModel.activeRouterProfile.collectAsState()
 
-    var users by remember { mutableStateOf<List<HotspotUser>>(emptyList()) }
+    var activeMode by rememberSaveable(initialMode) { mutableStateOf(initialMode) }
+
+    var hotspotUsers by remember { mutableStateOf<List<HotspotUser>>(emptyList()) }
+    var userManagerUsers by remember { mutableStateOf<List<UserManagerUser>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var isDeleting by remember { mutableStateOf(false) }
+    var togglingUserKey by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedStatusFilter by remember { mutableStateOf<HotspotUserStatus?>(null) }
     var selectedProfileFilter by remember { mutableStateOf<String?>(null) }
     var showCleanupConfirmDialog by remember { mutableStateOf(false) }
 
-    fun reloadUsers() {
+    fun reloadUsers(targetMode: RouterUsersMode = activeMode) {
         scope.launch {
             isLoading = true
             errorMessage = null
-            viewModel.fetchHotspotUsers().fold(
-                onSuccess = { loaded ->
-                    users = loaded
-                },
-                onFailure = { err ->
-                    errorMessage = err.message ?: "تعذر جلب مستخدمي الهوتسبوت من الراوتر."
+            when (targetMode) {
+                RouterUsersMode.HOTSPOT -> {
+                    viewModel.fetchHotspotUsers().fold(
+                        onSuccess = { loaded -> hotspotUsers = loaded },
+                        onFailure = { err ->
+                            errorMessage = err.message ?: "تعذر جلب مستخدمي الهوتسبوت من الراوتر."
+                        }
+                    )
                 }
-            )
+                RouterUsersMode.USER_MANAGER -> {
+                    viewModel.fetchUserManagerUsers().fold(
+                        onSuccess = { loaded -> userManagerUsers = loaded },
+                        onFailure = { err ->
+                            errorMessage = err.message ?: "تعذر جلب مستخدمي اليوزرمانجر من الراوتر."
+                        }
+                    )
+                }
+            }
             isLoading = false
         }
     }
 
-    LaunchedEffect(activeProfile?.id) {
-        reloadUsers()
+    LaunchedEffect(activeProfile?.id, activeMode) {
+        selectedProfileFilter = null
+        reloadUsers(activeMode)
     }
 
-    val availableProfiles = remember(users) {
-        users.map { it.profile }.distinct().sorted()
+    val isUserManagerMode = activeMode == RouterUsersMode.USER_MANAGER
+
+    val availableProfiles = remember(activeMode, hotspotUsers, userManagerUsers) {
+        if (isUserManagerMode) {
+            userManagerUsers.map { it.profile }.distinct().sorted()
+        } else {
+            hotspotUsers.map { it.profile }.distinct().sorted()
+        }
     }
 
-    val filteredUsers = remember(users, searchQuery, selectedStatusFilter, selectedProfileFilter) {
-        users.filter { user ->
+    val filteredHotspotUsers = remember(hotspotUsers, searchQuery, selectedStatusFilter, selectedProfileFilter) {
+        hotspotUsers.filter { user ->
             val matchesQuery = searchQuery.isBlank() ||
                 user.username.contains(searchQuery, ignoreCase = true) ||
                 user.profile.contains(searchQuery, ignoreCase = true) ||
@@ -142,19 +179,64 @@ fun HotspotUsersScreen(
         }
     }
 
-    val activeCount = remember(users) { users.count { it.status == HotspotUserStatus.ACTIVE } }
-    val unusedCount = remember(users) { users.count { it.status == HotspotUserStatus.UNUSED } }
-    val expiredCount = remember(users) { users.count { it.status == HotspotUserStatus.EXPIRED } }
+    val umSelectedStatus: UserManagerUserStatus? = when (selectedStatusFilter) {
+        HotspotUserStatus.ACTIVE -> UserManagerUserStatus.ACTIVE
+        HotspotUserStatus.UNUSED -> UserManagerUserStatus.UNUSED
+        HotspotUserStatus.EXPIRED -> UserManagerUserStatus.EXPIRED
+        null -> null
+    }
 
-    val cleanupProfileTarget = selectedProfileFilter
-        ?: users.firstOrNull { it.status == HotspotUserStatus.EXPIRED }?.profile
-    val expiredIdsInTargetProfile = remember(users, cleanupProfileTarget) {
-        if (cleanupProfileTarget == null) emptySet()
-        else users.filter {
-            it.profile == cleanupProfileTarget &&
-                it.status == HotspotUserStatus.EXPIRED &&
-                it.id.isNotBlank()
-        }.map { it.id }.toSet()
+    val filteredUserManagerUsers = remember(userManagerUsers, searchQuery, umSelectedStatus, selectedProfileFilter) {
+        userManagerUsers.filter { user ->
+            val matchesQuery = searchQuery.isBlank() ||
+                user.username.contains(searchQuery, ignoreCase = true) ||
+                user.profile.contains(searchQuery, ignoreCase = true) ||
+                user.comment.contains(searchQuery, ignoreCase = true) ||
+                user.customer.contains(searchQuery, ignoreCase = true)
+            val matchesStatus = umSelectedStatus == null || user.status == umSelectedStatus
+            val matchesProfile = selectedProfileFilter == null || user.profile == selectedProfileFilter
+            matchesQuery && matchesStatus && matchesProfile
+        }
+    }
+
+    val totalCount = if (isUserManagerMode) userManagerUsers.size else hotspotUsers.size
+    val activeCount = remember(activeMode, hotspotUsers, userManagerUsers) {
+        if (isUserManagerMode) userManagerUsers.count { it.status == UserManagerUserStatus.ACTIVE }
+        else hotspotUsers.count { it.status == HotspotUserStatus.ACTIVE }
+    }
+    val unusedCount = remember(activeMode, hotspotUsers, userManagerUsers) {
+        if (isUserManagerMode) userManagerUsers.count { it.status == UserManagerUserStatus.UNUSED }
+        else hotspotUsers.count { it.status == HotspotUserStatus.UNUSED }
+    }
+    val expiredCount = remember(activeMode, hotspotUsers, userManagerUsers) {
+        if (isUserManagerMode) userManagerUsers.count { it.status == UserManagerUserStatus.EXPIRED }
+        else hotspotUsers.count { it.status == HotspotUserStatus.EXPIRED }
+    }
+
+    val cleanupProfileTarget = remember(activeMode, selectedProfileFilter, hotspotUsers, userManagerUsers) {
+        if (isUserManagerMode) {
+            selectedProfileFilter ?: userManagerUsers.firstOrNull { it.status == UserManagerUserStatus.EXPIRED }?.profile
+        } else {
+            selectedProfileFilter ?: hotspotUsers.firstOrNull { it.status == HotspotUserStatus.EXPIRED }?.profile
+        }
+    }
+
+    val expiredIdsInTargetProfile = remember(activeMode, hotspotUsers, userManagerUsers, cleanupProfileTarget) {
+        if (cleanupProfileTarget == null) {
+            emptySet()
+        } else if (isUserManagerMode) {
+            userManagerUsers.filter {
+                it.profile == cleanupProfileTarget &&
+                    it.status == UserManagerUserStatus.EXPIRED &&
+                    it.id.isNotBlank()
+            }.map { it.id }.toSet()
+        } else {
+            hotspotUsers.filter {
+                it.profile == cleanupProfileTarget &&
+                    it.status == HotspotUserStatus.EXPIRED &&
+                    it.id.isNotBlank()
+            }.map { it.id }.toSet()
+        }
     }
 
     if (showCleanupConfirmDialog && cleanupProfileTarget != null) {
@@ -163,14 +245,18 @@ fun HotspotUsersScreen(
             containerColor = CyberDarkSurface,
             title = {
                 Text(
-                    "تأكيد تنظيف الكروت المنتهية",
+                    text = if (isUserManagerMode) "تنظيف كروت اليوزرمانجر المنتهية" else "تأكيد تنظيف الكروت المنتهية",
                     color = TextPrimaryDark,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
-                    "سيتم حذف ${expiredIdsInTargetProfile.size} كرت منتهي من البروفايل ($cleanupProfileTarget) على الراوتر بعد التحقق المباشر من حالتها.",
+                    text = if (isUserManagerMode) {
+                        "سيتم حذف ${expiredIdsInTargetProfile.size} حساب منتهي من البروفايل ($cleanupProfileTarget) في اليوزرمانجر بعد التحقق المباشر من الراوتر."
+                    } else {
+                        "سيتم حذف ${expiredIdsInTargetProfile.size} كرت منتهي من البروفايل ($cleanupProfileTarget) على الراوتر بعد التحقق المباشر من حالتها."
+                    },
                     color = TextSecondaryDark
                 )
             },
@@ -180,10 +266,17 @@ fun HotspotUsersScreen(
                     onClick = {
                         scope.launch {
                             isDeleting = true
-                            val result = viewModel.safelyDeleteExpiredHotspotUsers(
-                                profileName = cleanupProfileTarget,
-                                expectedIds = expiredIdsInTargetProfile
-                            )
+                            val result = if (isUserManagerMode) {
+                                viewModel.safelyDeleteExpiredUserManagerUsers(
+                                    profileName = cleanupProfileTarget,
+                                    expectedIds = expiredIdsInTargetProfile
+                                )
+                            } else {
+                                viewModel.safelyDeleteExpiredHotspotUsers(
+                                    profileName = cleanupProfileTarget,
+                                    expectedIds = expiredIdsInTargetProfile
+                                )
+                            }
                             isDeleting = false
                             showCleanupConfirmDialog = false
                             result.fold(
@@ -224,7 +317,7 @@ fun HotspotUsersScreen(
                 title = {
                     Column {
                         Text(
-                            text = "مستخدمو الهوتسبوت",
+                            text = if (isUserManagerMode) "مستخدمو اليوزرمانجر" else "مستخدمو الهوتسبوت",
                             color = TextPrimaryDark,
                             fontWeight = FontWeight.Bold,
                             style = MaterialTheme.typography.titleMedium
@@ -285,12 +378,37 @@ fun HotspotUsersScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // System mode switcher: Hotspot vs User Manager
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ModeSwitchTabChip(
+                    label = "الهوتسبوت (Hotspot)",
+                    icon = Icons.Default.Wifi,
+                    selected = !isUserManagerMode,
+                    onClick = { activeMode = RouterUsersMode.HOTSPOT },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("router_users_tab_hotspot")
+                )
+                ModeSwitchTabChip(
+                    label = "اليوزرمانجر (UserMgr)",
+                    icon = Icons.Default.Security,
+                    selected = isUserManagerMode,
+                    onClick = { activeMode = RouterUsersMode.USER_MANAGER },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("router_users_tab_user_manager")
+                )
+            }
+
             // Summary Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                HotspotSummaryChip("الإجمالي", users.size, MikroTikCyan, Modifier.weight(1f))
+                HotspotSummaryChip("الإجمالي", totalCount, MikroTikCyan, Modifier.weight(1f))
                 HotspotSummaryChip("نشط", activeCount, SemanticIncomeGreen, Modifier.weight(1f))
                 HotspotSummaryChip("جديد", unusedCount, SemanticWarningAmber, Modifier.weight(1f))
                 HotspotSummaryChip("منتهي", expiredCount, SemanticExpenseRed, Modifier.weight(1f))
@@ -300,7 +418,12 @@ fun HotspotUsersScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("ابحث باسم المستخدم أو البروفايل...", color = TextMutedDark) },
+                placeholder = {
+                    Text(
+                        text = if (isUserManagerMode) "ابحث باسم المستخدم أو الباقة أو العميل..." else "ابحث باسم المستخدم أو البروفايل...",
+                        color = TextMutedDark
+                    )
+                },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = MikroTikCyan) },
                 singleLine = true,
                 modifier = Modifier
@@ -383,6 +506,12 @@ fun HotspotUsersScreen(
                 }
             }
 
+            val isListEmpty = if (isUserManagerMode) {
+                filteredUserManagerUsers.isEmpty()
+            } else {
+                filteredHotspotUsers.isEmpty()
+            }
+
             when {
                 isLoading -> {
                     Box(
@@ -396,7 +525,14 @@ fun HotspotUsersScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             CircularProgressIndicator(color = MikroTikCyan)
-                            Text("جاري قراءة مستخدمي الهوتسبوت من الراوتر...", color = TextSecondaryDark)
+                            Text(
+                                text = if (isUserManagerMode) {
+                                    "جاري قراءة مستخدمي اليوزرمانجر من الراوتر..."
+                                } else {
+                                    "جاري قراءة مستخدمي الهوتسبوت من الراوتر..."
+                                },
+                                color = TextSecondaryDark
+                            )
                         }
                     }
                 }
@@ -429,7 +565,7 @@ fun HotspotUsersScreen(
                     }
                 }
 
-                filteredUsers.isEmpty() -> {
+                isListEmpty -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -437,9 +573,59 @@ fun HotspotUsersScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "لا توجد حسابات هوتسبوت مطابقة للبحث الحالي.",
+                            text = if (isUserManagerMode) {
+                                "لا توجد حسابات يوزرمانجر مطابقة للبحث الحالي."
+                            } else {
+                                "لا توجد حسابات هوتسبوت مطابقة للبحث الحالي."
+                            },
                             color = TextSecondaryDark
                         )
+                    }
+                }
+
+                isUserManagerMode -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(filteredUserManagerUsers, key = { it.id.ifBlank { it.username } }) { umUser ->
+                            val rowKey = umUser.id.ifBlank { umUser.username }
+                            val isBusy = togglingUserKey == rowKey
+                            UserManagerUserCard(
+                                user = umUser,
+                                isBusy = isBusy,
+                                onToggleDisabled = {
+                                    scope.launch {
+                                        togglingUserKey = rowKey
+                                        val nextDisable = !umUser.disabled
+                                        val result = viewModel.toggleUserManagerUserDisabled(
+                                            userId = umUser.id,
+                                            username = umUser.username,
+                                            version = umUser.version,
+                                            disable = nextDisable
+                                        )
+                                        togglingUserKey = null
+                                        result.fold(
+                                            onSuccess = {
+                                                val msg = if (nextDisable) {
+                                                    "تم تعطيل الحساب '${umUser.username}' وقطع الجلسة النشطة إن وجدت."
+                                                } else {
+                                                    "تم تفعيل الحساب '${umUser.username}' بنجاح."
+                                                }
+                                                snackbarHostState.showSnackbar(msg)
+                                                reloadUsers(RouterUsersMode.USER_MANAGER)
+                                            },
+                                            onFailure = { err ->
+                                                snackbarHostState.showSnackbar(err.message ?: "تعذر تحديث حالة الحساب.")
+                                            }
+                                        )
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -451,12 +637,55 @@ fun HotspotUsersScreen(
                         contentPadding = PaddingValues(bottom = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(filteredUsers, key = { it.id.ifBlank { it.username } }) { user ->
+                        items(filteredHotspotUsers, key = { it.id.ifBlank { it.username } }) { user ->
                             HotspotUserCard(user = user)
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ModeSwitchTabChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = if (selected) BrandCyanPrimary.copy(alpha = 0.16f) else CyberDarkSurface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, if (selected) BrandCyanPrimary else CyberBorder),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (selected) BrandCyanPrimary else TextSecondaryDark,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                color = if (selected) BrandCyanPrimary else TextSecondaryDark,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -578,6 +807,176 @@ private fun HotspotUserCard(user: HotspotUser) {
                     color = TextSecondaryDark,
                     fontSize = 12.sp
                 )
+            }
+
+            if (user.comment.isNotBlank()) {
+                Text(
+                    text = user.comment,
+                    color = TextMutedDark,
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserManagerUserCard(
+    user: UserManagerUser,
+    isBusy: Boolean,
+    onToggleDisabled: () -> Unit
+) {
+    val statusColor = when (user.status) {
+        UserManagerUserStatus.ACTIVE -> SemanticIncomeGreen
+        UserManagerUserStatus.UNUSED -> SemanticWarningAmber
+        UserManagerUserStatus.EXPIRED -> SemanticExpenseRed
+    }
+    val profileStateLabel = when (user.profileState.lowercase()) {
+        "running-active" -> "مفعّل وقيد التشغيل"
+        "waiting" -> "في انتظار التفعيل"
+        "used" -> "الباقة مستهلكة"
+        "expired" -> "منتهية الصلاحية"
+        else -> ""
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+        border = BorderStroke(1.dp, CyberBorder),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (user.isOnline) Icons.Default.Wifi else Icons.Default.Security,
+                        contentDescription = null,
+                        tint = if (user.isOnline) SemanticIncomeGreen else MikroTikCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = user.username.ifBlank { "(بدون اسم)" },
+                                color = TextPrimaryDark,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Surface(
+                                color = BrandCyanPrimary.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = if (user.version == UserManagerVersion.V7) "v7" else "v6",
+                                    color = BrandCyanPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = buildString {
+                                append("الباقة: ${user.profile}")
+                                if (profileStateLabel.isNotBlank()) append(" ($profileStateLabel)")
+                            },
+                            color = TextSecondaryDark,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                Surface(
+                    color = statusColor.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = when {
+                            user.isOnline -> "متصل الآن"
+                            user.disabled -> "معطل"
+                            else -> user.status.labelArabic
+                        },
+                        color = statusColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "الاستهلاك: ${formatBytesShort(user.totalBytesUsed)} • المدة: ${formatDurationShort(user.uptimeSeconds)}",
+                        color = TextSecondaryDark,
+                        fontSize = 12.sp
+                    )
+                    if (user.customer.isNotBlank()) {
+                        Text(
+                            text = if (user.version == UserManagerVersion.V6) "العميل: ${user.customer}" else "المجموعة: ${user.customer}",
+                            color = TextMutedDark,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onToggleDisabled,
+                    enabled = !isBusy,
+                    border = BorderStroke(
+                        1.dp,
+                        if (user.disabled) SemanticIncomeGreen.copy(alpha = 0.6f) else SemanticWarningAmber.copy(alpha = 0.6f)
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MikroTikCyan
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (user.disabled) Icons.Default.CheckCircle else Icons.Default.Block,
+                            contentDescription = if (user.disabled) "تفعيل الحساب" else "تعطيل الحساب",
+                            tint = if (user.disabled) SemanticIncomeGreen else SemanticWarningAmber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (user.disabled) "تفعيل" else "تعطيل",
+                        color = if (user.disabled) SemanticIncomeGreen else SemanticWarningAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
             if (user.comment.isNotBlank()) {

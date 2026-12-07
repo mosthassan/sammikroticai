@@ -18,24 +18,31 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +70,7 @@ import com.example.data.card.CardTemplate
 import com.example.data.card.CardThemePreset
 import com.example.data.card.CodeBoxStyle
 import com.example.data.card.GeneratedCard
+import com.example.data.local.entity.CardPackageEntity
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.PaymentRed
 import com.example.ui.theme.StatusOnline
@@ -88,15 +97,39 @@ private data class GalleryItem(
 )
 
 /**
- * Categorized Canva-like Template Gallery with LIVE [CardVisualRenderer] miniature previews.
+ * Categorized Canva-like Template Gallery with LIVE [CardVisualRenderer] miniature previews,
+ * plus dedicated Add New Template and Edit Template flows.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CardTemplateGallerySheet(
     savedTemplates: List<CardTemplate>,
     activeTemplateId: String,
+    availablePackages: List<CardPackageEntity> = emptyList(),
     onSelectSavedTemplate: (CardTemplate) -> Unit,
     onCreateFromStarter: (CardTemplate) -> Unit,
+    onCreateNewTemplate: (
+        name: String,
+        priceText: String,
+        quotaText: String,
+        validityText: String,
+        networkName: String,
+        supportPhone: String,
+        profile: String,
+        targetPackageName: String,
+        themePreset: CardThemePreset
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    onUpdateTemplateMetadata: (
+        templateId: String,
+        name: String,
+        priceText: String,
+        quotaText: String,
+        validityText: String,
+        networkName: String,
+        supportPhone: String,
+        profile: String,
+        targetPackageName: String
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     onDuplicateTemplate: (CardTemplate) -> Unit,
     onDeleteTemplate: (String) -> Unit,
     onImportPhotoshopImage: () -> Unit,
@@ -108,6 +141,8 @@ fun CardTemplateGallerySheet(
 
     var selectedCategory by remember { mutableStateOf(GalleryCategory.ALL) }
     var pendingDeleteTemplate by remember { mutableStateOf<CardTemplate?>(null) }
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var pendingEditTemplate by remember { mutableStateOf<CardTemplate?>(null) }
 
     val starterItems = remember { buildStarterGalleryItems() }
     val allItems = remember(savedTemplates, starterItems) {
@@ -142,36 +177,65 @@ fun CardTemplateGallerySheet(
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "معرض قوالب الكروت",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "أنشئ قالباً جديداً أو عدّل قوالبك واستنسخها بشكل مستقل مع مزامنة سحابية تلقائية",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // Primary Gallery Actions: Add New Template + Import Photoshop Design
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Button(
+                    onClick = { showCreateDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_gallery_add_template")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        tint = Color.Black,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "معرض قوالب الكروت",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = "إضافة قالب جديد",
+                        color = Color.Black,
+                        fontSize = 12.5.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = "معاينات حية مطابقة للطباعة بدقة 300 DPI ومزامنة سحابية تلقائية",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
-                TextButton(
+
+                OutlinedButton(
                     onClick = {
                         onDismiss()
                         onImportPhotoshopImage()
                     },
-                    modifier = Modifier.testTag("btn_gallery_import_photoshop")
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_gallery_import_photoshop")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Image,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.size(4.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text("استيراد تصميم", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
@@ -219,6 +283,9 @@ fun CardTemplateGallerySheet(
                             }
                             onDismiss()
                         },
+                        onEdit = if (item.isUserSaved) {
+                            { pendingEditTemplate = item.template }
+                        } else null,
                         onDuplicate = { onDuplicateTemplate(item.template) },
                         onDelete = if (item.isUserSaved && savedTemplates.size > 1) {
                             { pendingDeleteTemplate = item.template }
@@ -227,6 +294,53 @@ fun CardTemplateGallerySheet(
                 }
             }
         }
+    }
+
+    if (showCreateDialog) {
+        CardTemplateFormDialog(
+            existingTemplate = null,
+            availablePackages = availablePackages,
+            onConfirmCreate = { name, priceText, quotaText, validityText, networkName, supportPhone, profile, targetPackageName, themePreset ->
+                onCreateNewTemplate(
+                    name,
+                    priceText,
+                    quotaText,
+                    validityText,
+                    networkName,
+                    supportPhone,
+                    profile,
+                    targetPackageName,
+                    themePreset
+                )
+                showCreateDialog = false
+                onDismiss()
+            },
+            onConfirmEdit = { _, _, _, _, _, _, _, _, _ -> },
+            onDismiss = { showCreateDialog = false }
+        )
+    }
+
+    pendingEditTemplate?.let { toEdit ->
+        CardTemplateFormDialog(
+            existingTemplate = toEdit,
+            availablePackages = availablePackages,
+            onConfirmCreate = { _, _, _, _, _, _, _, _, _ -> },
+            onConfirmEdit = { templateId, name, priceText, quotaText, validityText, networkName, supportPhone, profile, targetPackageName ->
+                onUpdateTemplateMetadata(
+                    templateId,
+                    name,
+                    priceText,
+                    quotaText,
+                    validityText,
+                    networkName,
+                    supportPhone,
+                    profile,
+                    targetPackageName
+                )
+                pendingEditTemplate = null
+            },
+            onDismiss = { pendingEditTemplate = null }
+        )
     }
 
     pendingDeleteTemplate?.let { toDelete ->
@@ -261,6 +375,7 @@ private fun TemplateMiniatureCard(
     isActive: Boolean,
     typography: CardTypographyCache,
     onClick: () -> Unit,
+    onEdit: (() -> Unit)?,
     onDuplicate: () -> Unit,
     onDelete: (() -> Unit)?
 ) {
@@ -346,64 +461,93 @@ private fun TemplateMiniatureCard(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = tpl.name,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (item.isUserSaved) {
-                            Icon(
-                                imageVector = Icons.Default.CloudDone,
-                                contentDescription = null,
-                                tint = StatusOnline,
-                                modifier = Modifier.size(12.dp)
-                            )
-                        }
-                        Text(
-                            text = if (item.isUserSaved) "محفوظ • سحابي" else item.category.labelAr,
-                            fontSize = 10.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                    }
-                }
+            Text(
+                text = tpl.name,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
 
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 if (item.isUserSaved) {
-                    Row {
+                    Icon(
+                        imageVector = Icons.Default.CloudDone,
+                        contentDescription = null,
+                        tint = StatusOnline,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+                val subLabel = if (item.isUserSaved) {
+                    val pkgBadge = tpl.targetPackageName.ifBlank { tpl.priceText }
+                    if (pkgBadge.isNotBlank()) pkgBadge else "محفوظ • سحابي"
+                } else {
+                    item.category.labelAr
+                }
+                Text(
+                    text = subLabel,
+                    fontSize = 10.sp,
+                    color = if (item.isUserSaved && tpl.targetPackageName.isNotBlank()) {
+                        BrandCyanPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (item.isUserSaved) {
+                Spacer(modifier = Modifier.height(6.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (onEdit != null) {
                         IconButton(
-                            onClick = onDuplicate,
-                            modifier = Modifier.size(36.dp)
+                            onClick = onEdit,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .testTag("btn_edit_template_${tpl.id.take(10)}")
                         ) {
                             Icon(
-                                imageVector = Icons.Default.ContentCopy,
-                                contentDescription = "تكرار القالب",
-                                modifier = Modifier.size(16.dp)
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = "تعديل القالب",
+                                tint = BrandCyanPrimary,
+                                modifier = Modifier.size(17.dp)
                             )
                         }
-                        if (onDelete != null) {
-                            IconButton(
-                                onClick = onDelete,
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DeleteOutline,
-                                    contentDescription = "حذف القالب",
-                                    tint = PaymentRed,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
+                    }
+                    IconButton(
+                        onClick = onDuplicate,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("btn_duplicate_template_${tpl.id.take(10)}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "استنساخ القالب",
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    if (onDelete != null) {
+                        IconButton(
+                            onClick = onDelete,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .testTag("btn_delete_template_${tpl.id.take(10)}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "حذف القالب",
+                                tint = PaymentRed,
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
                     }
                 }

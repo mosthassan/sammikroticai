@@ -50,8 +50,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.example.data.network.NetworkRepository
 import com.example.data.network.RouterProfilesRepository
 import com.example.data.network.MikrotikApiClient
+import com.example.data.network.UserManagerProfileOption
+import com.example.data.network.UserManagerRouterOsProtocol
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -151,7 +154,11 @@ data class CardStudioUiState(
     val injectProgress: Pair<Int, Int>? = null,
     val injectSuccessDialogCount: Int? = null,
     val digitalWalletSummaryDialog: DigitalWalletGenerationSummary? = null,
-    val missingProfileWarning: Pair<CardBatch, String>? = null
+    val missingProfileWarning: Pair<CardBatch, String>? = null,
+    val userManagerRouterVersion: Int = 7,
+    val userManagerV6Customer: String = "admin",
+    val routerUserManagerProfiles: List<UserManagerProfileOption> = emptyList(),
+    val isLoadingUserManagerProfiles: Boolean = false
 ) {
     val isActionBusy: Boolean
         get() = isGenerating || isInjectingToRouter || isSubmissionLocked
@@ -206,6 +213,73 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun selectExternalWalletExecutionMode(mode: ExternalWalletExecutionMode) {
         _uiState.update { it.copy(externalWalletExecutionMode = mode) }
+    }
+
+    fun selectUserManagerRouterVersion(majorVersion: Int) {
+        val normalized = if (majorVersion < 7) 6 else 7
+        _uiState.update { it.copy(userManagerRouterVersion = normalized) }
+    }
+
+    fun updateUserManagerV6Customer(customer: String) {
+        _uiState.update { it.copy(userManagerV6Customer = customer) }
+    }
+
+    fun applyRouterUserManagerProfileName(profileName: String) {
+        val clean = profileName.trim()
+        if (clean.isBlank()) return
+        _uiState.update { current ->
+            val updatedTemplate = current.editingTemplate.copy(targetPackageProfile = clean)
+            current.copy(
+                batchProfileInput = clean,
+                editingTemplate = updatedTemplate
+            ).withBatchIdentity(updatedTemplate, clean, nextBatchNumber())
+        }
+    }
+
+    fun refreshRouterUserManagerProfiles() {
+        val active = routerProfilesRepository.resolveActiveProfile()
+        if (active == null || active.host.isBlank()) {
+            viewModelScope.launch {
+                _userMessage.emit("لا يوجد راوتر متصل حالياً لجلب بروفايلات اليوزرمانجر.")
+            }
+            return
+        }
+        if (active.password.isBlank()) {
+            viewModelScope.launch {
+                _userMessage.emit("يرجى تحديث كلمة مرور الراوتر في الإعدادات أولاً.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingUserManagerProfiles = true) }
+            val client = MikrotikApiClient(
+                host = active.host,
+                apiPort = active.apiPort,
+                httpPort = active.webPort,
+                username = active.username,
+                password = active.password
+            )
+            val result = client.fetchUserManagerProfiles()
+            result.fold(
+                onSuccess = { list ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingUserManagerProfiles = false,
+                            routerUserManagerProfiles = list
+                        )
+                    }
+                    if (list.isEmpty()) {
+                        _userMessage.emit("لم يتم العثور على بروفايلات معرّفة داخل اليوزرمانجر في الراوتر.")
+                    } else {
+                        _userMessage.emit("تم جلب ${list.size} بروفايل من اليوزرمانجر بنجاح.")
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isLoadingUserManagerProfiles = false) }
+                    _userMessage.emit(err.message ?: "تعذر جلب بروفايلات اليوزرمانجر من الراوتر.")
+                }
+            )
+        }
     }
 
     fun showDigitalWalletSummary(
@@ -353,13 +427,21 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                         val matchingInRepo = list.firstOrNull { it.id == currentEditing.id }
                         if (matchingInRepo == null) {
                             val first = list.first()
+                            undoStack.clear()
                             _uiState.update {
-                                it.copy(editingTemplate = first, batchProfileInput = first.targetPackageProfile)
-                                    .withBatchIdentity(first, first.targetPackageProfile, nextBatchNumber())
+                                it.copy(
+                                    editingTemplate = first,
+                                    batchProfileInput = first.targetPackageProfile,
+                                    canUndo = false,
+                                    canRedo = false
+                                ).withBatchIdentity(first, first.targetPackageProfile, nextBatchNumber())
                             }
-                        } else if (matchingInRepo != currentEditing) {
+                        } else if (matchingInRepo.updatedAtMillis > currentEditing.updatedAtMillis) {
                             _uiState.update {
-                                it.copy(editingTemplate = matchingInRepo)
+                                it.copy(
+                                    editingTemplate = matchingInRepo,
+                                    batchProfileInput = matchingInRepo.targetPackageProfile
+                                )
                             }
                         }
                     }
@@ -369,6 +451,10 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             runCatching { repository.syncTemplatesWithCloud() }
         }
+        val detectedVersion = UserManagerRouterOsProtocol.detectVersion(
+            NetworkRepository.getInstance(application).telemetry.value.routerOsVersion
+        )
+        _uiState.update { it.copy(userManagerRouterVersion = detectedVersion.majorInt) }
     }
 
     fun selectTab(tab: CardStudioTab) {
@@ -381,26 +467,28 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun selectTemplate(template: CardTemplate) {
         undoStack.clear()
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val resolvedProfile = template.targetPackageProfile.ifBlank { current.batchProfileInput }
+            current.copy(
                 editingTemplate = template,
-                batchProfileInput = template.targetPackageProfile,
+                batchProfileInput = resolvedProfile,
                 canUndo = false,
                 canRedo = false
-            ).withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber())
+            ).withBatchIdentity(template, resolvedProfile, nextBatchNumber())
         }
     }
 
     fun setEditingTemplate(template: CardTemplate) {
         undoStack.clear()
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val resolvedProfile = template.targetPackageProfile.ifBlank { current.batchProfileInput }
+            current.copy(
                 editingTemplate = template,
                 activeTab = CardStudioTab.DESIGNER,
-                batchProfileInput = template.targetPackageProfile,
+                batchProfileInput = resolvedProfile,
                 canUndo = false,
                 canRedo = false
-            ).withBatchIdentity(template, template.targetPackageProfile, nextBatchNumber())
+            ).withBatchIdentity(template, resolvedProfile, nextBatchNumber())
         }
     }
 
@@ -519,76 +607,81 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    private fun applyPresetColorsToTemplate(
+        base: CardTemplate,
+        preset: CardThemePreset
+    ): CardTemplate = when (preset) {
+        CardThemePreset.CYBER_NEON -> base.copy(
+            themePreset = preset,
+            primaryColorHex = 0xFF00F0FF,
+            backgroundColorHex = 0xFF080318,
+            gradientEndColorHex = 0xFF12062B,
+            textColorHex = 0xFFFFFFFF,
+            accentColorHex = 0xFFFF007F,
+            badgeBgColorHex = 0xFF00F0FF,
+            badgeTextColorHex = 0xFF000000,
+            codeBoxStyle = CodeBoxStyle.PILL_BADGE
+        )
+        CardThemePreset.ROYAL_GOLD -> base.copy(
+            themePreset = preset,
+            primaryColorHex = 0xFFEAB308,
+            backgroundColorHex = 0xFF0C0A09,
+            gradientEndColorHex = 0xFF1C1917,
+            textColorHex = 0xFFFEF08A,
+            accentColorHex = 0xFFCA8A04,
+            badgeBgColorHex = 0xFFEAB308,
+            badgeTextColorHex = 0xFF000000,
+            codeBoxStyle = CodeBoxStyle.MODERN_BOX
+        )
+        CardThemePreset.CORPORATE_BLUE -> base.copy(
+            themePreset = preset,
+            primaryColorHex = 0xFF38BDF8,
+            backgroundColorHex = 0xFF071322,
+            gradientEndColorHex = 0xFF0F2744,
+            textColorHex = 0xFFFFFFFF,
+            accentColorHex = 0xFF0284C7,
+            badgeBgColorHex = 0xFF0284C7,
+            badgeTextColorHex = 0xFFFFFFFF,
+            codeBoxStyle = CodeBoxStyle.TICKET_DASHED
+        )
+        CardThemePreset.CLEAN_WHITE -> base.copy(
+            themePreset = preset,
+            primaryColorHex = 0xFF0284C7,
+            backgroundColorHex = 0xFFFFFFFF,
+            gradientEndColorHex = 0xFFF8FAFC,
+            textColorHex = 0xFF0F172A,
+            accentColorHex = 0xFF64748B,
+            badgeBgColorHex = 0xFF0F172A,
+            badgeTextColorHex = 0xFFFFFFFF,
+            codeBoxStyle = CodeBoxStyle.MODERN_BOX
+        )
+        CardThemePreset.SPORT_SPEED -> base.copy(
+            themePreset = preset,
+            primaryColorHex = 0xFFEA580C,
+            backgroundColorHex = 0xFF141418,
+            gradientEndColorHex = 0xFF202028,
+            textColorHex = 0xFFFFFFFF,
+            accentColorHex = 0xFFF59E0B,
+            badgeBgColorHex = 0xFFEA580C,
+            badgeTextColorHex = 0xFFFFFFFF,
+            codeBoxStyle = CodeBoxStyle.MODERN_BOX
+        )
+        CardThemePreset.SCRATCH_CARD -> base.copy(
+            themePreset = preset,
+            primaryColorHex = 0xFFF59E0B,
+            backgroundColorHex = 0xFF1E293B,
+            gradientEndColorHex = 0xFF0F172A,
+            textColorHex = 0xFFFFFFFF,
+            accentColorHex = 0xFFD97706,
+            badgeBgColorHex = 0xFFF59E0B,
+            badgeTextColorHex = 0xFF000000,
+            codeBoxStyle = CodeBoxStyle.SCRATCH_FOIL
+        )
+    }
+
     fun applyThemePreset(preset: CardThemePreset) {
         val current = _uiState.value.editingTemplate
-        val updated = when (preset) {
-            CardThemePreset.CYBER_NEON -> current.copy(
-                themePreset = preset,
-                primaryColorHex = 0xFF00F0FF,
-                backgroundColorHex = 0xFF080318,
-                gradientEndColorHex = 0xFF12062B,
-                textColorHex = 0xFFFFFFFF,
-                accentColorHex = 0xFFFF007F,
-                badgeBgColorHex = 0xFF00F0FF,
-                badgeTextColorHex = 0xFF000000,
-                codeBoxStyle = CodeBoxStyle.PILL_BADGE
-            )
-            CardThemePreset.ROYAL_GOLD -> current.copy(
-                themePreset = preset,
-                primaryColorHex = 0xFFEAB308,
-                backgroundColorHex = 0xFF0C0A09,
-                gradientEndColorHex = 0xFF1C1917,
-                textColorHex = 0xFFFEF08A,
-                accentColorHex = 0xFFCA8A04,
-                badgeBgColorHex = 0xFFEAB308,
-                badgeTextColorHex = 0xFF000000,
-                codeBoxStyle = CodeBoxStyle.MODERN_BOX
-            )
-            CardThemePreset.CORPORATE_BLUE -> current.copy(
-                themePreset = preset,
-                primaryColorHex = 0xFF38BDF8,
-                backgroundColorHex = 0xFF071322,
-                gradientEndColorHex = 0xFF0F2744,
-                textColorHex = 0xFFFFFFFF,
-                accentColorHex = 0xFF0284C7,
-                badgeBgColorHex = 0xFF0284C7,
-                badgeTextColorHex = 0xFFFFFFFF,
-                codeBoxStyle = CodeBoxStyle.TICKET_DASHED
-            )
-            CardThemePreset.CLEAN_WHITE -> current.copy(
-                themePreset = preset,
-                primaryColorHex = 0xFF0284C7,
-                backgroundColorHex = 0xFFFFFFFF,
-                gradientEndColorHex = 0xFFF8FAFC,
-                textColorHex = 0xFF0F172A,
-                accentColorHex = 0xFF64748B,
-                badgeBgColorHex = 0xFF0F172A,
-                badgeTextColorHex = 0xFFFFFFFF,
-                codeBoxStyle = CodeBoxStyle.MODERN_BOX
-            )
-            CardThemePreset.SPORT_SPEED -> current.copy(
-                themePreset = preset,
-                primaryColorHex = 0xFFEA580C,
-                backgroundColorHex = 0xFF141418,
-                gradientEndColorHex = 0xFF202028,
-                textColorHex = 0xFFFFFFFF,
-                accentColorHex = 0xFFF59E0B,
-                badgeBgColorHex = 0xFFEA580C,
-                badgeTextColorHex = 0xFFFFFFFF,
-                codeBoxStyle = CodeBoxStyle.MODERN_BOX
-            )
-            CardThemePreset.SCRATCH_CARD -> current.copy(
-                themePreset = preset,
-                primaryColorHex = 0xFFF59E0B,
-                backgroundColorHex = 0xFF1E293B,
-                gradientEndColorHex = 0xFF0F172A,
-                textColorHex = 0xFFFFFFFF,
-                accentColorHex = 0xFFD97706,
-                badgeBgColorHex = 0xFFF59E0B,
-                badgeTextColorHex = 0xFF000000,
-                codeBoxStyle = CodeBoxStyle.SCRATCH_FOIL
-            )
-        }
+        val updated = applyPresetColorsToTemplate(current, preset)
         applyTemplateMutation(updated, recordUndo = true)
     }
 
@@ -656,8 +749,9 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun removeCustomBackgroundImage() {
         viewModelScope.launch {
             val current = _uiState.value.editingTemplate
-            if (!current.customBackgroundImagePath.isNullOrBlank()) {
-                try { File(current.customBackgroundImagePath).delete() } catch (_: Exception) {}
+            val path = current.customBackgroundImagePath
+            if (!path.isNullOrBlank() && !repository.isAssetPathShared(path, current.id)) {
+                try { File(path).delete() } catch (_: Exception) {}
             }
             val updated = current.copy(
                 customBackgroundImagePath = null,
@@ -703,8 +797,9 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun removeLogoImage() {
         viewModelScope.launch {
             val current = _uiState.value.editingTemplate
-            if (!current.logoImagePath.isNullOrBlank()) {
-                try { File(current.logoImagePath).delete() } catch (_: Exception) {}
+            val path = current.logoImagePath
+            if (!path.isNullOrBlank() && !repository.isAssetPathShared(path, current.id)) {
+                try { File(path).delete() } catch (_: Exception) {}
             }
             val updated = current.copy(
                 logoImagePath = null,
@@ -858,16 +953,57 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun duplicateTemplate(template: CardTemplate) {
+    fun duplicateTemplate(template: CardTemplate, customName: String? = null) {
         viewModelScope.launch {
-            val copy = template.copy(
-                id = java.util.UUID.randomUUID().toString(),
-                name = "${template.name} (نسخة)",
-                createdAt = System.currentTimeMillis()
+            val copy = repository.duplicateTemplateIsolated(
+                source = template,
+                customName = customName
             )
-            repository.saveTemplate(copy)
-            _uiState.value = _uiState.value.copy(editingTemplate = copy)
-            _userMessage.emit("تم تكرار القالب '${template.name}' بنجاح 📋")
+            selectTemplate(copy)
+            _userMessage.emit("تم استنساخ القالب '${copy.name}' بشكل مستقل تماماً 📋")
+        }
+    }
+
+    fun createNewTemplate(
+        name: String,
+        priceText: String,
+        quotaText: String,
+        validityText: String,
+        networkName: String,
+        supportPhone: String,
+        profile: String,
+        targetPackageName: String,
+        themePreset: CardThemePreset = CardThemePreset.CYBER_NEON
+    ) {
+        viewModelScope.launch {
+            val (savedNet, savedPhone) = NetworkRepository.readSavedNetworkIdentity(getApplication())
+            val now = System.currentTimeMillis()
+            val newId = java.util.UUID.randomUUID().toString()
+            val cleanName = name.trim().ifBlank { "قالب كروت جديد" }
+            val styled = applyPresetColorsToTemplate(CardTemplate(), themePreset)
+            val created = styled.copy(
+                id = newId,
+                name = cleanName,
+                networkName = networkName.trim().ifBlank { savedNet },
+                supportPhone = supportPhone.trim().ifBlank { savedPhone },
+                priceText = priceText.trim(),
+                quotaText = quotaText.trim(),
+                validityText = validityText.trim(),
+                targetPackageProfile = profile.trim(),
+                targetPackageName = targetPackageName.trim(),
+                customBackgroundImagePath = null,
+                customBackgroundImageUri = null,
+                customBackgroundImageBase64 = null,
+                logoImagePath = null,
+                logoImageBase64 = null,
+                showLogo = false,
+                createdAt = now,
+                updatedAtMillis = now,
+                isDeleted = false
+            )
+            repository.saveTemplate(created)
+            selectTemplate(created)
+            _userMessage.emit("تم إنشاء القالب الجديد '${created.name}' وتفعيله بنجاح ✨")
         }
     }
 
@@ -879,24 +1015,41 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         validityText: String,
         networkName: String,
         supportPhone: String,
-        profile: String
+        profile: String,
+        targetPackageName: String? = null
     ) {
         viewModelScope.launch {
-            val target = templates.value.firstOrNull { it.id == templateId } ?: _uiState.value.editingTemplate
+            val target = templates.value.firstOrNull { it.id == templateId }
+                ?: repository.getTemplatesSync().firstOrNull { it.id == templateId }
+                ?: _uiState.value.editingTemplate.takeIf { it.id == templateId }
+                ?: return@launch
+            val resolvedPkgName = targetPackageName?.trim() ?: target.targetPackageName
+            val resolvedProfile = if (targetPackageName != null) {
+                profile.trim()
+            } else {
+                profile.trim().ifBlank { target.targetPackageProfile }
+            }
             val updated = target.copy(
-                name = name.ifBlank { target.name },
-                priceText = priceText.ifBlank { target.priceText },
-                quotaText = quotaText.ifBlank { target.quotaText },
-                validityText = validityText.ifBlank { target.validityText },
-                networkName = networkName.ifBlank { target.networkName },
-                supportPhone = supportPhone.ifBlank { target.supportPhone },
-                targetPackageProfile = profile.ifBlank { target.targetPackageProfile }
+                name = name.trim().ifBlank { target.name },
+                priceText = priceText.trim(),
+                quotaText = quotaText.trim(),
+                validityText = validityText.trim(),
+                networkName = networkName.trim(),
+                supportPhone = supportPhone.trim(),
+                targetPackageProfile = resolvedProfile,
+                targetPackageName = resolvedPkgName,
+                updatedAtMillis = System.currentTimeMillis()
             )
             repository.saveTemplate(updated)
             if (_uiState.value.editingTemplate.id == templateId) {
-                _uiState.value = _uiState.value.copy(editingTemplate = updated)
+                _uiState.update { current ->
+                    current.copy(
+                        editingTemplate = updated,
+                        batchProfileInput = updated.targetPackageProfile
+                    ).withBatchIdentity(updated, updated.targetPackageProfile, nextBatchNumber())
+                }
             }
-            _userMessage.emit("تم تحديث بيانات القالب '${updated.name}' بنجاح ✏️✨")
+            _userMessage.emit("تم تحديث بيانات القالب '${updated.name}' فقط بنجاح ✏️")
         }
     }
 
@@ -905,6 +1058,10 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun exportAndSharePdf(context: Context, batch: CardBatch, format: PrintPageFormat = _uiState.value.selectedPrintFormat) {
+        if (batch.cards.isEmpty()) {
+            viewModelScope.launch { _userMessage.emit("لا توجد كروت داخل هذه الدفعة لتصديرها كـ PDF") }
+            return
+        }
         if (!isCreatingPdf.compareAndSet(false, true)) return
         _uiState.update { it.copy(isGeneratingPdf = true, pdfProgress = null) }
         viewModelScope.launch {
@@ -931,7 +1088,56 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 }
             } catch (e: Exception) {
                 _uiState.value = _uiState.value.copy(isGeneratingPdf = false, pdfProgress = null)
-                _userMessage.emit("خطأ أثناء إنشاء ملف PDF: ${e.message}")
+                _userMessage.emit("خطأ أثناء إنشاء أو مشاركة ملف PDF: ${e.message ?: "خطأ غير معروف"}")
+            } finally {
+                isCreatingPdf.set(false)
+            }
+        }
+    }
+
+    fun saveBatchPdfToUri(
+        context: Context,
+        uri: Uri,
+        batch: CardBatch,
+        format: PrintPageFormat = _uiState.value.selectedPrintFormat
+    ) {
+        if (batch.cards.isEmpty()) {
+            viewModelScope.launch { _userMessage.emit("لا توجد كروت داخل هذه الدفعة لحفظها") }
+            return
+        }
+        if (!isCreatingPdf.compareAndSet(false, true)) return
+        _uiState.update { it.copy(isGeneratingPdf = true, pdfProgress = null) }
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    CardPdfDocumentGenerator.generateBatchPdfParts(context, batch, format) { page, total ->
+                        _uiState.update { it.copy(pdfProgress = page to total) }
+                    }
+                }
+                val saveRes = withContext(Dispatchers.IO) {
+                    CardPdfDocumentGenerator.savePdfToUri(context, result.primaryFile, uri)
+                }
+                _uiState.update {
+                    it.copy(
+                        generatedPdfFile = result.primaryFile,
+                        generatedPdfParts = result.files,
+                        isGeneratingPdf = false,
+                        pdfProgress = null
+                    )
+                }
+                if (saveRes.isSuccess) {
+                    repository.markBatchPrinted(batch.id)
+                    if (result.isMultiPart) {
+                        _userMessage.emit("تم حفظ الجزء الأول من ملف PDF (${result.totalPages} صفحة عبر ${result.files.size} أجزاء). استخدم «طباعة/تصدير PDF» لمشاركة كل الأجزاء معاً.")
+                    } else {
+                        _userMessage.emit("تم حفظ ملف PDF (${result.totalPages} صفحة • ${batch.cardCount} كرت) في الجهاز بنجاح")
+                    }
+                } else {
+                    _userMessage.emit("تعذر حفظ ملف PDF: ${saveRes.exceptionOrNull()?.message ?: "خطأ غير معروف"}")
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isGeneratingPdf = false, pdfProgress = null) }
+                _userMessage.emit("خطأ أثناء حفظ ملف PDF: ${e.message ?: "خطأ غير معروف"}")
             } finally {
                 isCreatingPdf.set(false)
             }
@@ -941,7 +1147,13 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun shareMikrotikScript(context: Context, batch: CardBatch) {
         viewModelScope.launch {
             try {
-                MikroTikCardProvisioner.shareScriptFile(context, batch)
+                val state = _uiState.value
+                MikroTikCardProvisioner.shareScriptFile(
+                    context = context,
+                    batch = batch,
+                    userManagerMajorVersion = state.userManagerRouterVersion,
+                    customerName = state.userManagerV6Customer
+                )
                 repository.markBatchPrinted(batch.id)
             } catch (e: Exception) {
                 _userMessage.emit("خطأ في تصدير السكربت: ${e.message}")
@@ -1094,14 +1306,13 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun selectPackageProfile(profile: String, packageName: String, price: String, quota: String) {
-        val matchingTemplate = templates.value.firstOrNull {
-            it.targetPackageProfile == profile || it.name.contains(price.filter { c -> c.isDigit() })
+        val pool = templates.value.ifEmpty { repository.getTemplatesSync() }
+        val matchingTemplate = pool.firstOrNull { tpl ->
+            (profile.isNotBlank() && tpl.targetPackageProfile.equals(profile, ignoreCase = true)) ||
+                (packageName.isNotBlank() && tpl.targetPackageName.equals(packageName, ignoreCase = true))
         }
         if (matchingTemplate != null) {
-            _uiState.update {
-                it.copy(editingTemplate = matchingTemplate, batchProfileInput = profile)
-                    .withBatchIdentity(matchingTemplate, profile, nextBatchNumber())
-            }
+            selectTemplate(matchingTemplate)
             viewModelScope.launch {
                 _userMessage.emit("تم تفعيل قالب '${matchingTemplate.name}' المربوط بباقة $packageName 🎨")
             }
@@ -1189,7 +1400,13 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun copyBatchScript(context: Context, batch: CardBatch) {
-        val success = MikroTikCardProvisioner.copyScriptToClipboard(context, batch)
+        val state = _uiState.value
+        val success = MikroTikCardProvisioner.copyScriptToClipboard(
+            context = context,
+            batch = batch,
+            userManagerMajorVersion = state.userManagerRouterVersion,
+            customerName = state.userManagerV6Customer
+        )
         viewModelScope.launch {
             if (success) {
                 repository.markBatchPrinted(batch.id)
@@ -1201,8 +1418,14 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun shareBatchScript(context: Context, batch: CardBatch) {
+        val state = _uiState.value
         runCatching {
-            MikroTikCardProvisioner.shareScriptFile(context, batch)
+            MikroTikCardProvisioner.shareScriptFile(
+                context = context,
+                batch = batch,
+                userManagerMajorVersion = state.userManagerRouterVersion,
+                customerName = state.userManagerV6Customer
+            )
             viewModelScope.launch { repository.markBatchPrinted(batch.id) }
         }.onFailure {
             viewModelScope.launch {
@@ -1254,6 +1477,7 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         val plan = batch.getEffectivePlan()
+        val preferredUmCustomer = _uiState.value.userManagerV6Customer
 
         viewModelScope.launch {
             var injectionStarted = false
@@ -1276,8 +1500,21 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 )
                 val isUserManager = batch.injectionTarget == CardInjectionTarget.USER_MANAGER
 
-                if (!skipProfileCheck && !isUserManager) {
-                    val existsResult = client.checkHotspotProfileExists(plan.profileName)
+                if (!skipProfileCheck) {
+                    val existsResult = if (isUserManager) {
+                        client.checkUserManagerProfileExists(plan.profileName)
+                    } else {
+                        client.checkHotspotProfileExists(plan.profileName)
+                    }
+                    if (isUserManager && existsResult.isFailure) {
+                        pendingPostInjectionCallbacks.remove(batch.id)
+                        pendingSummaryConfigs.remove(batch.id)
+                        _userMessage.emit(
+                            existsResult.exceptionOrNull()?.message
+                                ?: "تعذر التحقق من خدمة اليوزرمانجر على الراوتر."
+                        )
+                        return@launch
+                    }
                     if (existsResult.isSuccess && !existsResult.getOrDefault(true)) {
                         _uiState.update { it.copy(missingProfileWarning = Pair(batch, plan.profileName)) }
                         return@launch
@@ -1299,7 +1536,8 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                     client.injectUserManagerBatch(
                         cards = pendingCards,
                         plan = plan,
-                        batchComment = batch.technicalMikrotikComment
+                        batchComment = batch.technicalMikrotikComment,
+                        preferredCustomer = preferredUmCustomer
                     ) { injected, _ ->
                         pendingCards.getOrNull(injected - 1)?.let { card ->
                             repository.markBatchCardsInjected(batch.id, listOf(card.id))

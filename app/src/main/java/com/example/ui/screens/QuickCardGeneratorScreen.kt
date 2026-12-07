@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Preview
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
@@ -107,6 +109,7 @@ import com.example.data.auth.AppUserRole
 import com.example.data.card.CardBatch
 import com.example.data.card.CardBatchExportDestination
 import com.example.data.card.CardCharacterSet
+import com.example.data.card.CardInjectionTarget
 import com.example.data.card.PasswordPattern
 import com.example.data.card.profileName
 import com.example.data.card.quotaMb
@@ -197,6 +200,15 @@ fun QuickCardGeneratorScreen(
         pendingSaveBatch = null
         if (uri != null && batch != null) {
             viewModel.saveExternalWalletFileToUri(context, uri, batch, ExternalWalletExportFormat.TXT)
+        }
+    }
+    val savePdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val batch = pendingSaveBatch
+        pendingSaveBatch = null
+        if (uri != null && batch != null) {
+            viewModel.saveBatchPdfToUri(context, uri, batch)
         }
     }
 
@@ -410,6 +422,10 @@ fun QuickCardGeneratorScreen(
                 },
                 onPrintPdf = { batch ->
                     viewModel.exportAndSharePdf(context, batch)
+                },
+                onSavePdf = { batch ->
+                    pendingSaveBatch = batch
+                    savePdfLauncher.launch(com.example.util.CardPdfDocumentGenerator.suggestedBatchPdfFileName(batch))
                 },
                 onShareRsc = { batch ->
                     viewModel.shareMikrotikScript(context, batch)
@@ -687,11 +703,150 @@ fun QuickCardGeneratorScreen(
                                         color = if (isUserMgr) Color.White else Color.LightGray
                                     )
                                     Text(
-                                        text = "/user-manager/user",
+                                        text = if (uiState.userManagerRouterVersion >= 7) "/user-manager/user" else "/tool/user-manager",
                                         fontSize = 9.sp,
                                         fontFamily = FontFamily.Monospace,
                                         color = if (isUserMgr) Color(0xFFBAE6FD) else Color.Gray
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = uiState.selectedSystemTarget == CardSystemTarget.USER_MANAGER) {
+                        Surface(
+                            color = Color(0xFF0F172A),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "إعدادات اليوزرمانجر (RouterOS v6 / v7):",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BrandCyanPrimary
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val isV7 = uiState.userManagerRouterVersion >= 7
+                                    FilterChip(
+                                        selected = isV7,
+                                        onClick = { viewModel.selectUserManagerRouterVersion(7) },
+                                        label = { Text("RouterOS v7 (الحديث)", fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFF1E3A8A),
+                                            selectedLabelColor = Color.White,
+                                            labelColor = Color.LightGray
+                                        ),
+                                        modifier = Modifier.weight(1f).testTag("um_version_v7")
+                                    )
+                                    FilterChip(
+                                        selected = !isV7,
+                                        onClick = { viewModel.selectUserManagerRouterVersion(6) },
+                                        label = { Text("RouterOS v6 (التقليدي)", fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFF1E3A8A),
+                                            selectedLabelColor = Color.White,
+                                            labelColor = Color.LightGray
+                                        ),
+                                        modifier = Modifier.weight(1f).testTag("um_version_v6")
+                                    )
+                                }
+
+                                if (uiState.userManagerRouterVersion < 7) {
+                                    OutlinedTextField(
+                                        value = uiState.userManagerV6Customer,
+                                        onValueChange = { viewModel.updateUserManagerV6Customer(it) },
+                                        label = { Text("اسم العميل في v6 (customer)", fontSize = 11.sp) },
+                                        placeholder = { Text("admin", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedTextColor = Color.White,
+                                            unfocusedTextColor = Color.White,
+                                            focusedBorderColor = BrandCyanPrimary,
+                                            unfocusedBorderColor = Color(0xFF334155),
+                                            focusedLabelColor = BrandCyanPrimary,
+                                            unfocusedLabelColor = Color.Gray
+                                        ),
+                                        modifier = Modifier.fillMaxWidth().testTag("um_v6_customer_input")
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(
+                                        onClick = { viewModel.refreshRouterUserManagerProfiles() },
+                                        enabled = !uiState.isLoadingUserManagerProfiles,
+                                        modifier = Modifier.testTag("fetch_um_profiles_button")
+                                    ) {
+                                        if (uiState.isLoadingUserManagerProfiles) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = BrandCyanPrimary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = "جلب بروفايلات اليوزرمانجر من الراوتر",
+                                                tint = BrandCyanPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "جلب بروفايلات اليوزرمانجر من الراوتر",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = BrandCyanPrimary
+                                        )
+                                    }
+                                    if (uiState.routerUserManagerProfiles.isNotEmpty()) {
+                                        Text(
+                                            text = "${uiState.routerUserManagerProfiles.size} بروفايل",
+                                            fontSize = 10.5.sp,
+                                            color = SemanticIncomeGreen
+                                        )
+                                    }
+                                }
+
+                                if (uiState.routerUserManagerProfiles.isNotEmpty()) {
+                                    LazyRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        items(uiState.routerUserManagerProfiles, key = { "${it.id}_${it.name}" }) { profile ->
+                                            val isPicked = uiState.batchProfileInput == profile.name
+                                            FilterChip(
+                                                selected = isPicked,
+                                                onClick = { viewModel.applyRouterUserManagerProfileName(profile.name) },
+                                                label = {
+                                                    val details = listOfNotNull(
+                                                        profile.validity.takeIf { it.isNotBlank() },
+                                                        profile.price.takeIf { it.isNotBlank() }
+                                                    ).joinToString(" • ")
+                                                    Text(
+                                                        text = if (details.isBlank()) profile.name else "${profile.name} ($details)",
+                                                        fontSize = 11.sp
+                                                    )
+                                                },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = Color(0xFF064E3B),
+                                                    selectedLabelColor = Color.White,
+                                                    labelColor = Color.LightGray
+                                                )
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1897,8 +2052,15 @@ fun QuickCardGeneratorScreen(
                 Text("تنبيه بروفايل الباقة ⚠️", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
             },
             text = {
+                val isUmWarning = missingProfile.first.injectionTarget == CardInjectionTarget.USER_MANAGER
+                val targetPath = if (isUmWarning) "اليوزرمانجر (User Manager Profiles)" else "الهوتسبوت (/ip/hotspot/user/profile)"
+                val advice = if (isUmWarning) {
+                    "ملاحظة مهمة: في اليوزرمانجر، لن يتمكن المشترك من تسجيل الدخول أو تفعيل الباقة إذا لم يكن اسم البروفايل موجوداً مسبقاً على الراوتر. هل ترغب بتجاوز الفحص والمتابعة على أي حال؟"
+                } else {
+                    "هل ترغب بالمتابعة وحقن الكروت على أي حال وتجاوز فحص البروفايل؟"
+                }
                 Text(
-                    text = "بروفايل الباقة '${missingProfile.second}' غير معرّف حالياً على الراوتر.\n\nهل ترغب بالمتابعة وحقن الكروت على أي حال وتجاوز فحص البروفايل؟",
+                    text = "بروفايل الباقة '${missingProfile.second}' غير معرّف حالياً في $targetPath على الراوتر.\n\n$advice",
                     color = Color.LightGray,
                     fontSize = 13.sp
                 )

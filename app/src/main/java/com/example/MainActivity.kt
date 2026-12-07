@@ -320,6 +320,9 @@ class MainActivity : FragmentActivity() {
                 var showQuickCardGeneratorScreen by rememberSaveable { mutableStateOf(false) }
                 var showDeviceMonitorScreen by rememberSaveable { mutableStateOf(false) }
                 var showHotspotUsersScreen by rememberSaveable { mutableStateOf(false) }
+                var hotspotUsersInitialMode by rememberSaveable {
+                    mutableStateOf(com.example.ui.screens.RouterUsersMode.HOTSPOT)
+                }
                 var showSmartEngineerScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterTerminalScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterBackupManagerScreen by rememberSaveable { mutableStateOf(false) }
@@ -616,7 +619,8 @@ class MainActivity : FragmentActivity() {
                 } else if (showHotspotUsersScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                     com.example.ui.screens.HotspotUsersScreen(
                         viewModel = appViewModel,
-                        onNavigateBack = { showHotspotUsersScreen = false }
+                        onNavigateBack = { showHotspotUsersScreen = false },
+                        initialMode = hotspotUsersInitialMode
                     )
                 } else if (showSmartEngineerScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                     com.example.ui.screens.SmartEngineerScreen(
@@ -986,7 +990,14 @@ class MainActivity : FragmentActivity() {
                             },
                             onNavigateToCloudSync = { showCloudSyncSheet = true },
                             onNavigateToRouterLogin = { showRouterLoginScreen = true },
-                            onNavigateToHotspotUsers = { showHotspotUsersScreen = true },
+                            onNavigateToHotspotUsers = {
+                                hotspotUsersInitialMode = com.example.ui.screens.RouterUsersMode.HOTSPOT
+                                showHotspotUsersScreen = true
+                            },
+                            onNavigateToUserManagerUsers = {
+                                hotspotUsersInitialMode = com.example.ui.screens.RouterUsersMode.USER_MANAGER
+                                showHotspotUsersScreen = true
+                            },
                             onNavigateToSmartEngineer = { showSmartEngineerScreen = true },
                             onNavigateToTerminal = {
                                 if (RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {

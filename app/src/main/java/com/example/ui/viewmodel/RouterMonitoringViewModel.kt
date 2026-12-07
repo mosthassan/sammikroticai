@@ -25,6 +25,8 @@ import com.example.data.network.SafeFixActionType
 import com.example.data.network.SafeNetworkDiagnosticsEngine
 import com.example.data.network.SmartEngineerExecutionLogEntry
 import com.example.data.network.SmartEngineerToolType
+import com.example.data.network.UserManagerUser
+import com.example.data.network.UserManagerVersion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -131,6 +133,56 @@ class RouterMonitoringViewModel(
             username = active.username,
             password = active.password
         ).safelyDeleteExpiredHotspotUsers(profileName, expectedIds)
+    }
+
+    suspend fun fetchUserManagerUsers(): Result<List<UserManagerUser>> =
+        withContext(Dispatchers.IO) {
+            val active = activeRouterProfile.value
+                ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. اختر راوتراً أولاً."))
+            MikrotikApiClient(
+                host = active.host,
+                apiPort = active.apiPort,
+                httpPort = active.webPort,
+                username = active.username,
+                password = active.password
+            ).fetchUserManagerUsers()
+        }
+
+    suspend fun toggleUserManagerUserDisabled(
+        userId: String,
+        username: String,
+        version: UserManagerVersion,
+        disable: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val active = activeRouterProfile.value
+            ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط."))
+        MikrotikApiClient(
+            host = active.host,
+            apiPort = active.apiPort,
+            httpPort = active.webPort,
+            username = active.username,
+            password = active.password
+        ).toggleUserManagerUserDisabled(
+            userId = userId,
+            username = username,
+            version = version,
+            disable = disable
+        )
+    }
+
+    suspend fun safelyDeleteExpiredUserManagerUsers(
+        profileName: String,
+        expectedIds: Set<String>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val active = activeRouterProfile.value
+            ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. لم يتم حذف أي كرت."))
+        MikrotikApiClient(
+            host = active.host,
+            apiPort = active.apiPort,
+            httpPort = active.webPort,
+            username = active.username,
+            password = active.password
+        ).safelyDeleteExpiredUserManagerUsers(profileName, expectedIds)
     }
 
     fun selectActiveRouter(profileId: String, onConnected: () -> Unit = {}) {

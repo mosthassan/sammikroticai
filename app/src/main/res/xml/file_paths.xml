@@ -4,8 +4,10 @@
     <cache-path name="shared_backups" path="backups/" />
     <cache-path name="shared_exports" path="exports/" />
     <cache-path name="shared_scripts" path="scripts/" />
+    <cache-path name="shared_cards_pdf" path="cards_pdf/" />
     <files-path name="internal_docs" path="docs/" />
     <files-path name="internal_backups" path="backups/" />
     <files-path name="internal_exports" path="exports/" />
     <files-path name="internal_scripts" path="scripts/" />
+    <files-path name="internal_cards_pdf" path="cards_pdf/" />
 </paths>

@@ -82,6 +82,7 @@ fun QuickCardBatchSuccessView(
     onSaveTxt: (CardBatch) -> Unit,
     onShareTxt: (CardBatch) -> Unit,
     onPrintPdf: (CardBatch) -> Unit,
+    onSavePdf: ((CardBatch) -> Unit)? = null,
     onShareRsc: (CardBatch) -> Unit,
     onOpenCardStudio: () -> Unit,
     onSendWalletWhatsApp: (DigitalWalletGenerationSummary) -> Unit,
@@ -613,6 +614,27 @@ fun QuickCardBatchSuccessView(
                                 fontSize = 12.sp
                             )
                         }
+                        if (onSavePdf != null) {
+                            OutlinedButton(
+                                onClick = { onSavePdf(batch) },
+                                enabled = !isGeneratingPdf,
+                                border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("btn_success_save_pdf")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = "حفظ PDF بالجهاز",
+                                    tint = SemanticIncomeGreen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("حفظ PDF", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
                     }
 
                     Button(
@@ -632,7 +654,7 @@ fun QuickCardBatchSuccessView(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("مشاركة سكربت RSC", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("سكربت RSC", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
 

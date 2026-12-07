@@ -648,7 +648,8 @@ fun CardQuotaAndExpiredDetailsCard(
 fun MkCardsLiveTelemetryQuadRow(
     telemetry: CardAndQuotaTelemetry,
     modifier: Modifier = Modifier,
-    onHotspotUsersClick: () -> Unit = {}
+    onHotspotUsersClick: () -> Unit = {},
+    onUserManagerUsersClick: () -> Unit = {}
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -703,7 +704,8 @@ fun MkCardsLiveTelemetryQuadRow(
                 icon = Icons.Default.Security,
                 iconTint = SamSecondaryBlue,
                 iconBg = SamSecondaryBlue.copy(alpha = 0.14f),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                onClick = onUserManagerUsersClick
             )
         }
     }

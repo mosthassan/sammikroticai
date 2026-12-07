@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Style
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VpnKey
@@ -118,6 +119,7 @@ fun MikrotikOperationsScreen(
     onNavigateToCloudSync: () -> Unit = {},
     onNavigateToRouterLogin: () -> Unit = {},
     onNavigateToHotspotUsers: () -> Unit = {},
+    onNavigateToUserManagerUsers: () -> Unit = {},
     onNavigateToSmartEngineer: () -> Unit = {},
     onNavigateToTerminal: () -> Unit = {},
     onNavigateToRouterLogs: () -> Unit = {},
@@ -214,6 +216,7 @@ fun MikrotikOperationsScreen(
                     onNavigateToAiAssistant = onNavigateToAiAssistant,
                     onNavigateToRouterLogin = onNavigateToRouterLogin,
                     onNavigateToHotspotUsers = onNavigateToHotspotUsers,
+                    onNavigateToUserManagerUsers = onNavigateToUserManagerUsers,
                     onNavigateToSmartEngineer = onNavigateToSmartEngineer,
                     onNavigateToTerminal = onNavigateToTerminal,
                     onNavigateToRouterLogs = onNavigateToRouterLogs
@@ -289,6 +292,7 @@ private fun MikrotikOperationsOverviewContent(
     onNavigateToAiAssistant: () -> Unit,
     onNavigateToRouterLogin: () -> Unit,
     onNavigateToHotspotUsers: () -> Unit,
+    onNavigateToUserManagerUsers: () -> Unit,
     onNavigateToSmartEngineer: () -> Unit,
     onNavigateToTerminal: () -> Unit,
     onNavigateToRouterLogs: () -> Unit
@@ -365,6 +369,16 @@ private fun MikrotikOperationsOverviewContent(
                 iconBgColor = Color(0xFF38BDF8).copy(alpha = 0.14f),
                 tag = "service_user_manager",
                 onClick = onNavigateToHotspotUsers
+            )
+        )
+        add(
+            ServiceGridItem(
+                title = "مستخدمو اليوزرمانجر",
+                icon = Icons.Default.Security,
+                iconColor = SamAccentCyan,
+                iconBgColor = SamAccentCyan.copy(alpha = 0.14f),
+                tag = "service_router_user_manager",
+                onClick = onNavigateToUserManagerUsers
             )
         )
         add(
@@ -747,7 +761,8 @@ private fun MikrotikOperationsOverviewContent(
         item {
             MkCardsLiveTelemetryQuadRow(
                 telemetry = cardQuota,
-                onHotspotUsersClick = onNavigateToHotspotUsers
+                onHotspotUsersClick = onNavigateToHotspotUsers,
+                onUserManagerUsersClick = onNavigateToUserManagerUsers
             )
         }
 

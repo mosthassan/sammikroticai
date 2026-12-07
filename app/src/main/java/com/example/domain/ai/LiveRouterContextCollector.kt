@@ -3,6 +3,8 @@ package com.example.domain.ai
 import androidx.annotation.Keep
 import com.example.data.network.MikrotikApiClient
 import com.example.data.network.RouterConnectionProfile
+import com.example.data.network.UserManagerRouterOsProtocol
+import com.example.data.network.UserManagerVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -20,7 +22,8 @@ data class LiveRouterContextSnapshot(
     val totalHotspotUsers: Int,
     val blockedMacCount: Int,
     val walledGardenCount: Int,
-    val capturedAtEpochMs: Long
+    val capturedAtEpochMs: Long,
+    val totalUserManagerUsers: Int = 0
 ) {
     val isHighLoad: Boolean
         get() = cpuLoadPercent >= 85 || ramUsedPercent >= 90
@@ -31,11 +34,16 @@ data class LiveRouterContextSnapshot(
      */
     fun toSanitizedPromptSummary(): String {
         val status = if (isHighLoad) "تحذير ضغط مرتفع" else "مستقر"
+        val userManagerSegment = if (totalUserManagerUsers > 0) {
+            " | مستخدمو اليوزرمانجر: $totalUserManagerUsers"
+        } else {
+            ""
+        }
         return """
             - حالة الراوتر المتصل الآن: $status
             - نوع البورد / النظام: $boardName (RouterOS $routerOsVersion)
             - ضغط المعالج: $cpuLoadPercent% | استهلاك الذاكرة: $ramUsedPercent% | مدة التشغيل: $uptime
-            - المتصلون النشطون حالياً: $activeHotspotUsers من أصل $totalHotspotUsers مستخدم هوتسبوت
+            - المتصلون النشطون حالياً: $activeHotspotUsers من أصل $totalHotspotUsers مستخدم هوتسبوت$userManagerSegment
             - قواعد الحظر (IP-Binding blocked): $blockedMacCount | المواقع المجانية (Walled Garden): $walledGardenCount
         """.trimIndent()
     }
@@ -83,6 +91,7 @@ object LiveRouterContextCollector {
             val snapshot = client.withAuthenticatedApiSocket(readTimeoutMs = 5_000) { input, output ->
                 val res = client.runApiCommand(input, output, listOf("/system/resource/print"))
                     .firstOrNull().orEmpty()
+                val versionRaw = res["version"].orEmpty()
                 val cpuLoad = res["cpu-load"]?.toIntOrNull() ?: 0
                 val totalMem = res["total-memory"]?.toLongOrNull() ?: 0L
                 val freeMem = res["free-memory"]?.toLongOrNull() ?: 0L
@@ -93,11 +102,13 @@ object LiveRouterContextCollector {
                 // CPU Guard: if CPU > 85%, skip heavy secondary table queries
                 val activeCount: Int
                 val totalUsersCount: Int
+                val totalUmUsersCount: Int
                 val blockedCount: Int
                 val walledCount: Int
                 if (cpuLoad > 85) {
                     activeCount = 0
                     totalUsersCount = 0
+                    totalUmUsersCount = 0
                     blockedCount = 0
                     walledCount = 0
                 } else {
@@ -106,6 +117,22 @@ object LiveRouterContextCollector {
                     }.getOrDefault(0)
                     totalUsersCount = runCatching {
                         client.runApiCommand(input, output, listOf("/ip/hotspot/user/print", ".proplist=.id")).size
+                    }.getOrDefault(0)
+                    totalUmUsersCount = runCatching {
+                        val guessed = UserManagerRouterOsProtocol.detectVersion(versionRaw)
+                        val primaryCmd = if (guessed == UserManagerVersion.V7) {
+                            listOf("/user-manager/user/print", "=.proplist=.id")
+                        } else {
+                            listOf("/tool/user-manager/user/print", "=.proplist=.id")
+                        }
+                        runCatching { client.runApiCommand(input, output, primaryCmd).size }.getOrElse {
+                            val fallbackCmd = if (guessed == UserManagerVersion.V7) {
+                                listOf("/tool/user-manager/user/print", "=.proplist=.id")
+                            } else {
+                                listOf("/user-manager/user/print", "=.proplist=.id")
+                            }
+                            client.runApiCommand(input, output, fallbackCmd).size
+                        }
                     }.getOrDefault(0)
                     blockedCount = runCatching {
                         client.runApiCommand(
@@ -123,7 +150,7 @@ object LiveRouterContextCollector {
                     profileId = target.id,
                     routerLabel = target.name.ifBlank { "Router" },
                     boardName = res["board-name"].orEmpty().ifBlank { res["platform"].orEmpty().ifBlank { "MikroTik" } },
-                    routerOsVersion = res["version"].orEmpty().ifBlank { "-" },
+                    routerOsVersion = versionRaw.ifBlank { "-" },
                     cpuLoadPercent = cpuLoad,
                     ramUsedPercent = ramPct,
                     uptime = res["uptime"].orEmpty().ifBlank { "-" },
@@ -131,7 +158,8 @@ object LiveRouterContextCollector {
                     totalHotspotUsers = totalUsersCount,
                     blockedMacCount = blockedCount,
                     walledGardenCount = walledCount,
-                    capturedAtEpochMs = System.currentTimeMillis()
+                    capturedAtEpochMs = System.currentTimeMillis(),
+                    totalUserManagerUsers = totalUmUsersCount
                 )
             }
 
