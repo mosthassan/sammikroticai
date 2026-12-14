@@ -297,7 +297,9 @@ class GoogleAuthManager(private val context: Context) {
     suspend fun signOut() = withContext(Dispatchers.IO) {
         try {
             auth?.signOut()
-            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+            kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+            }
         } catch (e: Exception) {
             Log.w("GoogleAuthManager", "Error clearing credentials: ${e.message}")
         }

@@ -169,6 +169,7 @@ class RouterProfilesRepository(context: Context) {
         if (profile.isActive) {
             _activeProfile.value = profile
         }
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
     }
 
     suspend fun deleteProfile(profileId: String) = withContext(Dispatchers.IO) {
@@ -178,6 +179,7 @@ class RouterProfilesRepository(context: Context) {
         if (_activeProfile.value?.id == profileId) {
             _activeProfile.value = current.firstOrNull()
         }
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
     }
 
     suspend fun setActiveProfile(profileId: String): RouterConnectionProfile? = withContext(Dispatchers.IO) {
@@ -192,6 +194,7 @@ class RouterProfilesRepository(context: Context) {
         _profiles.value = updated
         val active = updated.find { it.id == profileId }
         _activeProfile.value = active
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
         active
     }
 

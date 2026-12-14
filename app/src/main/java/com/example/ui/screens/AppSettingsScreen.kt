@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CurrencyExchange
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -131,6 +132,7 @@ fun AppSettingsScreen(
     onOpenResellerPortal: () -> Unit,
     onSwitchAccountOrLogout: () -> Unit,
     onOpenRouterBackupManager: () -> Unit = {},
+    onOpenYearEndClosing: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -143,6 +145,8 @@ fun AppSettingsScreen(
     val currentResellerProfile by viewModel.currentResellerProfile.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
+    val autoSyncEnabled by viewModel.autoSyncEnabled.collectAsState()
+    val autoBackupStatus by viewModel.autoBackupStatus.collectAsState()
     val networkConfig by viewModel.networkRepository.config.collectAsState()
     val organization by viewModel.organization.collectAsState()
     val activeRouter by viewModel.activeRouterProfile.collectAsState()
@@ -450,6 +454,17 @@ fun AppSettingsScreen(
                                         testTag = "settings_row_team_codes"
                                     )
                                 }
+                                if (RoleAccessPolicy.canAccessYearEndClosing(activeRole)) {
+                                    HorizontalDivider(color = CyberBorder.copy(alpha = 0.6f))
+                                    SettingsRowItem(
+                                        title = "الإقفال السنوي وقفل الفترات المالية",
+                                        subtitle = "فحص الجاهزية، إعادة التقييم، ترحيل الأرباح (3301)، وقفل السنة",
+                                        icon = Icons.Default.Lock,
+                                        iconTint = SemanticWarningAmber,
+                                        onClick = onOpenYearEndClosing,
+                                        testTag = "settings_row_year_end_closing"
+                                    )
+                                }
                             }
                         }
                     }
@@ -516,14 +531,19 @@ fun AppSettingsScreen(
                                                         fontWeight = FontWeight.Bold,
                                                         color = TextPrimaryDark
                                                     )
+                                                    val subtitleText = when {
+                                                        fbAuthUser == null && hasLocalEmail -> "بانتظار توثيق حساب Google"
+                                                        fbAuthUser == null -> "غير متصل بحساب Google"
+                                                        autoBackupStatus.phase == com.example.data.sync.AutoCloudBackupPhase.UPLOADING || isSyncing ->
+                                                            "جاري النسخ التلقائي الآن..."
+                                                        autoBackupStatus.phase == com.example.data.sync.AutoCloudBackupPhase.WAITING_FOR_NETWORK ->
+                                                            "تعديلات بانتظار توفر الإنترنت (واي فاي أو بيانات)"
+                                                        autoBackupStatus.hasPendingChanges && autoSyncEnabled ->
+                                                            "تعديلات بانتظار الرفع التلقائي..."
+                                                        else -> fbAuthUser.email ?: currentUser?.email ?: "حساب Google موثق"
+                                                    }
                                                     Text(
-                                                        text = if (fbAuthUser != null) {
-                                                            fbAuthUser.email ?: currentUser?.email ?: "حساب Google موثق"
-                                                        } else if (hasLocalEmail) {
-                                                            "بانتظار توثيق حساب Google"
-                                                        } else {
-                                                            "غير متصل بحساب Google"
-                                                        },
+                                                        text = subtitleText,
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = if (isOnline) MikroTikCyan else SemanticWarningAmber,
                                                         maxLines = 1,
@@ -531,37 +551,38 @@ fun AppSettingsScreen(
                                                     )
                                                 }
                                             }
+                                            val badgePhase = autoBackupStatus.phase
+                                            val badgeLabel = when {
+                                                isSyncing || badgePhase == com.example.data.sync.AutoCloudBackupPhase.UPLOADING -> "جاري الرفع..."
+                                                !isOnline && hasLocalEmail -> "توثيق مطلوب"
+                                                !isOnline -> "غير متصل"
+                                                !autoSyncEnabled -> "تلقائي متوقف"
+                                                badgePhase == com.example.data.sync.AutoCloudBackupPhase.WAITING_FOR_NETWORK -> "بانتظار الإنترنت"
+                                                autoBackupStatus.hasPendingChanges -> "بانتظار الرفع"
+                                                badgePhase == com.example.data.sync.AutoCloudBackupPhase.SYNCED -> "متزامن تلقائياً"
+                                                else -> "متصل"
+                                            }
+                                            val badgeBg = when {
+                                                isSyncing || badgePhase == com.example.data.sync.AutoCloudBackupPhase.UPLOADING -> BrandCyanContainer
+                                                !isOnline && !hasLocalEmail -> StatusOfflineBg
+                                                !isOnline || !autoSyncEnabled || autoBackupStatus.hasPendingChanges -> StatusWarningBg
+                                                else -> StatusOnlineBg
+                                            }
+                                            val badgeAccent = when {
+                                                isSyncing || badgePhase == com.example.data.sync.AutoCloudBackupPhase.UPLOADING -> MikroTikCyan
+                                                !isOnline && !hasLocalEmail -> SemanticExpenseRed
+                                                !isOnline || !autoSyncEnabled || autoBackupStatus.hasPendingChanges -> SemanticWarningAmber
+                                                else -> StatusOnline
+                                            }
                                             Surface(
                                                 shape = RoundedCornerShape(8.dp),
-                                                color = when {
-                                                    isSyncing -> BrandCyanContainer
-                                                    isOnline -> StatusOnlineBg
-                                                    hasLocalEmail -> StatusWarningBg
-                                                    else -> StatusOfflineBg
-                                                },
-                                                border = BorderStroke(
-                                                    1.dp,
-                                                    when {
-                                                        isSyncing -> MikroTikCyan.copy(alpha = 0.5f)
-                                                        isOnline -> StatusOnline.copy(alpha = 0.5f)
-                                                        hasLocalEmail -> SemanticWarningAmber.copy(alpha = 0.5f)
-                                                        else -> SemanticExpenseRed.copy(alpha = 0.5f)
-                                                    }
-                                                )
+                                                color = badgeBg,
+                                                border = BorderStroke(1.dp, badgeAccent.copy(alpha = 0.5f)),
+                                                modifier = Modifier.testTag("settings_auto_backup_badge")
                                             ) {
                                                 Text(
-                                                    text = when {
-                                                        isSyncing -> "جاري الرفع..."
-                                                        isOnline -> "متصل"
-                                                        hasLocalEmail -> "توثيق مطلوب"
-                                                        else -> "غير متصل"
-                                                    },
-                                                    color = when {
-                                                        isSyncing -> MikroTikCyan
-                                                        isOnline -> StatusOnline
-                                                        hasLocalEmail -> SemanticWarningAmber
-                                                        else -> SemanticExpenseRed
-                                                    },
+                                                    text = badgeLabel,
+                                                    color = badgeAccent,
                                                     fontWeight = FontWeight.Bold,
                                                     fontSize = 11.sp,
                                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)

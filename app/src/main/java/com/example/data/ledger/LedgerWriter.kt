@@ -2237,32 +2237,34 @@ class LedgerWriter(
         validatePeriodIsOpen(closingDateEpochDay)
         validateExchangeRateGuardrail(CurrencyCode.FUNCTIONAL, ExchangeRate.parity(CurrencyCode.FUNCTIONAL))
 
-        // Read all 4xxx and 5xxx net balances
+        val existingClosingDocs = db.documentDao()
+            .getDocumentsByTypeAndYear(DocumentType.CLOSING_ENTRY.name, fiscalYear)
+            .filter { it.status == DocumentStatus.POSTED.name }
+        require(existingClosingDocs.isEmpty()) {
+            "تم تنفيذ الإقفال السنوي للسنة المالية $fiscalYear مسبقاً (سند #${existingClosingDocs.first().docNumber}) ولا يمكن تكراره."
+        }
+
+        // Read all 4xxx and 5xxx net balances strictly up to closingDateEpochDay
+        // so entries already posted in a subsequent year (e.g., Jan 2027) are never swept into 2026's closing.
         val accounts = db.accountDao().getAllAccountsSync()
         val netBalances = mutableMapOf<String, Long>()
 
         accounts.filter { it.code.startsWith("4") || it.code.startsWith("5") }.forEach { acc ->
-            val netDebit = db.journalDao().getNetDebitBalanceForAccount(acc.code)
+            val netDebit = db.journalDao().getNetDebitBalanceForAccountAsOf(acc.code, closingDateEpochDay)
             if (netDebit != 0L) {
                 netBalances[acc.code] = netDebit
             }
         }
 
-        val draft = if (netBalances.isNotEmpty()) {
-            PostingRules.createClosingDraftFromNetBalances(
-                netBalances = netBalances,
-                dateEpochDay = closingDateEpochDay,
-                memo = if (memo.isBlank()) "قيد إقفال سنوي للسنة المالية $fiscalYear" else memo
-            )
-        } else {
-            // If already zero, create balanced 0 draft or memo entry
-            PostingRules.createClosingDraft(
-                revenueBalances = emptyMap(),
-                expenseBalances = emptyMap(),
-                dateEpochDay = closingDateEpochDay,
-                memo = if (memo.isBlank()) "قيد إقفال سنوي للسنة المالية $fiscalYear" else memo
-            )
+        require(netBalances.isNotEmpty()) {
+            "لا توجد أرصدة إيرادات أو مصاريف غير مقفلة للسنة المالية $fiscalYear حتى تاريخ الإقفال."
         }
+
+        val draft = PostingRules.createClosingDraftFromNetBalances(
+            netBalances = netBalances,
+            dateEpochDay = closingDateEpochDay,
+            memo = if (memo.isBlank()) "قيد إقفال سنوي للسنة المالية $fiscalYear" else memo
+        )
 
         val docNumber = allocateNextDocNumber(DocumentType.CLOSING_ENTRY.name, fiscalYear)
         val docId = UuidUtils.newTimeOrderedId()
@@ -2287,6 +2289,7 @@ class LedgerWriter(
         persistJournalDraft(docId, docNumber, draft)
 
         // Close all 12 periods of the fiscal year
+        val nowMs = System.currentTimeMillis()
         for (m in 1..12) {
             val p = db.fiscalPeriodDao().getPeriod(fiscalYear, m)
             if (p == null) {
@@ -2296,18 +2299,99 @@ class LedgerWriter(
                         year = fiscalYear,
                         month = m,
                         isClosed = true,
-                        closedAt = System.currentTimeMillis()
+                        closedAt = nowMs
                     )
                 )
             } else {
-                db.fiscalPeriodDao().setPeriodClosed(fiscalYear, m, isClosed = true, closedAt = System.currentTimeMillis())
+                db.fiscalPeriodDao().setPeriodClosed(fiscalYear, m, isClosed = true, closedAt = nowMs)
             }
         }
 
         recordAuditLog("DOCUMENT", docId, "EXECUTE_CLOSING", null, "Executed Year End Closing for $fiscalYear")
-        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = System.currentTimeMillis())) }
+        idempotencyKey?.let { db.idempotencyDao().insertKey(IdempotencyKeyEntity(it, docId, createdAt = nowMs)) }
         if (enableInvariantValidation) invariants.verifyAll()
         docEntity
+    }
+
+    /**
+     * Locks all 12 monthly periods of a fiscal year when all nominal (4xxx/5xxx) accounts
+     * up to year-end are already zero (zero-activity or already zeroed year),
+     * avoiding invalid empty journal entries while preserving full auditability.
+     */
+    suspend fun closeFiscalYearPeriodsOnly(
+        fiscalYear: Int,
+        closingDateEpochDay: Long,
+        memo: String = ""
+    ) = db.withTransaction {
+        val accounts = db.accountDao().getAllAccountsSync()
+        val hasOpenNominal = accounts
+            .filter { it.code.startsWith("4") || it.code.startsWith("5") }
+            .any { db.journalDao().getNetDebitBalanceForAccountAsOf(it.code, closingDateEpochDay) != 0L }
+        require(!hasOpenNominal) {
+            "توجد أرصدة إيرادات أو مصاريف غير مقفلة في السنة $fiscalYear؛ يجب تنفيذ قيد الإقفال السنوي الكامل."
+        }
+
+        val nowMs = System.currentTimeMillis()
+        for (m in 1..12) {
+            val p = db.fiscalPeriodDao().getPeriod(fiscalYear, m)
+            if (p == null) {
+                db.fiscalPeriodDao().insertPeriod(
+                    FiscalPeriodEntity(
+                        id = "FP_${fiscalYear}_${m.toString().padStart(2, '0')}",
+                        year = fiscalYear,
+                        month = m,
+                        isClosed = true,
+                        closedAt = nowMs
+                    )
+                )
+            } else {
+                db.fiscalPeriodDao().setPeriodClosed(fiscalYear, m, isClosed = true, closedAt = nowMs)
+            }
+        }
+
+        recordAuditLog(
+            entityType = "FISCAL_YEAR",
+            entityId = "FY_$fiscalYear",
+            action = "LOCK_ZERO_ACTIVITY_YEAR",
+            before = null,
+            after = memo.ifBlank { "Locked all 12 periods of zero-activity fiscal year $fiscalYear" }
+        )
+        if (enableInvariantValidation) invariants.verifyAll()
+    }
+
+    /**
+     * Safely locks or re-opens a single monthly fiscal period (inserts row if absent) and records an audit log entry.
+     */
+    suspend fun setFiscalPeriodClosed(
+        year: Int,
+        month: Int,
+        isClosed: Boolean,
+        reason: String = ""
+    ) = db.withTransaction {
+        require(month in 1..12) { "رقم الشهر يجب أن يكون بين 1 و 12" }
+        val nowMs = System.currentTimeMillis()
+        val existing = db.fiscalPeriodDao().getPeriod(year, month)
+        val beforeState = if (existing?.isClosed == true) "CLOSED" else "OPEN"
+        if (existing == null) {
+            db.fiscalPeriodDao().insertPeriod(
+                FiscalPeriodEntity(
+                    id = "FP_${year}_${month.toString().padStart(2, '0')}",
+                    year = year,
+                    month = month,
+                    isClosed = isClosed,
+                    closedAt = if (isClosed) nowMs else null
+                )
+            )
+        } else {
+            db.fiscalPeriodDao().setPeriodClosed(year, month, isClosed, if (isClosed) nowMs else null)
+        }
+        recordAuditLog(
+            entityType = "FISCAL_PERIOD",
+            entityId = "FP_${year}_${month.toString().padStart(2, '0')}",
+            action = if (isClosed) "LOCK_PERIOD" else "REOPEN_PERIOD",
+            before = beforeState,
+            after = "${if (isClosed) "CLOSED" else "OPEN"}${if (reason.isNotBlank()) " | $reason" else ""}"
+        )
     }
 
     /**

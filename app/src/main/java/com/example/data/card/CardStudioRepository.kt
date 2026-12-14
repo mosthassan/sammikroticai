@@ -446,6 +446,7 @@ class CardStudioRepository(
         }
         _templates.value = current
         saveTemplatesSync(current)
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_templates")
         if (syncToCloud) {
             cloudSyncManager.scheduleDebouncedUpload(lightweight)
         }
@@ -480,6 +481,7 @@ class CardStudioRepository(
         val defaults = getInitialTemplates()
         _templates.value = defaults
         saveTemplatesSync(defaults)
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_templates")
     }
 
     suspend fun deleteTemplate(templateId: String, syncToCloud: Boolean = true) = withContext(ioDispatcher) {
@@ -487,6 +489,7 @@ class CardStudioRepository(
         val current = _templates.value.filterNot { it.id == templateId }
         _templates.value = current
         saveTemplatesSync(current)
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_templates")
         // Clean local asset files ONLY when no other remaining template references the exact same file path
         existing?.customBackgroundImagePath?.takeIf { it.isNotBlank() }?.let { path ->
             if (current.none { it.customBackgroundImagePath == path || it.logoImagePath == path }) {
@@ -610,6 +613,7 @@ class CardStudioRepository(
         val updatedBatches = listOf(batch) + _batches.value
         _batches.value = updatedBatches
         saveBatchesSync(updatedBatches)
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_batches")
 
         batch
         }
@@ -621,6 +625,7 @@ class CardStudioRepository(
             _batches.value = updated
             saveBatchesSync(updated)
             compactInjectionJournal()
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_batches")
         }
     }
 
@@ -639,6 +644,7 @@ class CardStudioRepository(
             _batches.value = updated
             saveBatchesSync(updated)
             compactInjectionJournal()
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_batches")
         }
     }
 
@@ -690,6 +696,7 @@ class CardStudioRepository(
             _batches.value = updated
             saveBatchesSync(updated)
             compactInjectionJournal()
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_batches")
         }
     }
 
@@ -767,6 +774,7 @@ class CardStudioRepository(
             }
             _batches.value = updated
             saveBatchesSync(updated)
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_batches")
             inventory
         }
     }
@@ -812,6 +820,7 @@ class CardStudioRepository(
         _batches.value = updated
         saveBatchesSync(updated)
         compactInjectionJournal()
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_batches")
     }
 
     private fun compactInjectionJournal() {

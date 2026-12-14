@@ -40,6 +40,9 @@ import com.example.domain.usecase.ExchangeRateResolver
 import com.example.domain.usecase.ImportBatchReport
 import com.example.domain.usecase.PartnerEquityUseCase
 import com.example.domain.usecase.PeriodicRevaluationUseCase
+import com.example.domain.usecase.YearEndClosingExecutionResult
+import com.example.domain.usecase.YearEndClosingOverview
+import com.example.domain.usecase.YearEndClosingUseCase
 import com.example.util.DataJsonHelper
 import com.example.util.LicenseManager
 import kotlinx.coroutines.CoroutineScope
@@ -72,6 +75,13 @@ class AccountingViewModel(
     val exchangeRateResolver: ExchangeRateResolver = ExchangeRateResolver(db),
     val partnerEquityUseCase: PartnerEquityUseCase = PartnerEquityUseCase(db, writer),
     val periodicRevaluationUseCase: PeriodicRevaluationUseCase = PeriodicRevaluationUseCase(db, writer, exchangeRateResolver),
+    val yearEndClosingUseCase: YearEndClosingUseCase = YearEndClosingUseCase(
+        db = db,
+        writer = writer,
+        invariants = repository.invariants,
+        resolver = exchangeRateResolver,
+        partnerEquityUseCase = partnerEquityUseCase
+    ),
     private val onRefreshDashboard: () -> Unit = {},
     private val onCheckLowStockNotifications: () -> Unit = {},
     private val onPublishPosPortalSnapshot: (String) -> Unit = {},
@@ -130,6 +140,18 @@ class AccountingViewModel(
 
     val showSubscriptionLimitDialog = MutableStateFlow(false)
     val subscriptionLimitReason = MutableStateFlow("INVOICE")
+
+    private val _yearEndOverview = MutableStateFlow<YearEndClosingOverview?>(null)
+    val yearEndOverview: StateFlow<YearEndClosingOverview?> = _yearEndOverview
+
+    private val _isYearEndBusy = MutableStateFlow(false)
+    val isYearEndBusy: StateFlow<Boolean> = _isYearEndBusy
+
+    private val _lastClosingResult = MutableStateFlow<YearEndClosingExecutionResult?>(null)
+    val lastClosingResult: StateFlow<YearEndClosingExecutionResult?> = _lastClosingResult
+
+    private val _retainedEarningsBalanceMinor = MutableStateFlow(0L)
+    val retainedEarningsBalanceMinor: StateFlow<Long> = _retainedEarningsBalanceMinor
 
     fun dismissSubscriptionLimitDialog() {
         showSubscriptionLimitDialog.value = false
@@ -1050,13 +1072,179 @@ class AccountingViewModel(
         }
     }
 
-    fun setPeriodClosed(year: Int, month: Int, isClosed: Boolean) {
+    fun setPeriodClosed(year: Int, month: Int, isClosed: Boolean, reason: String = "") {
         workScope.launch {
+            _isYearEndBusy.value = true
             try {
-                db.fiscalPeriodDao().setPeriodClosed(year, month, isClosed, if (isClosed) System.currentTimeMillis() else null)
-                sharedUserMessage.emit("تم ${if (isClosed) "قفل" else "فتح"} الفترة المالية بنجاح")
+                withContext(Dispatchers.IO) {
+                    yearEndClosingUseCase.setMonthPeriodClosed(year, month, isClosed, reason)
+                }
+                sharedUserMessage.emit("تم ${if (isClosed) "قفل" else "إعادة فتح"} فترة $year/${month.toString().padStart(2, '0')} بنجاح")
+                loadYearEndOverview(year)
+                onRefreshDashboard()
             } catch (e: Exception) {
                 sharedUserMessage.emit("فشل تعديل حالة الفترة: ${e.message}")
+            } finally {
+                _isYearEndBusy.value = false
+            }
+        }
+    }
+
+    fun loadYearEndOverview(fiscalYear: Int) {
+        workScope.launch {
+            _isYearEndBusy.value = true
+            try {
+                val overview = withContext(Dispatchers.IO) {
+                    yearEndClosingUseCase.loadYearEndOverview(fiscalYear)
+                }
+                _yearEndOverview.value = overview
+                _retainedEarningsBalanceMinor.value = overview.currentRetainedEarningsMinor
+            } catch (e: Exception) {
+                sharedUserMessage.emit("تعذر تحميل بيانات الإقفال السنوي: ${e.message}")
+            } finally {
+                _isYearEndBusy.value = false
+            }
+        }
+    }
+
+    fun refreshRetainedEarningsBalance() {
+        workScope.launch(Dispatchers.IO) {
+            runCatching {
+                _retainedEarningsBalanceMinor.value = yearEndClosingUseCase.getAvailableRetainedEarningsMinor()
+            }
+        }
+    }
+
+    fun clearLastClosingResult() {
+        _lastClosingResult.value = null
+    }
+
+    fun runRemainingDepreciationForYear(fiscalYear: Int) {
+        workScope.launch {
+            _isYearEndBusy.value = true
+            try {
+                val postedCount = withContext(Dispatchers.IO) {
+                    yearEndClosingUseCase.runRemainingDepreciationForYear(fiscalYear)
+                }
+                if (postedCount > 0) {
+                    sharedUserMessage.emit("تم ترحيل إهلاك نهاية العام لـ $postedCount أصل بنجاح")
+                } else {
+                    sharedUserMessage.emit("جميع الأصول النشطة مُهلكة بالفعل لنهاية السنة المالية $fiscalYear")
+                }
+                onRefreshDashboard()
+                loadYearEndOverview(fiscalYear)
+            } catch (e: Exception) {
+                sharedUserMessage.emit("فشل ترحيل إهلاك الأصول: ${e.message}")
+            } finally {
+                _isYearEndBusy.value = false
+            }
+        }
+    }
+
+    fun runYearEndPeriodicRevaluation(fiscalYear: Int) {
+        workScope.launch {
+            _isYearEndBusy.value = true
+            try {
+                val docs = withContext(Dispatchers.IO) {
+                    val org = db.organizationDao().getOrganizationSync()
+                    val calendar = FiscalCalendar(org?.fiscalYearStartMonth ?: 1)
+                    val yearEnd = calendar.yearEnd(fiscalYear)
+                    val zone = org?.primaryRateZone?.let {
+                        runCatching { RateZone.valueOf(it) }.getOrDefault(RateZone.SANAA)
+                    } ?: RateZone.SANAA
+                    periodicRevaluationUseCase.executePeriodicRevaluationRun(
+                        fiscalYear = fiscalYear,
+                        dateEpochDay = yearEnd,
+                        rateZone = zone,
+                        notes = "إعادة تقييم نهاية السنة المالية $fiscalYear (IAS 21)"
+                    )
+                }
+                if (docs.isNotEmpty()) {
+                    sharedUserMessage.emit("تم ترحيل ${docs.size} قيد إعادة تقييم عملات أجنبية (IAS 21) بنجاح")
+                } else {
+                    sharedUserMessage.emit("جميع الأرصدة الأجنبية مطابقة لأسعار الصرف المعتمدة ولا توجد فروق للترحيل")
+                }
+                onRefreshDashboard()
+                loadYearEndOverview(fiscalYear)
+            } catch (e: Exception) {
+                sharedUserMessage.emit("فشل إعادة تقييم العملات الأجنبية: ${e.message}")
+            } finally {
+                _isYearEndBusy.value = false
+            }
+        }
+    }
+
+    fun reconcileTreasuryForYearEnd(
+        fiscalYear: Int,
+        treasuryId: String,
+        actualCountMinor: Long,
+        notes: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        val opKey = "ye_rec_${fiscalYear}_${treasuryId}_${UuidUtils.newTimeOrderedId()}"
+        workScope.launch {
+            _isYearEndBusy.value = true
+            try {
+                val doc = withContext(Dispatchers.IO) {
+                    val org = db.organizationDao().getOrganizationSync()
+                    val calendar = FiscalCalendar(org?.fiscalYearStartMonth ?: 1)
+                    val yearEnd = calendar.yearEnd(fiscalYear)
+                    val today = AppClock.todayEpochDay()
+                    val effectiveDate = minOf(today, yearEnd)
+                    writer.reconcileTreasuryCash(
+                        treasuryId = treasuryId,
+                        actualCountMinor = actualCountMinor,
+                        fiscalYear = fiscalYear,
+                        dateEpochDay = effectiveDate,
+                        notes = notes.ifBlank { "مطابقة وجرد صندوق نهاية السنة $fiscalYear" },
+                        idempotencyKey = opKey
+                    )
+                }
+                if (doc != null) {
+                    sharedUserMessage.emit("تم تسجيل قيد تسوية فارق الجرد بسند #${doc.docNumber}")
+                } else {
+                    sharedUserMessage.emit("الجرد الفعلي مطابق تماماً للرصيد الدفتري")
+                }
+                onRefreshDashboard()
+                loadYearEndOverview(fiscalYear)
+                onSuccess()
+            } catch (e: Exception) {
+                sharedUserMessage.emit("فشل مطابقة الصندوق: ${e.message}")
+            } finally {
+                _isYearEndBusy.value = false
+            }
+        }
+    }
+
+    fun executeWizardYearEndClosing(
+        fiscalYear: Int,
+        memo: String,
+        onSuccess: (YearEndClosingExecutionResult) -> Unit = {}
+    ) {
+        workScope.launch {
+            _isYearEndBusy.value = true
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    yearEndClosingUseCase.executeSafeYearEndClosing(
+                        fiscalYear = fiscalYear,
+                        memo = memo,
+                        idempotencyKey = "wizard_close_fy_$fiscalYear"
+                    )
+                }
+                _lastClosingResult.value = result
+                val msg = if (result.closedZeroActivityOnly) {
+                    "تم قفل جميع فترات السنة المالية $fiscalYear بنجاح (بدون أرصدة إيرادات أو مصاريف معلّقة)"
+                } else {
+                    "تم تنفيذ الإقفال السنوي لـ $fiscalYear بسند #${result.closingDoc?.docNumber ?: ""} وقفل الأشهر الـ 12 بنجاح"
+                }
+                sharedUserMessage.emit(msg)
+                onRefreshDashboard()
+                loadYearEndOverview(fiscalYear)
+                onSuccess(result)
+            } catch (e: Exception) {
+                sharedUserMessage.emit("تعذر إتمام الإقفال السنوي: ${e.message}")
+            } finally {
+                _isYearEndBusy.value = false
             }
         }
     }

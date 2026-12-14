@@ -101,6 +101,8 @@ import com.example.domain.usecase.ImportBatchReport
 import com.example.domain.usecase.IncomeStatementReport
 import com.example.domain.usecase.StatementOfAccountReport
 import com.example.domain.usecase.StatementOfAccountUseCase
+import com.example.domain.usecase.YearEndClosingExecutionResult
+import com.example.domain.usecase.YearEndClosingOverview
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.SamThemeController
 import com.example.ui.theme.ThemePreferencesRepository
@@ -317,6 +319,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             wiped
         },
+        onFlushPendingDevicesBeforeSignOut = { ownerUid ->
+            networkRepository.flushPendingCloudSyncBeforeSignOut(ownerUid)
+        },
         sharedUserMessage = _userMessage,
         externalScope = viewModelScope
     )
@@ -361,6 +366,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val monthlyActiveInvoicesCount: StateFlow<Int> get() = accountingViewModel.monthlyActiveInvoicesCount
     val showSubscriptionLimitDialog: MutableStateFlow<Boolean> get() = accountingViewModel.showSubscriptionLimitDialog
     val subscriptionLimitReason: MutableStateFlow<String> get() = accountingViewModel.subscriptionLimitReason
+    val yearEndOverview: StateFlow<YearEndClosingOverview?> get() = accountingViewModel.yearEndOverview
+    val isYearEndBusy: StateFlow<Boolean> get() = accountingViewModel.isYearEndBusy
+    val lastClosingResult: StateFlow<YearEndClosingExecutionResult?> get() = accountingViewModel.lastClosingResult
+    val retainedEarningsBalanceMinor: StateFlow<Long> get() = accountingViewModel.retainedEarningsBalanceMinor
 
     // Reports & Backup State
     val selectedPeriodFilter: MutableStateFlow<PeriodFilter> get() = reportsViewModel.selectedPeriodFilter
@@ -411,6 +420,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val syncStatus: StateFlow<SyncStatus> get() = cloudAuthViewModel.syncStatus
     val lastSyncTimestamp: StateFlow<String?> get() = cloudAuthViewModel.lastSyncTimestamp
     val autoSyncEnabled: StateFlow<Boolean> get() = cloudAuthViewModel.autoSyncEnabled
+    val autoBackupStatus: StateFlow<com.example.data.sync.AutoCloudBackupStatus> get() = cloudAuthViewModel.autoBackupStatus
     val syncState: StateFlow<SyncState> get() = cloudAuthViewModel.syncState
     val syncMetadata: StateFlow<SyncMetadata?> get() = cloudAuthViewModel.syncMetadata
     val syncHistory: StateFlow<List<SyncLogItem>> get() = cloudAuthViewModel.syncHistory
@@ -436,6 +446,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val aiTrainingActionMessage: StateFlow<String?> get() = cloudAuthViewModel.aiTrainingActionMessage
 
     init {
+        com.example.data.sync.AutoCloudBackupCoordinator.attachDatabaseObserver(application, db)
         SamThemeController.applyMode(_themeMode.value)
         viewModelScope.launch {
             themePreferencesRepository.themeModeFlow.collect { mode ->
@@ -566,7 +577,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         accountingViewModel.reconcileTreasuryCash(treasuryId, actualCountMinor, notes, idempotencyKey, onSuccess)
     fun executeYearEndClosing(fiscalYear: Int, memo: String, idempotencyKey: String? = null, onSuccess: () -> Unit) =
         accountingViewModel.executeYearEndClosing(fiscalYear, memo, idempotencyKey, onSuccess)
-    fun setPeriodClosed(year: Int, month: Int, isClosed: Boolean) = accountingViewModel.setPeriodClosed(year, month, isClosed)
+    fun setPeriodClosed(year: Int, month: Int, isClosed: Boolean, reason: String = "") =
+        accountingViewModel.setPeriodClosed(year, month, isClosed, reason)
+    fun loadYearEndOverview(fiscalYear: Int) = accountingViewModel.loadYearEndOverview(fiscalYear)
+    fun refreshRetainedEarningsBalance() = accountingViewModel.refreshRetainedEarningsBalance()
+    fun clearLastClosingResult() = accountingViewModel.clearLastClosingResult()
+    fun runRemainingDepreciationForYear(fiscalYear: Int) = accountingViewModel.runRemainingDepreciationForYear(fiscalYear)
+    fun runYearEndPeriodicRevaluation(fiscalYear: Int) = accountingViewModel.runYearEndPeriodicRevaluation(fiscalYear)
+    fun reconcileTreasuryForYearEnd(fiscalYear: Int, treasuryId: String, actualCountMinor: Long, notes: String, onSuccess: () -> Unit = {}) =
+        accountingViewModel.reconcileTreasuryForYearEnd(fiscalYear, treasuryId, actualCountMinor, notes, onSuccess)
+    fun executeWizardYearEndClosing(fiscalYear: Int, memo: String, onSuccess: (YearEndClosingExecutionResult) -> Unit = {}) =
+        accountingViewModel.executeWizardYearEndClosing(fiscalYear, memo, onSuccess)
     fun insertParty(party: PartyEntity, onSuccess: () -> Unit) = accountingViewModel.insertParty(party, onSuccess)
     fun updateParty(party: PartyEntity, onSuccess: () -> Unit) = accountingViewModel.updateParty(party, onSuccess)
     fun setPartyActive(partyId: String, isActive: Boolean) = accountingViewModel.setPartyActive(partyId, isActive)
@@ -776,6 +797,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun signInWithGoogle(activityOrContext: Context) = cloudAuthViewModel.signInWithGoogle(activityOrContext)
     fun handleLegacyGoogleSignInResult(task: Task<GoogleSignInAccount>) = cloudAuthViewModel.handleLegacyGoogleSignInResult(task)
     fun signInDirectly(email: String, displayName: String = "") = cloudAuthViewModel.signInDirectly(email, displayName)
+    val pendingLogoutUnsyncedPrompt get() = cloudAuthViewModel.pendingLogoutUnsyncedPrompt
+    fun dismissLogoutUnsyncedPrompt() = cloudAuthViewModel.dismissLogoutUnsyncedPrompt()
+    fun retrySyncAndCompleteLogout() = cloudAuthViewModel.retrySyncAndCompleteLogout()
+    fun forceLogoutDiscardingUnsyncedDevices() = cloudAuthViewModel.forceLogoutDiscardingUnsyncedDevices()
     fun signOut() = cloudAuthViewModel.signOut()
     fun restoreFromCloud(targetUid: String? = null, targetEmail: String? = null) = cloudAuthViewModel.restoreFromCloud(targetUid, targetEmail)
     fun restoreFromCloudWithPassphrase(passphrase: String, targetUid: String? = null, targetEmail: String? = null, onComplete: ((Boolean, String) -> Unit)? = null) =

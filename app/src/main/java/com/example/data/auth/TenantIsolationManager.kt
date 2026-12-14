@@ -174,89 +174,93 @@ object TenantIsolationManager {
         clearActiveBinding: Boolean
     ) = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext ?: context
+        com.example.data.sync.AutoCloudBackupCoordinator.runSuppressedSuspend {
+            // 1. Stop realtime listeners & clear in-memory caches immediately
+            runCatching { notificationRepository?.clearLocalCacheAndStop() }
+            runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
+            runCatching { com.example.util.DeviceCloudPasswordCrypto.clearKeyCache() }
 
-        // 1. Stop realtime listeners & clear in-memory caches immediately
-        runCatching { notificationRepository?.clearLocalCacheAndStop() }
-        runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
+            // 2. Atomically reset Room database to a pristine IFRS empty state
+            db.withTransaction {
+                val sdb = db.openHelper.writableDatabase
+                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_update")
+                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_delete")
+                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_lines_update")
+                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_lines_delete")
+                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_update")
+                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_delete")
 
-        // 2. Atomically reset Room database to a pristine IFRS empty state
-        db.withTransaction {
-            val sdb = db.openHelper.writableDatabase
-            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_update")
-            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_delete")
-            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_lines_update")
-            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_journal_lines_delete")
-            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_update")
-            sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_delete")
+                sdb.execSQL("DELETE FROM journal_lines")
+                sdb.execSQL("DELETE FROM journal_entries")
+                sdb.execSQL("DELETE FROM document_items")
+                sdb.execSQL("DELETE FROM allocations")
+                sdb.execSQL("DELETE FROM documents")
+                sdb.execSQL("DELETE FROM depreciation_runs")
+                sdb.execSQL("DELETE FROM assets")
+                sdb.execSQL("DELETE FROM stock_movements")
+                sdb.execSQL("DELETE FROM card_packages")
+                sdb.execSQL("DELETE FROM parties")
+                sdb.execSQL("DELETE FROM treasury_accounts")
+                sdb.execSQL("DELETE FROM fiscal_periods")
+                sdb.execSQL("DELETE FROM currency_rates")
+                sdb.execSQL("DELETE FROM number_sequences")
+                sdb.execSQL("DELETE FROM audit_log")
+                sdb.execSQL("DELETE FROM idempotency_keys")
+                sdb.execSQL("DELETE FROM ai_training_examples")
+                sdb.execSQL("DELETE FROM organizations")
+                sdb.execSQL("DELETE FROM accounts")
 
-            sdb.execSQL("DELETE FROM journal_lines")
-            sdb.execSQL("DELETE FROM journal_entries")
-            sdb.execSQL("DELETE FROM document_items")
-            sdb.execSQL("DELETE FROM allocations")
-            sdb.execSQL("DELETE FROM documents")
-            sdb.execSQL("DELETE FROM depreciation_runs")
-            sdb.execSQL("DELETE FROM assets")
-            sdb.execSQL("DELETE FROM stock_movements")
-            sdb.execSQL("DELETE FROM card_packages")
-            sdb.execSQL("DELETE FROM parties")
-            sdb.execSQL("DELETE FROM treasury_accounts")
-            sdb.execSQL("DELETE FROM fiscal_periods")
-            sdb.execSQL("DELETE FROM currency_rates")
-            sdb.execSQL("DELETE FROM number_sequences")
-            sdb.execSQL("DELETE FROM audit_log")
-            sdb.execSQL("DELETE FROM idempotency_keys")
-            sdb.execSQL("DELETE FROM ai_training_examples")
-            sdb.execSQL("DELETE FROM organizations")
-            sdb.execSQL("DELETE FROM accounts")
-
-            AppDatabase.installTriggers(sdb)
-            AppDatabase.seedDefaultData(sdb)
-        }
-
-        // 3. Reset in-memory repositories & their disk files
-        runCatching { networkRepository?.resetForNewTenant() }
-        runCatching {
-            NetworkRepository.peekInstanceOrNull()
-                ?.takeIf { it !== networkRepository }
-                ?.resetForNewTenant()
-        }
-        runCatching { routerProfilesRepository?.resetForNewTenant() }
-        runCatching { cardStudioRepository?.resetForNewTenant() }
-        runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
-        runCatching { com.example.data.wifi.ChannelChangeHistoryStore.peekInstanceOrNull()?.clearAllForTenant() }
-
-        // 4. Delete any leftover tenant JSON files and directories
-        TENANT_JSON_FILES.forEach { fileName ->
-            runCatching {
-                val f = File(appCtx.filesDir, fileName)
-                if (f.exists()) f.delete()
+                AppDatabase.installTriggers(sdb)
+                AppDatabase.seedDefaultData(sdb)
             }
-        }
-        TENANT_DIRS.forEach { dirName ->
-            runCatching {
-                val d = File(appCtx.filesDir, dirName)
-                if (d.exists()) d.deleteRecursively()
-            }
-        }
-        listOf("docs", "exports", "cards_pdf").forEach { cacheSubDir ->
-            runCatching {
-                val d = File(appCtx.cacheDir, cacheSubDir)
-                if (d.exists()) d.deleteRecursively()
-            }
-        }
 
-        // 5. Clear all tenant-scoped SharedPreferences
-        TENANT_PREFS_FILES.forEach { prefsName ->
+            // 3. Reset in-memory repositories & their disk files
+            runCatching { networkRepository?.resetForNewTenant() }
             runCatching {
-                appCtx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-                    .edit()
-                    .clear()
-                    .commit()
+                NetworkRepository.peekInstanceOrNull()
+                    ?.takeIf { it !== networkRepository }
+                    ?.resetForNewTenant()
             }
-        }
+            runCatching { routerProfilesRepository?.resetForNewTenant() }
+            runCatching { cardStudioRepository?.resetForNewTenant() }
+            runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
+            runCatching { com.example.data.wifi.ChannelChangeHistoryStore.peekInstanceOrNull()?.clearAllForTenant() }
 
-        if (clearActiveBinding) {
-            clearActiveTenantUid(appCtx)
+            // 4. Delete any leftover tenant JSON files and directories
+            TENANT_JSON_FILES.forEach { fileName ->
+                runCatching {
+                    val f = File(appCtx.filesDir, fileName)
+                    if (f.exists()) f.delete()
+                }
+            }
+            TENANT_DIRS.forEach { dirName ->
+                runCatching {
+                    val d = File(appCtx.filesDir, dirName)
+                    if (d.exists()) d.deleteRecursively()
+                }
+            }
+            listOf("docs", "exports", "cards_pdf").forEach { cacheSubDir ->
+                runCatching {
+                    val d = File(appCtx.cacheDir, cacheSubDir)
+                    if (d.exists()) d.deleteRecursively()
+                }
+            }
+
+            // 5. Clear all tenant-scoped SharedPreferences
+            TENANT_PREFS_FILES.forEach { prefsName ->
+                runCatching {
+                    appCtx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                        .edit()
+                        .clear()
+                        .commit()
+                }
+            }
+
+            runCatching { com.example.data.sync.AutoCloudBackupCoordinator.resetForTenantSwitch(appCtx) }
+
+            if (clearActiveBinding) {
+                clearActiveTenantUid(appCtx)
+            }
         }
     }
 }

@@ -45,5 +45,13 @@ class SamMikrotikApp : Application() {
         } catch (e: Throwable) {
             Log.w("SamMikrotikApp", "Could not initialize DeviceOutageScheduler: ${e.message}")
         }
+        try {
+            com.example.data.sync.AutoCloudBackupCoordinator.initialize(
+                application = this,
+                db = com.example.data.local.AppDatabase.getInstance(this)
+            )
+        } catch (e: Throwable) {
+            Log.w("SamMikrotikApp", "Could not initialize AutoCloudBackupCoordinator: ${e.message}")
+        }
     }
 }

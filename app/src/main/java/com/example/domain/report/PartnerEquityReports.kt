@@ -354,7 +354,7 @@ suspend fun generateStatementOfChangesInEquityReport(
     // 1. Opening Balances (prior to fromEpochDay)
     val capOpening = db.journalDao().getAccountNetCreditBaseBalanceAsOf(AccountConstants.CAPITAL, priorDay)
     val curOpening = db.journalDao().getAccountNetCreditBaseBalanceAsOf(AccountConstants.PARTNER_CURRENT, priorDay)
-    val retOpening = db.journalDao().getAccountNetCreditBaseBalanceAsOf(AccountConstants.RETAINED_EARNINGS, priorDay)
+    val retOpening = db.journalDao().getAccountNetCreditBaseBalanceIncludingClosingAsOf(AccountConstants.RETAINED_EARNINGS, priorDay)
     val profitOpening = db.journalDao().getUnclosedNominalBalance(priorDay)
 
     // 2. Movements in Period
@@ -608,7 +608,7 @@ suspend fun generateStatementOfChangesInEquityReport(
 
     // Balance Sheet Equity = Assets - Liabilities = (3101 + 3201 + 3301 + Unclosed Nominal)
     val balanceSheetEquity = ledgerTotalCap + ledgerTotalCur +
-            db.journalDao().getAccountNetCreditBaseBalanceAsOf(AccountConstants.RETAINED_EARNINGS, toEpochDay) +
+            db.journalDao().getAccountNetCreditBaseBalanceIncludingClosingAsOf(AccountConstants.RETAINED_EARNINGS, toEpochDay) +
             db.journalDao().getUnclosedNominalBalance(toEpochDay)
 
     val checks = mutableListOf<ReconciliationCheck>()

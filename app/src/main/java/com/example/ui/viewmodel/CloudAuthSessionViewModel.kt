@@ -70,6 +70,18 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
 
+enum class LogoutActionType {
+    SIGN_OUT,
+    SIGN_OUT_GOOGLE,
+    LOGOUT_TO_ROLE_GATEWAY
+}
+
+data class PendingLogoutUnsyncedPrompt(
+    val errorMessage: String,
+    val isRetrying: Boolean = false,
+    val pendingAction: LogoutActionType
+)
+
 /**
  * Specialized ViewModel coordinating Authentication, Role Gateway recovery,
  * Firestore Cloud Sync & Conflict Resolution, Subscriptions, Reseller Portal,
@@ -94,6 +106,7 @@ class CloudAuthSessionViewModel(
     private val onLoadStatementOfAccount: (String, String, Long?, Long?) -> Unit,
     private val onWipeLocalTenantWorkspace: suspend () -> Unit = {},
     private val onEnsureWorkspaceBoundToTenant: suspend (String) -> Boolean = { false },
+    private val onFlushPendingDevicesBeforeSignOut: suspend (String?) -> Result<Boolean> = { Result.success(false) },
     private val sharedUserMessage: MutableSharedFlow<String>,
     private val externalScope: CoroutineScope? = null
 ) : AndroidViewModel(application) {
@@ -110,6 +123,7 @@ class CloudAuthSessionViewModel(
     val syncStatus: StateFlow<SyncStatus> = syncManager.syncStatus
     val lastSyncTimestamp: StateFlow<String?> = syncManager.lastSyncTimestamp
     val autoSyncEnabled: StateFlow<Boolean> = syncManager.autoSyncEnabled
+    val autoBackupStatus: StateFlow<com.example.data.sync.AutoCloudBackupStatus> = syncManager.autoBackupStatus
 
     val syncState: StateFlow<SyncState> = syncManager.syncState
     val syncMetadata: StateFlow<SyncMetadata?> = syncManager.syncMetadata
@@ -152,6 +166,8 @@ class CloudAuthSessionViewModel(
 
     val pendingCloudRestorePrompt = MutableStateFlow<CloudBackupMeta?>(null)
     val pendingSyncOverwriteConflictPrompt = MutableStateFlow<CloudSyncConflictPrompt?>(null)
+    val pendingLogoutUnsyncedPrompt = MutableStateFlow<PendingLogoutUnsyncedPrompt?>(null)
+    private var pendingLogoutOnComplete: (() -> Unit)? = null
 
     private val _signingDiagnostics = MutableStateFlow<SigningDiagnosticsReport?>(null)
     val signingDiagnostics: StateFlow<SigningDiagnosticsReport?> = _signingDiagnostics.asStateFlow()
@@ -564,12 +580,14 @@ class CloudAuthSessionViewModel(
                 }
                 val isNewDeviceOrEmpty = docCount == 0 && linesCount == 0
 
+                var liveDevicesAlreadyPulledViaSyncPull = false
                 val remoteMeta = syncManager.checkRemoteBackup(safeUid, user.email)
                 if (remoteMeta != null && remoteMeta.totalRecords > 0) {
                     if (isNewDeviceOrEmpty) {
                         sharedUserMessage.emit("تم اكتشاف نسخة سحابية سابقة (${remoteMeta.totalRecords} سجلاً). جاري الاستعادة التلقائية...")
                         val pullRes = syncManager.syncPull(safeUid, user.email)
                         if (pullRes.isSuccess) {
+                            liveDevicesAlreadyPulledViaSyncPull = true
                             sharedUserMessage.emit("تمت استعادة كافة البيانات السحابية تلقائياً بنجاح ومطابقتها محلياً 100%")
                             onRefreshDashboard()
                             onRunInvariantCheck()
@@ -595,6 +613,7 @@ class CloudAuthSessionViewModel(
                                     allowOverwriteWithNewerLocalData = false
                                 )
                                 if (pullRes.isSuccess) {
+                                    liveDevicesAlreadyPulledViaSyncPull = true
                                     onRefreshDashboard()
                                     onRunInvariantCheck()
                                 } else {
@@ -612,6 +631,15 @@ class CloudAuthSessionViewModel(
                     }
                 } else if (!isNewDeviceOrEmpty && docCount > 0 && autoSyncEnabled.value) {
                     syncManager.syncPush(safeUid, user.email)
+                }
+
+                // Always pull & smart-merge the live Network Devices registry on owner sign-in
+                // so individual device edits (vendor, credentials, encrypted passwords) restore
+                // immediately even when no full accounting backup exists or wasn't re-pulled.
+                if (!liveDevicesAlreadyPulledViaSyncPull && user.role == AppUserRole.NETWORK_OWNER) {
+                    runCatching {
+                        syncManager.pullNetworkDevices(safeUid, user.email)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w("CloudAuthSessionVM", "triggerInitialCloudSyncOnLogin failed: ${e.message}")
@@ -799,6 +827,8 @@ class CloudAuthSessionViewModel(
     private fun resetInMemoryCloudSessionCaches() {
         pendingCloudRestorePrompt.value = null
         pendingSyncOverwriteConflictPrompt.value = null
+        pendingLogoutUnsyncedPrompt.value = null
+        pendingLogoutOnComplete = null
         _currentResellerProfile.value = null
         _userSubscriptionRequests.value = emptyList()
         _adminSubscriptionRequests.value = emptyList()
@@ -808,19 +838,133 @@ class CloudAuthSessionViewModel(
         _adminKnowledgeRules.value = emptyList()
     }
 
-    fun signOut() {
+    private fun resolveActiveOwnerUidForFlush(): String? {
+        val role = activeRole.value
+        if (role != AppUserRole.NETWORK_OWNER) return null
+        val fbUid = runCatching {
+            if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
+                FirebaseAuth.getInstance().currentUser?.uid
+            } else null
+        }.getOrNull()
+        return (fbUid ?: currentUser.value?.uid)?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun performProtectedLogout(
+        action: LogoutActionType,
+        forceDiscardPending: Boolean = false,
+        onLoggedOut: () -> Unit = {}
+    ) {
         workScope.launch {
             try {
+                if (!forceDiscardPending && activeRole.value == AppUserRole.NETWORK_OWNER) {
+                    val flushOwnerUid = resolveActiveOwnerUidForFlush()
+                    val flushRes = onFlushPendingDevicesBeforeSignOut(flushOwnerUid)
+                    if (flushRes.isFailure) {
+                        val errMsg = flushRes.exceptionOrNull()?.localizedMessage
+                            ?: "تعذر رفع تعديلات الأجهزة المعلقة إلى السحابة بسبب انقطاع الاتصال."
+                        pendingLogoutOnComplete = onLoggedOut
+                        pendingLogoutUnsyncedPrompt.value = PendingLogoutUnsyncedPrompt(
+                            errorMessage = errMsg,
+                            isRetrying = false,
+                            pendingAction = action
+                        )
+                        sharedUserMessage.emit("تم إيقاف تسجيل الخروج مؤقتاً لوجود تعديلات أجهزة لم تُرفع للسحابة بعد")
+                        return@launch
+                    }
+
+                    val appCtx = getApplication<Application>()
+                    if (syncManager.autoSyncEnabled.value &&
+                        com.example.data.sync.AutoCloudBackupCoordinator.isDirty(appCtx)
+                    ) {
+                        val ownerUid = flushOwnerUid.orEmpty()
+                        val ownerEmail = currentUser.value?.email?.trim().orEmpty()
+                        if (ownerUid.isNotBlank()) {
+                            val backupPushRes = syncManager.syncPush(
+                                uid = ownerUid,
+                                userEmail = ownerEmail,
+                                passphrase = "",
+                                allowAccountKeyFallbackOnMissingPassphrase = true
+                            )
+                            if (backupPushRes.isFailure &&
+                                com.example.data.sync.AutoCloudBackupCoordinator.isDirty(appCtx)
+                            ) {
+                                val errMsg = backupPushRes.exceptionOrNull()?.localizedMessage
+                                    ?: "توجد فواتير أو سندات محلية لم تُرفع بعد إلى السحابة بسبب انقطاع الاتصال."
+                                pendingLogoutOnComplete = onLoggedOut
+                                pendingLogoutUnsyncedPrompt.value = PendingLogoutUnsyncedPrompt(
+                                    errorMessage = errMsg,
+                                    isRetrying = false,
+                                    pendingAction = action
+                                )
+                                sharedUserMessage.emit("تم إيقاف تسجيل الخروج مؤقتاً لوجود بيانات محلية لم تُرفع للسحابة بعد")
+                                return@launch
+                            }
+                        }
+                    }
+                }
+
+                pendingLogoutUnsyncedPrompt.value = null
+                pendingLogoutOnComplete = null
+
                 onWipeLocalTenantWorkspace()
-                authManager.signOut()
-                googleAuthManager.signOut()
+                when (action) {
+                    LogoutActionType.SIGN_OUT -> {
+                        runCatching { authManager.signOut() }
+                        runCatching { googleAuthManager.signOut() }
+                    }
+                    LogoutActionType.SIGN_OUT_GOOGLE,
+                    LogoutActionType.LOGOUT_TO_ROLE_GATEWAY -> {
+                        runCatching { googleAuthManager.signOut() }
+                        runCatching { authManager.signOut() }
+                    }
+                }
                 resetInMemoryCloudSessionCaches()
                 onRefreshDashboard()
-                sharedUserMessage.emit("تم تسجيل الخروج ومسح بيانات الجلسة المحلية بأمان")
+                sharedUserMessage.emit("تم حفظ التعديلات وتسجيل الخروج ومسح بيانات الجلسة المحلية بأمان")
+                if (action == LogoutActionType.LOGOUT_TO_ROLE_GATEWAY) {
+                    onLoggedOut()
+                }
             } catch (e: Exception) {
-                sharedUserMessage.emit("خطأ أثناء تسجيل الخروج: ${e.message}")
+                if (action == LogoutActionType.LOGOUT_TO_ROLE_GATEWAY) {
+                    runCatching { onWipeLocalTenantWorkspace() }
+                    runCatching { authManager.signOut() }
+                    resetInMemoryCloudSessionCaches()
+                    onLoggedOut()
+                } else {
+                    sharedUserMessage.emit("خطأ أثناء تسجيل الخروج: ${e.message}")
+                }
             }
         }
+    }
+
+    fun dismissLogoutUnsyncedPrompt() {
+        pendingLogoutUnsyncedPrompt.value = null
+        pendingLogoutOnComplete = null
+    }
+
+    fun retrySyncAndCompleteLogout() {
+        val prompt = pendingLogoutUnsyncedPrompt.value ?: return
+        val callback = pendingLogoutOnComplete ?: {}
+        pendingLogoutUnsyncedPrompt.value = prompt.copy(isRetrying = true)
+        performProtectedLogout(
+            action = prompt.pendingAction,
+            forceDiscardPending = false,
+            onLoggedOut = callback
+        )
+    }
+
+    fun forceLogoutDiscardingUnsyncedDevices() {
+        val prompt = pendingLogoutUnsyncedPrompt.value ?: return
+        val callback = pendingLogoutOnComplete ?: {}
+        performProtectedLogout(
+            action = prompt.pendingAction,
+            forceDiscardPending = true,
+            onLoggedOut = callback
+        )
+    }
+
+    fun signOut() {
+        performProtectedLogout(LogoutActionType.SIGN_OUT)
     }
 
     fun restoreFromCloud(targetUid: String? = null, targetEmail: String? = null) {
@@ -1054,18 +1198,7 @@ class CloudAuthSessionViewModel(
     }
 
     fun signOutGoogle() {
-        workScope.launch {
-            try {
-                onWipeLocalTenantWorkspace()
-                googleAuthManager.signOut()
-                authManager.signOut()
-                resetInMemoryCloudSessionCaches()
-                onRefreshDashboard()
-                sharedUserMessage.emit("تم تسجيل الخروج ومسح بيانات الجلسة المحلية بنجاح")
-            } catch (e: Exception) {
-                sharedUserMessage.emit("خطأ أثناء تسجيل الخروج: ${e.message}")
-            }
-        }
+        performProtectedLogout(LogoutActionType.SIGN_OUT_GOOGLE)
     }
 
     fun activateLicenseKey(token: String, onResult: (Result<SubscriptionStatus>) -> Unit = {}) {
@@ -1472,21 +1605,11 @@ class CloudAuthSessionViewModel(
     }
 
     fun logoutAndReturnToRoleGateway(onLoggedOut: () -> Unit = {}) {
-        workScope.launch {
-            try {
-                onWipeLocalTenantWorkspace()
-                googleAuthManager.signOut()
-                authManager.signOut()
-                resetInMemoryCloudSessionCaches()
-                onRefreshDashboard()
-                sharedUserMessage.emit("تم تسجيل الخروج ومسح بيانات الجلسة المحلية بأمان")
-            } catch (_: Exception) {
-                runCatching { onWipeLocalTenantWorkspace() }
-                authManager.signOut()
-                resetInMemoryCloudSessionCaches()
-            }
-            onLoggedOut()
-        }
+        performProtectedLogout(
+            action = LogoutActionType.LOGOUT_TO_ROLE_GATEWAY,
+            forceDiscardPending = false,
+            onLoggedOut = onLoggedOut
+        )
     }
 
     fun previewRoleFromAccessCode(entry: AccessCodeEntry, onActivated: () -> Unit = {}) {

@@ -461,13 +461,26 @@ object DeviceBackupMerger {
         }
 
         val newVendor = if (existing.vendor == DeviceVendorProtocol.MIKROTIK_ROUTEROS &&
-            isDefault(existing.model, DEFAULT_MODELS) &&
             incoming.vendor != DeviceVendorProtocol.MIKROTIK_ROUTEROS
         ) {
             changed = true
             incoming.vendor
         } else {
             existing.vendor
+        }
+
+        val newCredentials = if (existing.credentials.isBlank() && incoming.credentials.isNotBlank()) {
+            changed = true
+            incoming.credentials.trim()
+        } else {
+            existing.credentials
+        }
+
+        val newPassword = if (existing.password.isBlank() && incoming.password.isNotBlank()) {
+            changed = true
+            incoming.password
+        } else {
+            existing.password
         }
 
         val merged = if (changed) {
@@ -482,8 +495,8 @@ object DeviceBackupMerger {
                 subnet = newSubnet,
                 notes = newNotes,
                 vendor = newVendor,
-                password = existing.password.ifBlank { incoming.password },
-                credentials = existing.credentials.ifBlank { incoming.credentials }
+                password = newPassword,
+                credentials = newCredentials
             )
         } else {
             existing
@@ -493,8 +506,9 @@ object DeviceBackupMerger {
 
     /**
      * Applies a strictly newer device snapshot over an older local record while
-     * strictly preserving locally stored sensitive credentials (`password`, and `credentials`
-     * if incoming omitted it) plus local ping telemetry when the IP did not change.
+     * preserving locally stored sensitive credentials (`password`, `credentials`)
+     * whenever the newer snapshot omitted them, and adopting newer encrypted
+     * passwords when present.
      */
     private fun applyNewerSnapshotPreservingSecrets(
         older: NetworkDevice,
@@ -526,7 +540,7 @@ object DeviceBackupMerger {
             subnet = newer.subnet,
             source = newer.source.ifBlank { older.source },
             credentials = newer.credentials.ifBlank { older.credentials },
-            password = older.password.ifBlank { newer.password },
+            password = newer.password.ifBlank { older.password },
             updatedAtEpochMs = maxOf(older.updatedAtEpochMs, newer.updatedAtEpochMs)
         )
     }

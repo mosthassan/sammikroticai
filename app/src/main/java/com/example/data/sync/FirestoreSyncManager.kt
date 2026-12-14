@@ -272,9 +272,12 @@ class FirestoreSyncManager(
     private val _autoSyncEnabled = MutableStateFlow(legacySyncPrefs.getBoolean("auto_sync_enabled", true))
     val autoSyncEnabled: StateFlow<Boolean> = _autoSyncEnabled.asStateFlow()
 
+    val autoBackupStatus: StateFlow<AutoCloudBackupStatus> = AutoCloudBackupCoordinator.status
+
     fun setAutoSync(enabled: Boolean) {
         _autoSyncEnabled.value = enabled
-        legacySyncPrefs.edit().putBoolean("auto_sync_enabled", enabled).apply()
+        legacySyncPrefs.edit().putBoolean("auto_sync_enabled", enabled).commit()
+        AutoCloudBackupCoordinator.onAutoSyncToggled(context, enabled)
     }
 
     fun sanitizeTenantEmail(email: String): String {
@@ -775,6 +778,7 @@ class FirestoreSyncManager(
         uid: String,
         userEmail: String,
         passphrase: String = "",
+        allowAccountKeyFallbackOnMissingPassphrase: Boolean = true,
         onProgress: ((String, Float) -> Unit)? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         val currentRole = activeRoleProvider?.invoke()
@@ -798,11 +802,14 @@ class FirestoreSyncManager(
             return@withContext Result.failure(IllegalStateException(err))
         }
 
+        val capturedChangeSeq = AutoCloudBackupCoordinator.currentChangeSequence(context)
+
         try {
             val adapter = effectiveAdapter
             if (!adapter.isAvailable()) {
                 val err = "خدمة Firebase غير مهيأة على هذا الجهاز"
                 _syncState.value = SyncState.Error(err)
+                AutoCloudBackupCoordinator.markUploadFailed(context, err, isOfflineOrTransient = true)
                 return@withContext Result.failure(IllegalStateException(err))
             }
 
@@ -813,35 +820,45 @@ class FirestoreSyncManager(
             if (hasFirebaseApp && fbAuthUser == null && firestoreAdapter == null) {
                 val err = "يرجى تسجيل الدخول بحساب Google أولاً عبر زر 'دخول Google بنقرة' لتوثيق صلاحيات السحابة في Firebase وتجنب رفض الصلاحيات (PERMISSION_DENIED)"
                 _syncState.value = SyncState.Error(err)
+                AutoCloudBackupCoordinator.markUploadFailed(context, err, isOfflineOrTransient = false)
                 return@withContext Result.failure(IllegalStateException(err))
             }
 
             val storage = BackupPassphraseStorage(context)
-            val isCustomEncryptionEnabled = storage.isEncryptionEnabled(userEmail) || passphrase.isNotBlank()
+            val customEncryptionPrefEnabled = storage.isEncryptionEnabled(userEmail)
+            var useCustomPassphrase = passphrase.isNotBlank()
 
-            val effectivePassphrase = if (isCustomEncryptionEnabled) {
-                if (passphrase.isNotBlank()) {
-                    if (passphrase.length < 8) {
-                        val err = "يجب تحديد عبارة مرور آمنة للنسخ الاحتياطي لا تقل عن 8 أحرف"
-                        _syncState.value = SyncState.Error(err)
-                        return@withContext Result.failure(IllegalArgumentException(err))
-                    }
-                    passphrase
-                } else {
-                    val saved = storage.getPassphrase(userEmail)
-                    if (saved.isNullOrBlank() || saved.length < 8) {
-                        val err = "عبارة مرور النسخ الاحتياطي مطلوبة لأن خيار التشفير المخصص مفعّل. عيّنها من نافذة المزامنة."
-                        _syncState.value = SyncState.Error(err)
-                        return@withContext Result.failure(IllegalStateException(err))
-                    }
+            val effectivePassphrase = if (passphrase.isNotBlank()) {
+                if (passphrase.length < 8) {
+                    val err = "يجب تحديد عبارة مرور آمنة للنسخ الاحتياطي لا تقل عن 8 أحرف"
+                    _syncState.value = SyncState.Error(err)
+                    return@withContext Result.failure(IllegalArgumentException(err))
+                }
+                passphrase
+            } else if (customEncryptionPrefEnabled) {
+                val saved = storage.getPassphrase(userEmail)
+                if (!saved.isNullOrBlank() && saved.length >= 8) {
+                    useCustomPassphrase = true
                     saved
+                } else if (allowAccountKeyFallbackOnMissingPassphrase) {
+                    // Seamless security fallback: encrypt with account-bound AES-256-GCM key when no
+                    // custom passphrase is saved locally, so automatic cloud backups never stall.
+                    useCustomPassphrase = false
+                    val accountRaw = "SamMikrotik_Default_Cloud_Key_${safeUid}_${userEmail.trim().lowercase()}"
+                    BackupCryptoEngine.sha256Hex(accountRaw).take(32)
+                } else {
+                    val err = "عبارة مرور النسخ الاحتياطي مطلوبة لأن خيار التشفير المخصص مفعّل. عيّنها من نافذة المزامنة."
+                    _syncState.value = SyncState.Error(err)
+                    return@withContext Result.failure(IllegalStateException(err))
                 }
             } else {
                 // Seamless default: derive strong account key from user ID & email (no prompt needed)
+                useCustomPassphrase = false
                 val accountRaw = "SamMikrotik_Default_Cloud_Key_${safeUid}_${userEmail.trim().lowercase()}"
                 BackupCryptoEngine.sha256Hex(accountRaw).take(32)
             }
 
+            AutoCloudBackupCoordinator.notifyUploadStarted(context)
             _syncState.value = SyncState.InProgress("تحضير البيانات وتجميع السجلات...", 0.1f)
             onProgress?.invoke("تحضير", 0.1f)
 
@@ -852,7 +869,7 @@ class FirestoreSyncManager(
             }
 
             // 2. Encrypt, compress, and chunk (JSON -> GZIP -> AES-256-GCM -> Base64 -> Chunks <= 400KB)
-            val encLabel = if (isCustomEncryptionEnabled) "AES-256-GCM بكلمة مرور مخصصة" else "AES-256-GCM تلقائي"
+            val encLabel = if (useCustomPassphrase) "AES-256-GCM بكلمة مرور مخصصة" else "AES-256-GCM تلقائي مرتبط بالحساب"
             _syncState.value = SyncState.InProgress("ضغط وتشفير البيانات ($encLabel)...", 0.3f)
             val backupPackage = BackupCryptoEngine.createBackupPackage(
                 jsonString = exportResult.json,
@@ -860,7 +877,7 @@ class FirestoreSyncManager(
                 uid = safeUid,
                 userEmail = userEmail,
                 appVersionCode = 10,
-                isEncrypted = isCustomEncryptionEnabled,
+                isEncrypted = useCustomPassphrase,
                 onProgress = { step, p ->
                     _syncState.value = SyncState.InProgress(step, p)
                     onProgress?.invoke(step, p)
@@ -916,6 +933,11 @@ class FirestoreSyncManager(
                     val err = "فشل رفع جزء النسخة الاحتياطية (${idx + 1}) بعد 3 محاولات. تم إلغاء العملية وحذف الأجزاء غير المكتملة: ${lastUploadException?.localizedMessage ?: "خطأ في الشبكة"}"
                     _syncState.value = SyncState.Error(err)
                     logSync("رفع سحابي مشفر", userEmail, 0, false, err)
+                    AutoCloudBackupCoordinator.markUploadFailed(
+                        context = context,
+                        errorMessage = err,
+                        isOfflineOrTransient = AutoCloudBackupCoordinator.isTransientNetworkError(lastUploadException)
+                    )
                     return@withContext Result.failure(IllegalStateException(err))
                 }
             }
@@ -962,6 +984,11 @@ class FirestoreSyncManager(
                         adapter.delete("users/$safeUid/backups/${old.backupId}")
                     }
                 }
+            }
+
+            // 5b. Keep live devices_data document synchronized with latest devices & encrypted passwords
+            runCatching {
+                pushNetworkDevices(safeUid, userEmail)
             }
 
             onProgress?.invoke("تم", 1.0f)
@@ -1025,6 +1052,11 @@ class FirestoreSyncManager(
                 totalRecords = totalRecords
             )
             logSync("رفع سحابي مشفر", userEmail, totalRecords, true, successMsg)
+            AutoCloudBackupCoordinator.markSyncedSuccess(
+                context = context,
+                syncedAtMs = now,
+                capturedChangeSeq = capturedChangeSeq
+            )
             Result.success(successMsg)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -1038,6 +1070,11 @@ class FirestoreSyncManager(
             val err = "فشل الرفع السحابي: $detail"
             _syncState.value = SyncState.Error(err)
             logSync("رفع سحابي مشفر", userEmail, 0, false, err)
+            AutoCloudBackupCoordinator.markUploadFailed(
+                context = context,
+                errorMessage = err,
+                isOfflineOrTransient = AutoCloudBackupCoordinator.isTransientNetworkError(t)
+            )
             Result.failure(if (t is Exception) t else IllegalStateException(err, t))
         } finally {
             isBackupInProgress.set(false)
@@ -1199,6 +1236,13 @@ class FirestoreSyncManager(
                 return@withContext Result.failure(Exception(err))
             }
 
+            // Reconcile with the live `users/{uid}/network_devices/devices_data` document immediately
+            // so newer individual device edits (vendor, credentials, encrypted passwords, tombstones)
+            // always overlay older full-backup device snapshots.
+            runCatching {
+                pullNetworkDevices(safeUid, userEmail)
+            }
+
             // Additional restoration metadata & devices
             val restoredRoot = JSONObject(jsonContent)
             val docsCount = restoredRoot.optJSONArray("documents")?.length() ?: 0
@@ -1264,6 +1308,7 @@ class FirestoreSyncManager(
             )
             onProgress?.invoke("تم", 1.0f)
             logSync("استعادة من السحابة", userEmail, totalRecords, true, successMsg)
+            AutoCloudBackupCoordinator.markSyncedFromPull(context, now)
             Result.success(successMsg)
         } catch (e: Exception) {
             Log.e("FirestoreSyncManager", "SyncPull error: ${e.message}", e)
@@ -1317,10 +1362,10 @@ class FirestoreSyncManager(
             val devices = effectiveDeviceDao?.getAllDevices() ?: emptyList()
             val repo = effectiveNetworkRepository
             val payload = if (repo != null) {
-                HashMap(repo.serializeDevicesForFirestore(devices))
+                HashMap(repo.serializeDevicesForFirestore(devicesList = devices, ownerUid = safeUid))
             } else {
                 val listMap = devices.map { d ->
-                    mapOf(
+                    val map = linkedMapOf<String, Any>(
                         "id" to d.id,
                         "name" to d.name,
                         "ipAddress" to d.ipAddress,
@@ -1341,15 +1386,27 @@ class FirestoreSyncManager(
                         "credentials" to d.credentials,
                         "updatedAtEpochMs" to d.updatedAtEpochMs
                     )
+                    if (d.password.isNotBlank()) {
+                        val encPass = com.example.util.DeviceCloudPasswordCrypto.encryptForAccount(
+                            plainPassword = d.password,
+                            ownerUid = safeUid,
+                            deviceId = d.id
+                        )
+                        if (encPass.isNotBlank()) {
+                            map["passwordEnc"] = encPass
+                        }
+                    }
+                    map
                 }
                 hashMapOf<String, Any>(
                     "devices" to listMap,
                     "count" to devices.size,
-                    "schemaVersion" to 3,
+                    "schemaVersion" to 4,
                     "updatedAt" to System.currentTimeMillis()
                 )
             }
             adapter.set("users/$safeUid/network_devices/devices_data", payload, true)
+            repo?.markCloudSyncedFromExternalPush()
             Result.success(devices.size)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1366,7 +1423,7 @@ class FirestoreSyncManager(
             @Suppress("UNCHECKED_CAST")
             val list = doc?.get("devices") as? List<Map<String, Any?>> ?: emptyList()
             val remoteTombstones = NetworkRepository.parseTombstonesMap(doc?.get("deletedDeviceTombstones"))
-            val restored = list.mapNotNull { NetworkRepository.parseCloudDeviceMap(it) }
+            val restored = list.mapNotNull { NetworkRepository.parseCloudDeviceMap(it, safeUid) }
             if (restored.isNotEmpty() || remoteTombstones.isNotEmpty()) {
                 val repo = effectiveNetworkRepository
                 if (repo != null) {

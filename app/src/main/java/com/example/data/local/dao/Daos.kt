@@ -406,6 +406,23 @@ internal interface JournalDao {
     suspend fun getNetDebitBalanceForAccount(accountCode: String): Long
 
     @Query("""
+        SELECT COALESCE(SUM(jl.baseDebitMinor) - SUM(jl.baseCreditMinor), 0)
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.entryId = je.id
+        WHERE jl.accountCode = :accountCode
+          AND je.entryDateEpochDay <= :asOfDateEpochDay
+    """)
+    suspend fun getNetDebitBalanceForAccountAsOf(accountCode: String, asOfDateEpochDay: Long): Long
+
+    @Query("""
+        SELECT COUNT(*)
+        FROM journal_entries
+        WHERE entryDateEpochDay > :afterEpochDay
+          AND type != 'CLOSING'
+    """)
+    suspend fun countEntriesAfterDate(afterEpochDay: Long): Int
+
+    @Query("""
         SELECT COALESCE(SUM(baseCreditMinor) - SUM(baseDebitMinor), 0)
         FROM journal_lines
         WHERE partyId = :partyId AND accountCode = '3101'
@@ -583,6 +600,15 @@ internal interface JournalDao {
           AND je.type != 'CLOSING'
     """)
     suspend fun getAccountNetCreditBaseBalanceAsOf(accountCode: String, asOfDateEpochDay: Long?): Long
+
+    @Query("""
+        SELECT COALESCE(SUM(jl.baseCreditMinor - jl.baseDebitMinor), 0)
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.entryId = je.id
+        WHERE jl.accountCode = :accountCode
+          AND (:asOfDateEpochDay IS NULL OR je.entryDateEpochDay <= :asOfDateEpochDay)
+    """)
+    suspend fun getAccountNetCreditBaseBalanceIncludingClosingAsOf(accountCode: String, asOfDateEpochDay: Long?): Long
 
     @Query("""
         SELECT COALESCE(SUM(jl.baseDebitMinor - jl.baseCreditMinor), 0)

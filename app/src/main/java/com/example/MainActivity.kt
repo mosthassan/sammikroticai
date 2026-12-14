@@ -327,6 +327,7 @@ class MainActivity : FragmentActivity() {
                 var showRouterTerminalScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterBackupManagerScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterLogsScreen by rememberSaveable { mutableStateOf(false) }
+                var showYearEndClosingScreen by rememberSaveable { mutableStateOf(false) }
                 var showRouterLoginScreen by rememberSaveable { mutableStateOf(false) }
                 var isRouterSessionLoggedIn by rememberSaveable {
                     mutableStateOf(appViewModel.isOnboardingComplete.value && appViewModel.currentUser.value != null)
@@ -430,6 +431,7 @@ class MainActivity : FragmentActivity() {
                         showRouterTerminalScreen = false
                         showRouterBackupManagerScreen = false
                         showRouterLogsScreen = false
+                        showYearEndClosingScreen = false
                         pendingAiAssistantPrompt = null
                         isRouterSessionLoggedIn = false
                         skipSplashAnimation = true
@@ -445,6 +447,9 @@ class MainActivity : FragmentActivity() {
                     if (!RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                         showRouterBackupManagerScreen = false
                         showRouterLogsScreen = false
+                    }
+                    if (!RoleAccessPolicy.canAccessYearEndClosing(activeRole)) {
+                        showYearEndClosingScreen = false
                     }
                     if (activeRole == AppUserRole.DISTRIBUTOR_AGENT) {
                         val allowedIndices = visibleTabs.map { it.first }
@@ -650,6 +655,15 @@ class MainActivity : FragmentActivity() {
                             showAiAssistant = true
                         }
                     )
+                } else if (showYearEndClosingScreen && RoleAccessPolicy.canAccessYearEndClosing(activeRole)) {
+                    com.example.ui.screens.YearEndClosingWizardScreen(
+                        viewModel = appViewModel,
+                        onNavigateBack = { showYearEndClosingScreen = false },
+                        onOpenCloudSync = {
+                            showYearEndClosingScreen = false
+                            showCloudSyncSheet = true
+                        }
+                    )
                 } else if (showSettingsScreen) {
                     AppSettingsScreen(
                         viewModel = appViewModel,
@@ -667,6 +681,11 @@ class MainActivity : FragmentActivity() {
                         onOpenRouterBackupManager = {
                             if (RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                                 showRouterBackupManagerScreen = true
+                            }
+                        },
+                        onOpenYearEndClosing = {
+                            if (RoleAccessPolicy.canAccessYearEndClosing(activeRole)) {
+                                showYearEndClosingScreen = true
                             }
                         }
                     )
@@ -1082,7 +1101,15 @@ class MainActivity : FragmentActivity() {
                         )
                         6 -> CardsAndPackagesMainScreen(viewModel = appViewModel, modifier = modifier)
                         8 -> if (RoleAccessPolicy.canAccessNetProfitReports(activeRole)) {
-                            ReportsScreen(viewModel = appViewModel, modifier = modifier)
+                            ReportsScreen(
+                                viewModel = appViewModel,
+                                onOpenYearEndClosing = {
+                                    if (RoleAccessPolicy.canAccessYearEndClosing(activeRole)) {
+                                        showYearEndClosingScreen = true
+                                    }
+                                },
+                                modifier = modifier
+                            )
                         } else {
                             SalesScreen(
                                 viewModel = appViewModel,
@@ -1408,6 +1435,92 @@ class MainActivity : FragmentActivity() {
                                     .testTag("btn_sync_conflict_dismiss")
                             ) {
                                 Text("إلغاء والإبقاء على المحلي")
+                            }
+                        }
+                    )
+                }
+
+                // Alert when sign-out is paused because pending device edits could not be uploaded to cloud
+                val pendingLogoutWarning by appViewModel.pendingLogoutUnsyncedPrompt.collectAsState()
+                pendingLogoutWarning?.let { warning ->
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = {
+                            if (!warning.isRetrying) {
+                                appViewModel.dismissLogoutUnsyncedPrompt()
+                            }
+                        },
+                        title = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = "تنبيه تعديلات غير متزامنة",
+                                    tint = SemanticExpenseRed
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("تعديلات أجهزة لم تُرفع للسحابة بعد", fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "توجد تعديلات محلية على أجهزة الشبكة لم تصل للسحابة بعد، وتعذّر رفعها قبل تسجيل الخروج. في حال الخروج الآن سيتم مسح البيانات المحلية وقد تفقد هذه التعديلات.",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                if (warning.errorMessage.isNotBlank()) {
+                                    Text(
+                                        text = "السبب: ${warning.errorMessage}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                androidx.compose.material3.Button(
+                                    onClick = { appViewModel.retrySyncAndCompleteLogout() },
+                                    enabled = !warning.isRetrying,
+                                    colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("btn_logout_unsynced_retry")
+                                ) {
+                                    if (warning.isRetrying) {
+                                        androidx.compose.material3.CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Color.White
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("جاري الرفع...", fontWeight = FontWeight.Bold)
+                                    } else {
+                                        Text("إعادة محاولة الرفع ثم الخروج", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                androidx.compose.material3.Button(
+                                    onClick = { appViewModel.forceLogoutDiscardingUnsyncedDevices() },
+                                    enabled = !warning.isRetrying,
+                                    colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("btn_logout_unsynced_force")
+                                ) {
+                                    Text("خروج وتجاهل التعديلات المعلقة", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(
+                                onClick = { appViewModel.dismissLogoutUnsyncedPrompt() },
+                                enabled = !warning.isRetrying,
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("btn_logout_unsynced_cancel")
+                            ) {
+                                Text("إلغاء والبقاء في الحساب")
                             }
                         }
                     )

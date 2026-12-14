@@ -418,6 +418,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             .apply()
 
         _config.value = newConfig
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "network_config")
     }
 
     suspend fun restoreNetworkProfile(profile: com.example.util.NetworkProfileBackupDto) = withContext(Dispatchers.IO) {
@@ -571,6 +572,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         }
         if (result is DeviceSaveResult.Success) {
             scheduleAutoCloudSync()
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "network_devices")
         }
         result
     }
@@ -590,6 +592,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             )
         }
         scheduleAutoCloudSync()
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "network_devices")
     }
 
     override suspend fun insertAll(devices: List<NetworkDevice>) = withContext(Dispatchers.IO) {
@@ -628,16 +631,21 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         scheduleAutoCloudSync()
     }
 
-    suspend fun overwriteAllDevices(devices: List<NetworkDevice>) = withContext(Dispatchers.IO) {
+    suspend fun overwriteAllDevices(
+        devices: List<NetworkDevice>,
+        stampMissingTimestamp: Boolean = false
+    ) = withContext(Dispatchers.IO) {
         synchronized(deviceWriteLock) {
             saveDeletedTombstonesLocked(emptyMap())
             val now = System.currentTimeMillis()
-            val stamped = devices.map { d ->
-                if (d.updatedAtEpochMs > 0L) d else d.copy(updatedAtEpochMs = now)
+            val prepared = if (stampMissingTimestamp) {
+                devices.map { d -> if (d.updatedAtEpochMs > 0L) d else d.copy(updatedAtEpochMs = now) }
+            } else {
+                devices
             }
-            saveDevicesInternal(stamped)
-            _devices.value = stamped
-            refreshDiscoveryRegistrationFlags(stamped)
+            saveDevicesInternal(prepared)
+            _devices.value = prepared
+            refreshDiscoveryRegistrationFlags(prepared)
         }
     }
 
@@ -708,6 +716,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
 
         if (mergeResult.totalChangedCount > 0 || replaceExisting) {
             scheduleAutoCloudSync()
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "network_devices")
         }
         mergeResult
     }
@@ -888,10 +897,12 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
 
     fun serializeDevicesForFirestore(
         devicesList: List<NetworkDevice>,
-        tombstones: Map<String, Long> = getDeletedTombstones()
+        tombstones: Map<String, Long> = getDeletedTombstones(),
+        ownerUid: String = resolveOwnerUidForAutoSync().orEmpty()
     ): Map<String, Any> {
+        val cleanOwnerUid = ownerUid.trim()
         val listMap = devicesList.map { d ->
-            mapOf(
+            val map = linkedMapOf<String, Any>(
                 "id" to d.id,
                 "name" to d.name,
                 "ipAddress" to d.ipAddress,
@@ -912,13 +923,36 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 "credentials" to d.credentials,
                 "updatedAtEpochMs" to d.updatedAtEpochMs
             )
+            if (d.password.isNotBlank() && cleanOwnerUid.isNotBlank()) {
+                val encPass = com.example.util.DeviceCloudPasswordCrypto.encryptForAccount(
+                    plainPassword = d.password,
+                    ownerUid = cleanOwnerUid,
+                    deviceId = d.id
+                )
+                if (encPass.isNotBlank()) {
+                    map["passwordEnc"] = encPass
+                }
+            }
+            map
         }
         return hashMapOf(
             "devices" to listMap,
             "deletedDeviceTombstones" to tombstones,
             "count" to devicesList.size,
-            "schemaVersion" to 3,
+            "schemaVersion" to 4,
             "updatedAt" to System.currentTimeMillis()
+        )
+    }
+
+    internal fun markCloudSyncedFromExternalPush() {
+        synchronized(deviceWriteLock) {
+            setPendingCloudSyncLocked(false)
+            networkPrefs.edit().putBoolean(KEY_LAST_CLOUD_SYNC_OK, true).commit()
+        }
+        _cloudSyncState.value = DeviceCloudSyncState(
+            statusLabel = "متزامن سحابياً",
+            isSyncing = false,
+            isCloudSynced = true
         )
     }
 
@@ -932,13 +966,48 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
     }
 
     /**
+     * Flushes any pending local device edits/deletions to Firestore BEFORE sign-out wipes local storage.
+     * Returns:
+     * - `Result.success(false)` when there were no pending local device changes.
+     * - `Result.success(true)` when pending changes were flushed cleanly to Firestore.
+     * - `Result.failure(err)` when pending changes could not be uploaded (e.g., offline), so the UI can warn the user.
+     */
+    suspend fun flushPendingCloudSyncBeforeSignOut(
+        ownerUidOverride: String? = null
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        autoSyncJob?.cancel()
+        if (!hasPendingCloudSync()) {
+            return@withContext Result.success(false)
+        }
+        val uid = ownerUidOverride?.trim()?.takeIf { it.isNotBlank() } ?: resolveOwnerUidForAutoSync()
+        if (uid.isNullOrBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("لا توجد جلسة مالك شبكة موثّقة لرفع التعديلات المعلقة قبل تسجيل الخروج.")
+            )
+        }
+        val syncResult = syncDevicesToCloudNow(ownerUidOverride = uid)
+        if (syncResult.isSuccess) {
+            Result.success(true)
+        } else {
+            Result.failure(
+                syncResult.exceptionOrNull()
+                    ?: IllegalStateException("تعذر رفع تعديلات الأجهزة إلى السحابة قبل تسجيل الخروج.")
+            )
+        }
+    }
+
+    /**
      * Explicit bidirectional non-destructive cloud sync for Network Devices:
      * 1) Pulls remote snapshot + deletion tombstones from `users/{uid}/network_devices/devices_data`
-     *    and merges safely by ID & `updatedAtEpochMs` while preserving local credentials.
-     * 2) Pushes unified device registry + tombstones back to Firestore.
+     *    preferring SERVER read (with UNAVAILABLE fallback) and merges safely by ID & `updatedAtEpochMs`,
+     *    decrypting account-bound `passwordEnc` fields automatically.
+     * 2) Pushes unified device registry + encrypted passwords + tombstones back to Firestore.
      */
-    suspend fun syncDevicesToCloudNow(): Result<String> = withContext(Dispatchers.IO) {
-        val uid = resolveOwnerUidForAutoSync()
+    suspend fun syncDevicesToCloudNow(
+        ownerUidOverride: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val uid = ownerUidOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: resolveOwnerUidForAutoSync()
             ?: return@withContext Result.failure(
                 IllegalStateException("يرجى تسجيل الدخول بحساب مالك الشبكة لتفعيل المزامنة السحابية.")
             )
@@ -951,11 +1020,19 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             runCatching {
                 val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
                 val docRef = db.document("users/$uid/network_devices/devices_data")
-                val remoteSnap = docRef.get().await()
+                val remoteSnap = try {
+                    docRef.get(com.google.firebase.firestore.Source.SERVER).await()
+                } catch (serverEx: com.google.firebase.firestore.FirebaseFirestoreException) {
+                    if (serverEx.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE) {
+                        docRef.get(com.google.firebase.firestore.Source.DEFAULT).await()
+                    } else {
+                        throw serverEx
+                    }
+                }
                 @Suppress("UNCHECKED_CAST")
                 val remoteList = remoteSnap.get("devices") as? List<Map<String, Any?>> ?: emptyList()
                 val remoteTombstones = parseTombstonesMap(remoteSnap.get("deletedDeviceTombstones"))
-                val remoteDevices = remoteList.mapNotNull { parseCloudDeviceMap(it) }
+                val remoteDevices = remoteList.mapNotNull { parseCloudDeviceMap(it, uid) }
 
                 val mergeReport = if (remoteDevices.isNotEmpty() || remoteTombstones.isNotEmpty()) {
                     mergeDevicesFromCloud(remoteDevices, remoteTombstones)
@@ -964,7 +1041,11 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 }
 
                 val payload = synchronized(deviceWriteLock) {
-                    serializeDevicesForFirestore(_devices.value, loadDeletedTombstonesLocked())
+                    serializeDevicesForFirestore(
+                        devicesList = _devices.value,
+                        tombstones = loadDeletedTombstonesLocked(),
+                        ownerUid = uid
+                    )
                 }
                 docRef.set(payload, com.google.firebase.firestore.SetOptions.merge()).await()
 
@@ -1500,12 +1581,14 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         }
         saveSubnetsInternal(current)
         _subnets.value = current
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "network_subnets")
     }
 
     suspend fun deleteSubnet(subnetId: String) = withContext(Dispatchers.IO) {
         val current = _subnets.value.filter { it.id != subnetId }
         saveSubnetsInternal(current)
         _subnets.value = current
+        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "network_subnets")
     }
 
     /**
@@ -1585,16 +1668,29 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             return result
         }
 
-        internal fun parseCloudDeviceMap(m: Map<String, Any?>): NetworkDevice? {
+        internal fun parseCloudDeviceMap(
+            m: Map<String, Any?>,
+            ownerUid: String = ""
+        ): NetworkDevice? {
             val ip = m["ipAddress"]?.toString()?.trim().orEmpty()
             if (!IpConflictGuard.isValidIpv4(ip)) return null
+            val rawId = m["id"]?.toString()?.trim().orEmpty()
+            val resolvedId = rawId.ifBlank { UUID.randomUUID().toString() }
             val typeStr = m["deviceType"]?.toString() ?: DeviceType.ACCESS_POINT.name
             val statusStr = m["status"]?.toString() ?: DeviceStatus.UNCHECKED.name
             val vendorStr = m["vendor"]?.toString() ?: DeviceVendorProtocol.MIKROTIK_ROUTEROS.name
             val parsedVendor = runCatching { DeviceVendorProtocol.valueOf(vendorStr) }
                 .getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
+            val encryptedPassword = m["passwordEnc"]?.toString()?.trim().orEmpty()
+            val decryptedPassword = if (encryptedPassword.isNotBlank() && ownerUid.isNotBlank()) {
+                com.example.util.DeviceCloudPasswordCrypto.decryptForAccount(
+                    cipherPayload = encryptedPassword,
+                    ownerUid = ownerUid,
+                    deviceId = rawId.ifBlank { resolvedId }
+                )
+            } else ""
             return NetworkDevice(
-                id = m["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
+                id = resolvedId,
                 name = m["name"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: ip,
                 ipAddress = ip,
                 deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
@@ -1612,6 +1708,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 subnet = m["subnet"]?.toString()?.trim().orEmpty(),
                 source = m["source"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: "مزامنة سحابية",
                 credentials = m["credentials"]?.toString()?.trim().orEmpty(),
+                password = decryptedPassword,
                 updatedAtEpochMs = ((m["updatedAtEpochMs"] as? Number)?.toLong()
                     ?: m["updatedAtEpochMs"]?.toString()?.toLongOrNull()
                     ?: 0L).coerceAtLeast(0L)

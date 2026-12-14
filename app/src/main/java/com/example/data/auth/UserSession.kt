@@ -128,6 +128,7 @@ object RoleAccessPolicy {
     fun canAccessCardStudioGeneration(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessTeamAndCodesManager(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
     fun canAccessAuditAndInspection(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
+    fun canAccessYearEndClosing(role: AppUserRole): Boolean = role == AppUserRole.NETWORK_OWNER
 
     // Granular operational capabilities
     fun canCreateSalesInvoices(role: AppUserRole, permissions: AgentPermissions = AgentPermissions()): Boolean =

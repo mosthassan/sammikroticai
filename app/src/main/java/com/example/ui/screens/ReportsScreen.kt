@@ -127,9 +127,11 @@ import com.example.ui.viewmodel.AppViewModel
 @Composable
 fun ReportsScreen(
     viewModel: AppViewModel,
+    onOpenYearEndClosing: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    val activeRole by viewModel.activeRole.collectAsState()
     val incomeReport by viewModel.incomeStatement.collectAsState()
     val balanceReport by viewModel.balanceSheet.collectAsState()
     val agingReport by viewModel.agingReport.collectAsState()
@@ -158,13 +160,68 @@ fun ReportsScreen(
             5 -> viewModel.loadBalanceSheet(todayEpoch)
             6 -> viewModel.loadAgingReport(todayEpoch)
             7 -> {
-                viewModel.loadIncomeStatement(todayEpoch - 30, todayEpoch)
+                val yStart = java.time.LocalDate.of(todayDate.year, 1, 1).toEpochDay()
+                viewModel.loadIncomeStatement(yStart, todayEpoch)
                 viewModel.loadBalanceSheet(todayEpoch)
+                viewModel.refreshRetainedEarningsBalance()
             }
         }
     }
 
     Column(modifier = modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        if (com.example.data.auth.RoleAccessPolicy.canAccessYearEndClosing(activeRole)) {
+            Surface(
+                color = CyberDarkCardElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onOpenYearEndClosing() }
+                    .testTag("btn_reports_year_end_closing")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Security,
+                            contentDescription = "الإقفال السنوي وقفل الفترات",
+                            tint = SemanticWarningAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "معالج الإقفال السنوي وقفل الفترات المالية",
+                                color = TextPrimaryDark,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                text = "فحص الجاهزية ← إعادة التقييم ← ترحيل الأرباح (3301) ← قفل السنة",
+                                color = TextSecondaryDark,
+                                fontSize = 10.5.sp
+                            )
+                        }
+                    }
+                    Text(
+                        text = "فتح المعالج",
+                        color = MikroTikCyan,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+        }
         ModernFintechScrollableTabs(
             items = listOf(
                 FintechTabItem(
@@ -753,6 +810,7 @@ private fun PartnerDividendsView(
     viewModel: AppViewModel
 ) {
     val netProfit = incomeReport?.netProfitMinor ?: 0L
+    val retainedEarningsMinor by viewModel.retainedEarningsBalanceMinor.collectAsState()
     val org by viewModel.organization.collectAsState(initial = null)
     val partners by viewModel.allPartners.collectAsState(initial = emptyList())
     val activePartners = remember(partners) { partners.filter { it.isPartner && it.isActive } }
@@ -762,10 +820,12 @@ private fun PartnerDividendsView(
     var equitySummary by remember { mutableStateOf<com.example.domain.usecase.PartnerEquitySummary?>(null) }
     LaunchedEffect(activePartners, currentMode) {
         equitySummary = viewModel.partnerEquityUseCase.getEquitySummary()
+        viewModel.refreshRetainedEarningsBalance()
     }
 
-    var profitToDistributeText by remember(netProfit) {
-        mutableStateOf(if (netProfit > 0) (netProfit / 100L).toString() else "0")
+    val suggestedDistributableMinor = if (retainedEarningsMinor > 0L) retainedEarningsMinor else netProfit.coerceAtLeast(0L)
+    var profitToDistributeText by remember(suggestedDistributableMinor) {
+        mutableStateOf(if (suggestedDistributableMinor > 0L) (suggestedDistributableMinor / 100L).toString() else "0")
     }
     var distributionNotes by remember { mutableStateOf("توزيع أرباح دوري وفق معايير المحاسبة IFRS") }
     var isPosting by remember { mutableStateOf(false) }
@@ -783,25 +843,37 @@ private fun PartnerDividendsView(
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("نظام توزيع أرباح الشركاء (Hare-Niemeyer)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         "تطبيق رياضي صارم لطريقة أكبر البواقي يضمن صفر بواقي تقريب وتوزيع الأرباح بالريال الكامل إلى جاري الشركاء (3201).",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("صافي أرباح الفترة المحققة:", fontSize = 13.sp)
+                        Text("رصيد الأرباح المبقاة القابل للتوزيع (3301):", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        AmountText(
+                            money = Money(retainedEarningsMinor, CurrencyCode.FUNCTIONAL),
+                            semanticType = if (retainedEarningsMinor >= 0L) AmountSemanticType.INCOME else AmountSemanticType.EXPENSE,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("صافي أرباح السنة المالية الجارية (غير المقفلة):", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         AmountText(
                             money = Money(netProfit, CurrencyCode.FUNCTIONAL),
-                            semanticType = AmountSemanticType.INCOME,
-                            fontWeight = FontWeight.Bold
+                            semanticType = if (netProfit >= 0L) AmountSemanticType.INCOME else AmountSemanticType.EXPENSE,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13
                         )
                     }
                 }

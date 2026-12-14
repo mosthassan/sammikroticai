@@ -335,6 +335,12 @@ class BackupRestoreUseCase(
         // 15. Network Devices
         val devArr = JSONArray()
         val devices = effectiveDeviceDao?.getAllDevices() ?: emptyList()
+        val backupOwnerUid = runCatching {
+            val ctx = context
+            if (ctx != null && com.google.firebase.FirebaseApp.getApps(ctx).isNotEmpty()) {
+                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            } else ""
+        }.getOrDefault("")
         devices.forEach { d ->
             val obj = JSONObject()
             obj.put("id", d.id)
@@ -351,6 +357,16 @@ class BackupRestoreUseCase(
             obj.put("managementPort", d.managementPort)
             obj.put("subnet", d.subnet)
             obj.put("credentials", d.credentials)
+            if (d.password.isNotBlank() && backupOwnerUid.isNotBlank()) {
+                val encryptedPass = com.example.util.DeviceCloudPasswordCrypto.encryptForAccount(
+                    plainPassword = d.password,
+                    ownerUid = backupOwnerUid,
+                    deviceId = d.id
+                )
+                if (encryptedPass.isNotBlank()) {
+                    obj.put("passwordEnc", encryptedPass)
+                }
+            }
             obj.put("vendor", d.vendor.name)
             obj.put("webManagementPort", d.webManagementPort)
             obj.put("interfaceName", d.interfaceName)
@@ -450,6 +466,7 @@ class BackupRestoreUseCase(
         jsonString: String,
         onProgress: ((String, Float) -> Unit)? = null
     ): Result<String> = withContext(ioDispatcher) {
+        com.example.data.sync.AutoCloudBackupCoordinator.enterSuppression()
         try {
             onProgress?.invoke("التحقق من البصمة الرقمية وهيكل النسخة...", 0.15f)
             val root = JSONObject(jsonString)
@@ -832,43 +849,64 @@ class BackupRestoreUseCase(
             }
             stockStmt.close()
 
-            // 15. Restore Network Devices
+            // 15. Restore Network Devices (preserve real timestamps & avoid hardcoded defaults)
             val devJsonArr = root.optJSONArray("network_devices") ?: root.optJSONArray("networkDevices")
             if (devJsonArr != null && devJsonArr.length() > 0) {
+                val restoreOwnerUid = runCatching {
+                    val ctx = context
+                    if (ctx != null && com.google.firebase.FirebaseApp.getApps(ctx).isNotEmpty()) {
+                        com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                    } else ""
+                }.getOrDefault("")
                 val restoredDevices = mutableListOf<NetworkDevice>()
                 for (i in 0 until devJsonArr.length()) {
                     val dObj = devJsonArr.getJSONObject(i)
+                    val rawId = dObj.optString("id", "").trim()
+                    val resolvedId = rawId.ifBlank { UUID.randomUUID().toString() }
                     val typeStr = dObj.optString("deviceType", DeviceType.ACCESS_POINT.name)
                     val vendorStr = dObj.optString("vendor", DeviceVendorProtocol.MIKROTIK_ROUTEROS.name)
-                    val statusStr = dObj.optString("status", DeviceStatus.ONLINE.name)
+                    val parsedVendor = runCatching { DeviceVendorProtocol.valueOf(vendorStr) }
+                        .getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
+                    val statusStr = dObj.optString("status", DeviceStatus.UNCHECKED.name)
+                    val encPass = dObj.optString("passwordEnc", "").trim()
+                    val decryptedPass = if (encPass.isNotBlank() && restoreOwnerUid.isNotBlank()) {
+                        com.example.util.DeviceCloudPasswordCrypto.decryptForAccount(
+                            cipherPayload = encPass,
+                            ownerUid = restoreOwnerUid,
+                            deviceId = rawId.ifBlank { resolvedId }
+                        )
+                    } else ""
                     restoredDevices.add(
                         NetworkDevice(
-                            id = dObj.optString("id", UUID.randomUUID().toString()),
-                            name = dObj.optString("name", "جهاز ${i + 1}"),
-                            ipAddress = dObj.optString("ipAddress", "0.0.0.0"),
+                            id = resolvedId,
+                            name = dObj.optString("name", "").trim().ifBlank {
+                                dObj.optString("ipAddress", "جهاز ${i + 1}").trim()
+                            },
+                            ipAddress = dObj.optString("ipAddress", "0.0.0.0").trim(),
                             deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
-                            vendor = runCatching { DeviceVendorProtocol.valueOf(vendorStr) }.getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS),
-                            macAddress = dObj.optString("macAddress", ""),
-                            towerLocation = dObj.optString("towerLocation", "البرج الرئيسي"),
-                            frequency = dObj.optString("frequency", "5500 MHz"),
-                            channelWidth = dObj.optString("channelWidth", "20/40 MHz"),
-                            status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.ONLINE),
-                            notes = dObj.optString("notes", ""),
-                            model = dObj.optString("model", "MikroTik RouterBOARD"),
-                            managementPort = dObj.optInt("managementPort", 8728),
-                            subnet = dObj.optString("subnet", "10.10.1.0/24"),
-                            credentials = dObj.optString("credentials", "admin"),
+                            vendor = parsedVendor,
+                            macAddress = dObj.optString("macAddress", "").trim(),
+                            towerLocation = dObj.optString("towerLocation", "").trim(),
+                            frequency = dObj.optString("frequency", "").trim(),
+                            channelWidth = dObj.optString("channelWidth", "").trim(),
+                            status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.UNCHECKED),
+                            notes = dObj.optString("notes", "").trim(),
+                            model = dObj.optString("model", "").trim(),
+                            managementPort = dObj.optInt("managementPort", parsedVendor.defaultPort),
+                            subnet = dObj.optString("subnet", "").trim(),
+                            credentials = dObj.optString("credentials", "").trim(),
+                            password = decryptedPass,
                             webManagementPort = dObj.optInt("webManagementPort", 80),
-                            interfaceName = dObj.optString("interfaceName", ""),
-                            source = dObj.optString("source", "MANUAL"),
-                            arpStatusText = dObj.optString("arpStatusText", ""),
-                            updatedAtEpochMs = dObj.optLong("updatedAtEpochMs", System.currentTimeMillis())
+                            interfaceName = dObj.optString("interfaceName", "").trim(),
+                            source = dObj.optString("source", "استعادة نسخة احتياطية").trim(),
+                            arpStatusText = dObj.optString("arpStatusText", "").trim(),
+                            updatedAtEpochMs = dObj.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L)
                         )
                     )
                 }
                 val repoDao = effectiveDeviceDao as? NetworkRepository
                 if (repoDao != null) {
-                    repoDao.overwriteAllDevices(restoredDevices)
+                    repoDao.overwriteAllDevices(restoredDevices, stampMissingTimestamp = false)
                 } else {
                     effectiveDeviceDao?.deleteAllDevices()
                     effectiveDeviceDao?.insertAll(restoredDevices)
@@ -937,6 +975,8 @@ class BackupRestoreUseCase(
             Result.failure(IllegalStateException("حجم ملف النسخة الاحتياطية يتجاوز الذاكرة المتاحة على الجهاز", oom))
         } catch (t: Throwable) {
             Result.failure(t)
+        } finally {
+            com.example.data.sync.AutoCloudBackupCoordinator.exitSuppression()
         }
     }
 

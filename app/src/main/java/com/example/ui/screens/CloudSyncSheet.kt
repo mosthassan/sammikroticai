@@ -114,6 +114,8 @@ fun CloudSyncSheet(
     val syncState by viewModel.syncState.collectAsState()
     val syncMeta by viewModel.syncMetadata.collectAsState()
     val syncHistory by viewModel.syncHistory.collectAsState()
+    val autoSyncEnabled by viewModel.autoSyncEnabled.collectAsState()
+    val autoBackupStatus by viewModel.autoBackupStatus.collectAsState()
 
     var showEmailEditDialog by remember { mutableStateOf(false) }
     var customEmailInput by remember { mutableStateOf("") }
@@ -661,6 +663,84 @@ fun CloudSyncSheet(
                 }
                 SyncState.Idle -> { /* Nothing */ }
             }
+
+            // 2.5 Automatic Real-Time Cloud Backup Status & Switch Card
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_cloud_backup_status_card"),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                ),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    when (autoBackupStatus.phase) {
+                        com.example.data.sync.AutoCloudBackupPhase.SYNCED -> SemanticIncomeGreen.copy(alpha = 0.55f)
+                        com.example.data.sync.AutoCloudBackupPhase.UPLOADING -> BrandCyanPrimary.copy(alpha = 0.65f)
+                        com.example.data.sync.AutoCloudBackupPhase.PENDING_UPLOAD,
+                        com.example.data.sync.AutoCloudBackupPhase.WAITING_FOR_NETWORK -> com.example.ui.theme.SemanticWarningAmber.copy(alpha = 0.6f)
+                        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                    }
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        val statusTitle = when {
+                            !autoSyncEnabled -> "النسخ الاحتياطي التلقائي متوقف"
+                            autoBackupStatus.phase == com.example.data.sync.AutoCloudBackupPhase.UPLOADING ->
+                                "جاري النسخ التلقائي الآن..."
+                            autoBackupStatus.phase == com.example.data.sync.AutoCloudBackupPhase.WAITING_FOR_NETWORK ->
+                                "بانتظار توفر الإنترنت (واي فاي / بيانات)"
+                            autoBackupStatus.hasPendingChanges ->
+                                "بانتظار الرفع التلقائي..."
+                            autoBackupStatus.phase == com.example.data.sync.AutoCloudBackupPhase.SYNCED ->
+                                "متزامن تلقائياً مع السحابة"
+                            else -> "النسخ التلقائي الفوري مفعّل"
+                        }
+                        val statusColor = when {
+                            !autoSyncEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                            autoBackupStatus.phase == com.example.data.sync.AutoCloudBackupPhase.UPLOADING -> BrandCyanPrimary
+                            autoBackupStatus.hasPendingChanges -> com.example.ui.theme.SemanticWarningAmber
+                            autoBackupStatus.phase == com.example.data.sync.AutoCloudBackupPhase.SYNCED -> SemanticIncomeGreen
+                            else -> BrandCyanPrimary
+                        }
+                        Text(
+                            text = statusTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = statusColor
+                        )
+                        val timeText = if (autoBackupStatus.lastSuccessAtMs > 0L) {
+                            val formatted = SimpleDateFormat("dd/MM hh:mm a", Locale.getDefault())
+                                .format(Date(autoBackupStatus.lastSuccessAtMs))
+                            "آخر نسخ ناجح: $formatted"
+                        } else {
+                            "يرفع الفواتير والسندات والقيود تلقائياً فور التعديل وعند عودة الإنترنت"
+                        }
+                        Text(
+                            text = timeText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Switch(
+                        checked = autoSyncEnabled,
+                        onCheckedChange = { viewModel.setAutoSync(it) },
+                        modifier = Modifier.testTag("switch_cloud_sheet_auto_sync")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Encryption Mode Preference Card
             val emailForPref = currentUser?.email ?: ""
