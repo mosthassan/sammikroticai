@@ -2,11 +2,14 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
+import android.os.PersistableBundle
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -484,7 +487,7 @@ fun RemoteDeviceWebScreen(
                             QuickCopyChip(
                                 label = "نسخ كلمة المرور",
                                 onClick = {
-                                    copyRemoteCredentialToClipboard(context, "كلمة مرور الجهاز", request.password)
+                                    copyRemoteCredentialToClipboard(context, "كلمة مرور الجهاز", request.password, isSensitive = true)
                                 }
                             )
                         }
@@ -652,8 +655,24 @@ private fun QuickCopyChip(
     }
 }
 
-private fun copyRemoteCredentialToClipboard(context: Context, label: String, text: String) {
+private fun copyRemoteCredentialToClipboard(
+    context: Context,
+    label: String,
+    text: String,
+    isSensitive: Boolean = false
+) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (isSensitive) {
+        val sensitiveKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ClipDescription.EXTRA_IS_SENSITIVE
+        } else {
+            "android.content.extra.IS_SENSITIVE"
+        }
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(sensitiveKey, true)
+        }
+    }
+    cm.setPrimaryClip(clip)
     Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
 }
