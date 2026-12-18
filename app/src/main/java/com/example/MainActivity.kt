@@ -528,7 +528,8 @@ class MainActivity : FragmentActivity() {
                             showRouterLoginScreen = false
                             selectedTabIndex = if (appViewModel.activeRole.value == AppUserRole.DISTRIBUTOR_AGENT) 2 else 1
                         },
-                        onSwitchAccountOrRole = triggerAccountSwitchToSplash
+                        onSwitchAccountOrRole = triggerAccountSwitchToSplash,
+                        onOpenSubscription = { showSubscriptionScreen = true }
                     )
                 } else if (activeRole == AppUserRole.POS_MERCHANT) {
                     PosMerchantPortalScreen(

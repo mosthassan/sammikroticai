@@ -83,15 +83,33 @@ object DeviceOutageScheduler {
         }
     }
 
+    private fun isCloudRouteActive(context: Context): Boolean {
+        return runCatching {
+            val app = context.applicationContext ?: context
+            val repo = com.example.data.network.RouterProfilesRepository.getInstance(app)
+            val activeProfile = repo.resolveActiveProfile() ?: repo.profiles.value.firstOrNull()
+            val resolver = com.example.data.network.remote.SmartAutoRouteResolver.default(app)
+            com.example.data.network.remote.CloudMonitoringThrottlePolicy.isProfileLikelyUsingCloudRoute(
+                profile = activeProfile,
+                resolver = resolver
+            )
+        }.getOrDefault(false)
+    }
+
     fun syncWorkManagerSchedule(context: Context, config: OutageWatchdogConfig) {
         val app = context.applicationContext ?: context
+        val workIntervalMinutes = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+            .watchdogWorkManagerIntervalMinutes(isCloudRouteActive(app))
         runCatching {
             val wm = WorkManager.getInstance(app)
             if (config.enabled && config.backgroundWorkerEnabled) {
                 val constraints = Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
-                val request = PeriodicWorkRequestBuilder<DeviceOutageWorker>(15, TimeUnit.MINUTES)
+                val request = PeriodicWorkRequestBuilder<DeviceOutageWorker>(
+                    workIntervalMinutes,
+                    TimeUnit.MINUTES
+                )
                     .setConstraints(constraints)
                     .build()
                 wm.enqueueUniquePeriodicWork(
@@ -122,7 +140,11 @@ object DeviceOutageScheduler {
             while (isActive) {
                 val latestCfg = DeviceOutageWatchdog.ensureLoaded(context)
                 if (!latestCfg.enabled) break
-                val intervalMs = latestCfg.foregroundIntervalMinutes.coerceIn(1, 15) * 60_000L
+                val intervalMs = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+                    .watchdogForegroundIntervalMs(
+                        configuredMinutes = latestCfg.foregroundIntervalMinutes,
+                        isCloudRoute = isCloudRouteActive(context)
+                    )
                 val lastRun = DeviceOutageWatchdog.summary.value.lastRunAtEpochMs
                 val elapsed = (System.currentTimeMillis() - lastRun).coerceAtLeast(0L)
                 if (lastRun == 0L || elapsed >= intervalMs) {

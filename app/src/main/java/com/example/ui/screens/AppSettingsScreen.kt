@@ -79,6 +79,7 @@ import com.example.data.auth.RoleAccessPolicy
 import com.example.data.sync.SyncState
 import com.example.domain.subscription.AdminAuthPolicy
 import com.example.ui.components.BiometricSecuritySettingsCard
+import com.example.ui.components.RemoteAccessSettingsCard
 import com.example.ui.components.RouterCloudBackupCard
 import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.BrandCyanPrimary
@@ -633,6 +634,13 @@ fun AppSettingsScreen(
                                         }
                                     }
                                 }
+
+                                // Remote Access over SamMikrotik Cloud Relay (Behind Starlink / CGNAT)
+                                RemoteAccessSettingsCard(
+                                    activeRouter = activeRouter,
+                                    profilesRepository = viewModel.routerProfilesRepository,
+                                    onOpenSubscription = onOpenSubscription
+                                )
 
                                 // On-Router MikroTik Backup Manager (.backup, User Manager, .rsc on router disk)
                                 SettingsGroupCard {

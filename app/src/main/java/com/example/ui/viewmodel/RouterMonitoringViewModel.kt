@@ -618,8 +618,12 @@ class RouterMonitoringViewModel(
         val state = _networkDiagnosticsState.value
         if (!state.autoRefreshEnabled || !isDiagnosticsScreenVisible || !isAppInForeground) return
 
-        // Enforce strict minimum 15-second interval to protect Router CPU and phone battery
-        val intervalMs = state.autoRefreshIntervalSeconds.coerceAtLeast(15) * 1_000L
+        // Enforce strict minimum 15-second interval on LAN, or 45-second interval on Cloud Relay
+        val resolver = com.example.data.network.remote.SmartAutoRouteResolver.default(getApplication())
+        val isCloudRoute = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+            .isProfileLikelyUsingCloudRoute(activeRouterProfile.value, resolver)
+        val intervalMs = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+            .diagnosticsAutoRefreshIntervalMs(state.autoRefreshIntervalSeconds, isCloudRoute)
         diagnosticsAutoRefreshJob = workScope.launch {
             while (isActive && _networkDiagnosticsState.value.autoRefreshEnabled && isDiagnosticsScreenVisible && isAppInForeground) {
                 if (!_networkDiagnosticsState.value.isScanning) {

@@ -41,6 +41,9 @@ class MikrotikApiClient(
 ) {
     private val lastSocketWasCloudTunnel = java.util.concurrent.atomic.AtomicBoolean(isCloudTunneled)
 
+    val isCurrentlyUsingCloudTunnel: Boolean
+        get() = isCloudTunneled || lastSocketWasCloudTunnel.get()
+
     private companion object {
         const val QUICK_VERIFY_READ_TIMEOUT_MS = 4_000
         const val BULK_API_READ_TIMEOUT_MS = 20_000
@@ -96,11 +99,23 @@ class MikrotikApiClient(
         )
     }
 
+    suspend fun <T> runApiSession(
+        readTimeoutMs: Int = 10_000,
+        block: (execute: (List<String>) -> List<Map<String, String>>) -> T
+    ): Result<T> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = readTimeoutMs) { inStream, outStream ->
+                block { words -> executeCommand(inStream, outStream, words) }
+            }
+        }
+    }
+
     suspend fun pollInterfaceTraffic(
         interfaceName: String,
         intervalMillis: Long = 1_500L,
         onSample: (Pair<Double, Double>) -> Unit,
-        onFailure: (Exception) -> Unit
+        onFailure: (Exception) -> Unit,
+        intervalMillisProvider: (() -> Long)? = null
     ) = withContext(Dispatchers.IO) {
         var socket: Socket? = null
         try {
@@ -126,7 +141,8 @@ class MikrotikApiClient(
                         kotlin.math.round((txBits / 1_000_000.0) * 100.0) / 100.0
                     )
                 )
-                kotlinx.coroutines.delay(intervalMillis)
+                val nextDelayMs = (intervalMillisProvider?.invoke() ?: intervalMillis).coerceAtLeast(500L)
+                kotlinx.coroutines.delay(nextDelayMs)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e

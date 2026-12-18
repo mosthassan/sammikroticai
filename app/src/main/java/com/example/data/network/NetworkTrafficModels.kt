@@ -427,6 +427,12 @@ class LiveTrafficManager(private val scope: CoroutineScope) {
         trafficPollJob = scope.launch(Dispatchers.IO) {
             client.pollInterfaceTraffic(
                 interfaceName = interfaceName,
+                intervalMillis = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+                    .liveTrafficIntervalMs(client.isCurrentlyUsingCloudTunnel),
+                intervalMillisProvider = {
+                    com.example.data.network.remote.CloudMonitoringThrottlePolicy
+                        .liveTrafficIntervalMs(client.isCurrentlyUsingCloudTunnel)
+                },
                 onSample = { (rx, tx) ->
                     if (!_isLiveConnected.value || !isMonitoringScreenActive || !isAppInForeground) {
                         return@pollInterfaceTraffic

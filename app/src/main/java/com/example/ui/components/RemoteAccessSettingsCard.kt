@@ -1,0 +1,626 @@
+package com.example.ui.components
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.RocketLaunch
+import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.network.RouterConnectionProfile
+import com.example.data.network.RouterProfilesRepository
+import com.example.data.network.remote.CloudProvisioningResult
+import com.example.data.network.remote.CloudProvisioningStep
+import com.example.data.network.remote.CloudTunnelProtocol
+import com.example.data.network.remote.CloudUnpairResult
+import com.example.data.network.remote.RemoteAccessProvisioner
+import com.example.data.network.remote.SmartAutoRouteResolver
+import com.example.ui.theme.BrandCyanContainer
+import com.example.ui.theme.BrandCyanPrimary
+import com.example.ui.theme.CyberBorder
+import com.example.ui.theme.CyberDarkCardElevated
+import com.example.ui.theme.CyberDarkSurface
+import com.example.ui.theme.MikroTikCyan
+import com.example.ui.theme.MikroTikPrimary
+import com.example.ui.theme.SemanticExpenseRed
+import com.example.ui.theme.SemanticIncomeGreen
+import com.example.ui.theme.SemanticWarningAmber
+import com.example.ui.theme.StatusOfflineBg
+import com.example.ui.theme.StatusOnline
+import com.example.ui.theme.StatusOnlineBg
+import com.example.ui.theme.StatusWarningBg
+import com.example.ui.theme.TextMutedDark
+import com.example.ui.theme.TextPrimaryDark
+import com.example.ui.theme.TextSecondaryDark
+import kotlinx.coroutines.launch
+
+/**
+ * Owner card for one-click cloud remote access pairing ("الوصول عن بُعد (خلف Starlink / NAT)")
+ * using WireGuard (RouterOS v7) or SSTP (RouterOS v6) + SamMikrotik Cloud Relay.
+ */
+@Composable
+fun RemoteAccessSettingsCard(
+    activeRouter: RouterConnectionProfile?,
+    profilesRepository: RouterProfilesRepository,
+    onOpenSubscription: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val provisioner = remember(context) { RemoteAccessProvisioner.createDefault(context) }
+    val resolver = remember(context) { SmartAutoRouteResolver.default(context) }
+
+    var relayEndpointInput by rememberSaveable(activeRouter?.id) {
+        mutableStateOf(
+            activeRouter?.cloudRelayEndpoint?.ifBlank {
+                RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
+            } ?: RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
+        )
+    }
+    var isProvisioning by remember { mutableStateOf(false) }
+    var isVerifying by remember { mutableStateOf(false) }
+    var isUnpairing by remember { mutableStateOf(false) }
+    var currentStep by remember { mutableStateOf<CloudProvisioningStep?>(null) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var upgradePromptMessage by remember { mutableStateOf<String?>(null) }
+    var showUnpairConfirmDialog by remember { mutableStateOf(false) }
+
+    val isPaired = activeRouter?.hasCloudRelayConfig == true
+    val protocolLabel = remember(activeRouter?.cloudTunnelProtocol) {
+        activeRouter?.cloudTunnelProtocol?.takeIf { it.isNotBlank() }?.let {
+            CloudTunnelProtocol.fromWire(it).labelArabic
+        }
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("settings_remote_access_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isPaired) StatusOnline.copy(alpha = 0.45f) else CyberBorder
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Header row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (isPaired) StatusOnlineBg else BrandCyanContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isPaired) Icons.Default.CloudDone else Icons.Default.Cloud,
+                            contentDescription = null,
+                            tint = if (isPaired) StatusOnline else MikroTikCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "الوصول عن بُعد (خلف Starlink / NAT)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimaryDark
+                        )
+                        Text(
+                            text = if (activeRouter != null) {
+                                val rLabel = activeRouter.name.ifBlank { activeRouter.host.ifBlank { activeRouter.cloudRouterId } }
+                                "الراوتر النشط: $rLabel"
+                            } else {
+                                "يتيح إدارة الراوتر والأكسسات خارج الشبكة بدون Static IP"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondaryDark,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                val badgeBg = if (isPaired) StatusOnlineBg else StatusWarningBg
+                val badgeAccent = if (isPaired) StatusOnline else SemanticWarningAmber
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = badgeBg,
+                    border = BorderStroke(1.dp, badgeAccent.copy(alpha = 0.5f)),
+                    modifier = Modifier.testTag("remote_access_status_badge")
+                ) {
+                    Text(
+                        text = if (isPaired) "مفعّل سحابياً" else "غير مفعّل",
+                        color = badgeAccent,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (activeRouter == null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = CyberDarkSurface,
+                    border = BorderStroke(1.dp, CyberBorder)
+                ) {
+                    Text(
+                        text = "اتصل بالراوتر محلياً (عبر Wi-Fi) أولاً ليقوم التطبيق تلقائياً بتوليد مفاتيح التشفير وتجهيز النفق بضغطة واحدة.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondaryDark,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            } else {
+                // Relay endpoint input (kept dynamic for multi-VPS failover/custom relay)
+                OutlinedTextField(
+                    value = relayEndpointInput,
+                    onValueChange = { relayEndpointInput = it },
+                    enabled = !isProvisioning && !isUnpairing && !isPaired,
+                    label = { Text("عنوان خادم بوابة الكلاود (wss://)", color = TextSecondaryDark) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MikroTikCyan,
+                        unfocusedBorderColor = CyberBorder,
+                        disabledBorderColor = CyberBorder.copy(alpha = 0.5f),
+                        focusedTextColor = TextPrimaryDark,
+                        unfocusedTextColor = TextPrimaryDark,
+                        disabledTextColor = TextSecondaryDark
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("input_remote_relay_endpoint")
+                )
+
+                if (isPaired) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = CyberDarkSurface,
+                        border = BorderStroke(1.dp, StatusOnline.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = protocolLabel ?: "نفق سحابي آمن",
+                                    color = BrandCyanPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = "نطاق النفق: 100.96.x.x",
+                                    color = TextMutedDark,
+                                    fontSize = 11.sp
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "معرّف الراوتر السحابي:",
+                                        fontSize = 11.sp,
+                                        color = TextSecondaryDark
+                                    )
+                                    Text(
+                                        text = activeRouter.cloudRouterId,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextPrimaryDark,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Cloud Router ID", activeRouter.cloudRouterId))
+                                        Toast.makeText(context, "تم نسخ المعرّف السحابي", Toast.LENGTH_SHORT).show()
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "نسخ المعرّف",
+                                        tint = BrandCyanPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            enabled = !isVerifying && !isUnpairing,
+                            onClick = {
+                                scope.launch {
+                                    isVerifying = true
+                                    errorMessage = null
+                                    statusMessage = null
+                                    val probePort = if (activeRouter.routerTlsCertSha256.isNotBlank()) 8729 else activeRouter.apiPort
+                                    val status = provisioner.verifyCloudStatus(
+                                        routerId = activeRouter.cloudRouterId,
+                                        relayEndpoint = activeRouter.cloudRelayEndpoint,
+                                        probePort = probePort
+                                    )
+                                    isVerifying = false
+                                    if (status.isSubscriptionRequired402) {
+                                        upgradePromptMessage = status.errorMessage
+                                            ?: "يتطلب الوصول السحابي اشتراك Pro أو Enterprise فعّال."
+                                    } else if (status.isOnline) {
+                                        val latText = status.latencyMs?.let { " (${it}ms)" }.orEmpty()
+                                        statusMessage = "الاتصال السحابي بالراوتر نشط وجاهز$latText"
+                                    } else {
+                                        errorMessage = status.errorMessage
+                                            ?: "الراوتر مسجّل لكنه غير متصل بالبوابة حالياً. تأكد من توفر إنترنت في الراوتر."
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MikroTikPrimary,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 46.dp)
+                                .testTag("btn_remote_verify")
+                        ) {
+                            if (isVerifying) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("فحص الاتصال", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+
+                        OutlinedButton(
+                            enabled = !isVerifying && !isUnpairing,
+                            onClick = { showUnpairConfirmDialog = true },
+                            border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 46.dp)
+                                .testTag("btn_remote_unpair")
+                        ) {
+                            if (isUnpairing) {
+                                CircularProgressIndicator(
+                                    color = SemanticExpenseRed,
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = SemanticExpenseRed, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("إلغاء الربط", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = SemanticExpenseRed)
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "يكتشف المعالج إصدار RouterOS تلقائياً (WireGuard لـ v7 أو SSTP لـ v6) ويفعّل عزل الجدار الناري + فتح الأكسسات عن بُعد بضغطة واحدة.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondaryDark
+                    )
+
+                    AnimatedVisibility(visible = isProvisioning && currentStep != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = BrandCyanContainer.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = MikroTikCyan,
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = currentStep?.labelArabic.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextPrimaryDark,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        enabled = !isProvisioning,
+                        onClick = {
+                            scope.launch {
+                                isProvisioning = true
+                                errorMessage = null
+                                statusMessage = null
+                                currentStep = CloudProvisioningStep.DETECTING_ROUTER
+                                val result = provisioner.provisionOneClick(
+                                    profile = activeRouter,
+                                    relayEndpoint = relayEndpointInput,
+                                    profilesRepository = profilesRepository,
+                                    resolver = resolver,
+                                    onStep = { step -> currentStep = step }
+                                )
+                                isProvisioning = false
+                                currentStep = null
+                                when (result) {
+                                    is CloudProvisioningResult.Success -> {
+                                        val proto = CloudTunnelProtocol.fromWire(result.pairResponse.protocol).labelArabic
+                                        val liveNote = if (result.isCloudOnlineNow) {
+                                            "النفق نشط الآن (${result.cloudLatencyMs ?: "--"}ms)"
+                                        } else {
+                                            "تم حفظ الإعدادات؛ قد يستغرق ظهور النفق بضع ثوانٍ."
+                                        }
+                                        statusMessage = "✅ تم التفعيل بنجاح ($proto) — $liveNote"
+                                    }
+                                    is CloudProvisioningResult.SubscriptionRequired402 -> {
+                                        upgradePromptMessage = result.messageArabic
+                                    }
+                                    is CloudProvisioningResult.Error -> {
+                                        errorMessage = result.messageArabic
+                                    }
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MikroTikPrimary,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_remote_activate_now")
+                    ) {
+                        Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("تفعيل الآن (ضغطة واحدة)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            statusMessage?.let { msg ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StatusOnlineBg,
+                    border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = msg,
+                        color = StatusOnline,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            errorMessage?.let { err ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StatusOfflineBg,
+                    border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = err,
+                        color = SemanticExpenseRed,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    if (showUnpairConfirmDialog && activeRouter != null) {
+        AlertDialog(
+            onDismissRequest = { showUnpairConfirmDialog = false },
+            containerColor = CyberDarkCardElevated,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.CloudOff, contentDescription = null, tint = SemanticExpenseRed)
+                    Text(
+                        text = "إلغاء ربط الوصول عن بُعد",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimaryDark
+                    )
+                }
+            },
+            text = {
+                Text(
+                    text = "سيتم حذف الراوتر (${activeRouter.name.ifBlank { activeRouter.host }}) من بوابة كلاود SamMikrotik وتنظيف قواعد النفق على الراوتر عند توفر الاتصال المحلي. هل تريد المتابعة؟",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondaryDark
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnpairConfirmDialog = false
+                        scope.launch {
+                            isUnpairing = true
+                            errorMessage = null
+                            statusMessage = null
+                            val res = provisioner.unpairRouter(
+                                profile = activeRouter,
+                                profilesRepository = profilesRepository,
+                                resolver = resolver
+                            )
+                            isUnpairing = false
+                            when (res) {
+                                is CloudUnpairResult.Success -> {
+                                    statusMessage = if (res.routerCleaned) {
+                                        "تم إلغاء الربط السحابي وتنظيف إعدادات الراوتر بنجاح."
+                                    } else {
+                                        "تم إلغاء الربط السحابي من البوابة والملف المحلي."
+                                    }
+                                }
+                                is CloudUnpairResult.SubscriptionRequired402 -> {
+                                    upgradePromptMessage = res.messageArabic
+                                }
+                                is CloudUnpairResult.Error -> {
+                                    errorMessage = res.messageArabic
+                                }
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed)
+                ) {
+                    Text("إلغاء الربط", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnpairConfirmDialog = false }) {
+                    Text("تراجع", color = TextSecondaryDark)
+                }
+            }
+        )
+    }
+
+    upgradePromptMessage?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { upgradePromptMessage = null },
+            containerColor = CyberDarkCardElevated,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.WorkspacePremium, contentDescription = null, tint = SemanticWarningAmber)
+                    Text(
+                        text = "ترقية الاشتراك مطلوبة (Pro)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimaryDark
+                    )
+                }
+            },
+            text = {
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondaryDark
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        upgradePromptMessage = null
+                        onOpenSubscription()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SemanticWarningAmber,
+                        contentColor = Color(0xFF1F1600)
+                    )
+                ) {
+                    Text("ترقية الاشتراك (Pro)", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { upgradePromptMessage = null }) {
+                    Text("لاحقاً", color = TextSecondaryDark)
+                }
+            }
+        )
+    }
+}

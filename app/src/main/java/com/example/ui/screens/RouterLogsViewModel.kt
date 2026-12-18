@@ -116,8 +116,13 @@ class RouterLogsViewModel(application: Application) : AndroidViewModel(applicati
         pollingJob?.cancel()
         if (!isScreenVisible || !_uiState.value.isLivePolling) return
         pollingJob = viewModelScope.launch {
+            val resolver = com.example.data.network.remote.SmartAutoRouteResolver.default(getApplication())
             while (isActive && isScreenVisible && _uiState.value.isLivePolling) {
-                delay(LIVE_POLL_INTERVAL_MS)
+                val isCloud = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+                    .isProfileLikelyUsingCloudRoute(resolveActiveProfile(), resolver)
+                val pollDelayMs = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+                    .routerLogsIntervalMs(isCloud)
+                delay(pollDelayMs)
                 if (isScreenVisible && _uiState.value.isLivePolling) {
                     refreshLogs(silent = true)
                 }

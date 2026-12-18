@@ -71,6 +71,7 @@ import com.example.data.network.NetworkRepository
 import com.example.ui.components.CardQuotaAndExpiredDetailsCard
 import com.example.ui.components.LiveInternetTrafficCard
 import com.example.ui.components.MkCardsLiveTelemetryQuadRow
+import com.example.ui.components.RemoteAccessSettingsCard
 import com.example.ui.theme.AiGeminiPurple
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
@@ -219,7 +220,8 @@ fun MikrotikOperationsScreen(
                     onNavigateToUserManagerUsers = onNavigateToUserManagerUsers,
                     onNavigateToSmartEngineer = onNavigateToSmartEngineer,
                     onNavigateToTerminal = onNavigateToTerminal,
-                    onNavigateToRouterLogs = onNavigateToRouterLogs
+                    onNavigateToRouterLogs = onNavigateToRouterLogs,
+                    onNavigateToSubscription = onNavigateToSubscription
                 )
                 1 -> MikrotikNetworkAndDevicesTab(
                     networkRepository = networkRepository,
@@ -295,7 +297,8 @@ private fun MikrotikOperationsOverviewContent(
     onNavigateToUserManagerUsers: () -> Unit,
     onNavigateToSmartEngineer: () -> Unit,
     onNavigateToTerminal: () -> Unit,
-    onNavigateToRouterLogs: () -> Unit
+    onNavigateToRouterLogs: () -> Unit,
+    onNavigateToSubscription: () -> Unit
 ) {
     val telemetry by networkRepository.telemetry.collectAsState()
     val activeRouter by viewModel.activeRouterProfile.collectAsState()
@@ -771,6 +774,17 @@ private fun MikrotikOperationsOverviewContent(
             CardQuotaAndExpiredDetailsCard(
                 telemetry = cardQuota
             )
+        }
+
+        // 6. Owner Remote Access Pairing Card (Starlink / NAT Cloud Relay)
+        if (com.example.data.auth.RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+            item {
+                RemoteAccessSettingsCard(
+                    activeRouter = activeRouter,
+                    profilesRepository = viewModel.routerProfilesRepository,
+                    onOpenSubscription = onNavigateToSubscription
+                )
+            }
         }
     }
 }
