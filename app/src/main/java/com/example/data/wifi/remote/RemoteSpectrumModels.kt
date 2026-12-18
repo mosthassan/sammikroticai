@@ -19,7 +19,8 @@ enum class SpectrumScanSource(val labelAr: String) {
 enum class RemoteScanTransportPath(val labelAr: String) {
     DIRECT_MIKROTIK_API("اتصال MikroTik API مباشر"),
     DIRECT_LAN_HTTP("اتصال مباشر عبر الشبكة المحلية"),
-    ROUTER_SSH_FALLBACK("عبر الراوتر الرئيسي (سبنت معزول)")
+    ROUTER_SSH_FALLBACK("عبر الراوتر الرئيسي (سبنت معزول)"),
+    CLOUD_RELAY_TUNNEL("عبر نفق كلاود SamMikrotik")
 }
 
 @Keep

@@ -406,11 +406,9 @@ class RouterTerminalViewModel(application: Application) : AndroidViewModel(appli
             null
         }
 
-        val client = MikrotikApiClient(
-            host = profile.host,
-            apiPort = profile.apiPort,
-            username = profile.username,
-            password = profile.password
+        val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+            profile = profile,
+            context = getApplication()
         )
 
         activeExecutionJob = viewModelScope.launch {

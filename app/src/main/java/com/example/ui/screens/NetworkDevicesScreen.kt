@@ -757,13 +757,14 @@ fun NetworkDevicesScreen(
                                         }
                                     },
                                     onOpenInBrowser = {
-                                        val port = if (dev.webManagementPort != 80) ":${dev.webManagementPort}" else ""
-                                        val url = "http://${dev.ipAddress}$port"
-                                        runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                        }.onFailure {
-                                            Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
-                                        }
+                                        RemoteDeviceBrowserLauncher.openDevice(
+                                            context = context,
+                                            deviceName = dev.name,
+                                            ipAddress = dev.ipAddress,
+                                            webPort = dev.webManagementPort,
+                                            username = dev.credentials,
+                                            password = dev.password
+                                        )
                                     }
                                 )
                             }
@@ -811,12 +812,11 @@ fun NetworkDevicesScreen(
                             }
                         },
                         onOpenInBrowser = { ip ->
-                            val url = "http://$ip"
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            }.onFailure {
-                                Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
-                            }
+                            RemoteDeviceBrowserLauncher.openDevice(
+                                context = context,
+                                deviceName = ip,
+                                ipAddress = ip
+                            )
                         }
                     )
                 }
@@ -882,12 +882,11 @@ fun NetworkDevicesScreen(
                                             if (neighbor.ipAddress.isBlank()) {
                                                 Toast.makeText(context, "لا يملك هذا الجهاز عنوان IP لفتحه بالمتصفح", Toast.LENGTH_SHORT).show()
                                             } else {
-                                                val url = "http://${neighbor.ipAddress}"
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                                }.onFailure {
-                                                    Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
-                                                }
+                                                RemoteDeviceBrowserLauncher.openDevice(
+                                                    context = context,
+                                                    deviceName = neighbor.identity.ifBlank { neighbor.ipAddress },
+                                                    ipAddress = neighbor.ipAddress
+                                                )
                                             }
                                         }
                                     )

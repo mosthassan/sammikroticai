@@ -321,17 +321,21 @@ object OpenWrtUbusSpectrumAdapter {
             if (directAttempt.isSuccess) return@withContext directAttempt.getOrThrow()
 
             // Automatic fallback via main MikroTik router when AP is in an isolated management subnet
-            val routerSnapshot = mainRouterProfile?.takeIf { it.host.isNotBlank() }
+            val routerSnapshot = mainRouterProfile?.takeIf { it.host.isNotBlank() || it.hasCloudRelayConfig }
             val fallbackExecutor: (suspend (String) -> Result<String>)? = sshFallbackExecutor ?: routerSnapshot?.let { router ->
                 val block: suspend (String) -> Result<String> = { cmd ->
-                    val routerHost = PrivateIpGuard.requirePrivateIpv4(router.host)
-                    val routerClient = MikrotikApiClient(
-                        host = routerHost,
-                        apiPort = PrivateIpGuard.requireValidPort(router.apiPort, 8728),
-                        httpPort = PrivateIpGuard.requireValidPort(router.webPort, 80),
-                        username = router.username.ifBlank { "admin" },
-                        password = router.password
-                    )
+                    val routerClient = if (router.hasCloudRelayConfig) {
+                        com.example.data.network.remote.MikrotikClientFactory.createForProfile(router)
+                    } else {
+                        val routerHost = PrivateIpGuard.requirePrivateIpv4(router.host)
+                        MikrotikApiClient(
+                            host = routerHost,
+                            apiPort = PrivateIpGuard.requireValidPort(router.apiPort, 8728),
+                            httpPort = PrivateIpGuard.requireValidPort(router.webPort, 80),
+                            username = router.username.ifBlank { "admin" },
+                            password = router.password
+                        )
+                    }
                     routerClient.executeSshExecOnRouter(
                         targetHost = safeIp,
                         targetPort = PrivateIpGuard.requireValidPort(target.managementPort, 22),
@@ -440,6 +444,8 @@ object OpenWrtUbusSpectrumAdapter {
             val effectiveBand = chosenInfo.band ?: requestedBand
             val accessPoints = OpenWrtUbusParser.parseIwinfoScan(scanObj, effectiveBand)
 
+            val usedTunnel = (httpTransport as? com.example.data.network.remote.TunnelAwareLanHttpTransport)
+                ?.lastRequestUsedCloudTunnel == true
             val snapshot = RemoteNoiseFloorSnapshot(
                 deviceName = target.displayName,
                 vendor = DeviceVendorProtocol.OPENWRT_KASDA,
@@ -451,8 +457,12 @@ object OpenWrtUbusSpectrumAdapter {
                 channelWidthMhz = chosenInfo.channelWidthMhz,
                 txCcqPercent = chosenInfo.qualityPercent,
                 neighborCount = accessPoints.size,
-                transportPath = RemoteScanTransportPath.DIRECT_LAN_HTTP,
-                statusNoteArabic = "OpenWrt /ubus • مسح مباشر عبر واجهة $safeChosenDev"
+                transportPath = if (usedTunnel) RemoteScanTransportPath.CLOUD_RELAY_TUNNEL else RemoteScanTransportPath.DIRECT_LAN_HTTP,
+                statusNoteArabic = if (usedTunnel) {
+                    "OpenWrt /ubus • عبر نفق كلاود SamMikrotik ($safeChosenDev)"
+                } else {
+                    "OpenWrt /ubus • مسح مباشر عبر واجهة $safeChosenDev"
+                }
             )
 
             return RemoteSpectrumResult(

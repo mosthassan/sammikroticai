@@ -179,6 +179,10 @@ object TenantIsolationManager {
             runCatching { notificationRepository?.clearLocalCacheAndStop() }
             runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
             runCatching { com.example.util.DeviceCloudPasswordCrypto.clearKeyCache() }
+            runCatching { com.example.ui.screens.RemoteDeviceBrowserLauncher.dismiss() }
+            runCatching { com.example.data.network.remote.LocalLoopbackProxyRegistry.closeAll() }
+            runCatching { com.example.data.network.remote.ActiveTunnelRegistry.closeAllActiveTunnels("tenant_wipe") }
+            runCatching { com.example.data.network.remote.SmartAutoRouteResolver.clearDefaultCache() }
 
             // 2. Atomically reset Room database to a pristine IFRS empty state
             db.withTransaction {

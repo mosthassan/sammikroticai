@@ -35,8 +35,12 @@ class MikrotikApiClient(
     private val apiPort: Int = 8728,
     private val httpPort: Int = 80,
     private val username: String = "admin",
-    private val password: String = ""
+    private val password: String = "",
+    private val customSocketOpener: ((connectTimeoutMs: Int, readTimeoutMs: Int) -> Socket)? = null,
+    private val isCloudTunneled: Boolean = false
 ) {
+    private val lastSocketWasCloudTunnel = java.util.concurrent.atomic.AtomicBoolean(isCloudTunneled)
+
     private companion object {
         const val QUICK_VERIFY_READ_TIMEOUT_MS = 4_000
         const val BULK_API_READ_TIMEOUT_MS = 20_000
@@ -50,6 +54,14 @@ class MikrotikApiClient(
         connectTimeoutMs: Int = API_CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = BULK_API_READ_TIMEOUT_MS
     ): Socket {
+        if (customSocketOpener != null) {
+            val customSock = customSocketOpener.invoke(connectTimeoutMs, readTimeoutMs)
+            lastSocketWasCloudTunnel.set(
+                isCloudTunneled || customSock is com.example.data.network.remote.WebSocketTunnelSocket
+            )
+            return customSock
+        }
+        lastSocketWasCloudTunnel.set(false)
         if (apiPort == API_SSL_PORT) {
             val sslSocket = javax.net.ssl.SSLSocketFactory.getDefault().createSocket() as javax.net.ssl.SSLSocket
             try {
@@ -928,6 +940,13 @@ class MikrotikApiClient(
     }
 
     private fun isPortReachable(host: String, port: Int, timeoutMs: Int = 1000): Boolean {
+        if (customSocketOpener != null) {
+            return try {
+                openConnectedApiSocket(connectTimeoutMs = timeoutMs, readTimeoutMs = timeoutMs).use { true }
+            } catch (_: Exception) {
+                false
+            }
+        }
         return try {
             Socket().use { s ->
                 s.connect(InetSocketAddress(host, port), timeoutMs)
@@ -1900,9 +1919,20 @@ class MikrotikApiClient(
         )
     }
 
+    private fun ensureDirectRestAllowed() {
+        if (isCloudTunneled || lastSocketWasCloudTunnel.get()) {
+            throw java.io.IOException("REST API غير متاح في وضع النفق السحابي؛ يتم الاعتماد على RouterOS API.")
+        }
+    }
+
+    private fun buildRestBaseUrl(path: String): URL {
+        val scheme = if (httpPort == 443) "https" else "http"
+        return URL("$scheme://$host:$httpPort$path")
+    }
+
     private fun httpGetJson(path: String, authHeader: String): JSONObject {
-        val url = URL("http://$host:$httpPort$path")
-        val conn = url.openConnection() as HttpURLConnection
+        ensureDirectRestAllowed()
+        val conn = buildRestBaseUrl(path).openConnection() as HttpURLConnection
         conn.connectTimeout = 2000
         conn.readTimeout = 2500
         conn.requestMethod = "GET"
@@ -1916,8 +1946,8 @@ class MikrotikApiClient(
     }
 
     private fun httpGetJsonArray(path: String, authHeader: String): JSONArray {
-        val url = URL("http://$host:$httpPort$path")
-        val conn = url.openConnection() as HttpURLConnection
+        ensureDirectRestAllowed()
+        val conn = buildRestBaseUrl(path).openConnection() as HttpURLConnection
         conn.connectTimeout = 2000
         conn.readTimeout = 2500
         conn.requestMethod = "GET"
@@ -1931,7 +1961,8 @@ class MikrotikApiClient(
     }
 
     private fun httpDelete(path: String, authHeader: String) {
-        val conn = URL("http://$host:$httpPort$path").openConnection() as HttpURLConnection
+        ensureDirectRestAllowed()
+        val conn = buildRestBaseUrl(path).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 2500
             conn.readTimeout = 5000

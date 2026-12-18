@@ -1436,11 +1436,10 @@ fun WifiSpectrumScreen(
                                 "تم نسخ التردد (${applyState.frequencyCopyText} MHz) إلى الحافظة",
                                 Toast.LENGTH_SHORT
                             ).show()
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(applyState.webUrl)))
-                            }.onFailure {
-                                Toast.makeText(context, "تعذر فتح المتصفح: ${applyState.webUrl}", Toast.LENGTH_SHORT).show()
-                            }
+                            com.example.ui.screens.RemoteDeviceBrowserLauncher.openDeviceUrl(
+                                context = context,
+                                rawUrl = applyState.webUrl
+                            )
                             viewModel.dismissChannelApplyState()
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
@@ -1486,9 +1485,10 @@ fun WifiSpectrumScreen(
                                 "تم نسخ التردد (${applyState.frequencyCopyText} MHz) إلى الحافظة",
                                 Toast.LENGTH_SHORT
                             ).show()
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(applyState.webUrl)))
-                            }
+                            com.example.ui.screens.RemoteDeviceBrowserLauncher.openDeviceUrl(
+                                context = context,
+                                rawUrl = applyState.webUrl
+                            )
                             viewModel.dismissChannelApplyState()
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary)

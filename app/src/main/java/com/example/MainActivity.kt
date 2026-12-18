@@ -1584,6 +1584,7 @@ class MainActivity : FragmentActivity() {
                     )
                 }
                 com.example.ui.components.WhatsAppDispatchPickerHost()
+                com.example.ui.screens.RemoteDeviceWebHost()
                 if (!showSplashScreen && isAppLocked) {
                     com.example.ui.screens.AppLockScreen(
                         appLockManager = appLockManager

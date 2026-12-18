@@ -164,12 +164,13 @@ object ChannelApplierService {
                 }
 
                 val apiPort = PrivateIpGuard.requireValidPort(device.managementPort, 8728)
-                val client = MikrotikApiClient(
-                    host = safeDeviceIp,
+                val client = com.example.data.network.remote.MikrotikClientFactory.createForLanDevice(
+                    deviceIp = safeDeviceIp,
                     apiPort = apiPort,
                     httpPort = PrivateIpGuard.requireValidPort(device.webManagementPort, 80),
                     username = effectiveUser,
-                    password = effectivePassword
+                    password = effectivePassword,
+                    mainRouterProfile = mainRouterProfile
                 )
                 client.setWirelessFrequency(
                     frequencyMhz = frequencyMhz,
@@ -207,7 +208,7 @@ object ChannelApplierService {
                     )
                 }
 
-                if (mainRouterProfile == null || mainRouterProfile.host.isBlank()) {
+                if (mainRouterProfile == null || (mainRouterProfile.host.isBlank() && !mainRouterProfile.hasCloudRelayConfig)) {
                     return@withContext ChannelApplyResult.RequiresWebFallback(
                         reasonArabic = "لا يوجد راوتر MikroTik رئيسي متصل لتمرير أمر SSH عبر `/system ssh-exec` إلى السابنت المعزول. يمكنك فتح الجهاز في المتصفح وتطبيق التردد المنسوخ.",
                         webUrl = webUrl,
@@ -215,14 +216,25 @@ object ChannelApplierService {
                     )
                 }
 
-                val safeRouterHost = try {
-                    PrivateIpGuard.requirePrivateIpv4(mainRouterProfile.host)
-                } catch (sec: SecurityException) {
-                    return@withContext ChannelApplyResult.Error(
-                        messageArabic = sec.message
-                            ?: "تم رفض الاتصال أمنياً: عنوان الراوتر الرئيسي يجب أن يكون ضمن الشبكة المحلية الخاصة (RFC1918).",
-                        webUrl = webUrl,
-                        frequencyCopyText = copyText
+                val routerClient = if (mainRouterProfile.hasCloudRelayConfig) {
+                    com.example.data.network.remote.MikrotikClientFactory.createForProfile(mainRouterProfile)
+                } else {
+                    val safeRouterHost = try {
+                        PrivateIpGuard.requirePrivateIpv4(mainRouterProfile.host)
+                    } catch (sec: SecurityException) {
+                        return@withContext ChannelApplyResult.Error(
+                            messageArabic = sec.message
+                                ?: "تم رفض الاتصال أمنياً: عنوان الراوتر الرئيسي يجب أن يكون ضمن الشبكة المحلية الخاصة (RFC1918).",
+                            webUrl = webUrl,
+                            frequencyCopyText = copyText
+                        )
+                    }
+                    MikrotikApiClient(
+                        host = safeRouterHost,
+                        apiPort = PrivateIpGuard.requireValidPort(mainRouterProfile.apiPort, 8728),
+                        httpPort = PrivateIpGuard.requireValidPort(mainRouterProfile.webPort, 80),
+                        username = mainRouterProfile.username.ifBlank { "admin" },
+                        password = mainRouterProfile.password
                     )
                 }
 
@@ -235,14 +247,6 @@ object ChannelApplierService {
                 } else {
                     buildUbiquitiAirOsFrequencyCommand(frequencyMhz)
                 }
-
-                val routerClient = MikrotikApiClient(
-                    host = safeRouterHost,
-                    apiPort = PrivateIpGuard.requireValidPort(mainRouterProfile.apiPort, 8728),
-                    httpPort = PrivateIpGuard.requireValidPort(mainRouterProfile.webPort, 80),
-                    username = mainRouterProfile.username.ifBlank { "admin" },
-                    password = mainRouterProfile.password
-                )
 
                 val sshPort = PrivateIpGuard.requireValidPort(device.managementPort, 22)
                 routerClient.executeSshExecOnRouter(

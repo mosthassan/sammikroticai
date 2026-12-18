@@ -252,12 +252,9 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingUserManagerProfiles = true) }
-            val client = MikrotikApiClient(
-                host = active.host,
-                apiPort = active.apiPort,
-                httpPort = active.webPort,
-                username = active.username,
-                password = active.password
+            val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                profile = active,
+                context = getApplication()
             )
             val result = client.fetchUserManagerProfiles()
             result.fold(
@@ -1491,12 +1488,9 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             try {
-                val client = MikrotikApiClient(
-                    host = active.host,
-                    apiPort = active.apiPort,
-                    httpPort = active.webPort,
-                    username = active.username,
-                    password = active.password
+                val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                    profile = active,
+                    context = getApplication()
                 )
                 val isUserManager = batch.injectionTarget == CardInjectionTarget.USER_MANAGER
 

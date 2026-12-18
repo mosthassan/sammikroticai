@@ -58,12 +58,9 @@ class RouterLogsViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun buildClient(profile: RouterConnectionProfile): MikrotikApiClient {
-        return MikrotikApiClient(
-            host = profile.host.trim(),
-            apiPort = profile.apiPort.takeIf { it > 0 } ?: 8728,
-            httpPort = profile.webPort.takeIf { it > 0 } ?: 80,
-            username = profile.username.ifBlank { "admin" },
-            password = profile.password
+        return com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+            profile = profile,
+            context = getApplication()
         )
     }
 

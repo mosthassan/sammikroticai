@@ -69,12 +69,8 @@ object VlanTelemetryService {
                     getCachedSnapshotIfFresh(target.id)?.let { return@withLock it }
                 }
 
-                val client = MikrotikApiClient(
-                    host = target.host.trim(),
-                    apiPort = target.apiPort.takeIf { it > 0 } ?: 8728,
-                    httpPort = target.webPort.takeIf { it > 0 } ?: 80,
-                    username = target.username.ifBlank { "admin" },
-                    password = target.password
+                val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                    profile = target
                 )
 
                 val payload = fetchRawPayload(client)
@@ -111,12 +107,8 @@ object VlanTelemetryService {
         val cleanName = vlanInterfaceName.trim()
         if (cleanName.isBlank()) return@withContext (0.0 to 0.0)
 
-        val client = MikrotikApiClient(
-            host = target.host.trim(),
-            apiPort = target.apiPort.takeIf { it > 0 } ?: 8728,
-            httpPort = target.webPort.takeIf { it > 0 } ?: 80,
-            username = target.username.ifBlank { "admin" },
-            password = target.password
+        val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+            profile = target
         )
 
         val speedPair = runCatching {

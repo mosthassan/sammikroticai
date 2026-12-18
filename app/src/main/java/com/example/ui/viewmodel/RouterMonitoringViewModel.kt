@@ -107,17 +107,18 @@ class RouterMonitoringViewModel(
         }
     }
 
+    private fun buildClient(profile: RouterConnectionProfile): MikrotikApiClient {
+        return com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+            profile = profile,
+            context = getApplication()
+        )
+    }
+
     suspend fun fetchHotspotUsers(): Result<List<HotspotUser>> =
         withContext(Dispatchers.IO) {
             val active = activeRouterProfile.value
                 ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. اختر راوتراً أولاً."))
-            MikrotikApiClient(
-                host = active.host,
-                apiPort = active.apiPort,
-                httpPort = active.webPort,
-                username = active.username,
-                password = active.password
-            ).fetchHotspotUsers()
+            buildClient(active).fetchHotspotUsers()
         }
 
     suspend fun safelyDeleteExpiredHotspotUsers(
@@ -126,26 +127,14 @@ class RouterMonitoringViewModel(
     ): Result<Int> = withContext(Dispatchers.IO) {
         val active = activeRouterProfile.value
             ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. لم يتم حذف أي كرت."))
-        MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        ).safelyDeleteExpiredHotspotUsers(profileName, expectedIds)
+        buildClient(active).safelyDeleteExpiredHotspotUsers(profileName, expectedIds)
     }
 
     suspend fun fetchUserManagerUsers(): Result<List<UserManagerUser>> =
         withContext(Dispatchers.IO) {
             val active = activeRouterProfile.value
                 ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. اختر راوتراً أولاً."))
-            MikrotikApiClient(
-                host = active.host,
-                apiPort = active.apiPort,
-                httpPort = active.webPort,
-                username = active.username,
-                password = active.password
-            ).fetchUserManagerUsers()
+            buildClient(active).fetchUserManagerUsers()
         }
 
     suspend fun toggleUserManagerUserDisabled(
@@ -156,13 +145,7 @@ class RouterMonitoringViewModel(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val active = activeRouterProfile.value
             ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط."))
-        MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        ).toggleUserManagerUserDisabled(
+        buildClient(active).toggleUserManagerUserDisabled(
             userId = userId,
             username = username,
             version = version,
@@ -176,13 +159,7 @@ class RouterMonitoringViewModel(
     ): Result<Int> = withContext(Dispatchers.IO) {
         val active = activeRouterProfile.value
             ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. لم يتم حذف أي كرت."))
-        MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        ).safelyDeleteExpiredUserManagerUsers(profileName, expectedIds)
+        buildClient(active).safelyDeleteExpiredUserManagerUsers(profileName, expectedIds)
     }
 
     fun selectActiveRouter(profileId: String, onConnected: () -> Unit = {}) {
@@ -214,13 +191,7 @@ class RouterMonitoringViewModel(
         profile: RouterConnectionProfile
     ): Result<MikrotikApiClient.QuickVerifyResult> = withContext(Dispatchers.IO) {
         liveTrafficManager.setConnectingState("جاري الاتصال والتحقق من الراوتر ${profile.host}:${profile.apiPort}...")
-        val client = MikrotikApiClient(
-            host = profile.host,
-            apiPort = profile.apiPort,
-            httpPort = profile.webPort,
-            username = profile.username,
-            password = profile.password
-        )
+        val client = buildClient(profile)
         // Keep the quick check bounded; bulk hotspot reads run only after authentication.
         val result = try {
             withTimeout(15_000L) {
@@ -319,13 +290,7 @@ class RouterMonitoringViewModel(
                 return@launch
             }
             liveTrafficManager.setConnectingState("جاري الاتصال وقراءة البيانات الحقيقية من ${active.host}:${active.apiPort}...")
-            val client = MikrotikApiClient(
-                host = active.host,
-                apiPort = active.apiPort,
-                httpPort = active.webPort,
-                username = active.username,
-                password = active.password
-            )
+            val client = buildClient(active)
             val result = client.fetchRealRouterState()
             if (result.isSuccess) {
                 val realData = result.getOrThrow()
@@ -351,13 +316,7 @@ class RouterMonitoringViewModel(
 
     private fun buildSmartEngineerService(): MikrotikSmartEngineerService? {
         val active = activeRouterProfile.value ?: return null
-        val client = MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        )
+        val client = buildClient(active)
         return MikrotikSmartEngineerService(client)
     }
 
@@ -608,13 +567,7 @@ class RouterMonitoringViewModel(
             statusMessage = "جاري الفحص الميداني الآمن (قراءة فقط)..."
         )
 
-        val client = MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        )
+        val client = buildClient(active)
 
         workScope.launch {
             val result = diagnosticsEngine.runDiagnostics(

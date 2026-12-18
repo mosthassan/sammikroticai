@@ -80,12 +80,8 @@ object LiveRouterContextCollector {
                 return@runCatching cached
             }
 
-            val client = MikrotikApiClient(
-                host = target.host.trim(),
-                apiPort = target.apiPort.takeIf { it > 0 } ?: 8728,
-                httpPort = target.webPort.takeIf { it > 0 } ?: 80,
-                username = target.username.ifBlank { "admin" },
-                password = target.password
+            val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                profile = target
             )
 
             val snapshot = client.withAuthenticatedApiSocket(readTimeoutMs = 5_000) { input, output ->

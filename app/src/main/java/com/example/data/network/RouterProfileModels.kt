@@ -43,8 +43,24 @@ data class RouterConnectionProfile(
     val isActive: Boolean = false,
     val lastLatencyMs: Long? = null,
     val status: DeviceStatus = DeviceStatus.UNCHECKED,
-    val lastConnectedAt: Long? = null
-)
+    val lastConnectedAt: Long? = null,
+    val cloudRouterId: String = "",
+    val cloudRelayEndpoint: String = "",
+    val cloudTunnelEnabled: Boolean = false,
+    val cloudTunnelProtocol: String = "",
+    val routerTlsCertSha256: String = ""
+) {
+    val hasCloudRelayConfig: Boolean
+        get() = (cloudTunnelEnabled || connectionType == RouterConnectionType.CLOUD) &&
+            cloudRouterId.isNotBlank() &&
+            cloudRelayEndpoint.isNotBlank()
+
+    val effectiveLanHost: String
+        get() = host.trim().takeIf {
+            connectionType != RouterConnectionType.CLOUD ||
+                com.example.data.wifi.remote.PrivateIpGuard.isPrivateRfc1918Ipv4(it)
+        }.orEmpty()
+}
 
 @Keep
 data class ConnectionTestResult(
@@ -128,7 +144,12 @@ class RouterProfilesRepository(context: Context) {
                             status = runCatching {
                                 DeviceStatus.valueOf(obj.optString("status", "UNCHECKED"))
                             }.getOrDefault(DeviceStatus.UNCHECKED),
-                            lastConnectedAt = if (obj.has("lastConnectedAt")) obj.getLong("lastConnectedAt") else null
+                            lastConnectedAt = if (obj.has("lastConnectedAt")) obj.getLong("lastConnectedAt") else null,
+                            cloudRouterId = obj.optString("cloudRouterId", ""),
+                            cloudRelayEndpoint = obj.optString("cloudRelayEndpoint", ""),
+                            cloudTunnelEnabled = obj.optBoolean("cloudTunnelEnabled", false),
+                            cloudTunnelProtocol = obj.optString("cloudTunnelProtocol", ""),
+                            routerTlsCertSha256 = obj.optString("routerTlsCertSha256", "")
                         )
                     )
                 }
@@ -239,6 +260,11 @@ class RouterProfilesRepository(context: Context) {
                 put("ignoreSessionsOnSync", p.ignoreSessionsOnSync)
                 put("radiusHost", p.radiusHost)
                 put("isDefault", p.isDefault)
+                put("cloudRouterId", p.cloudRouterId)
+                put("cloudRelayEndpoint", p.cloudRelayEndpoint)
+                put("cloudTunnelEnabled", p.cloudTunnelEnabled)
+                put("cloudTunnelProtocol", p.cloudTunnelProtocol)
+                put("routerTlsCertSha256", p.routerTlsCertSha256)
             }
             array.put(obj)
         }
@@ -281,7 +307,12 @@ class RouterProfilesRepository(context: Context) {
                         isDefault = obj.optBoolean("isDefault", i == 0),
                         isActive = i == 0,
                         lastLatencyMs = 10L,
-                        status = DeviceStatus.ONLINE
+                        status = DeviceStatus.ONLINE,
+                        cloudRouterId = obj.optString("cloudRouterId", ""),
+                        cloudRelayEndpoint = obj.optString("cloudRelayEndpoint", ""),
+                        cloudTunnelEnabled = obj.optBoolean("cloudTunnelEnabled", false),
+                        cloudTunnelProtocol = obj.optString("cloudTunnelProtocol", ""),
+                        routerTlsCertSha256 = obj.optString("routerTlsCertSha256", "")
                     )
                 )
             }
@@ -318,6 +349,11 @@ class RouterProfilesRepository(context: Context) {
                 put("lastLatencyMs", p.lastLatencyMs ?: 12L)
                 put("status", p.status.name)
                 put("lastConnectedAt", p.lastConnectedAt ?: 0L)
+                put("cloudRouterId", p.cloudRouterId)
+                put("cloudRelayEndpoint", p.cloudRelayEndpoint)
+                put("cloudTunnelEnabled", p.cloudTunnelEnabled)
+                put("cloudTunnelProtocol", p.cloudTunnelProtocol)
+                put("routerTlsCertSha256", p.routerTlsCertSha256)
             }
             array.put(obj)
         }
