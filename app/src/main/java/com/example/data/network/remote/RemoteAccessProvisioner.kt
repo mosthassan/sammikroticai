@@ -6,6 +6,7 @@ import com.example.data.network.MikrotikApiClient
 import com.example.data.network.RouterConnectionProfile
 import com.example.data.network.RouterConnectionType
 import com.example.data.network.RouterProfilesRepository
+import com.example.data.wifi.remote.RemoteSecretSanitizer
 import com.google.android.gms.tasks.Tasks
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -143,6 +144,22 @@ class RemoteAccessProvisioner(
     private val delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) }
 ) {
 
+    @Volatile
+    private var lastAuthSensitiveTokens: List<String> = emptyList()
+
+    private fun sanitizeError(
+        raw: String?,
+        fallback: String,
+        extraSecrets: List<String> = emptyList()
+    ): String {
+        val combined = lastAuthSensitiveTokens + extraSecrets
+        return RemoteSecretSanitizer.redactSecrets(
+            rawText = raw.orEmpty(),
+            sensitiveTokens = combined,
+            redactIpAddresses = false
+        ).trim().take(240).ifBlank { fallback }
+    }
+
     private data class PreparedRouterInfo(
         val routerOsVersion: String,
         val identityName: String,
@@ -224,8 +241,13 @@ class RemoteAccessProvisioner(
             )
         }.getOrElse { err ->
             if (err is CancellationException) throw err
+            val safeErr = sanitizeError(
+                err.message,
+                "فشل قراءة بيانات الراوتر",
+                listOfNotNull(profile.password.takeIf { it.isNotBlank() })
+            )
             return@withContext CloudProvisioningResult.Error(
-                "تعذر الاتصال المحلي بالراوتر ($lanHost): ${err.message ?: "فشل قراءة بيانات الراوتر"}"
+                "تعذر الاتصال المحلي بالراوتر ($lanHost): $safeErr"
             )
         }
 
@@ -250,7 +272,7 @@ class RemoteAccessProvisioner(
             throw e
         } catch (e: Exception) {
             return@withContext CloudProvisioningResult.Error(
-                "تعذر الوصول إلى خادم كلاود SamMikrotik: ${e.message ?: "تحقق من اتصال الإنترنت"}"
+                "تعذر الوصول إلى خادم كلاود SamMikrotik: ${sanitizeError(e.message, "تحقق من اتصال الإنترنت")}"
             )
         }
 
@@ -295,8 +317,17 @@ class RemoteAccessProvisioner(
             )
         }.getOrElse { err ->
             if (err is CancellationException) throw err
+            val safeErr = sanitizeError(
+                err.message,
+                "خطأ API",
+                listOfNotNull(
+                    profile.password.takeIf { it.isNotBlank() },
+                    pairResponse.sstpSecret.takeIf { it.isNotBlank() },
+                    pairResponse.socksPassword.takeIf { it.isNotBlank() }
+                )
+            )
             return@withContext CloudProvisioningResult.Error(
-                "تم تسجيل الراوتر في الكلاود لكن تعذر تطبيق الأوامر على الراوتر: ${err.message ?: "خطأ API"}"
+                "تم تسجيل الراوتر في الكلاود لكن تعذر تطبيق الأوامر على الراوتر: $safeErr"
             )
         }
 
@@ -413,7 +444,7 @@ class RemoteAccessProvisioner(
                 isOnline = false,
                 latencyMs = null,
                 errorMessage = formatCloudTunnelErrorArabic(
-                    rawError = e.message,
+                    rawError = sanitizeError(e.message, "تعذر فحص حالة النفق السحابي."),
                     targetPort = safePort
                 )
             )
@@ -482,7 +513,7 @@ class RemoteAccessProvisioner(
                 throw e
             } catch (e: Exception) {
                 return@withContext CloudUnpairResult.Error(
-                    "تعذر التواصل مع الخادم لإلغاء الربط: ${e.message ?: "تحقق من الإنترنت"}"
+                    "تعذر التواصل مع الخادم لإلغاء الربط: ${sanitizeError(e.message, "تحقق من الإنترنت", listOfNotNull(profile.password.takeIf { it.isNotBlank() }))}"
                 )
             }
 
@@ -546,6 +577,7 @@ class RemoteAccessProvisioner(
         jsonBody: String?
     ): HttpApiResponse {
         val auth = authProvider.resolveAuthHeadersBlocking()
+        lastAuthSensitiveTokens = auth.sensitiveTokens()
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
