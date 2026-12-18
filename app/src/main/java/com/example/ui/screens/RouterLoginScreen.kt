@@ -85,6 +85,7 @@ import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -105,6 +106,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.ConnectionTestResult
@@ -156,7 +158,10 @@ fun RouterLoginScreen(
     val activeProfile by repository.activeProfile.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
 
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable {
+        mutableIntStateOf(if (repository.profiles.value.isNotEmpty()) 1 else 0)
+    }
+    var isCreatingNewProfile by rememberSaveable { mutableStateOf(false) }
     var selectedProfileId by rememberSaveable {
         mutableStateOf(activeProfile?.id ?: profiles.firstOrNull()?.id ?: "")
     }
@@ -213,6 +218,7 @@ fun RouterLoginScreen(
     var profileToDelete by remember { mutableStateOf<RouterConnectionProfile?>(null) }
 
     fun loadProfileIntoForm(profile: RouterConnectionProfile) {
+        isCreatingNewProfile = false
         editingProfileId = profile.id
         connectionType = profile.connectionType
         hostInput = if (profile.connectionType == RouterConnectionType.CLOUD) {
@@ -238,7 +244,8 @@ fun RouterLoginScreen(
         selectedTab = 0
     }
 
-    fun resetForm() {
+    fun resetForm(markNew: Boolean = true) {
+        isCreatingNewProfile = markNew
         editingProfileId = null
         connectionType = RouterConnectionType.IP
         hostInput = ""
@@ -257,6 +264,15 @@ fun RouterLoginScreen(
         editingCloudProtocol = ""
         editingCertSha256 = ""
         connectionTestResult = null
+    }
+
+    LaunchedEffect(selectedTab, profiles, activeProfile) {
+        if (selectedTab == 0 && !isCreatingNewProfile && editingProfileId == null && hostInput.isBlank()) {
+            val savedTarget = activeProfile ?: profiles.firstOrNull()
+            if (savedTarget != null) {
+                loadProfileIntoForm(savedTarget)
+            }
+        }
     }
 
     fun connectDiscoveredRouter(router: DiscoveredRouter) {
@@ -762,7 +778,20 @@ fun RouterLoginScreen(
                                 return@LoginCredentialsTabContent
                             }
                             val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
-                            val existingProfile = editingProfileId?.let { id -> profiles.find { it.id == id } }
+                            val matchedExisting = editingProfileId?.let { id -> profiles.find { it.id == id } }
+                                ?: if (connectionType == RouterConnectionType.CLOUD) {
+                                    val cleanId = hostInput.trim()
+                                    profiles.find {
+                                        it.cloudRouterId.equals(cleanId, ignoreCase = true) ||
+                                            it.host.equals(cleanId, ignoreCase = true)
+                                    }
+                                } else {
+                                    val cleanHost = hostInput.trim()
+                                    profiles.find {
+                                        it.host.equals(cleanHost, ignoreCase = true) && it.apiPort == port
+                                    }
+                                }
+                            val resolvedProfileId = matchedExisting?.id ?: java.util.UUID.randomUUID().toString()
                             val nameToUse = if (customRouterName.isNotBlank()) customRouterName.trim() else hostInput.trim()
 
                             val profile = if (connectionType == RouterConnectionType.CLOUD) {
@@ -779,7 +808,7 @@ fun RouterLoginScreen(
                                 val cleanRouterId = hostInput.trim()
                                 val cleanLanFallback = cloudLanFallbackInput.trim()
                                 RouterConnectionProfile(
-                                    id = editingProfileId ?: java.util.UUID.randomUUID().toString(),
+                                    id = resolvedProfileId,
                                     name = nameToUse,
                                     connectionType = RouterConnectionType.CLOUD,
                                     host = cleanLanFallback.ifBlank { cleanRouterId },
@@ -799,15 +828,15 @@ fun RouterLoginScreen(
                                     cloudRelayEndpoint = validatedRelay,
                                     cloudTunnelEnabled = true,
                                     cloudTunnelProtocol = editingCloudProtocol.ifBlank {
-                                        existingProfile?.cloudTunnelProtocol.orEmpty()
+                                        matchedExisting?.cloudTunnelProtocol.orEmpty()
                                     },
                                     routerTlsCertSha256 = editingCertSha256.ifBlank {
-                                        existingProfile?.routerTlsCertSha256.orEmpty()
+                                        matchedExisting?.routerTlsCertSha256.orEmpty()
                                     }
                                 )
                             } else {
                                 RouterConnectionProfile(
-                                    id = editingProfileId ?: java.util.UUID.randomUUID().toString(),
+                                    id = resolvedProfileId,
                                     name = nameToUse,
                                     connectionType = connectionType,
                                     host = hostInput.trim(),
@@ -823,11 +852,11 @@ fun RouterLoginScreen(
                                     lastLatencyMs = null,
                                     status = DeviceStatus.UNCHECKED,
                                     lastConnectedAt = null,
-                                    cloudRouterId = existingProfile?.cloudRouterId.orEmpty(),
-                                    cloudRelayEndpoint = existingProfile?.cloudRelayEndpoint.orEmpty(),
-                                    cloudTunnelEnabled = existingProfile?.cloudTunnelEnabled ?: false,
-                                    cloudTunnelProtocol = existingProfile?.cloudTunnelProtocol.orEmpty(),
-                                    routerTlsCertSha256 = existingProfile?.routerTlsCertSha256.orEmpty()
+                                    cloudRouterId = matchedExisting?.cloudRouterId.orEmpty(),
+                                    cloudRelayEndpoint = matchedExisting?.cloudRelayEndpoint.orEmpty(),
+                                    cloudTunnelEnabled = matchedExisting?.cloudTunnelEnabled ?: false,
+                                    cloudTunnelProtocol = matchedExisting?.cloudTunnelProtocol.orEmpty(),
+                                    routerTlsCertSha256 = matchedExisting?.routerTlsCertSha256.orEmpty()
                                 )
                             }
                             authJob?.cancel()
@@ -864,9 +893,12 @@ fun RouterLoginScreen(
                             viewModel.switchToNetworkOwnerRole()
                             onOfflineEnter()
                         },
+                        onStartNewRouter = {
+                            resetForm(markNew = true)
+                        },
                         onCancel = {
-                            resetForm()
-                            selectedTab = 0
+                            resetForm(markNew = true)
+                            selectedTab = if (profiles.isNotEmpty()) 1 else 0
                         }
                     )
                 } else {
@@ -1457,15 +1489,31 @@ private fun RouterCardItem(
             // Header row: Router Name and IP/Port
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = profile.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimaryDark
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (profile.connectionType == RouterConnectionType.CLOUD || profile.hasCloudRelayConfig) {
+                        Icon(
+                            imageVector = Icons.Default.Cloud,
+                            contentDescription = null,
+                            tint = MikroTikCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = profile.name.ifBlank { profile.host },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimaryDark,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
                 // Status chip
                 val statusColor = when (profile.status) {
@@ -1505,7 +1553,7 @@ private fun RouterCardItem(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Lan,
+                            imageVector = if (profile.connectionType == RouterConnectionType.CLOUD) Icons.Default.Cloud else Icons.Default.Lan,
                             contentDescription = null,
                             tint = MikroTikCyan,
                             modifier = Modifier.size(16.dp)
@@ -1514,12 +1562,14 @@ private fun RouterCardItem(
                             text = "${profile.host}:${profile.apiPort}",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimaryDark,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                // Tag 2: Username
+                // Tag 2: Username + Saved Credentials indicator
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = CyberDarkSurface,
@@ -1537,11 +1587,22 @@ private fun RouterCardItem(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = profile.username,
+                            text = profile.username.ifBlank { "admin" },
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimaryDark,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        if (profile.isRememberPassword && profile.password.isNotBlank()) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "بيانات الدخول محفوظة",
+                                tint = StatusOnline,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1552,7 +1613,7 @@ private fun RouterCardItem(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = onDelete,
                         modifier = Modifier.size(34.dp)
@@ -1575,24 +1636,41 @@ private fun RouterCardItem(
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                    if (profile.isRememberPassword && profile.password.isNotBlank()) {
+                        Text(
+                            text = "محفوظ تلقائياً",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusOnline
+                        )
+                    }
                 }
 
-                // Golden Quick Connect Button ⚡ (Matching MkCards)
+                // Clear Quick Connect Pill Button ⚡
                 Surface(
-                    shape = CircleShape,
+                    shape = RoundedCornerShape(12.dp),
                     color = Color(0xFF1E3A44),
-                    border = BorderStroke(2.dp, SemanticWarningAmber),
+                    border = BorderStroke(1.5.dp, SemanticWarningAmber),
                     modifier = Modifier
-                        .size(46.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onQuickConnect() }
                         .testTag("btn_quick_connect_${profile.id}")
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Bolt,
                             contentDescription = "Quick Connect",
                             tint = SemanticWarningAmber,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "اتصال سريع",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = SemanticWarningAmber
                         )
                     }
                 }
@@ -1763,12 +1841,45 @@ private fun LoginCredentialsTabContent(
     onTestConnection: () -> Unit,
     onLoginAndSave: () -> Unit,
     onOfflineEnter: () -> Unit,
+    onStartNewRouter: () -> Unit,
     onCancel: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (editingProfileId != null) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF0E3A47),
+                    border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "بيانات محفوظة جاهزة للاتصال أو التعديل",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimaryDark,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onStartNewRouter,
+                            modifier = Modifier.testTag("btn_clear_form_new_router")
+                        ) {
+                            Text("+ إضافة راوتر جديد", color = MikroTikCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
         // 1. Connection Mode Selector Chips (IP, Domain, Cloud)
         item {
             Row(
@@ -2061,7 +2172,19 @@ private fun LoginCredentialsTabContent(
             )
         }
 
-        // 5. Primary Login & Connect Button
+        // 5. Prominent Save Credentials Option directly above Login button
+        item {
+            OptionCheckCard(
+                title = "حفظ بيانات الدخول وكلمة المرور تلقائياً (مشفرة)",
+                icon = Icons.Default.Lock,
+                iconTint = SemanticWarningAmber,
+                checked = rememberPassword,
+                onCheckedChange = onRememberPasswordChange,
+                testTag = "check_remember_password"
+            )
+        }
+
+        // 6. Primary Login & Connect Button
         item {
             Button(
                 onClick = onLoginAndSave,
@@ -2183,19 +2306,9 @@ private fun LoginCredentialsTabContent(
             }
         }
 
-        // 7. Checkboxes: تذكر كلمة المرور & المزامنة
+        // 7. Checkboxes: المزامنة
         item {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                // Checkbox 1: تذكر كلمة المرور
-                OptionCheckCard(
-                    title = "تذكر كلمة المرور (سيتم حفظها مشفرة)",
-                    icon = Icons.Default.Lock,
-                    iconTint = SemanticWarningAmber,
-                    checked = rememberPassword,
-                    onCheckedChange = onRememberPasswordChange,
-                    testTag = "check_remember_password"
-                )
-
                 // Checkbox 2: دخول بعمل مزامنة لقاعدة البيانات
                 OptionCheckCard(
                     title = "دخول بعمل مزامنه لقاعدة البيانات",

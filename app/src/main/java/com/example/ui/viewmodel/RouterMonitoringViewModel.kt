@@ -207,40 +207,45 @@ class RouterMonitoringViewModel(
 
         if (result.isSuccess) {
             val quickData = result.getOrThrow()
+            val resolvedName = if (
+                quickData.identityName.isNotBlank() &&
+                (profile.name.isBlank() || profile.name == profile.host || profile.name == profile.cloudRouterId)
+            ) {
+                quickData.identityName
+            } else {
+                profile.name
+            }
             val updatedProfile = profile.copy(
-                name = if (quickData.identityName.isNotBlank() && quickData.identityName != profile.host) quickData.identityName else profile.name,
+                name = resolvedName,
                 status = DeviceStatus.ONLINE,
                 lastLatencyMs = quickData.latencyMs,
                 lastConnectedAt = System.currentTimeMillis(),
                 isActive = true
             )
+            // Persist active router & encrypted credentials immediately before returning success
+            // so the home header and switcher reflect the connected router with zero race condition.
+            runCatching {
+                routerProfilesRepository.saveProfile(updatedProfile)
+                routerProfilesRepository.setActiveProfile(updatedProfile.id)
+                networkRepository.saveConfig(
+                    networkRepository.config.value.copy(adminPort = updatedProfile.apiPort)
+                )
+            }
+            val activeLabel = resolvedName.ifBlank { profile.host }
             liveTrafficManager.setAuthenticatedState(
-                "تم التحقق من بيانات الدخول إلى ${profile.host}. جاري مزامنة بيانات الراوتر في الخلفية..."
+                "تم التحقق من بيانات الدخول إلى $activeLabel. جاري مزامنة بيانات الراوتر في الخلفية..."
             )
             AnalyticsTracker.logRouterConnected(
                 context = getApplication(),
                 routerModel = quickData.boardName
             )
-            if (!sharedUserMessage.tryEmit("✅ تم التحقق من بيانات الدخول إلى الراوتر ${profile.host}")) {
+            if (!sharedUserMessage.tryEmit("✅ تم التحقق من بيانات الدخول إلى الراوتر $activeLabel")) {
                 Log.w("RouterMonitoringVM", "Login success message was skipped because the snackbar consumer is busy")
             }
 
-            // Return authentication success without waiting for local persistence or router synchronization.
+            // Load full telemetry & traffic stream in background without blocking login navigation.
             workScope.launch(Dispatchers.IO) {
                 var persistenceWarning: String? = null
-                try {
-                    routerProfilesRepository.saveProfile(updatedProfile)
-                    routerProfilesRepository.setActiveProfile(updatedProfile.id)
-                    networkRepository.saveConfig(
-                        networkRepository.config.value.copy(adminPort = updatedProfile.apiPort)
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    persistenceWarning =
-                        "تم تسجيل الدخول، لكن تعذر حفظ ملف الراوتر: ${e.message ?: "خطأ غير معروف"}"
-                }
-
                 try {
                     val fullData = client.fetchRealRouterState().getOrThrow()
                     networkRepository.updateRealTelemetry(fullData.telemetry)

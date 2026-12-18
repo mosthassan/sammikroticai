@@ -92,4 +92,50 @@ class RouterProfileCloudFieldsPersistenceTest {
         )
         assertTrue(strictDisableScript.contains("/ip service set api-ssl disabled=yes"))
     }
+
+    @Test
+    fun `respects isRememberPassword when persisting router credentials across reloads`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = RouterProfilesRepository.getInstance(context)
+        repo.resetForNewTenant()
+
+        val remembered = RouterConnectionProfile(
+            id = "p-remember",
+            name = "Saved Cloud Router",
+            connectionType = RouterConnectionType.CLOUD,
+            host = "rtr-remember",
+            username = "admin",
+            password = "MyRememberedPass#1",
+            isRememberPassword = true,
+            isActive = true,
+            cloudRouterId = "rtr-remember",
+            cloudRelayEndpoint = "wss://relay.samtecai.com",
+            cloudTunnelEnabled = true
+        )
+        val transient = RouterConnectionProfile(
+            id = "p-forget",
+            name = "Transient Router",
+            connectionType = RouterConnectionType.CLOUD,
+            host = "rtr-forget",
+            username = "tech",
+            password = "DoNotPersistPassword",
+            isRememberPassword = false,
+            isActive = false,
+            cloudRouterId = "rtr-forget",
+            cloudRelayEndpoint = "wss://relay.samtecai.com",
+            cloudTunnelEnabled = true
+        )
+
+        repo.saveProfile(remembered)
+        repo.saveProfile(transient)
+        repo.reloadFromDisk()
+
+        val loadedRemembered = repo.profiles.value.first { it.id == "p-remember" }
+        val loadedTransient = repo.profiles.value.first { it.id == "p-forget" }
+
+        assertEquals("MyRememberedPass#1", loadedRemembered.password)
+        assertEquals("", loadedTransient.password)
+        assertEquals("rtr-forget", loadedTransient.cloudRouterId)
+        assertEquals("wss://relay.samtecai.com", loadedTransient.cloudRelayEndpoint)
+    }
 }
