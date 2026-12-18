@@ -282,19 +282,28 @@ object MikrotikRemoteSpectrumAdapter {
     suspend fun scan(
         target: RemoteScanTarget,
         band: WifiBand,
-        durationMs: Long = 3_500L
+        durationMs: Long = 3_500L,
+        mainRouterProfile: com.example.data.network.RouterConnectionProfile? = null
     ): RemoteSpectrumResult {
         val safeIp = PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
         val safePort = PrivateIpGuard.requireValidPort(target.managementPort, 8728)
+        val safeWebPort = PrivateIpGuard.requireValidPort(target.webManagementPort, 80)
         val passwordChars = target.resolveCredentialPassword().toCharArray()
         try {
-            val client = MikrotikApiClient(
-                host = safeIp,
-                apiPort = safePort,
-                httpPort = PrivateIpGuard.requireValidPort(target.webManagementPort, 80),
-                username = target.username.ifBlank { "admin" },
-                password = String(passwordChars)
-            )
+            val client = if (target.isMainRouterProfile && target.sourceRouterProfile != null) {
+                com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                    profile = target.sourceRouterProfile
+                )
+            } else {
+                com.example.data.network.remote.MikrotikClientFactory.createForLanDevice(
+                    deviceIp = safeIp,
+                    apiPort = safePort,
+                    httpPort = safeWebPort,
+                    username = target.username.ifBlank { "admin" },
+                    password = String(passwordChars),
+                    mainRouterProfile = mainRouterProfile
+                )
+            }
             val rawResult = client.fetchWirelessSpectrumTelemetry(
                 targetBand = band,
                 preferredInterface = target.preferredInterface.ifBlank { null },

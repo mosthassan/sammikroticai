@@ -107,17 +107,18 @@ class RouterMonitoringViewModel(
         }
     }
 
+    private fun buildClient(profile: RouterConnectionProfile): MikrotikApiClient {
+        return com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+            profile = profile,
+            context = getApplication()
+        )
+    }
+
     suspend fun fetchHotspotUsers(): Result<List<HotspotUser>> =
         withContext(Dispatchers.IO) {
             val active = activeRouterProfile.value
                 ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. اختر راوتراً أولاً."))
-            MikrotikApiClient(
-                host = active.host,
-                apiPort = active.apiPort,
-                httpPort = active.webPort,
-                username = active.username,
-                password = active.password
-            ).fetchHotspotUsers()
+            buildClient(active).fetchHotspotUsers()
         }
 
     suspend fun safelyDeleteExpiredHotspotUsers(
@@ -126,26 +127,14 @@ class RouterMonitoringViewModel(
     ): Result<Int> = withContext(Dispatchers.IO) {
         val active = activeRouterProfile.value
             ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. لم يتم حذف أي كرت."))
-        MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        ).safelyDeleteExpiredHotspotUsers(profileName, expectedIds)
+        buildClient(active).safelyDeleteExpiredHotspotUsers(profileName, expectedIds)
     }
 
     suspend fun fetchUserManagerUsers(): Result<List<UserManagerUser>> =
         withContext(Dispatchers.IO) {
             val active = activeRouterProfile.value
                 ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. اختر راوتراً أولاً."))
-            MikrotikApiClient(
-                host = active.host,
-                apiPort = active.apiPort,
-                httpPort = active.webPort,
-                username = active.username,
-                password = active.password
-            ).fetchUserManagerUsers()
+            buildClient(active).fetchUserManagerUsers()
         }
 
     suspend fun toggleUserManagerUserDisabled(
@@ -156,13 +145,7 @@ class RouterMonitoringViewModel(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val active = activeRouterProfile.value
             ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط."))
-        MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        ).toggleUserManagerUserDisabled(
+        buildClient(active).toggleUserManagerUserDisabled(
             userId = userId,
             username = username,
             version = version,
@@ -176,13 +159,7 @@ class RouterMonitoringViewModel(
     ): Result<Int> = withContext(Dispatchers.IO) {
         val active = activeRouterProfile.value
             ?: return@withContext Result.failure(Exception("لا يوجد راوتر نشط. لم يتم حذف أي كرت."))
-        MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        ).safelyDeleteExpiredUserManagerUsers(profileName, expectedIds)
+        buildClient(active).safelyDeleteExpiredUserManagerUsers(profileName, expectedIds)
     }
 
     fun selectActiveRouter(profileId: String, onConnected: () -> Unit = {}) {
@@ -214,13 +191,7 @@ class RouterMonitoringViewModel(
         profile: RouterConnectionProfile
     ): Result<MikrotikApiClient.QuickVerifyResult> = withContext(Dispatchers.IO) {
         liveTrafficManager.setConnectingState("جاري الاتصال والتحقق من الراوتر ${profile.host}:${profile.apiPort}...")
-        val client = MikrotikApiClient(
-            host = profile.host,
-            apiPort = profile.apiPort,
-            httpPort = profile.webPort,
-            username = profile.username,
-            password = profile.password
-        )
+        val client = buildClient(profile)
         // Keep the quick check bounded; bulk hotspot reads run only after authentication.
         val result = try {
             withTimeout(15_000L) {
@@ -236,40 +207,45 @@ class RouterMonitoringViewModel(
 
         if (result.isSuccess) {
             val quickData = result.getOrThrow()
+            val resolvedName = if (
+                quickData.identityName.isNotBlank() &&
+                (profile.name.isBlank() || profile.name == profile.host || profile.name == profile.cloudRouterId)
+            ) {
+                quickData.identityName
+            } else {
+                profile.name
+            }
             val updatedProfile = profile.copy(
-                name = if (quickData.identityName.isNotBlank() && quickData.identityName != profile.host) quickData.identityName else profile.name,
+                name = resolvedName,
                 status = DeviceStatus.ONLINE,
                 lastLatencyMs = quickData.latencyMs,
                 lastConnectedAt = System.currentTimeMillis(),
                 isActive = true
             )
+            // Persist active router & encrypted credentials immediately before returning success
+            // so the home header and switcher reflect the connected router with zero race condition.
+            runCatching {
+                routerProfilesRepository.saveProfile(updatedProfile)
+                routerProfilesRepository.setActiveProfile(updatedProfile.id)
+                networkRepository.saveConfig(
+                    networkRepository.config.value.copy(adminPort = updatedProfile.apiPort)
+                )
+            }
+            val activeLabel = resolvedName.ifBlank { profile.host }
             liveTrafficManager.setAuthenticatedState(
-                "تم التحقق من بيانات الدخول إلى ${profile.host}. جاري مزامنة بيانات الراوتر في الخلفية..."
+                "تم التحقق من بيانات الدخول إلى $activeLabel. جاري مزامنة بيانات الراوتر في الخلفية..."
             )
             AnalyticsTracker.logRouterConnected(
                 context = getApplication(),
                 routerModel = quickData.boardName
             )
-            if (!sharedUserMessage.tryEmit("✅ تم التحقق من بيانات الدخول إلى الراوتر ${profile.host}")) {
+            if (!sharedUserMessage.tryEmit("✅ تم التحقق من بيانات الدخول إلى الراوتر $activeLabel")) {
                 Log.w("RouterMonitoringVM", "Login success message was skipped because the snackbar consumer is busy")
             }
 
-            // Return authentication success without waiting for local persistence or router synchronization.
+            // Load full telemetry & traffic stream in background without blocking login navigation.
             workScope.launch(Dispatchers.IO) {
                 var persistenceWarning: String? = null
-                try {
-                    routerProfilesRepository.saveProfile(updatedProfile)
-                    routerProfilesRepository.setActiveProfile(updatedProfile.id)
-                    networkRepository.saveConfig(
-                        networkRepository.config.value.copy(adminPort = updatedProfile.apiPort)
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    persistenceWarning =
-                        "تم تسجيل الدخول، لكن تعذر حفظ ملف الراوتر: ${e.message ?: "خطأ غير معروف"}"
-                }
-
                 try {
                     val fullData = client.fetchRealRouterState().getOrThrow()
                     networkRepository.updateRealTelemetry(fullData.telemetry)
@@ -319,13 +295,7 @@ class RouterMonitoringViewModel(
                 return@launch
             }
             liveTrafficManager.setConnectingState("جاري الاتصال وقراءة البيانات الحقيقية من ${active.host}:${active.apiPort}...")
-            val client = MikrotikApiClient(
-                host = active.host,
-                apiPort = active.apiPort,
-                httpPort = active.webPort,
-                username = active.username,
-                password = active.password
-            )
+            val client = buildClient(active)
             val result = client.fetchRealRouterState()
             if (result.isSuccess) {
                 val realData = result.getOrThrow()
@@ -351,13 +321,7 @@ class RouterMonitoringViewModel(
 
     private fun buildSmartEngineerService(): MikrotikSmartEngineerService? {
         val active = activeRouterProfile.value ?: return null
-        val client = MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        )
+        val client = buildClient(active)
         return MikrotikSmartEngineerService(client)
     }
 
@@ -608,13 +572,7 @@ class RouterMonitoringViewModel(
             statusMessage = "جاري الفحص الميداني الآمن (قراءة فقط)..."
         )
 
-        val client = MikrotikApiClient(
-            host = active.host,
-            apiPort = active.apiPort,
-            httpPort = active.webPort,
-            username = active.username,
-            password = active.password
-        )
+        val client = buildClient(active)
 
         workScope.launch {
             val result = diagnosticsEngine.runDiagnostics(
@@ -665,8 +623,12 @@ class RouterMonitoringViewModel(
         val state = _networkDiagnosticsState.value
         if (!state.autoRefreshEnabled || !isDiagnosticsScreenVisible || !isAppInForeground) return
 
-        // Enforce strict minimum 15-second interval to protect Router CPU and phone battery
-        val intervalMs = state.autoRefreshIntervalSeconds.coerceAtLeast(15) * 1_000L
+        // Enforce strict minimum 15-second interval on LAN, or 45-second interval on Cloud Relay
+        val resolver = com.example.data.network.remote.SmartAutoRouteResolver.default(getApplication())
+        val isCloudRoute = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+            .isProfileLikelyUsingCloudRoute(activeRouterProfile.value, resolver)
+        val intervalMs = com.example.data.network.remote.CloudMonitoringThrottlePolicy
+            .diagnosticsAutoRefreshIntervalMs(state.autoRefreshIntervalSeconds, isCloudRoute)
         diagnosticsAutoRefreshJob = workScope.launch {
             while (isActive && _networkDiagnosticsState.value.autoRefreshEnabled && isDiagnosticsScreenVisible && isAppInForeground) {
                 if (!_networkDiagnosticsState.value.isScanning) {

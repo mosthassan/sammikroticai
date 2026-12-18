@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.WifiTethering
@@ -71,6 +72,7 @@ import com.example.data.network.NetworkRepository
 import com.example.ui.components.CardQuotaAndExpiredDetailsCard
 import com.example.ui.components.LiveInternetTrafficCard
 import com.example.ui.components.MkCardsLiveTelemetryQuadRow
+import com.example.ui.components.RemoteAccessSettingsCard
 import com.example.ui.theme.AiGeminiPurple
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
@@ -219,7 +221,8 @@ fun MikrotikOperationsScreen(
                     onNavigateToUserManagerUsers = onNavigateToUserManagerUsers,
                     onNavigateToSmartEngineer = onNavigateToSmartEngineer,
                     onNavigateToTerminal = onNavigateToTerminal,
-                    onNavigateToRouterLogs = onNavigateToRouterLogs
+                    onNavigateToRouterLogs = onNavigateToRouterLogs,
+                    onNavigateToSubscription = onNavigateToSubscription
                 )
                 1 -> MikrotikNetworkAndDevicesTab(
                     networkRepository = networkRepository,
@@ -295,7 +298,8 @@ private fun MikrotikOperationsOverviewContent(
     onNavigateToUserManagerUsers: () -> Unit,
     onNavigateToSmartEngineer: () -> Unit,
     onNavigateToTerminal: () -> Unit,
-    onNavigateToRouterLogs: () -> Unit
+    onNavigateToRouterLogs: () -> Unit,
+    onNavigateToSubscription: () -> Unit
 ) {
     val telemetry by networkRepository.telemetry.collectAsState()
     val activeRouter by viewModel.activeRouterProfile.collectAsState()
@@ -420,9 +424,22 @@ private fun MikrotikOperationsOverviewContent(
     ) {
         // 1. Unified Executive Router Telemetry Card
         item {
-            val routerHostLabel = activeRouter?.host?.takeIf { it.isNotBlank() }
-                ?: activeRouter?.name?.takeIf { it.isNotBlank() }
+            val currentRouter = activeRouter
+            val routerTitleLabel = currentRouter?.name?.takeIf { it.isNotBlank() }
+                ?: currentRouter?.host?.takeIf { it.isNotBlank() }
+                ?: currentRouter?.cloudRouterId?.takeIf { it.isNotBlank() }
                 ?: "غير مربوط"
+            val routerApiPort = currentRouter?.apiPort?.takeIf { it in 1..65535 } ?: 8728
+            val isCloudMode = currentRouter?.hasCloudRelayConfig == true &&
+                currentRouter.connectionType == com.example.data.network.RouterConnectionType.CLOUD
+            val routeSubtitle = when {
+                isLiveConnected && isCloudMode ->
+                    "متصل سحابياً (API $routerApiPort) • ${telemetry.totalDiscoveredDevices} أجهزة"
+                isLiveConnected ->
+                    "قراءة حية (API $routerApiPort) • ${telemetry.totalDiscoveredDevices} أجهزة"
+                else ->
+                    "غير متصل بالراوتر • ${telemetry.totalDiscoveredDevices} أجهزة"
+            }
 
             Card(
                 modifier = Modifier
@@ -448,10 +465,11 @@ private fun MikrotikOperationsOverviewContent(
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(
+                                modifier = Modifier.weight(1f),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
@@ -469,46 +487,34 @@ private fun MikrotikOperationsOverviewContent(
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = routerHostLabel,
+                                        text = routerTitleLabel,
                                         color = Color.White,
                                         fontFamily = InterFontFamily,
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 15.sp,
+                                        fontSize = 14.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = if (isLiveConnected) "قراءة حية (API 8728)" else "غير متصل بالراوتر",
+                                        text = routeSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (isLiveConnected) StatusOnline else SemanticWarningAmber,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
 
-                            Surface(
-                                color = Color(0xFF123166),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.45f))
-                            ) {
-                                Text(
-                                    text = "${telemetry.totalDiscoveredDevices} أجهزة",
-                                    color = Color(0xFFE0F2FE),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 IconButton(
                                     onClick = { viewModel.refreshRealRouterData() },
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Refresh,
@@ -518,20 +524,32 @@ private fun MikrotikOperationsOverviewContent(
                                     )
                                 }
                                 Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = Color(0xFF123166),
-                                    border = BorderStroke(1.dp, SamAccentCyan.copy(alpha = 0.4f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MikroTikCyan,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(RoundedCornerShape(10.dp))
                                         .clickable { onNavigateToRouterLogin() }
+                                        .testTag("btn_switch_router_home")
                                 ) {
-                                    Text(
-                                        text = "تبديل ▾",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFFE0F2FE),
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SwapHoriz,
+                                            contentDescription = "تبديل الراوتر",
+                                            tint = Color(0xFF03252E),
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "تبديل الراوتر",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF03252E),
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -771,6 +789,17 @@ private fun MikrotikOperationsOverviewContent(
             CardQuotaAndExpiredDetailsCard(
                 telemetry = cardQuota
             )
+        }
+
+        // 6. Owner Remote Access Pairing Card (Starlink / NAT Cloud Relay)
+        if (com.example.data.auth.RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+            item {
+                RemoteAccessSettingsCard(
+                    activeRouter = activeRouter,
+                    profilesRepository = viewModel.routerProfilesRepository,
+                    onOpenSubscription = onNavigateToSubscription
+                )
+            }
         }
     }
 }

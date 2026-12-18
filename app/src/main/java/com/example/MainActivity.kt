@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.Store
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material.icons.filled.AdminPanelSettings
@@ -528,7 +530,8 @@ class MainActivity : FragmentActivity() {
                             showRouterLoginScreen = false
                             selectedTabIndex = if (appViewModel.activeRole.value == AppUserRole.DISTRIBUTOR_AGENT) 2 else 1
                         },
-                        onSwitchAccountOrRole = triggerAccountSwitchToSplash
+                        onSwitchAccountOrRole = triggerAccountSwitchToSplash,
+                        onOpenSubscription = { showSubscriptionScreen = true }
                     )
                 } else if (activeRole == AppUserRole.POS_MERCHANT) {
                     PosMerchantPortalScreen(
@@ -822,7 +825,14 @@ class MainActivity : FragmentActivity() {
                                                     fontWeight = FontWeight.Bold,
                                                     fontSize = 10.5.sp,
                                                     maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.widthIn(max = 124.dp)
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                                    contentDescription = "تبديل الراوتر",
+                                                    tint = BrandCyanPrimary,
+                                                    modifier = Modifier.size(15.dp)
                                                 )
                                             }
                                         }
@@ -1584,6 +1594,7 @@ class MainActivity : FragmentActivity() {
                     )
                 }
                 com.example.ui.components.WhatsAppDispatchPickerHost()
+                com.example.ui.screens.RemoteDeviceWebHost()
                 if (!showSplashScreen && isAppLocked) {
                     com.example.ui.screens.AppLockScreen(
                         appLockManager = appLockManager

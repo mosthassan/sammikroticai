@@ -27,12 +27,8 @@ object RouterOSCopilotExecutor {
                 "عنوان الراوتر غير مضبوط في الملف النشط. يرجى ضبط اتصال الراوتر من بوابة الراوترات أولاً."
             }
 
-            val client = MikrotikApiClient(
-                host = host,
-                apiPort = profile.apiPort.takeIf { it > 0 } ?: 8728,
-                httpPort = profile.webPort.takeIf { it > 0 } ?: 80,
-                username = profile.username.ifBlank { "admin" },
-                password = profile.password
+            val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                profile = profile
             )
 
             val routerLabel = if (profile.name.isNotBlank() && profile.name != host) {

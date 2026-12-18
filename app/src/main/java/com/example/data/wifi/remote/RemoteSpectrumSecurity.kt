@@ -252,10 +252,6 @@ object PrivateLanHttpClient : LanHttpTransport {
     override fun execute(request: LanHttpRequest): LanHttpResponse {
         val safeHost = PrivateIpGuard.requirePrivateIpv4(request.host)
         val safePort = PrivateIpGuard.requireValidPort(request.port, if (request.useHttps) 443 else 80)
-        val safePath = sanitizeHttpPath(request.path)
-        val safeMethod = request.method.trim().uppercase(Locale.ROOT).also {
-            require(it == "GET" || it == "POST") { "طريقة HTTP غير مدعومة للفحص: $it" }
-        }
 
         val socket: Socket = if (request.useHttps) {
             val sslSocket = SSLSocketFactory.getDefault().createSocket() as SSLSocket
@@ -274,7 +270,32 @@ object PrivateLanHttpClient : LanHttpTransport {
             }
         }
 
+        return executeOverConnectedSocket(
+            request = request,
+            socket = socket,
+            safeHost = safeHost,
+            safePort = safePort
+        )
+    }
+
+    /**
+     * Shared HTTP/1.1 wire exchange over an already-connected [Socket] (either direct LAN
+     * or tunneled via [com.example.data.network.remote.TunneledLanHttpTransport]).
+     * Enforces RFC1918 redirect containment and 2 MB response size cap.
+     */
+    internal fun executeOverConnectedSocket(
+        request: LanHttpRequest,
+        socket: Socket,
+        safeHost: String,
+        safePort: Int
+    ): LanHttpResponse {
+        val safePath = sanitizeHttpPath(request.path)
+        val safeMethod = request.method.trim().uppercase(Locale.ROOT).also {
+            require(it == "GET" || it == "POST") { "طريقة HTTP غير مدعومة للفحص: $it" }
+        }
+
         return socket.use { sock ->
+            sock.soTimeout = request.readTimeoutMs.coerceAtLeast(500)
             val out = sock.getOutputStream()
             val bodyBytes = request.body?.toByteArray(StandardCharsets.UTF_8) ?: ByteArray(0)
             val hostHeader = if ((!request.useHttps && safePort == 80) || (request.useHttps && safePort == 443)) {

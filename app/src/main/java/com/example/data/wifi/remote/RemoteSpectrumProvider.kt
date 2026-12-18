@@ -48,12 +48,19 @@ object RemoteSpectrumProvider {
                 target
             }
 
+            val effectiveTransport = if (httpTransport === PrivateLanHttpClient && mainRouterProfile?.hasCloudRelayConfig == true) {
+                com.example.data.network.remote.MikrotikClientFactory.resolveLanHttpTransport(mainRouterProfile)
+            } else {
+                httpTransport
+            }
+
             val result = when (effectiveTarget.vendor) {
                 DeviceVendorProtocol.MIKROTIK_ROUTEROS -> {
                     MikrotikRemoteSpectrumAdapter.scan(
                         target = effectiveTarget,
                         band = band,
-                        durationMs = 3_500L
+                        durationMs = 3_500L,
+                        mainRouterProfile = mainRouterProfile
                     )
                 }
                 DeviceVendorProtocol.OPENWRT_KASDA -> {
@@ -61,7 +68,7 @@ object RemoteSpectrumProvider {
                         target = effectiveTarget,
                         band = band,
                         mainRouterProfile = mainRouterProfile,
-                        httpTransport = httpTransport
+                        httpTransport = effectiveTransport
                     )
                 }
                 DeviceVendorProtocol.UBIQUITI_AIROS -> {
@@ -69,7 +76,7 @@ object RemoteSpectrumProvider {
                         target = effectiveTarget,
                         band = band,
                         mainRouterProfile = mainRouterProfile,
-                        httpTransport = httpTransport
+                        httpTransport = effectiveTransport
                     )
                 }
                 DeviceVendorProtocol.GENERIC_WEB -> {

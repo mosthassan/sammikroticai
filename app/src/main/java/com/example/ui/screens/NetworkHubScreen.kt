@@ -327,13 +327,14 @@ fun NetworkHubScreen(
                         }
                     },
                     onOpenDeviceInBrowser = { dev ->
-                        val port = if (dev.webManagementPort != 80) ":${dev.webManagementPort}" else ""
-                        val url = "http://${dev.ipAddress}$port"
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                        }.onFailure {
-                            Toast.makeText(context, "تعذر فتح المتصفح للعنوان: $url", Toast.LENGTH_SHORT).show()
-                        }
+                        RemoteDeviceBrowserLauncher.openDevice(
+                            context = context,
+                            deviceName = dev.name,
+                            ipAddress = dev.ipAddress,
+                            webPort = dev.webManagementPort,
+                            username = dev.credentials,
+                            password = dev.password
+                        )
                     }
                 )
                 3 -> NetworkSubnetsTab(

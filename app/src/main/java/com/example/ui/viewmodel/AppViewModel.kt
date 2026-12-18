@@ -927,12 +927,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _routerCloudBackupError.value = null
             _routerCloudBackupStatus.value = "جارٍ سحب إعدادات الراوتر والكروت..."
             try {
-                val client = com.example.data.network.MikrotikApiClient(
-                    host = active.host,
-                    apiPort = active.apiPort,
-                    httpPort = active.webPort,
-                    username = active.username,
-                    password = active.password
+                val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                    profile = active,
+                    context = getApplication()
                 )
                 val exportRes = client.exportRouterConfigurationBackup()
                 if (exportRes.isFailure) {

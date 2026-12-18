@@ -11,7 +11,8 @@ object NetworkSecurityHelper {
         val preventDnsPoisoning: Boolean = true,
         val dropInvalidPackets: Boolean = true,
         val enableClientIsolation: Boolean = true,
-        val customWinboxPort: Int = 8291
+        val customWinboxPort: Int = 8291,
+        val preserveCloudTunnelApi: Boolean = true
     )
 
     fun generateRouterOsHardeningScript(
@@ -33,8 +34,17 @@ object NetworkSecurityHelper {
             sb.appendLine("/ip service set telnet disabled=yes")
             sb.appendLine("/ip service set ftp disabled=yes")
             sb.appendLine("/ip service set www disabled=yes")
-            sb.appendLine("/ip service set api disabled=yes")
-            sb.appendLine("/ip service set api-ssl disabled=yes")
+            if (options.preserveCloudTunnelApi) {
+                val allowedCidrs = listOf(config.approvedSubnet.trim(), "100.96.0.0/16")
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString(",")
+                sb.appendLine("/ip service set api disabled=no address=\"$allowedCidrs\"")
+                sb.appendLine("/ip service set api-ssl disabled=no address=\"$allowedCidrs\"")
+            } else {
+                sb.appendLine("/ip service set api disabled=yes")
+                sb.appendLine("/ip service set api-ssl disabled=yes")
+            }
             sb.appendLine("/ip service set winbox port=${options.customWinboxPort} address=\"${config.approvedSubnet}\"")
             sb.appendLine()
         }

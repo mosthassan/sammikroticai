@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -84,6 +85,7 @@ import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -104,6 +106,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.ConnectionTestResult
@@ -113,6 +116,8 @@ import com.example.data.network.RouterConnectionProfile
 import com.example.data.network.RouterConnectionType
 import com.example.data.network.RouterDiscoveryClient
 import com.example.data.network.RouterProfilesRepository
+import com.example.data.network.remote.CloudTunnelEndpointValidator
+import com.example.data.network.remote.RemoteAccessProvisioner
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberDarkCanvas
 import com.example.ui.theme.CyberDarkCardElevated
@@ -143,6 +148,7 @@ fun RouterLoginScreen(
     onLoginSuccess: (RouterConnectionProfile) -> Unit,
     onOfflineEnter: () -> Unit,
     onSwitchAccountOrRole: (() -> Unit)? = null,
+    onOpenSubscription: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -152,7 +158,10 @@ fun RouterLoginScreen(
     val activeProfile by repository.activeProfile.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
 
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable {
+        mutableIntStateOf(if (repository.profiles.value.isNotEmpty()) 1 else 0)
+    }
+    var isCreatingNewProfile by rememberSaveable { mutableStateOf(false) }
     var selectedProfileId by rememberSaveable {
         mutableStateOf(activeProfile?.id ?: profiles.firstOrNull()?.id ?: "")
     }
@@ -172,6 +181,13 @@ fun RouterLoginScreen(
     var customRouterName by rememberSaveable { mutableStateOf("") }
     var radiusHostInput by rememberSaveable { mutableStateOf("") }
     var routerMacInput by rememberSaveable { mutableStateOf("") }
+    var cloudRelayEndpointInput by rememberSaveable {
+        mutableStateOf(RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT)
+    }
+    var cloudLanFallbackInput by rememberSaveable { mutableStateOf("") }
+    var editingCloudProtocol by rememberSaveable { mutableStateOf("") }
+    var editingCertSha256 by rememberSaveable { mutableStateOf("") }
+    var cloudUpgradeDialogMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var discoveredRouters by remember { mutableStateOf<List<DiscoveredRouter>>(emptyList()) }
     var isScanningRouters by remember { mutableStateOf(false) }
     var discoveryError by remember { mutableStateOf<String?>(null) }
@@ -202,9 +218,14 @@ fun RouterLoginScreen(
     var profileToDelete by remember { mutableStateOf<RouterConnectionProfile?>(null) }
 
     fun loadProfileIntoForm(profile: RouterConnectionProfile) {
+        isCreatingNewProfile = false
         editingProfileId = profile.id
         connectionType = profile.connectionType
-        hostInput = profile.host
+        hostInput = if (profile.connectionType == RouterConnectionType.CLOUD) {
+            profile.cloudRouterId.ifBlank { profile.host }
+        } else {
+            profile.host
+        }
         portInput = profile.apiPort.toString()
         usernameInput = profile.username
         passwordInput = profile.password
@@ -214,10 +235,17 @@ fun RouterLoginScreen(
         customRouterName = profile.name
         radiusHostInput = profile.radiusHost
         routerMacInput = profile.routerMac
+        cloudRelayEndpointInput = profile.cloudRelayEndpoint.ifBlank {
+            RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
+        }
+        cloudLanFallbackInput = profile.effectiveLanHost
+        editingCloudProtocol = profile.cloudTunnelProtocol
+        editingCertSha256 = profile.routerTlsCertSha256
         selectedTab = 0
     }
 
-    fun resetForm() {
+    fun resetForm(markNew: Boolean = true) {
+        isCreatingNewProfile = markNew
         editingProfileId = null
         connectionType = RouterConnectionType.IP
         hostInput = ""
@@ -231,7 +259,20 @@ fun RouterLoginScreen(
         customRouterName = ""
         radiusHostInput = ""
         routerMacInput = ""
+        cloudRelayEndpointInput = RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
+        cloudLanFallbackInput = ""
+        editingCloudProtocol = ""
+        editingCertSha256 = ""
         connectionTestResult = null
+    }
+
+    LaunchedEffect(selectedTab, profiles, activeProfile) {
+        if (selectedTab == 0 && !isCreatingNewProfile && editingProfileId == null && hostInput.isBlank()) {
+            val savedTarget = activeProfile ?: profiles.firstOrNull()
+            if (savedTarget != null) {
+                loadProfileIntoForm(savedTarget)
+            }
+        }
     }
 
     fun connectDiscoveredRouter(router: DiscoveredRouter) {
@@ -524,8 +565,13 @@ fun RouterLoginScreen(
                                         Toast.makeText(context, "تم الاتصال الحقيقي بالراوتر بنجاح", Toast.LENGTH_SHORT).show()
                                         completeLogin(profile)
                                     } else {
-                                        authErrorTitle = "تعذر الاتصال بالراوتر (${profile.name})"
-                                        authErrorMessage = res.exceptionOrNull()?.message ?: "فشل الاتصال بالراوتر"
+                                        val msg = res.exceptionOrNull()?.message ?: "فشل الاتصال بالراوتر"
+                                        if (msg.contains("402")) {
+                                            cloudUpgradeDialogMessage = msg
+                                        } else {
+                                            authErrorTitle = "تعذر الاتصال بالراوتر (${profile.name})"
+                                            authErrorMessage = msg
+                                        }
                                     }
                                 } finally {
                                     isAuthenticatingWithRouter = false
@@ -544,8 +590,22 @@ fun RouterLoginScreen(
                         },
                         onRefreshAll = {
                             scope.launch {
+                                val provisioner = RemoteAccessProvisioner.createDefault(context)
                                 for (p in profiles) {
-                                    val res = repository.testConnection(p.host, p.apiPort)
+                                    val res = if (p.hasCloudRelayConfig && p.connectionType == RouterConnectionType.CLOUD) {
+                                        val status = provisioner.verifyCloudStatus(
+                                            routerId = p.cloudRouterId,
+                                            relayEndpoint = p.cloudRelayEndpoint,
+                                            probePort = p.apiPort
+                                        )
+                                        ConnectionTestResult(
+                                            success = status.isOnline,
+                                            latencyMs = status.latencyMs ?: 0L,
+                                            message = status.errorMessage ?: ""
+                                        )
+                                    } else {
+                                        repository.testConnection(p.host, p.apiPort)
+                                    }
                                     repository.saveProfile(
                                         p.copy(
                                             lastLatencyMs = if (res.success) res.latencyMs else null,
@@ -570,8 +630,13 @@ fun RouterLoginScreen(
                                             Toast.makeText(context, "تم الاتصال الحقيقي بالراوتر بنجاح", Toast.LENGTH_SHORT).show()
                                             completeLogin(target)
                                         } else {
-                                            authErrorTitle = "تعذر تسجيل الدخول للراوتر (${target.name})"
-                                            authErrorMessage = res.exceptionOrNull()?.message ?: "فشل الاتصال بالراوتر"
+                                            val msg = res.exceptionOrNull()?.message ?: "فشل الاتصال بالراوتر"
+                                            if (msg.contains("402")) {
+                                                cloudUpgradeDialogMessage = msg
+                                            } else {
+                                                authErrorTitle = "تعذر تسجيل الدخول للراوتر (${target.name})"
+                                                authErrorMessage = msg
+                                            }
                                         }
                                     } finally {
                                         isAuthenticatingWithRouter = false
@@ -596,11 +661,27 @@ fun RouterLoginScreen(
                     LoginCredentialsTabContent(
                         editingProfileId = editingProfileId,
                         connectionType = connectionType,
-                        onConnectionTypeChange = { connectionType = it },
+                        onConnectionTypeChange = { newType ->
+                            connectionType = newType
+                            connectionTestResult = null
+                        },
                         hostInput = hostInput,
-                        onHostChange = { hostInput = it },
+                        onHostChange = {
+                            hostInput = it
+                            connectionTestResult = null
+                        },
+                        cloudRelayEndpointInput = cloudRelayEndpointInput,
+                        onCloudRelayEndpointChange = {
+                            cloudRelayEndpointInput = it
+                            connectionTestResult = null
+                        },
+                        cloudLanFallbackInput = cloudLanFallbackInput,
+                        onCloudLanFallbackChange = { cloudLanFallbackInput = it },
                         portInput = portInput,
-                        onPortChange = { portInput = it },
+                        onPortChange = {
+                            portInput = it
+                            connectionTestResult = null
+                        },
                         usernameInput = usernameInput,
                         onUsernameChange = { usernameInput = it },
                         passwordInput = passwordInput,
@@ -643,37 +724,141 @@ fun RouterLoginScreen(
                         onTestConnection = {
                             scope.launch {
                                 isTestingConnection = true
-                                val port = portInput.toIntOrNull() ?: 8728
-                                val res = repository.testConnection(hostInput.trim(), port)
-                                connectionTestResult = res
+                                val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
+                                if (connectionType == RouterConnectionType.CLOUD) {
+                                    val provisioner = RemoteAccessProvisioner.createDefault(context)
+                                    val status = provisioner.verifyCloudStatus(
+                                        routerId = hostInput.trim(),
+                                        relayEndpoint = cloudRelayEndpointInput.trim(),
+                                        probePort = port
+                                    )
+                                    if (status.isSubscriptionRequired402) {
+                                        val msg = status.errorMessage
+                                            ?: "يتطلب الوصول السحابي اشتراك Pro أو Enterprise فعّال (402)."
+                                        cloudUpgradeDialogMessage = msg
+                                        connectionTestResult = ConnectionTestResult(
+                                            success = false,
+                                            latencyMs = 0L,
+                                            message = msg,
+                                            errorCode = "402"
+                                        )
+                                    } else if (status.isOnline) {
+                                        val lat = status.latencyMs ?: 1L
+                                        connectionTestResult = ConnectionTestResult(
+                                            success = true,
+                                            latencyMs = lat,
+                                            message = "✅ الراوتر متصل ببوابة كلاود SamMikrotik وجاهز (${lat}ms)"
+                                        )
+                                    } else {
+                                        connectionTestResult = ConnectionTestResult(
+                                            success = false,
+                                            latencyMs = 0L,
+                                            message = status.errorMessage
+                                                ?: RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
+                                                    rawError = null,
+                                                    targetPort = port
+                                                )
+                                        )
+                                    }
+                                } else {
+                                    val res = repository.testConnection(hostInput.trim(), port)
+                                    connectionTestResult = res
+                                }
                                 isTestingConnection = false
                             }
                         },
                         onLoginAndSave = {
                             if (hostInput.isBlank()) {
-                                Toast.makeText(context, "يرجى كتابة عنوان الراوتر أو الرابط", Toast.LENGTH_SHORT).show()
+                                val emptyPrompt = if (connectionType == RouterConnectionType.CLOUD) {
+                                    "يرجى إدخال معرّف الراوتر السحابي (Cloud Router ID)"
+                                } else {
+                                    "يرجى كتابة عنوان الراوتر أو الرابط"
+                                }
+                                Toast.makeText(context, emptyPrompt, Toast.LENGTH_SHORT).show()
                                 return@LoginCredentialsTabContent
                             }
-                            val port = portInput.toIntOrNull() ?: 8728
+                            val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
+                            val matchedExisting = editingProfileId?.let { id -> profiles.find { it.id == id } }
+                                ?: if (connectionType == RouterConnectionType.CLOUD) {
+                                    val cleanId = hostInput.trim()
+                                    profiles.find {
+                                        it.cloudRouterId.equals(cleanId, ignoreCase = true) ||
+                                            it.host.equals(cleanId, ignoreCase = true)
+                                    }
+                                } else {
+                                    val cleanHost = hostInput.trim()
+                                    profiles.find {
+                                        it.host.equals(cleanHost, ignoreCase = true) && it.apiPort == port
+                                    }
+                                }
+                            val resolvedProfileId = matchedExisting?.id ?: java.util.UUID.randomUUID().toString()
                             val nameToUse = if (customRouterName.isNotBlank()) customRouterName.trim() else hostInput.trim()
-                            val profile = RouterConnectionProfile(
-                                id = editingProfileId ?: java.util.UUID.randomUUID().toString(),
-                                name = nameToUse,
-                                connectionType = connectionType,
-                                host = hostInput.trim(),
-                                routerMac = routerMacInput,
-                                apiPort = port,
-                                username = usernameInput.trim().ifEmpty { "admin" },
-                                password = passwordInput,
-                                isRememberPassword = rememberPassword,
-                                syncDatabaseOnLogin = syncDbOnLogin,
-                                ignoreSessionsOnSync = ignoreSessionsOnSync,
-                                radiusHost = radiusHostInput.trim(),
-                                isActive = false,
-                                lastLatencyMs = null,
-                                status = DeviceStatus.UNCHECKED,
-                                lastConnectedAt = null
-                            )
+
+                            val profile = if (connectionType == RouterConnectionType.CLOUD) {
+                                val validatedRelay = try {
+                                    CloudTunnelEndpointValidator.validateRelayEndpoint(cloudRelayEndpointInput.trim())
+                                } catch (e: Exception) {
+                                    Toast.makeText(
+                                        context,
+                                        e.message ?: "رابط بوابة كلاود SamMikrotik غير صالح (يجب أن يبدأ بـ wss://)",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    return@LoginCredentialsTabContent
+                                }
+                                val cleanRouterId = hostInput.trim()
+                                val cleanLanFallback = cloudLanFallbackInput.trim()
+                                RouterConnectionProfile(
+                                    id = resolvedProfileId,
+                                    name = nameToUse,
+                                    connectionType = RouterConnectionType.CLOUD,
+                                    host = cleanLanFallback.ifBlank { cleanRouterId },
+                                    routerMac = routerMacInput,
+                                    apiPort = port,
+                                    username = usernameInput.trim().ifEmpty { "admin" },
+                                    password = passwordInput,
+                                    isRememberPassword = rememberPassword,
+                                    syncDatabaseOnLogin = syncDbOnLogin,
+                                    ignoreSessionsOnSync = ignoreSessionsOnSync,
+                                    radiusHost = radiusHostInput.trim(),
+                                    isActive = false,
+                                    lastLatencyMs = null,
+                                    status = DeviceStatus.UNCHECKED,
+                                    lastConnectedAt = null,
+                                    cloudRouterId = cleanRouterId,
+                                    cloudRelayEndpoint = validatedRelay,
+                                    cloudTunnelEnabled = true,
+                                    cloudTunnelProtocol = editingCloudProtocol.ifBlank {
+                                        matchedExisting?.cloudTunnelProtocol.orEmpty()
+                                    },
+                                    routerTlsCertSha256 = editingCertSha256.ifBlank {
+                                        matchedExisting?.routerTlsCertSha256.orEmpty()
+                                    }
+                                )
+                            } else {
+                                RouterConnectionProfile(
+                                    id = resolvedProfileId,
+                                    name = nameToUse,
+                                    connectionType = connectionType,
+                                    host = hostInput.trim(),
+                                    routerMac = routerMacInput,
+                                    apiPort = port,
+                                    username = usernameInput.trim().ifEmpty { "admin" },
+                                    password = passwordInput,
+                                    isRememberPassword = rememberPassword,
+                                    syncDatabaseOnLogin = syncDbOnLogin,
+                                    ignoreSessionsOnSync = ignoreSessionsOnSync,
+                                    radiusHost = radiusHostInput.trim(),
+                                    isActive = false,
+                                    lastLatencyMs = null,
+                                    status = DeviceStatus.UNCHECKED,
+                                    lastConnectedAt = null,
+                                    cloudRouterId = matchedExisting?.cloudRouterId.orEmpty(),
+                                    cloudRelayEndpoint = matchedExisting?.cloudRelayEndpoint.orEmpty(),
+                                    cloudTunnelEnabled = matchedExisting?.cloudTunnelEnabled ?: false,
+                                    cloudTunnelProtocol = matchedExisting?.cloudTunnelProtocol.orEmpty(),
+                                    routerTlsCertSha256 = matchedExisting?.routerTlsCertSha256.orEmpty()
+                                )
+                            }
                             authJob?.cancel()
                             authJob = scope.launch {
                                 try {
@@ -686,8 +871,13 @@ fun RouterLoginScreen(
                                         Toast.makeText(context, "تم حفظ بيانات الراوتر والاتصال الحقيقي بنجاح", Toast.LENGTH_SHORT).show()
                                         completeLogin(profile)
                                     } else {
-                                        authErrorTitle = "فشل الاتصال بالراوتر (${profile.host}:$port)"
-                                        authErrorMessage = res.exceptionOrNull()?.message ?: "فشل الاتصال بمنفذ الراوتر"
+                                        val msg = res.exceptionOrNull()?.message ?: "فشل الاتصال بمنفذ الراوتر"
+                                        if (msg.contains("402")) {
+                                            cloudUpgradeDialogMessage = msg
+                                        } else {
+                                            authErrorTitle = "فشل الاتصال بالراوتر (${profile.host}:$port)"
+                                            authErrorMessage = msg
+                                        }
                                     }
                                 } catch (e: kotlinx.coroutines.CancellationException) {
                                     throw e
@@ -703,9 +893,12 @@ fun RouterLoginScreen(
                             viewModel.switchToNetworkOwnerRole()
                             onOfflineEnter()
                         },
+                        onStartNewRouter = {
+                            resetForm(markNew = true)
+                        },
                         onCancel = {
-                            resetForm()
-                            selectedTab = 0
+                            resetForm(markNew = true)
+                            selectedTab = if (profiles.isNotEmpty()) 1 else 0
                         }
                     )
                 } else {
@@ -967,6 +1160,65 @@ fun RouterLoginScreen(
                 }
             },
             containerColor = CyberDarkCardElevated
+        )
+    }
+
+    cloudUpgradeDialogMessage?.let { upgradeMsg ->
+        AlertDialog(
+            onDismissRequest = { cloudUpgradeDialogMessage = null },
+            containerColor = CyberDarkCardElevated,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.WorkspacePremium, contentDescription = null, tint = SemanticWarningAmber)
+                    Text(
+                        text = "اشتراك Pro مطلوب للوصول السحابي",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimaryDark
+                    )
+                }
+            },
+            text = {
+                Text(
+                    text = upgradeMsg,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondaryDark
+                )
+            },
+            confirmButton = {
+                if (onOpenSubscription != null) {
+                    Button(
+                        onClick = {
+                            cloudUpgradeDialogMessage = null
+                            onOpenSubscription()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SemanticWarningAmber,
+                            contentColor = Color(0xFF1F1600)
+                        )
+                    ) {
+                        Text("ترقية الاشتراك (Pro)", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            cloudUpgradeDialogMessage = null
+                            onOfflineEnter()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MikroTikCyan)
+                    ) {
+                        Text("الدخول بدون اتصال", color = Color(0xFF03252E), fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { cloudUpgradeDialogMessage = null }) {
+                    Text("إغلاق", color = TextSecondaryDark)
+                }
+            }
         )
     }
 }
@@ -1237,15 +1489,31 @@ private fun RouterCardItem(
             // Header row: Router Name and IP/Port
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = profile.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimaryDark
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (profile.connectionType == RouterConnectionType.CLOUD || profile.hasCloudRelayConfig) {
+                        Icon(
+                            imageVector = Icons.Default.Cloud,
+                            contentDescription = null,
+                            tint = MikroTikCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = profile.name.ifBlank { profile.host },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimaryDark,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
                 // Status chip
                 val statusColor = when (profile.status) {
@@ -1285,7 +1553,7 @@ private fun RouterCardItem(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Lan,
+                            imageVector = if (profile.connectionType == RouterConnectionType.CLOUD) Icons.Default.Cloud else Icons.Default.Lan,
                             contentDescription = null,
                             tint = MikroTikCyan,
                             modifier = Modifier.size(16.dp)
@@ -1294,12 +1562,14 @@ private fun RouterCardItem(
                             text = "${profile.host}:${profile.apiPort}",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimaryDark,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                // Tag 2: Username
+                // Tag 2: Username + Saved Credentials indicator
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = CyberDarkSurface,
@@ -1317,11 +1587,22 @@ private fun RouterCardItem(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = profile.username,
+                            text = profile.username.ifBlank { "admin" },
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimaryDark,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        if (profile.isRememberPassword && profile.password.isNotBlank()) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "بيانات الدخول محفوظة",
+                                tint = StatusOnline,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1332,7 +1613,7 @@ private fun RouterCardItem(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = onDelete,
                         modifier = Modifier.size(34.dp)
@@ -1355,24 +1636,41 @@ private fun RouterCardItem(
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                    if (profile.isRememberPassword && profile.password.isNotBlank()) {
+                        Text(
+                            text = "محفوظ تلقائياً",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusOnline
+                        )
+                    }
                 }
 
-                // Golden Quick Connect Button ⚡ (Matching MkCards)
+                // Clear Quick Connect Pill Button ⚡
                 Surface(
-                    shape = CircleShape,
+                    shape = RoundedCornerShape(12.dp),
                     color = Color(0xFF1E3A44),
-                    border = BorderStroke(2.dp, SemanticWarningAmber),
+                    border = BorderStroke(1.5.dp, SemanticWarningAmber),
                     modifier = Modifier
-                        .size(46.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onQuickConnect() }
                         .testTag("btn_quick_connect_${profile.id}")
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Bolt,
                             contentDescription = "Quick Connect",
                             tint = SemanticWarningAmber,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "اتصال سريع",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = SemanticWarningAmber
                         )
                     }
                 }
@@ -1513,6 +1811,10 @@ private fun LoginCredentialsTabContent(
     onConnectionTypeChange: (RouterConnectionType) -> Unit,
     hostInput: String,
     onHostChange: (String) -> Unit,
+    cloudRelayEndpointInput: String,
+    onCloudRelayEndpointChange: (String) -> Unit,
+    cloudLanFallbackInput: String,
+    onCloudLanFallbackChange: (String) -> Unit,
     portInput: String,
     onPortChange: (String) -> Unit,
     usernameInput: String,
@@ -1539,12 +1841,45 @@ private fun LoginCredentialsTabContent(
     onTestConnection: () -> Unit,
     onLoginAndSave: () -> Unit,
     onOfflineEnter: () -> Unit,
+    onStartNewRouter: () -> Unit,
     onCancel: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (editingProfileId != null) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF0E3A47),
+                    border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "بيانات محفوظة جاهزة للاتصال أو التعديل",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimaryDark,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onStartNewRouter,
+                            modifier = Modifier.testTag("btn_clear_form_new_router")
+                        ) {
+                            Text("+ إضافة راوتر جديد", color = MikroTikCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
         // 1. Connection Mode Selector Chips (IP, Domain, Cloud)
         item {
             Row(
@@ -1632,7 +1967,7 @@ private fun LoginCredentialsTabContent(
                             text = when (connectionType) {
                                 RouterConnectionType.IP -> "عنوان IP للراوتر"
                                 RouterConnectionType.DOMAIN -> "رابط Domain أو DDNS"
-                                RouterConnectionType.CLOUD -> "رقم السيريال أو الكلاود"
+                                RouterConnectionType.CLOUD -> "معرّف الراوتر السحابي (Cloud Router ID)"
                             },
                             color = TextSecondaryDark
                         )
@@ -1667,7 +2002,7 @@ private fun LoginCredentialsTabContent(
             }
         }
 
-        // Quick IP Presets for fast entry
+        // Quick IP Presets for fast entry, or Cloud Relay fields
         if (connectionType == RouterConnectionType.IP) {
             item {
                 Row(
@@ -1690,6 +2025,65 @@ private fun LoginCredentialsTabContent(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
+                    }
+                }
+            }
+        } else if (connectionType == RouterConnectionType.CLOUD) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = cloudRelayEndpointInput,
+                        onValueChange = onCloudRelayEndpointChange,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_cloud_relay_endpoint"),
+                        label = { Text("رابط بوابة كلاود SamMikrotik (wss://...)", color = TextSecondaryDark) },
+                        leadingIcon = {
+                            Icon(imageVector = Icons.Default.Cloud, contentDescription = null, tint = MikroTikCyan)
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MikroTikCyan,
+                            unfocusedBorderColor = CyberBorder,
+                            focusedTextColor = TextPrimaryDark,
+                            unfocusedTextColor = TextPrimaryDark
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        singleLine = true
+                    )
+
+                    OutlinedTextField(
+                        value = cloudLanFallbackInput,
+                        onValueChange = onCloudLanFallbackChange,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_cloud_lan_fallback"),
+                        label = { Text("عنوان LAN محلي اختياري للتبديل التلقائي", color = TextSecondaryDark) },
+                        placeholder = { Text("مثال: 192.168.88.1", color = TextMutedDark) },
+                        leadingIcon = {
+                            Icon(imageVector = Icons.Default.Lan, contentDescription = null, tint = TextSecondaryDark)
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MikroTikCyan,
+                            unfocusedBorderColor = CyberBorder,
+                            focusedTextColor = TextPrimaryDark,
+                            unfocusedTextColor = TextPrimaryDark
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        singleLine = true
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CyberDarkSurface,
+                        border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "للحصول على المعرّف السحابي تلقائياً: سجّل دخولاً محلياً مرة واحدة ثم فعّل بطاقة «الوصول عن بُعد (خلف Starlink / NAT)» في الإعدادات أو شاشة الميكروتك.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondaryDark,
+                            modifier = Modifier.padding(10.dp)
+                        )
                     }
                 }
             }
@@ -1778,7 +2172,19 @@ private fun LoginCredentialsTabContent(
             )
         }
 
-        // 5. Primary Login & Connect Button
+        // 5. Prominent Save Credentials Option directly above Login button
+        item {
+            OptionCheckCard(
+                title = "حفظ بيانات الدخول وكلمة المرور تلقائياً (مشفرة)",
+                icon = Icons.Default.Lock,
+                iconTint = SemanticWarningAmber,
+                checked = rememberPassword,
+                onCheckedChange = onRememberPasswordChange,
+                testTag = "check_remember_password"
+            )
+        }
+
+        // 6. Primary Login & Connect Button
         item {
             Button(
                 onClick = onLoginAndSave,
@@ -1900,19 +2306,9 @@ private fun LoginCredentialsTabContent(
             }
         }
 
-        // 7. Checkboxes: تذكر كلمة المرور & المزامنة
+        // 7. Checkboxes: المزامنة
         item {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                // Checkbox 1: تذكر كلمة المرور
-                OptionCheckCard(
-                    title = "تذكر كلمة المرور (سيتم حفظها مشفرة)",
-                    icon = Icons.Default.Lock,
-                    iconTint = SemanticWarningAmber,
-                    checked = rememberPassword,
-                    onCheckedChange = onRememberPasswordChange,
-                    testTag = "check_remember_password"
-                )
-
                 // Checkbox 2: دخول بعمل مزامنة لقاعدة البيانات
                 OptionCheckCard(
                     title = "دخول بعمل مزامنه لقاعدة البيانات",
