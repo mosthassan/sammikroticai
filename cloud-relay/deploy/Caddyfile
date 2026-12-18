@@ -1,0 +1,21 @@
+{
+	http_port 80
+	https_port 8443
+	admin off
+}
+
+{$RELAY_DOMAIN} {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+	}
+}
+
+{$VPN_DOMAIN} {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+	respond "SamMikrotik SSTP VPN Endpoint" 200
+}

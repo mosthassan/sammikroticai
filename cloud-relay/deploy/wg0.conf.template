@@ -1,0 +1,6 @@
+[Interface]
+Address = 100.96.0.1/16
+ListenPort = 51820
+PrivateKey = __WG_SERVER_PRIVATE_KEY__
+MTU = 1380
+SaveConfig = false

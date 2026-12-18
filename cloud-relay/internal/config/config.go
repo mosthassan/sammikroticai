@@ -1,0 +1,99 @@
+package config
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// DefaultRSAPublicKeyBase64 matches LicenseManager.PUBLIC_KEY_BASE64 in the Android app.
+const DefaultRSAPublicKeyBase64 = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlalzCzzIEGf8zmlwME26" +
+	"Kz48konrtG/E+EYMIb/yLtiMkvMkygaZkZM6lnnFYBJRWs5yNa1EXqy+0RoTXMh0" +
+	"RPaQK03ycqsp6lcsAG+0singND7rCIqtj/vb7rkxwEKAAs3aoVU8S9cV6dElbi5y" +
+	"Rf9pIjxmhsGw7mHb20VFL+jLedzOJwujNGxe9bozGpCe4lZwYVKWNI7QTj/hIsBZ" +
+	"isk4x73vy9qzntp4KheJu5FYjr67ktgFiL0CsNZXRzD7qQs3D2AGU58D8ijn8Cnh" +
+	"RLUKGm5qd3JTgIm1A64wf0xCIEp/DlH+G4UxJAWZ+wc4Re8+1BcS7/mfdlxZKOuZ" +
+	"MQIDAQAB"
+
+type Config struct {
+	ListenAddr                 string
+	PublicRelayEndpoint        string
+	PublicVPNHost              string
+	WGInterface                string
+	WGListenPort               int
+	WGServerPublicKey          string
+	TunnelServerIP             string
+	TunnelSubnetPrefix         string
+	DefaultSocksPort           int
+	FirebaseProjectID          string
+	FirebaseServiceAccountFile string
+	FirebaseServiceAccountJSON string
+	RequireAppCheck            bool
+	EntitlementCacheTTL        time.Duration
+	MaxSessionsPerUser         int
+	SessionMaxKbps             int
+	IdleTimeout                time.Duration
+	StateFile                  string
+	SSTPChapSecretsFile        string
+	EnableWGCLI                bool
+	RSAPublicKeyBase64         string
+}
+
+func LoadFromEnv() Config {
+	return Config{
+		ListenAddr:                 envStr("LISTEN_ADDR", ":8080"),
+		PublicRelayEndpoint:        strings.TrimRight(envStr("PUBLIC_RELAY_ENDPOINT", "wss://relay.example.com"), "/"),
+		PublicVPNHost:              envStr("PUBLIC_VPN_HOST", "vpn.example.com"),
+		WGInterface:                envStr("WG_INTERFACE", "wg0"),
+		WGListenPort:               envInt("WG_LISTEN_PORT", 51820),
+		WGServerPublicKey:          envStr("WG_SERVER_PUBLIC_KEY", ""),
+		TunnelServerIP:             envStr("TUNNEL_SERVER_IP", "100.96.0.1"),
+		TunnelSubnetPrefix:         envStr("TUNNEL_SUBNET_PREFIX", "100.96"),
+		DefaultSocksPort:           envInt("DEFAULT_SOCKS_PORT", 1080),
+		FirebaseProjectID:          envStr("FIREBASE_PROJECT_ID", ""),
+		FirebaseServiceAccountFile: envStr("FIREBASE_SERVICE_ACCOUNT_FILE", ""),
+		FirebaseServiceAccountJSON: envStr("FIREBASE_SERVICE_ACCOUNT_JSON", ""),
+		RequireAppCheck:            envBool("REQUIRE_APP_CHECK", false),
+		EntitlementCacheTTL:        time.Duration(envInt("ENTITLEMENT_CACHE_TTL_SEC", 300)) * time.Second,
+		MaxSessionsPerUser:         envInt("MAX_SESSIONS_PER_USER", 5),
+		SessionMaxKbps:             envInt("SESSION_MAX_KBPS", 2048),
+		IdleTimeout:                time.Duration(envInt("IDLE_TIMEOUT_SEC", 300)) * time.Second,
+		StateFile:                  envStr("STATE_FILE", "/var/lib/sam-relay/routers.json"),
+		SSTPChapSecretsFile:        envStr("SSTP_CHAP_SECRETS_FILE", "/etc/accel-ppp/chap-secrets"),
+		EnableWGCLI:                envBool("ENABLE_WG_CLI", true),
+		RSAPublicKeyBase64:         envStr("RSA_PUBLIC_KEY_BASE64", DefaultRSAPublicKeyBase64),
+	}
+}
+
+func envStr(key, fallback string) string {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	return val
+}
+
+func envInt(key string, fallback int) int {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(val)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func envBool(key string, fallback bool) bool {
+	val := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	switch val {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}

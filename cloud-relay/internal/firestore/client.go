@@ -1,0 +1,297 @@
+package firestore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"sammikrotik/cloud-relay/internal/auth"
+)
+
+var ErrNotFound = errors.New("firestore document not found")
+
+type SubscriptionDoc struct {
+	Tier              string
+	ExpirationEpochMs int64
+	IsActive          bool
+}
+
+type VoucherDoc struct {
+	Tier           string
+	Status         string
+	DurationMonths int
+	UsedByUID      string
+	UsedAtEpochMs  int64
+}
+
+type CloudRouterDoc struct {
+	RouterID            string `json:"routerId"`
+	OwnerUID            string `json:"ownerUid"`
+	RouterName          string `json:"routerName"`
+	Protocol            string `json:"protocol"`
+	TunnelIP            string `json:"tunnelIp"`
+	WGPublicKey         string `json:"wgPublicKey"`
+	SSTPUsername        string `json:"sstpUsername"`
+	SocksPort           int    `json:"socksPort"`
+	RouterTLSCertSHA256 string `json:"routerTlsCertSha256"`
+	UpdatedAtEpochMs    int64  `json:"updatedAtEpochMs"`
+}
+
+type Store interface {
+	GetUserSubscription(ctx context.Context, uid string) (*SubscriptionDoc, error)
+	ListUsedVouchersByUID(ctx context.Context, uid string) ([]VoucherDoc, error)
+	UpsertCloudRouter(ctx context.Context, ownerUID string, doc CloudRouterDoc) error
+	DeleteCloudRouter(ctx context.Context, ownerUID string, routerID string) error
+}
+
+// Client is a pure-Go Firestore REST v1 client backed by GoogleServiceAccountAuth.
+type Client struct {
+	projectID  string
+	auth       *auth.GoogleServiceAccountAuth
+	httpClient *http.Client
+	baseURL    string
+}
+
+func NewClient(serviceAuth *auth.GoogleServiceAccountAuth) *Client {
+	projectID := serviceAuth.ProjectID()
+	return &Client{
+		projectID:  projectID,
+		auth:       serviceAuth,
+		httpClient: &http.Client{Timeout: 8 * time.Second},
+		baseURL:    "https://firestore.googleapis.com/v1",
+	}
+}
+
+func (c *Client) docURL(relPath string) string {
+	cleaned := strings.TrimLeft(relPath, "/")
+	return fmt.Sprintf("%s/projects/%s/databases/(default)/documents/%s", c.baseURL, url.PathEscape(c.projectID), cleaned)
+}
+
+func (c *Client) doAuthedRequest(ctx context.Context, method, targetURL string, payload any) (int, []byte, error) {
+	tok, err := c.auth.AccessToken(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, respBytes, nil
+}
+
+func (c *Client) GetUserSubscription(ctx context.Context, uid string) (*SubscriptionDoc, error) {
+	cleanUID := strings.TrimSpace(uid)
+	if cleanUID == "" {
+		return nil, ErrNotFound
+	}
+	target := c.docURL("users/" + url.PathEscape(cleanUID) + "/subscription/status")
+	status, body, err := c.doAuthedRequest(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, ErrNotFound
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("firestore GetUserSubscription status %d: %s", status, string(body))
+	}
+
+	var doc struct {
+		Fields map[string]fsValue `json:"fields"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+
+	isActive := true
+	if val, ok := doc.Fields["isActive"]; ok && val.BooleanValue != nil {
+		isActive = *val.BooleanValue
+	}
+
+	return &SubscriptionDoc{
+		Tier:              strings.ToUpper(strings.TrimSpace(readString(doc.Fields["tier"]))),
+		ExpirationEpochMs: readInt64(doc.Fields["expirationEpochMs"]),
+		IsActive:          isActive,
+	}, nil
+}
+
+func (c *Client) ListUsedVouchersByUID(ctx context.Context, uid string) ([]VoucherDoc, error) {
+	cleanUID := strings.TrimSpace(uid)
+	if cleanUID == "" {
+		return nil, nil
+	}
+	queryURL := fmt.Sprintf("%s/projects/%s/databases/(default)/documents:runQuery", c.baseURL, url.PathEscape(c.projectID))
+	queryBody := map[string]any{
+		"structuredQuery": map[string]any{
+			"from": []map[string]any{
+				{"collectionId": "activation_vouchers"},
+			},
+			"where": map[string]any{
+				"compositeFilter": map[string]any{
+					"op": "AND",
+					"filters": []map[string]any{
+						{
+							"fieldFilter": map[string]any{
+								"field": map[string]string{"fieldPath": "usedByUid"},
+								"op":    "EQUAL",
+								"value": map[string]string{"stringValue": cleanUID},
+							},
+						},
+						{
+							"fieldFilter": map[string]any{
+								"field": map[string]string{"fieldPath": "status"},
+								"op":    "EQUAL",
+								"value": map[string]string{"stringValue": "USED"},
+							},
+						},
+					},
+				},
+			},
+			"limit": 20,
+		},
+	}
+
+	status, body, err := c.doAuthedRequest(ctx, http.MethodPost, queryURL, queryBody)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("firestore ListUsedVouchersByUID status %d: %s", status, string(body))
+	}
+
+	var rows []struct {
+		Document *struct {
+			Fields map[string]fsValue `json:"fields"`
+		} `json:"document"`
+	}
+	if err := json.Unmarshal(body, &rows); err != nil {
+		return nil, err
+	}
+
+	out := make([]VoucherDoc, 0, len(rows))
+	for _, r := range rows {
+		if r.Document == nil {
+			continue
+		}
+		f := r.Document.Fields
+		months := int(readInt64(f["durationMonths"]))
+		if months <= 0 {
+			months = 1
+		}
+		out = append(out, VoucherDoc{
+			Tier:           strings.ToUpper(strings.TrimSpace(readString(f["tier"]))),
+			Status:         strings.ToUpper(strings.TrimSpace(readString(f["status"]))),
+			DurationMonths: months,
+			UsedByUID:      strings.TrimSpace(readString(f["usedByUid"])),
+			UsedAtEpochMs:  readInt64(f["usedAtEpochMs"]),
+		})
+	}
+	return out, nil
+}
+
+func (c *Client) UpsertCloudRouter(ctx context.Context, ownerUID string, doc CloudRouterDoc) error {
+	cleanUID := strings.TrimSpace(ownerUID)
+	cleanRouterID := strings.TrimSpace(doc.RouterID)
+	if cleanUID == "" || cleanRouterID == "" {
+		return errors.New("ownerUID and routerId are required")
+	}
+	target := c.docURL("users/" + url.PathEscape(cleanUID) + "/cloud_routers/" + url.PathEscape(cleanRouterID))
+	payload := map[string]any{
+		"fields": map[string]any{
+			"routerId":            map[string]string{"stringValue": doc.RouterID},
+			"ownerUid":            map[string]string{"stringValue": doc.OwnerUID},
+			"routerName":          map[string]string{"stringValue": doc.RouterName},
+			"protocol":            map[string]string{"stringValue": doc.Protocol},
+			"tunnelIp":            map[string]string{"stringValue": doc.TunnelIP},
+			"wgPublicKey":         map[string]string{"stringValue": doc.WGPublicKey},
+			"sstpUsername":        map[string]string{"stringValue": doc.SSTPUsername},
+			"socksPort":           map[string]string{"integerValue": strconv.Itoa(doc.SocksPort)},
+			"routerTlsCertSha256": map[string]string{"stringValue": doc.RouterTLSCertSHA256},
+			"updatedAtEpochMs":    map[string]string{"integerValue": strconv.FormatInt(doc.UpdatedAtEpochMs, 10)},
+		},
+	}
+
+	status, body, err := c.doAuthedRequest(ctx, http.MethodPatch, target, payload)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("firestore UpsertCloudRouter status %d: %s", status, string(body))
+	}
+	return nil
+}
+
+func (c *Client) DeleteCloudRouter(ctx context.Context, ownerUID string, routerID string) error {
+	cleanUID := strings.TrimSpace(ownerUID)
+	cleanRouterID := strings.TrimSpace(routerID)
+	if cleanUID == "" || cleanRouterID == "" {
+		return nil
+	}
+	target := c.docURL("users/" + url.PathEscape(cleanUID) + "/cloud_routers/" + url.PathEscape(cleanRouterID))
+	status, body, err := c.doAuthedRequest(ctx, http.MethodDelete, target, nil)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound || (status >= 200 && status < 300) {
+		return nil
+	}
+	return fmt.Errorf("firestore DeleteCloudRouter status %d: %s", status, string(body))
+}
+
+type fsValue struct {
+	StringValue  *string `json:"stringValue"`
+	IntegerValue *string `json:"integerValue"`
+	DoubleValue  *float64 `json:"doubleValue"`
+	BooleanValue *bool   `json:"booleanValue"`
+}
+
+func readString(v fsValue) string {
+	if v.StringValue != nil {
+		return *v.StringValue
+	}
+	return ""
+}
+
+func readInt64(v fsValue) int64 {
+	if v.IntegerValue != nil {
+		parsed, err := strconv.ParseInt(*v.IntegerValue, 10, 64)
+		if err == nil {
+			return parsed
+		}
+	}
+	if v.DoubleValue != nil {
+		return int64(*v.DoubleValue)
+	}
+	return 0
+}

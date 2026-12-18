@@ -1,0 +1,70 @@
+services:
+  sam-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sam-relay
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    env_file:
+      - .env
+    volumes:
+      - relay_state:/var/lib/sam-relay
+      - accel_secrets:/etc/accel-ppp
+      - ./secrets:/run/secrets:ro
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: sam-caddy
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - sam-relay
+
+  accel-ppp:
+    image: debian:bookworm-slim
+    container_name: sam-accel-ppp
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        apt-get update &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends accel-ppp ppp ca-certificates &&
+        mkdir -p /var/log/accel-ppp /run/accel-ppp &&
+        exec accel-pppd -c /etc/accel-ppp/accel-ppp.conf
+    volumes:
+      - ./deploy/accel-ppp.conf:/etc/accel-ppp/accel-ppp.conf:ro
+      - accel_secrets:/etc/accel-ppp
+      - ./certs:/etc/ssl/sam-vpn:ro
+
+  nginx-sni:
+    image: nginx:1.27-alpine
+    container_name: sam-nginx-sni
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    command: ["/bin/sh", "-c", "envsubst '$$RELAY_DOMAIN $$VPN_DOMAIN' < /etc/nginx/templates/nginx-sni.conf > /etc/nginx/nginx.conf && exec nginx -g 'daemon off;'"]
+    volumes:
+      - ./deploy/nginx-sni.conf:/etc/nginx/templates/nginx-sni.conf:ro
+    depends_on:
+      - sam-relay
+      - caddy
+      - accel-ppp
+
+volumes:
+  relay_state:
+  accel_secrets:
+  caddy_data:
+  caddy_config:
