@@ -312,6 +312,8 @@ class SmartAutoRouteResolver(
         tlsUnwrapLan: Boolean,
         reasonArabic: String
     ): ResolvedRouterRoute {
+        val applyRouterSslPin = targetHost.equals(CloudTunnelTarget.ROUTER_SELF_HOST, ignoreCase = true) &&
+            targetPort == API_SSL_PORT
         return ResolvedRouterRoute(
             kind = ResolvedRouteKind.CLOUD_RELAY,
             host = profile.host.trim(),
@@ -322,13 +324,14 @@ class SmartAutoRouteResolver(
                 targetHost = targetHost,
                 targetPort = targetPort,
                 tlsUnwrapLan = tlsUnwrapLan,
-                routerTlsCertSha256 = profile.routerTlsCertSha256.trim()
+                routerTlsCertSha256 = if (applyRouterSslPin) profile.routerTlsCertSha256.trim() else ""
             ),
             reasonArabic = reasonArabic
         )
     }
 
     companion object {
+        const val API_SSL_PORT = 8729
         const val LAN_PROBE_TIMEOUT_MS = 1_200
         const val DEFAULT_CACHE_TTL_MS = 60_000L
 

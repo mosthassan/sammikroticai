@@ -500,15 +500,31 @@ class WebSocketTunnelSocket(
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             val httpCode = response?.code
-            val serverBody = runCatching { response?.body?.string()?.take(200) }.getOrNull().orEmpty()
+            val rawServerBody = runCatching { response?.body?.string()?.take(320) }.getOrNull().orEmpty()
+            val sanitizedBody = RemoteSecretSanitizer.redactSecrets(
+                rawText = RemoteAccessProvisioner.parseServerErrorMessage(rawServerBody).orEmpty(),
+                sensitiveTokens = cachedAuthTokens,
+                redactIpAddresses = false
+            )
+            val sanitizedExceptionMsg = sanitizeMessage(t, "")
             val detail = when (httpCode) {
                 401, 403 -> "رفضت البوابة السحابية المصادقة ($httpCode): تحقق من تسجيل الدخول وصلاحية الحساب."
                 402 -> "يتطلب الوصول السحابي اشتراك Pro أو Cloud ساري المفعول ($httpCode)."
                 404 -> "الراوتر غير مسجل أو غير متصل حالياً بالنفق السحابي (404)."
-                502, 503, 504 -> "الراوتر غير متاح عبر النفق السحابي حالياً ($httpCode)."
+                502, 503, 504 -> RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
+                    rawError = sanitizedBody.ifBlank { sanitizedExceptionMsg },
+                    httpCode = httpCode,
+                    targetPort = target.targetPort
+                )
                 else -> {
-                    val base = sanitizeMessage(t, "انقطع الاتصال بالنفق السحابي.")
-                    if (serverBody.isNotBlank()) "$base ($serverBody)" else base
+                    val combined = listOf(sanitizedExceptionMsg, sanitizedBody)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                    RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
+                        rawError = combined.ifBlank { "انقطع الاتصال بالنفق السحابي." },
+                        httpCode = httpCode,
+                        targetPort = target.targetPort
+                    )
                 }
             }
             val ioEx = if (t is SocketTimeoutException) {

@@ -81,7 +81,8 @@ sealed class CloudProvisioningResult {
         val pairResponse: CloudPairResponse,
         val routerOsVersion: String,
         val isCloudOnlineNow: Boolean,
-        val cloudLatencyMs: Long?
+        val cloudLatencyMs: Long?,
+        val cloudStatusError: String? = null
     ) : CloudProvisioningResult()
 
     data class SubscriptionRequired402(
@@ -339,7 +340,7 @@ class RemoteAccessProvisioner(
 
         // Step 6: Immediate cloud readiness check (retry briefly while WireGuard/SSTP completes handshake)
         onStep(CloudProvisioningStep.VERIFYING_CLOUD_CONNECTION)
-        val probePort = if (prepared.apiSslCertSha256.isNotBlank()) API_SSL_PORT else profile.apiPort
+        val probePort = profile.apiPort.takeIf { it in 1..65535 } ?: DEFAULT_CLOUD_API_PORT
         var lastStatus = verifyCloudStatus(
             routerId = pairResponse.routerId,
             relayEndpoint = effectiveWsRelay,
@@ -361,14 +362,15 @@ class RemoteAccessProvisioner(
             pairResponse = pairResponse,
             routerOsVersion = prepared.routerOsVersion,
             isCloudOnlineNow = lastStatus.isOnline,
-            cloudLatencyMs = lastStatus.latencyMs
+            cloudLatencyMs = lastStatus.latencyMs,
+            cloudStatusError = if (lastStatus.isOnline) null else lastStatus.errorMessage
         )
     }
 
     suspend fun verifyCloudStatus(
         routerId: String,
         relayEndpoint: String,
-        probePort: Int = API_SSL_PORT
+        probePort: Int = DEFAULT_CLOUD_API_PORT
     ): CloudRouterStatusResult = withContext(Dispatchers.IO) {
         val cleanId = routerId.trim()
         if (cleanId.isBlank()) {
@@ -394,7 +396,7 @@ class RemoteAccessProvisioner(
             )
         }
         val encodedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
-        val safePort = probePort.takeIf { it in 1..65535 } ?: API_SSL_PORT
+        val safePort = probePort.takeIf { it in 1..65535 } ?: DEFAULT_CLOUD_API_PORT
         val resp = try {
             executeAuthenticatedJsonRequest(
                 method = "GET",
@@ -410,7 +412,10 @@ class RemoteAccessProvisioner(
                 protocol = "",
                 isOnline = false,
                 latencyMs = null,
-                errorMessage = e.message ?: "تعذر فحص حالة النفق السحابي."
+                errorMessage = formatCloudTunnelErrorArabic(
+                    rawError = e.message,
+                    targetPort = safePort
+                )
             )
         }
 
@@ -421,25 +426,32 @@ class RemoteAccessProvisioner(
                 protocol = "",
                 isOnline = false,
                 latencyMs = null,
-                errorMessage = if (resp.code == 402) {
-                    parseServerErrorMessage(resp.body)
-                        ?: "يتطلب الوصول السحابي اشتراك Pro أو Enterprise فعّال."
-                } else {
-                    parseServerErrorMessage(resp.body) ?: "فشل فحص الحالة (${resp.code})."
-                },
+                errorMessage = formatCloudTunnelErrorArabic(
+                    rawError = parseServerErrorMessage(resp.body),
+                    httpCode = resp.code,
+                    targetPort = safePort
+                ),
                 isSubscriptionRequired402 = resp.code == 402
             )
             is HttpApiResponse.Ok -> {
                 val obj = runCatching { JSONObject(resp.body) }.getOrNull() ?: JSONObject()
                 val online = obj.optBoolean("isOnline", false)
                 val latency = if (obj.has("latencyMs") && !obj.isNull("latencyMs")) obj.optLong("latencyMs") else null
+                val rawErr = obj.optString("error").takeIf { it.isNotBlank() }
                 CloudRouterStatusResult(
                     routerId = obj.optString("routerId", cleanId),
                     tunnelIp = obj.optString("tunnelIp", ""),
                     protocol = obj.optString("protocol", ""),
                     isOnline = online,
                     latencyMs = latency,
-                    errorMessage = obj.optString("error").takeIf { it.isNotBlank() }
+                    errorMessage = if (online) {
+                        null
+                    } else {
+                        formatCloudTunnelErrorArabic(
+                            rawError = rawErr,
+                            targetPort = safePort
+                        )
+                    }
                 )
             }
         }
@@ -651,12 +663,16 @@ class RemoteAccessProvisioner(
 
         when (protocol) {
             CloudTunnelProtocol.WIREGUARD -> {
+                val serverPubKey = pair.wgServerPublicKey.trim()
+                require(serverPubKey.isNotBlank() && serverPubKey != "REPLACE_WITH_WG_PUBLIC_KEY") {
+                    "مفتاح WireGuard العام للخادم السحابي غير مهيأ على البوابة."
+                }
                 removeByComment(execute, "/interface/wireguard/peers", setOf(COMMENT_PEER))
                 execute(
                     listOf(
                         "/interface/wireguard/peers/add",
                         "=interface=$TUNNEL_INTERFACE_NAME",
-                        "=public-key=${pair.wgServerPublicKey}",
+                        "=public-key=$serverPubKey",
                         "=endpoint-address=${pair.vpnHost}",
                         "=endpoint-port=${pair.wgListenPort}",
                         "=allowed-address=$srvIp/32",
@@ -700,6 +716,9 @@ class RemoteAccessProvisioner(
                 )
             }
         }
+
+        // Ensure RouterOS API service is enabled on port 8728 (and allow tunnel server IP if address list is restricted)
+        ensureRouterApiServiceEnabled(execute, srvIp)
 
         // Strict firewall isolation: ONLY allow 8728, 8729, and socksPort from 100.96.0.1/32
         removeByComment(
@@ -828,6 +847,33 @@ class RemoteAccessProvisioner(
         )
     }
 
+    private fun ensureRouterApiServiceEnabled(
+        execute: (List<String>) -> List<Map<String, String>>,
+        tunnelServerIp: String
+    ) {
+        runCatching {
+            val rows = execute(listOf("/ip/service/print", "?=name=api"))
+            val apiRow = rows.firstOrNull() ?: return@runCatching
+            val apiId = apiRow[".id"].orEmpty()
+            if (apiId.isBlank()) return@runCatching
+
+            val cmd = mutableListOf(
+                "/ip/service/set",
+                "=.id=$apiId",
+                "=disabled=no",
+                "=port=$DEFAULT_CLOUD_API_PORT"
+            )
+            val existingAddr = apiRow["address"].orEmpty().trim()
+            if (existingAddr.isNotBlank() &&
+                !existingAddr.contains(tunnelServerIp) &&
+                !existingAddr.contains("100.96.0.0/16")
+            ) {
+                cmd.add("=address=$existingAddr,$tunnelServerIp/32")
+            }
+            execute(cmd)
+        }
+    }
+
     private fun cleanupRouterTunnelConfiguration(
         execute: (List<String>) -> List<Map<String, String>>
     ) {
@@ -869,7 +915,8 @@ class RemoteAccessProvisioner(
     }
 
     companion object {
-        const val DEFAULT_CLOUD_RELAY_ENDPOINT = "wss://relay.sammikrotik.com"
+        const val DEFAULT_CLOUD_RELAY_ENDPOINT = "wss://relay.samtecai.com"
+        const val DEFAULT_CLOUD_API_PORT = 8728
         const val DEFAULT_TUNNEL_SERVER_IP = "100.96.0.1"
         const val DEFAULT_SOCKS_PORT = 1080
         const val API_SSL_PORT = 8729
@@ -971,10 +1018,48 @@ class RemoteAccessProvisioner(
             )
         }
 
-        private fun parseServerErrorMessage(rawBody: String): String? {
+        internal fun parseServerErrorMessage(rawBody: String): String? {
             if (rawBody.isBlank()) return null
             val parsed = runCatching { JSONObject(rawBody).optString("error") }.getOrNull()
-            return parsed?.takeIf { it.isNotBlank() }
+            return parsed?.takeIf { it.isNotBlank() } ?: rawBody.trim().take(220)
+        }
+
+        fun formatCloudTunnelErrorArabic(
+            rawError: String?,
+            httpCode: Int? = null,
+            targetPort: Int = DEFAULT_CLOUD_API_PORT
+        ): String {
+            val cleanRaw = rawError.orEmpty().trim()
+            val lower = cleanRaw.lowercase(Locale.ROOT)
+            return when {
+                lower.contains("no route to host") ||
+                    lower.contains("host is unreachable") ||
+                    lower.contains("network is unreachable") ||
+                    lower.contains("no route") -> {
+                    "نفق WireGuard غير مستجيب حالياً (no route to host). تأكد من اتصال الراوتر بالإنترنت، وصحة المفتاح العام للسيرفر، وتفعيل واجهة sam_cloud مع persistent-keepalive=25s."
+                }
+                lower.contains("connection refused") -> {
+                    "نفق WireGuard متصل لكن منفذ API ($targetPort) مرفوض (connection refused). تأكد من تفعيل /ip service set api disabled=no port=$targetPort والسماح بالمنفذ في الجدار الناري لواجهة sam_cloud."
+                }
+                lower.contains("deadline exceeded") ||
+                    lower.contains("i/o timeout") ||
+                    lower.contains("timed out") -> {
+                    "نفق WireGuard غير مستجيب حالياً (انتهت مهلة الوصول إلى الراوتر عبر النفق). تحقق من اتصال الإنترنت في الراوتر ومنفذ UDP 51820."
+                }
+                httpCode == 402 -> cleanRaw.ifBlank {
+                    "يتطلب الوصول السحابي اشتراك Pro أو Enterprise ساري المفعول (402)."
+                }
+                httpCode == 401 || httpCode == 403 ->
+                    "رفضت البوابة السحابية المصادقة ($httpCode): تحقق من تسجيل الدخول وصلاحية الحساب."
+                httpCode == 404 ->
+                    "الراوتر غير مسجل أو غير متصل حالياً بالنفق السحابي (404)."
+                httpCode in listOf(502, 503, 504) -> {
+                    val detailSuffix = if (cleanRaw.isNotBlank()) "\n($cleanRaw)" else ""
+                    "نفق WireGuard / الراوتر غير مستجيب حالياً عبر البوابة السحابية ($httpCode).$detailSuffix"
+                }
+                cleanRaw.isNotBlank() -> cleanRaw
+                else -> "نفق WireGuard غير مستجيب حالياً. تأكد من اتصال الراوتر بالإنترنت وتفعيل واجهة sam_cloud."
+            }
         }
     }
 }

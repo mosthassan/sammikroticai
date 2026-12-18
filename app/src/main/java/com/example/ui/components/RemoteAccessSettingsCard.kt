@@ -321,7 +321,8 @@ fun RemoteAccessSettingsCard(
                                     isVerifying = true
                                     errorMessage = null
                                     statusMessage = null
-                                    val probePort = if (activeRouter.routerTlsCertSha256.isNotBlank()) 8729 else activeRouter.apiPort
+                                    val probePort = activeRouter.apiPort.takeIf { it in 1..65535 }
+                                        ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
                                     val status = provisioner.verifyCloudStatus(
                                         routerId = activeRouter.cloudRouterId,
                                         relayEndpoint = activeRouter.cloudRelayEndpoint,
@@ -333,10 +334,13 @@ fun RemoteAccessSettingsCard(
                                             ?: "يتطلب الوصول السحابي اشتراك Pro أو Enterprise فعّال."
                                     } else if (status.isOnline) {
                                         val latText = status.latencyMs?.let { " (${it}ms)" }.orEmpty()
-                                        statusMessage = "الاتصال السحابي بالراوتر نشط وجاهز$latText"
+                                        statusMessage = "✅ الاتصال السحابي بالراوتر نشط وجاهز$latText"
                                     } else {
                                         errorMessage = status.errorMessage
-                                            ?: "الراوتر مسجّل لكنه غير متصل بالبوابة حالياً. تأكد من توفر إنترنت في الراوتر."
+                                            ?: RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
+                                                rawError = null,
+                                                targetPort = probePort
+                                            )
                                     }
                                 }
                             },
@@ -440,12 +444,19 @@ fun RemoteAccessSettingsCard(
                                 when (result) {
                                     is CloudProvisioningResult.Success -> {
                                         val proto = CloudTunnelProtocol.fromWire(result.pairResponse.protocol).labelArabic
-                                        val liveNote = if (result.isCloudOnlineNow) {
-                                            "النفق نشط الآن (${result.cloudLatencyMs ?: "--"}ms)"
+                                        if (result.isCloudOnlineNow) {
+                                            statusMessage = "✅ تم التفعيل بنجاح ($proto) — النفق نشط الآن (${result.cloudLatencyMs ?: "--"}ms)"
+                                            errorMessage = null
                                         } else {
-                                            "تم حفظ الإعدادات؛ قد يستغرق ظهور النفق بضع ثوانٍ."
+                                            statusMessage = null
+                                            val detail = result.cloudStatusError
+                                                ?: RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
+                                                    rawError = null,
+                                                    targetPort = activeRouter.apiPort.takeIf { it in 1..65535 }
+                                                        ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
+                                                )
+                                            errorMessage = "تم حفظ الإعدادات وتطبيق أوامر الراوتر ($proto)، لكن النفق غير مستجيب حتى الآن:\n$detail"
                                         }
-                                        statusMessage = "✅ تم التفعيل بنجاح ($proto) — $liveNote"
                                     }
                                     is CloudProvisioningResult.SubscriptionRequired402 -> {
                                         upgradePromptMessage = result.messageArabic

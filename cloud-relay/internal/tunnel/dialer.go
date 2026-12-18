@@ -68,9 +68,12 @@ func DialTarget(
 		}
 	}
 
-	effectivePin := strings.TrimSpace(certSha256)
-	if effectivePin == "" && isSelf && targetPort == 8729 {
-		effectivePin = strings.TrimSpace(router.RouterTLSCertSHA256)
+	effectivePin := ""
+	if isSelf && targetPort == 8729 {
+		effectivePin = strings.TrimSpace(certSha256)
+		if effectivePin == "" {
+			effectivePin = strings.TrimSpace(router.RouterTLSCertSHA256)
+		}
 	}
 
 	if tlsUnwrapLan || effectivePin != "" {

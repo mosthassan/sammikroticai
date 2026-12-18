@@ -136,6 +136,17 @@ func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 	if pairResp["tunnelIp"] != "100.96.0.10" {
 		t.Fatalf("expected first allocated tunnelIp 100.96.0.10, got %v", pairResp["tunnelIp"])
 	}
+	script, _ := pairResp["routerOsScript"].(string)
+	for _, needle := range []string{
+		"public-key=\"SRV_PUB_KEY\"",
+		"persistent-keepalive=25s",
+		"dst-port=8728,8729,1080",
+		"/ip service set api disabled=no port=8728",
+	} {
+		if !bytes.Contains([]byte(script), []byte(needle)) {
+			t.Fatalf("expected routerOsScript to contain %q, got:\n%s", needle, script)
+		}
+	}
 
 	// 3. Another user cannot access r-pro-1 (403 Forbidden)
 	reqCross := httptest.NewRequest(http.MethodGet, "/v1/tunnel/r-pro-1?targetHost=ROUTER_SELF&targetPort=8729", nil)

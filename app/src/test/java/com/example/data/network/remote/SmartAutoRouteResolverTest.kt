@@ -151,4 +151,24 @@ class SmartAutoRouteResolverTest {
         assertEquals("10.0.0.1", route.host)
         assertNull(route.cloudTarget)
     }
+
+    @Test
+    fun `routerTlsCertSha256 is skipped on plain API port 8728 and applied only on api-ssl 8729`() {
+        val resolver = SmartAutoRouteResolver(
+            transportDetector = { NetworkTransportKind.CELLULAR_ONLY to "cell_1" },
+            lanProber = { _, _, _ -> false }
+        )
+        val pinnedProfile = cloudEnabledLanProfile.copy(
+            apiPort = 8728,
+            routerTlsCertSha256 = "deadbeef".repeat(8)
+        )
+
+        val plainRoute = resolver.resolveForRouter(pinnedProfile, targetPortOverride = 8728)
+        assertEquals(ResolvedRouteKind.CLOUD_RELAY, plainRoute.kind)
+        assertEquals("", plainRoute.cloudTarget?.routerTlsCertSha256)
+
+        val sslRoute = resolver.resolveForRouter(pinnedProfile, targetPortOverride = 8729)
+        assertEquals(ResolvedRouteKind.CLOUD_RELAY, sslRoute.kind)
+        assertEquals("deadbeef".repeat(8), sslRoute.cloudTarget?.routerTlsCertSha256)
+    }
 }

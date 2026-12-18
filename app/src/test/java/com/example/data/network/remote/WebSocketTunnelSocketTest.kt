@@ -3,6 +3,7 @@ package com.example.data.network.remote
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
@@ -270,6 +271,44 @@ class WebSocketTunnelSocketTest {
             val msg = ex.message.orEmpty()
             assertFalse("Token leaked in error message: $msg", msg.contains(secretJwt))
             assertTrue(msg.contains("<REDACTED>"))
+        }
+    }
+
+    @Test
+    fun `translates 502 no route to host body into clear WireGuard unresponsive message`() {
+        val factory = WebSocket.Factory { req, listener ->
+            val fakeWs = FakeWebSocket()
+            val badGateway = Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(502)
+                .message("Bad Gateway")
+                .body(
+                    """{"code":502,"error":"tunnel target unreachable: dial router 100.96.0.10:8728: connect: no route to host"}"""
+                        .toResponseBody(null)
+                )
+                .build()
+            listener.onFailure(fakeWs, IOException("502 Bad Gateway"), badGateway)
+            fakeWs
+        }
+
+        val socket = WebSocketTunnelSocket(
+            target = CloudTunnelTarget(
+                routerId = "r-wg",
+                relayEndpoint = "wss://relay.samtecai.com",
+                targetPort = 8728
+            ),
+            authProvider = { CloudTunnelAuthHeaders() },
+            webSocketFactory = factory
+        )
+
+        try {
+            socket.connectBlocking()
+            fail("Expected IOException")
+        } catch (ex: IOException) {
+            val msg = ex.message.orEmpty()
+            assertTrue("Expected WireGuard hint in: $msg", msg.contains("WireGuard"))
+            assertTrue("Expected no route to host in: $msg", msg.contains("no route to host"))
         }
     }
 

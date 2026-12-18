@@ -648,22 +648,24 @@ fun RouterLoginScreen(
                         onConnectionTypeChange = { newType ->
                             connectionType = newType
                             connectionTestResult = null
-                            if (editingProfileId == null) {
-                                if (newType == RouterConnectionType.CLOUD && portInput == "8728") {
-                                    portInput = "8729"
-                                } else if (newType != RouterConnectionType.CLOUD && portInput == "8729") {
-                                    portInput = "8728"
-                                }
-                            }
                         },
                         hostInput = hostInput,
-                        onHostChange = { hostInput = it },
+                        onHostChange = {
+                            hostInput = it
+                            connectionTestResult = null
+                        },
                         cloudRelayEndpointInput = cloudRelayEndpointInput,
-                        onCloudRelayEndpointChange = { cloudRelayEndpointInput = it },
+                        onCloudRelayEndpointChange = {
+                            cloudRelayEndpointInput = it
+                            connectionTestResult = null
+                        },
                         cloudLanFallbackInput = cloudLanFallbackInput,
                         onCloudLanFallbackChange = { cloudLanFallbackInput = it },
                         portInput = portInput,
-                        onPortChange = { portInput = it },
+                        onPortChange = {
+                            portInput = it
+                            connectionTestResult = null
+                        },
                         usernameInput = usernameInput,
                         onUsernameChange = { usernameInput = it },
                         passwordInput = passwordInput,
@@ -706,7 +708,7 @@ fun RouterLoginScreen(
                         onTestConnection = {
                             scope.launch {
                                 isTestingConnection = true
-                                val port = portInput.toIntOrNull() ?: if (connectionType == RouterConnectionType.CLOUD) 8729 else 8728
+                                val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
                                 if (connectionType == RouterConnectionType.CLOUD) {
                                     val provisioner = RemoteAccessProvisioner.createDefault(context)
                                     val status = provisioner.verifyCloudStatus(
@@ -736,7 +738,10 @@ fun RouterLoginScreen(
                                             success = false,
                                             latencyMs = 0L,
                                             message = status.errorMessage
-                                                ?: "الراوتر غير متصل حالياً بالنفق السحابي أو لم يتم إقرانه بعد."
+                                                ?: RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
+                                                    rawError = null,
+                                                    targetPort = port
+                                                )
                                         )
                                     }
                                 } else {
@@ -756,7 +761,7 @@ fun RouterLoginScreen(
                                 Toast.makeText(context, emptyPrompt, Toast.LENGTH_SHORT).show()
                                 return@LoginCredentialsTabContent
                             }
-                            val port = portInput.toIntOrNull() ?: if (connectionType == RouterConnectionType.CLOUD) 8729 else 8728
+                            val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
                             val existingProfile = editingProfileId?.let { id -> profiles.find { it.id == id } }
                             val nameToUse = if (customRouterName.isNotBlank()) customRouterName.trim() else hostInput.trim()
 

@@ -135,7 +135,13 @@ class RemoteAccessProvisionerTest {
                         emptyList()
                     }
                 }
-                "/ip/service/print" -> listOf(mapOf(".id" to "*A", "name" to "api-ssl", "certificate" to "none"))
+                "/ip/service/print" -> {
+                    if (cmd.contains("?=name=api")) {
+                        listOf(mapOf(".id" to "*B", "name" to "api", "disabled" to "true", "port" to "8728", "address" to ""))
+                    } else {
+                        listOf(mapOf(".id" to "*A", "name" to "api-ssl", "certificate" to "none"))
+                    }
+                }
                 "/certificate/print" -> {
                     if (routerCommands.any { it.firstOrNull() == "/certificate/add" }) {
                         listOf(mapOf("name" to "sam_cloud_api_ssl", "fingerprint" to sampleCertSha.uppercase()))
@@ -155,8 +161,8 @@ class RemoteAccessProvisionerTest {
                     put("protocol", "WIREGUARD")
                     put("tunnelIp", "100.96.0.5")
                     put("tunnelServerIp", "100.96.0.1")
-                    put("relayEndpoint", "wss://relay.sammikrotik.com")
-                    put("vpnHost", "vpn.sammikrotik.com")
+                    put("relayEndpoint", RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT)
+                    put("vpnHost", "vpn.samtecai.com")
                     put("wgListenPort", 51820)
                     put("wgServerPublicKey", "WG_SERVER_PUB_KEY==")
                     put("socksPort", 1080)
@@ -186,10 +192,13 @@ class RemoteAccessProvisionerTest {
             delayFn = { }
         )
 
+        assertEquals("wss://relay.samtecai.com", RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT)
+        assertEquals(8728, RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT)
+
         val stepsSeen = mutableListOf<CloudProvisioningStep>()
         val result = provisioner.provisionOneClick(
             profile = initialProfile,
-            relayEndpoint = "wss://relay.sammikrotik.com",
+            relayEndpoint = RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT,
             profilesRepository = repo,
             onStep = { stepsSeen.add(it) }
         )
@@ -235,16 +244,26 @@ class RemoteAccessProvisionerTest {
                 it.contains("=version=5")
         })
         assertTrue(routerCommands.any {
+            it.firstOrNull() == "/ip/service/set" &&
+                it.contains("=.id=*B") &&
+                it.contains("=disabled=no") &&
+                it.contains("=port=8728")
+        })
+        assertTrue(routerCommands.any {
             it.firstOrNull() == "/ip/firewall/nat/add" &&
                 it.contains("=src-address=100.96.0.1/32") &&
                 it.contains("=action=masquerade")
         })
 
+        // Status probe must default to port 8728 (not 8729)
+        val statusCall = httpCalls.first { it.path == "/v1/routers/router-v7-01/status" }
+        assertTrue(statusCall.query.contains("port=8728"))
+
         // Verify persisted encrypted profile
         val reloaded = repo.reloadFromDisk()!!
         assertTrue(reloaded.hasCloudRelayConfig)
         assertEquals("router-v7-01", reloaded.cloudRouterId)
-        assertEquals("wss://relay.sammikrotik.com", reloaded.cloudRelayEndpoint)
+        assertEquals("wss://relay.samtecai.com", reloaded.cloudRelayEndpoint)
         assertEquals("WIREGUARD", reloaded.cloudTunnelProtocol)
         assertEquals(sampleCertSha, reloaded.routerTlsCertSha256)
         assertEquals("SecretRouterPassword!", reloaded.password)
@@ -473,5 +492,98 @@ class RemoteAccessProvisionerTest {
         assertTrue(routerCommands.any { it.firstOrNull() == "/ip/firewall/nat/remove" && it.contains("=.id=*2") })
         assertTrue(metadataSyncer.deleted.contains("router-unpair-01"))
         assertNull(metadataSyncer.upserted["router-unpair-01"])
+    }
+
+    @Test
+    fun `verifyCloudStatus translates no route to host into clear WireGuard unresponsive error`() = runBlocking {
+        val httpCalls = mutableListOf<RecordedHttpCall>()
+        val httpClient = buildMockHttpClient(httpCalls) {
+            200 to """{"routerId":"r-wg-down","tunnelIp":"100.96.0.10","protocol":"WIREGUARD","isOnline":false,"error":"dial router 100.96.0.10:8728: connect: no route to host"}"""
+        }
+
+        val provisioner = RemoteAccessProvisioner(
+            httpClient = httpClient,
+            authProvider = testAuthProvider,
+            routerSessionRunner = fakeRouterSession { emptyList() },
+            delayFn = { }
+        )
+
+        val status = provisioner.verifyCloudStatus(
+            routerId = "r-wg-down",
+            relayEndpoint = "wss://relay.samtecai.com"
+        )
+
+        assertFalse(status.isOnline)
+        assertTrue(httpCalls.single().query.contains("port=8728"))
+        val msg = status.errorMessage.orEmpty()
+        assertTrue("Expected WireGuard hint in: $msg", msg.contains("WireGuard"))
+        assertTrue("Expected no route to host in: $msg", msg.contains("no route to host"))
+    }
+
+    @Test
+    fun `provisionOneClick reports offline cloudStatusError when status check hits no route to host`() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = RouterProfilesRepository.getInstance(ctx)
+        repo.resetForNewTenant()
+
+        val initialProfile = RouterConnectionProfile(
+            id = "router-wg-offline",
+            name = "Starlink Unreachable",
+            connectionType = RouterConnectionType.IP,
+            host = "192.168.88.1",
+            apiPort = 8728,
+            username = "admin",
+            password = "pw",
+            isActive = true
+        )
+        repo.saveProfile(initialProfile)
+
+        val routerCommands = mutableListOf<List<String>>()
+        val fakeRouter = fakeRouterSession { cmd ->
+            routerCommands.add(cmd)
+            when (cmd.firstOrNull()) {
+                "/system/resource/print" -> listOf(mapOf("version" to "7.15"))
+                "/system/identity/print" -> listOf(mapOf("name" to "Starlink-R"))
+                "/interface/wireguard/print" -> listOf(mapOf("name" to "sam_cloud", "public-key" to "KEY_PUB"))
+                else -> emptyList()
+            }
+        }
+
+        val httpClient = buildMockHttpClient(mutableListOf()) { call ->
+            if (call.method == "POST" && call.path == "/v1/pair") {
+                200 to JSONObject().apply {
+                    put("routerId", "router-wg-offline")
+                    put("protocol", "WIREGUARD")
+                    put("tunnelIp", "100.96.0.12")
+                    put("tunnelServerIp", "100.96.0.1")
+                    put("relayEndpoint", "wss://relay.samtecai.com")
+                    put("vpnHost", "vpn.samtecai.com")
+                    put("wgListenPort", 51820)
+                    put("wgServerPublicKey", "WG_SERVER_PUB_KEY==")
+                    put("socksPort", 1080)
+                }.toString()
+            } else {
+                200 to """{"routerId":"router-wg-offline","isOnline":false,"error":"dial router 100.96.0.12:8728: connect: no route to host"}"""
+            }
+        }
+
+        val provisioner = RemoteAccessProvisioner(
+            httpClient = httpClient,
+            authProvider = testAuthProvider,
+            routerSessionRunner = fakeRouter,
+            delayFn = { }
+        )
+
+        val result = provisioner.provisionOneClick(
+            profile = initialProfile,
+            relayEndpoint = "wss://relay.samtecai.com",
+            profilesRepository = repo
+        )
+
+        assertTrue(result is CloudProvisioningResult.Success)
+        val success = result as CloudProvisioningResult.Success
+        assertFalse(success.isCloudOnlineNow)
+        assertTrue(success.cloudStatusError.orEmpty().contains("WireGuard"))
+        assertTrue(success.cloudStatusError.orEmpty().contains("no route to host"))
     }
 }

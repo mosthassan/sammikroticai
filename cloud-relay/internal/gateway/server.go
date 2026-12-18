@@ -162,6 +162,14 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Protocol == registry.ProtocolWireGuard {
+		pubKey := strings.TrimSpace(s.deps.Config.WGServerPublicKey)
+		if pubKey == "" || pubKey == "REPLACE_WITH_WG_PUBLIC_KEY" {
+			writeJSONError(w, http.StatusInternalServerError, "server WireGuard public key is not configured in .env")
+			return
+		}
+	}
+
 	socksPort := req.SocksPort
 	if socksPort <= 0 {
 		socksPort = s.deps.Config.DefaultSocksPort
@@ -284,7 +292,7 @@ func (s *Server) handleRouterStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	probePort := 8729
+	probePort := 8728
 	if p, err := strconv.Atoi(r.URL.Query().Get("port")); err == nil && p > 0 && p <= 65535 {
 		probePort = p
 	}
@@ -454,6 +462,7 @@ func (s *Server) buildProvisioningScript(rec registry.RouterRecord) string {
 	b.WriteString(fmt.Sprintf("/ip firewall filter add chain=input in-interface=sam_cloud src-address=%s/32 protocol=tcp dst-port=8728,8729,%d action=accept place-before=0 comment=\"SamMikrotik Cloud Relay\"\n",
 		srvIP, rec.SocksPort))
 	b.WriteString("/ip firewall filter add chain=input in-interface=sam_cloud action=drop comment=\"SamMikrotik Cloud Block Unsolicited\"\n")
+	b.WriteString("/ip service set api disabled=no port=8728\n")
 	b.WriteString(fmt.Sprintf("/ip socks set enabled=yes port=%d version=5 auth-method=password\n", rec.SocksPort))
 	b.WriteString(fmt.Sprintf("/ip socks users add name=\"%s\" password=\"%s\"\n", rec.SocksUsername, rec.SocksPassword))
 	b.WriteString(fmt.Sprintf("/ip firewall nat add chain=srcnat src-address=%s/32 action=masquerade comment=\"SamMikrotik Cloud AP Masquerade\"\n", srvIP))
