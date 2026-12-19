@@ -69,6 +69,9 @@ import com.example.data.network.remote.CloudTunnelProtocol
 import com.example.data.network.remote.CloudUnpairResult
 import com.example.data.network.remote.RemoteAccessProvisioner
 import com.example.data.network.remote.SmartAutoRouteResolver
+import com.example.domain.subscription.SubscriptionLimits
+import com.example.util.LicenseManager
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
@@ -103,6 +106,11 @@ fun RemoteAccessSettingsCard(
     val scope = rememberCoroutineScope()
     val provisioner = remember(context) { RemoteAccessProvisioner.createDefault(context) }
     val resolver = remember(context) { SmartAutoRouteResolver.default(context) }
+    val licenseManager = remember(context) { LicenseManager.getInstance(context) }
+    val subscriptionStatus by licenseManager.subscriptionStatus.collectAsStateWithLifecycle()
+    val hasRemoteAccess = remember(subscriptionStatus, licenseManager.currentUserEmail) {
+        licenseManager.hasRemoteRouterAccess()
+    }
 
     var relayEndpointInput by rememberSaveable(activeRouter?.id) {
         mutableStateOf(
@@ -189,8 +197,21 @@ fun RemoteAccessSettingsCard(
                     }
                 }
 
-                val badgeBg = if (isPaired) StatusOnlineBg else StatusWarningBg
-                val badgeAccent = if (isPaired) StatusOnline else SemanticWarningAmber
+                val badgeBg = when {
+                    isPaired -> StatusOnlineBg
+                    !hasRemoteAccess -> BrandCyanContainer
+                    else -> StatusWarningBg
+                }
+                val badgeAccent = when {
+                    isPaired -> StatusOnline
+                    !hasRemoteAccess -> BrandCyanPrimary
+                    else -> SemanticWarningAmber
+                }
+                val badgeLabel = when {
+                    isPaired -> "مفعّل سحابياً"
+                    !hasRemoteAccess -> "حصري Pro Max"
+                    else -> "غير مفعّل"
+                }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = badgeBg,
@@ -198,12 +219,42 @@ fun RemoteAccessSettingsCard(
                     modifier = Modifier.testTag("remote_access_status_badge")
                 ) {
                     Text(
-                        text = if (isPaired) "مفعّل سحابياً" else "غير مفعّل",
+                        text = badgeLabel,
                         color = badgeAccent,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
+                }
+            }
+
+            if (!hasRemoteAccess) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = BrandCyanContainer.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote_access_pro_max_notice")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WorkspacePremium,
+                            contentDescription = null,
+                            tint = BrandCyanPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimaryDark,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
             }
 
@@ -317,6 +368,10 @@ fun RemoteAccessSettingsCard(
                         Button(
                             enabled = !isVerifying && !isUnpairing,
                             onClick = {
+                                if (!licenseManager.hasRemoteRouterAccess()) {
+                                    upgradePromptMessage = SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
+                                    return@Button
+                                }
                                 scope.launch {
                                     isVerifying = true
                                     errorMessage = null
@@ -331,7 +386,7 @@ fun RemoteAccessSettingsCard(
                                     isVerifying = false
                                     if (status.isSubscriptionRequired402) {
                                         upgradePromptMessage = status.errorMessage
-                                            ?: "يتطلب الوصول السحابي اشتراك Pro أو Enterprise فعّال."
+                                            ?: SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
                                     } else if (status.isOnline) {
                                         val latText = status.latencyMs?.let { " (${it}ms)" }.orEmpty()
                                         statusMessage = "✅ الاتصال السحابي بالراوتر نشط وجاهز$latText"
@@ -427,6 +482,10 @@ fun RemoteAccessSettingsCard(
                     Button(
                         enabled = !isProvisioning,
                         onClick = {
+                            if (!licenseManager.hasRemoteRouterAccess()) {
+                                upgradePromptMessage = SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
+                                return@Button
+                            }
                             scope.launch {
                                 isProvisioning = true
                                 errorMessage = null
@@ -477,9 +536,17 @@ fun RemoteAccessSettingsCard(
                             .heightIn(min = 48.dp)
                             .testTag("btn_remote_activate_now")
                     ) {
-                        Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(
+                            if (hasRemoteAccess) Icons.Default.RocketLaunch else Icons.Default.WorkspacePremium,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("تفعيل الآن (ضغطة واحدة)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            if (hasRemoteAccess) "تفعيل الآن (ضغطة واحدة)" else "الترقية إلى الباقة الشاملة Pro Max",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
                     }
                 }
             }
@@ -599,7 +666,7 @@ fun RemoteAccessSettingsCard(
                 ) {
                     Icon(Icons.Default.WorkspacePremium, contentDescription = null, tint = SemanticWarningAmber)
                     Text(
-                        text = "ترقية الاشتراك مطلوبة (Pro)",
+                        text = "الباقة الشاملة Pro Max مطلوبة",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimaryDark
@@ -620,11 +687,11 @@ fun RemoteAccessSettingsCard(
                         onOpenSubscription()
                     },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = SemanticWarningAmber,
-                        contentColor = Color(0xFF1F1600)
+                        containerColor = BrandCyanPrimary,
+                        contentColor = Color(0xFF03252E)
                     )
                 ) {
-                    Text("ترقية الاشتراك (Pro)", fontWeight = FontWeight.Bold)
+                    Text("ترقية إلى Pro Max", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {

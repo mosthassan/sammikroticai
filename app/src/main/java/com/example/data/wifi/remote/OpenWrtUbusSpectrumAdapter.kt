@@ -3,6 +3,8 @@ package com.example.data.wifi.remote
 import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.MikrotikApiClient
 import com.example.data.network.RouterConnectionProfile
+import com.example.data.wifi.EvaluationReadiness
+import com.example.data.wifi.RfMath
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiFrequencyHelper
@@ -122,13 +124,14 @@ object OpenWrtUbusParser {
         val channel: Int?,
         val channelWidthMhz: Int?,
         val qualityPercent: Int?,
-        val band: WifiBand?
+        val band: WifiBand?,
+        val countryCode: String? = null
     )
 
     fun parseIwinfoInfo(interfaceName: String, infoObj: JSONObject): ParsedOpenWrtRadioInfo {
-        val freq = infoObj.optInt("frequency", 0).takeIf { it in 2400..5900 }
+        val freq = infoObj.optInt("frequency", 0).takeIf { RfMath.isSupportedRfFrequency(it) }
         val channel = infoObj.optInt("channel", 0).takeIf { it > 0 }
-            ?: freq?.let { WifiFrequencyHelper.frequencyToChannel(it).takeIf { ch -> ch > 0 } }
+            ?: freq?.let { RfMath.frequencyToStandardChannel(it) }
         val resolvedFreq = freq ?: channel?.let { ch ->
             val inferredBand = if (ch <= 14) WifiBand.BAND_2_4_GHZ else WifiBand.BAND_5_GHZ
             WifiFrequencyHelper.channelToFrequency(ch, inferredBand)
@@ -142,7 +145,8 @@ object OpenWrtUbusParser {
         val qualityPercent = if (quality >= 0 && qualityMax > 0) {
             ((quality * 100.0) / qualityMax).toInt().coerceIn(0, 100)
         } else null
-        val band = resolvedFreq?.let { WifiFrequencyHelper.frequencyToBand(it) }
+        val band = resolvedFreq?.let { RfMath.frequencyToBand(it) }
+        val country = infoObj.optString("country", "").trim().takeIf { it.isNotEmpty() && it != "00" }
 
         return ParsedOpenWrtRadioInfo(
             interfaceName = interfaceName,
@@ -151,7 +155,8 @@ object OpenWrtUbusParser {
             channel = channel,
             channelWidthMhz = width,
             qualityPercent = qualityPercent,
-            band = band
+            band = band,
+            countryCode = country
         )
     }
 
@@ -169,25 +174,28 @@ object OpenWrtUbusParser {
             if (bssid.isBlank()) continue
 
             val rawChannel = item.optInt("channel", 0)
-            val rawFreq = item.optInt("frequency", 0).takeIf { it in 2400..5900 }
+            val rawFreq = item.optInt("frequency", 0).takeIf { RfMath.isSupportedRfFrequency(it) }
             val band = when {
-                rawFreq != null -> WifiFrequencyHelper.frequencyToBand(rawFreq)
+                rawFreq != null -> RfMath.frequencyToBand(rawFreq)
                 rawChannel in 1..14 -> WifiBand.BAND_2_4_GHZ
-                rawChannel in 36..165 -> WifiBand.BAND_5_GHZ
+                rawChannel in 32..177 -> WifiBand.BAND_5_GHZ
                 else -> fallbackBand
             }
             val channel = when {
                 rawChannel > 0 -> rawChannel
-                rawFreq != null -> WifiFrequencyHelper.frequencyToChannel(rawFreq)
+                rawFreq != null -> RfMath.frequencyToStandardChannel(rawFreq) ?: 0
                 else -> 0
             }
-            if (channel <= 0) continue
+            val freqMhz = rawFreq ?: if (channel > 0) WifiFrequencyHelper.channelToFrequency(channel, band) else null
+            if (freqMhz == null) continue
 
-            val freqMhz = rawFreq ?: WifiFrequencyHelper.channelToFrequency(channel, band)
-            val rssi = item.optInt("signal", -85).coerceIn(-110, -20)
+            // M8 fix: never fabricate -85 dBm when signal is absent
+            val hasMeasuredSignal = item.has("signal") && !item.isNull("signal")
+            val rssi = if (hasMeasuredSignal) item.optInt("signal", -100).coerceIn(-110, -20) else -100
             val htOperation = item.optJSONObject("ht_operation")
             val vhtOperation = item.optJSONObject("vht_operation")
             val width = when {
+                vhtOperation != null && vhtOperation.optInt("channel_width", 0) >= 160 -> 160
                 vhtOperation != null && vhtOperation.optInt("channel_width", 0) >= 80 -> 80
                 htOperation != null && htOperation.optString("secondary_channel_offset", "no_secondary") != "no_secondary" -> 40
                 else -> parseHtModeWidth(item.optString("htmode", "")) ?: 20
@@ -202,14 +210,16 @@ object OpenWrtUbusParser {
                     channel = channel,
                     channelWidthMhz = width,
                     rssiDbm = rssi,
+                    hasMeasuredRssi = hasMeasuredSignal,
                     band = band,
                     securityType = security,
                     capabilities = security.displayName,
-                    timestamp = scannedAtEpochMs
+                    timestamp = scannedAtEpochMs,
+                    centerFreq0Mhz = RfMath.resolveCenterFreq0Mhz(freqMhz, width)
                 )
             )
         }
-        return aps.sortedByDescending { it.rssiDbm }
+        return aps.sortedByDescending { if (it.hasMeasuredRssi) it.rssiDbm else -999 }
     }
 
     /**
@@ -228,9 +238,10 @@ object OpenWrtUbusParser {
                 ?: continue
             val ssid = Regex("""ESSID:\s*"([^"]*)"""").find(block)?.groupValues?.get(1).orEmpty()
             val channel = Regex("""Channel:\s*(\d+)""").find(block)?.groupValues?.get(1)?.toIntOrNull() ?: continue
-            val signal = Regex("""Signal:\s*(-\d+)\s*dBm""").find(block)?.groupValues?.get(1)?.toIntOrNull() ?: -85
+            // M8 fix: track whether signal was actually measured instead of fabricating -85 dBm
+            val measuredSignal = Regex("""Signal:\s*(-\d+)\s*dBm""").find(block)?.groupValues?.get(1)?.toIntOrNull()
             val band = if (channel <= 14) WifiBand.BAND_2_4_GHZ else WifiBand.BAND_5_GHZ
-            val freqMhz = WifiFrequencyHelper.channelToFrequency(channel, band)
+            val freqMhz = WifiFrequencyHelper.channelToFrequency(channel, band) ?: continue
             val encLine = Regex("""Encryption:\s*([^\n]+)""").find(block)?.groupValues?.get(1).orEmpty()
             aps.add(
                 WifiAccessPoint(
@@ -239,7 +250,8 @@ object OpenWrtUbusParser {
                     frequencyMhz = freqMhz,
                     channel = channel,
                     channelWidthMhz = 20,
-                    rssiDbm = signal.coerceIn(-110, -20),
+                    rssiDbm = (measuredSignal ?: -100).coerceIn(-110, -20),
+                    hasMeasuredRssi = measuredSignal != null,
                     band = band,
                     securityType = WifiFrequencyHelper.parseSecurityType(encLine),
                     capabilities = encLine.ifBlank { "OPEN" },
@@ -247,7 +259,7 @@ object OpenWrtUbusParser {
                 )
             )
         }
-        return aps.sortedByDescending { it.rssiDbm }
+        return aps.sortedByDescending { if (it.hasMeasuredRssi) it.rssiDbm else -999 }
     }
 
     private fun parseOpenWrtEncryption(encObj: JSONObject?): WifiSecurityType {
@@ -298,7 +310,8 @@ object OpenWrtUbusSpectrumAdapter {
         band: WifiBand,
         mainRouterProfile: RouterConnectionProfile? = null,
         httpTransport: LanHttpTransport = PrivateLanHttpClient,
-        sshFallbackExecutor: (suspend (command: String) -> Result<String>)? = null
+        sshFallbackExecutor: (suspend (command: String) -> Result<String>)? = null,
+        scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE
     ): RemoteSpectrumResult = withContext(Dispatchers.IO) {
         val safeIp = PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
         val passwordChars = target.resolveCredentialPassword().toCharArray()
@@ -313,7 +326,8 @@ object OpenWrtUbusSpectrumAdapter {
                     safeIp = safeIp,
                     password = String(passwordChars),
                     requestedBand = band,
-                    httpTransport = httpTransport
+                    httpTransport = httpTransport,
+                    scanIntensity = scanIntensity
                 )
             }
             val directErr = directAttempt.exceptionOrNull()
@@ -351,7 +365,8 @@ object OpenWrtUbusSpectrumAdapter {
                     scanViaRouterSshFallback(
                         target = target,
                         requestedBand = band,
-                        executeReadOnlySsh = fallbackExecutor
+                        executeReadOnlySsh = fallbackExecutor,
+                        scanIntensity = scanIntensity
                     )
                 }
                 val fallbackErr = fallbackAttempt.exceptionOrNull()
@@ -377,7 +392,8 @@ object OpenWrtUbusSpectrumAdapter {
         safeIp: String,
         password: String,
         requestedBand: WifiBand,
-        httpTransport: LanHttpTransport
+        httpTransport: LanHttpTransport,
+        scanIntensity: RemoteScanIntensity
     ): RemoteSpectrumResult {
         val webPort = PrivateIpGuard.requireValidPort(target.webManagementPort, 80)
         val useHttps = webPort == 443
@@ -436,13 +452,24 @@ object OpenWrtUbusSpectrumAdapter {
             val chosenInfo = selectBestInterfaceInfo(parsedInfos, requestedBand, target.preferredInterface)
             val safeChosenDev = PrivateIpGuard.requireSafeInterfaceName(chosenInfo.interfaceName)
 
-            val scanResp = ubusCall(
-                OpenWrtUbusParser.buildScanRequest(sessionId, safeChosenDev, 50),
-                readTimeoutMs = 10_000
-            )
-            val scanObj = OpenWrtUbusParser.extractUbusResultObject(scanResp.body) ?: JSONObject()
+            // M9 fix: only invoke iwinfo.scan on active AP/ROUTER targets when DEEP_DISRUPTIVE is confirmed
+            val shouldRunActiveScan = scanIntensity == RemoteScanIntensity.DEEP_DISRUPTIVE || !target.isActiveApOrRouter
             val effectiveBand = chosenInfo.band ?: requestedBand
-            val accessPoints = OpenWrtUbusParser.parseIwinfoScan(scanObj, effectiveBand)
+            val accessPoints = if (shouldRunActiveScan) {
+                val scanResp = ubusCall(
+                    OpenWrtUbusParser.buildScanRequest(sessionId, safeChosenDev, 50),
+                    readTimeoutMs = 10_000
+                )
+                val scanObj = OpenWrtUbusParser.extractUbusResultObject(scanResp.body) ?: JSONObject()
+                OpenWrtUbusParser.parseIwinfoScan(scanObj, effectiveBand)
+            } else {
+                emptyList()
+            }
+            val readiness = when {
+                !shouldRunActiveScan -> EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY
+                accessPoints.isEmpty() -> EvaluationReadiness.INSUFFICIENT_DATA
+                else -> EvaluationReadiness.READY_FULL_SCAN
+            }
 
             val usedTunnel = (httpTransport as? com.example.data.network.remote.TunnelAwareLanHttpTransport)
                 ?.lastRequestUsedCloudTunnel == true
@@ -458,11 +485,13 @@ object OpenWrtUbusSpectrumAdapter {
                 txCcqPercent = chosenInfo.qualityPercent,
                 neighborCount = accessPoints.size,
                 transportPath = if (usedTunnel) RemoteScanTransportPath.CLOUD_RELAY_TUNNEL else RemoteScanTransportPath.DIRECT_LAN_HTTP,
-                statusNoteArabic = if (usedTunnel) {
-                    "OpenWrt /ubus • عبر نفق كلاود SamMikrotik ($safeChosenDev)"
-                } else {
-                    "OpenWrt /ubus • مسح مباشر عبر واجهة $safeChosenDev"
-                }
+                statusNoteArabic = buildString {
+                    append(if (usedTunnel) "OpenWrt /ubus • عبر نفق كلاود" else "OpenWrt /ubus • $safeChosenDev")
+                    if (!shouldRunActiveScan) append(" • قراءة iwinfo.info آمنة (بلا انقطاع)")
+                },
+                countryCode = chosenInfo.countryCode,
+                scanIntensity = scanIntensity,
+                readiness = readiness
             )
 
             return RemoteSpectrumResult(
@@ -470,7 +499,9 @@ object OpenWrtUbusSpectrumAdapter {
                 band = effectiveBand,
                 accessPoints = accessPoints,
                 noiseFloor = snapshot,
-                detectedInterfaces = detectedDevices
+                detectedInterfaces = detectedDevices,
+                readiness = readiness,
+                scanIntensity = scanIntensity
             )
         } finally {
             // Always destroy the ephemeral ubus session immediately after scanning
@@ -483,7 +514,8 @@ object OpenWrtUbusSpectrumAdapter {
     private suspend fun scanViaRouterSshFallback(
         target: RemoteScanTarget,
         requestedBand: WifiBand,
-        executeReadOnlySsh: suspend (command: String) -> Result<String>
+        executeReadOnlySsh: suspend (command: String) -> Result<String>,
+        scanIntensity: RemoteScanIntensity
     ): RemoteSpectrumResult {
         val devicesOut = executeReadOnlySsh("ubus call iwinfo devices").getOrNull().orEmpty()
         val detectedDevices = OpenWrtUbusParser.parseDevicesList(devicesOut)
@@ -511,14 +543,23 @@ object OpenWrtUbusSpectrumAdapter {
         val safeChosenDev = PrivateIpGuard.requireSafeInterfaceName(chosenInfo.interfaceName)
         val effectiveBand = chosenInfo.band ?: requestedBand
 
-        val ubusScanOut = executeReadOnlySsh("ubus call iwinfo scan '{\"device\":\"$safeChosenDev\"}'").getOrNull()
-        val accessPoints = if (!ubusScanOut.isNullOrBlank() && ubusScanOut.trim().startsWith("{")) {
-            val scanObj = runCatching { JSONObject(ubusScanOut.trim()) }.getOrDefault(JSONObject())
-            OpenWrtUbusParser.parseIwinfoScan(scanObj, effectiveBand)
+        val shouldRunActiveScan = scanIntensity == RemoteScanIntensity.DEEP_DISRUPTIVE || !target.isActiveApOrRouter
+        val accessPoints = if (shouldRunActiveScan) {
+            val ubusScanOut = executeReadOnlySsh("ubus call iwinfo scan '{\"device\":\"$safeChosenDev\"}'").getOrNull()
+            if (!ubusScanOut.isNullOrBlank() && ubusScanOut.trim().startsWith("{")) {
+                val scanObj = runCatching { JSONObject(ubusScanOut.trim()) }.getOrDefault(JSONObject())
+                OpenWrtUbusParser.parseIwinfoScan(scanObj, effectiveBand)
+            } else {
+                val cliOut = executeReadOnlySsh("iwinfo $safeChosenDev scan").getOrDefault("")
+                OpenWrtUbusParser.parseIwinfoCliScanText(cliOut, effectiveBand)
+            }
         } else {
-            // Strict allowlist already enforced on safeChosenDev
-            val cliOut = executeReadOnlySsh("iwinfo $safeChosenDev scan").getOrDefault("")
-            OpenWrtUbusParser.parseIwinfoCliScanText(cliOut, effectiveBand)
+            emptyList()
+        }
+        val readiness = when {
+            !shouldRunActiveScan -> EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY
+            accessPoints.isEmpty() -> EvaluationReadiness.INSUFFICIENT_DATA
+            else -> EvaluationReadiness.READY_FULL_SCAN
         }
 
         val snapshot = RemoteNoiseFloorSnapshot(
@@ -533,7 +574,13 @@ object OpenWrtUbusSpectrumAdapter {
             txCcqPercent = chosenInfo.qualityPercent,
             neighborCount = accessPoints.size,
             transportPath = RemoteScanTransportPath.ROUTER_SSH_FALLBACK,
-            statusNoteArabic = "OpenWrt (عبر الميكروتك الرئيسي) • واجهة $safeChosenDev"
+            statusNoteArabic = buildString {
+                append("OpenWrt (عبر الميكروتك الرئيسي) • $safeChosenDev")
+                if (!shouldRunActiveScan) append(" • قراءة سلبية آمنة")
+            },
+            countryCode = chosenInfo.countryCode,
+            scanIntensity = scanIntensity,
+            readiness = readiness
         )
 
         return RemoteSpectrumResult(
@@ -541,7 +588,9 @@ object OpenWrtUbusSpectrumAdapter {
             band = effectiveBand,
             accessPoints = accessPoints,
             noiseFloor = snapshot,
-            detectedInterfaces = detectedDevices
+            detectedInterfaces = detectedDevices,
+            readiness = readiness,
+            scanIntensity = scanIntensity
         )
     }
 

@@ -40,11 +40,11 @@ func (f *fakeFirestoreStore) DeleteCloudRouter(_ context.Context, _ string, _ st
 	return nil
 }
 
-func TestChecker_FirestoreProCachedForFiveMinutes(t *testing.T) {
+func TestChecker_FirestoreEnterpriseCachedForFiveMinutes(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	store := &fakeFirestoreStore{
 		sub: &firestore.SubscriptionDoc{
-			Tier:              "PRO",
+			Tier:              "ENTERPRISE",
 			ExpirationEpochMs: now.Add(24 * time.Hour).UnixMilli(),
 			IsActive:          true,
 		},
@@ -57,8 +57,8 @@ func TestChecker_FirestoreProCachedForFiveMinutes(t *testing.T) {
 	checker.now = func() time.Time { return now }
 
 	d1 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", "", "SAM-1")
-	if !d1.Allowed || d1.Tier != "PRO" {
-		t.Fatalf("expected PRO allowed, got %+v", d1)
+	if !d1.Allowed || d1.Tier != "ENTERPRISE" {
+		t.Fatalf("expected ENTERPRISE allowed, got %+v", d1)
 	}
 	d2 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", "", "SAM-1")
 	if !d2.Allowed || store.calls.Load() != 1 {
@@ -83,10 +83,10 @@ func TestChecker_FirestoreProCachedForFiveMinutes(t *testing.T) {
 
 func TestChecker_OfflineGraceAndResellerVoucher(t *testing.T) {
 	now := time.Unix(1700000000, 0)
-	// Expired 3 days ago -> within 7-day grace period
+	// Expired 3 days ago -> within 7-day grace period (ENTERPRISE allowed)
 	store := &fakeFirestoreStore{
 		sub: &firestore.SubscriptionDoc{
-			Tier:              "PRO",
+			Tier:              "ENTERPRISE",
 			ExpirationEpochMs: now.Add(-3 * 24 * time.Hour).UnixMilli(),
 			IsActive:          true,
 		},
@@ -95,7 +95,21 @@ func TestChecker_OfflineGraceAndResellerVoucher(t *testing.T) {
 	checker.now = func() time.Time { return now }
 
 	if d := checker.CheckAccess(context.Background(), "uid-grace", "", "", ""); !d.Allowed {
-		t.Fatalf("expected 3-day expired subscription to pass within 7-day grace, got %+v", d)
+		t.Fatalf("expected 3-day expired ENTERPRISE subscription to pass within 7-day grace, got %+v", d)
+	}
+
+	// Active PRO subscription must be denied (remote access is exclusive to ENTERPRISE / Pro Max)
+	storePro := &fakeFirestoreStore{
+		sub: &firestore.SubscriptionDoc{
+			Tier:              "PRO",
+			ExpirationEpochMs: now.Add(30 * 24 * time.Hour).UnixMilli(),
+			IsActive:          true,
+		},
+	}
+	checkerPro, _ := NewChecker(storePro, "", 5*time.Minute)
+	checkerPro.now = func() time.Time { return now }
+	if d := checkerPro.CheckAccess(context.Background(), "uid-pro", "", "", ""); d.Allowed {
+		t.Fatalf("expected PRO subscription to be denied for remote access, got %+v", d)
 	}
 
 	// Expired 10 days ago, but has active reseller voucher
@@ -140,7 +154,7 @@ func TestChecker_RSALicenseTokenAndAdminAllowlist(t *testing.T) {
 	exp := now.Add(30 * 24 * time.Hour).UnixMilli()
 	payload, _ := json.Marshal(rsaLicensePayload{
 		DeviceID:          "SAM-AAAA-BBBB",
-		Tier:              "PRO",
+		Tier:              "ENTERPRISE",
 		ExpirationEpochMs: &exp,
 		IssuedAtEpochMs:   now.UnixMilli(),
 	})

@@ -3,6 +3,8 @@ package com.example.data.wifi.remote
 import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.MikrotikApiClient
 import com.example.data.network.RouterConnectionProfile
+import com.example.data.wifi.EvaluationReadiness
+import com.example.data.wifi.RfMath
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiFrequencyHelper
@@ -28,7 +30,8 @@ object UbiquitiAirOsParser {
         val channel: Int?,
         val channelWidthMhz: Int?,
         val ccqPercent: Int?,
-        val band: WifiBand?
+        val band: WifiBand?,
+        val countryCode: String? = null
     )
 
     fun parseStatusCgiJson(rawJson: String, fallbackInterface: String = "ath0"): ParsedAirOsStatus {
@@ -37,11 +40,12 @@ object UbiquitiAirOsParser {
         val wireless = root.optJSONObject("wireless") ?: root
 
         val freqRaw = wireless.optString("frequency", "")
-        val freqMhz = Regex("""\b(24\d{2}|5\d{3})\b""").find(freqRaw)?.groupValues?.get(1)?.toIntOrNull()
-            ?: wireless.optInt("frequency", 0).takeIf { it in 2400..5900 }
-        val band = freqMhz?.let { WifiFrequencyHelper.frequencyToBand(it) }
+        val freqMhz = RfMath.FREQ_MHZ_REGEX.find(freqRaw)?.groupValues?.get(1)?.toIntOrNull()
+            ?.takeIf { RfMath.isSupportedRfFrequency(it) }
+            ?: wireless.optInt("frequency", 0).takeIf { RfMath.isSupportedRfFrequency(it) }
+        val band = freqMhz?.let { RfMath.frequencyToBand(it) }
         val channel = wireless.optInt("channel", 0).takeIf { it > 0 }
-            ?: freqMhz?.let { WifiFrequencyHelper.frequencyToChannel(it).takeIf { ch -> ch > 0 } }
+            ?: freqMhz?.let { RfMath.frequencyToStandardChannel(it) }
 
         val noise = when {
             wireless.has("noisef") && !wireless.isNull("noisef") ->
@@ -60,6 +64,8 @@ object UbiquitiAirOsParser {
             rawCcq in 0..100 -> rawCcq
             else -> null
         }
+        val country = wireless.optString("country", root.optString("country", ""))
+            .trim().takeIf { it.isNotEmpty() && it != "0" }
 
         val iface = root.optJSONArray("interfaces")?.let { arr ->
             (0 until arr.length())
@@ -74,7 +80,8 @@ object UbiquitiAirOsParser {
             channel = channel,
             channelWidthMhz = chanbw,
             ccqPercent = ccqPercent,
-            band = band
+            band = band,
+            countryCode = country
         )
     }
 
@@ -107,31 +114,35 @@ object UbiquitiAirOsParser {
             val ssid = item.optString("essid", item.optString("ssid", "")).trim()
 
             val freqRaw = item.optString("frequency", "")
-            val freqMhzFromStr = Regex("""\b(24\d{2}|5\d{3})\b""").find(freqRaw)?.groupValues?.get(1)?.toIntOrNull()
-                ?: item.optInt("frequency", 0).takeIf { it in 2400..5900 }
+            val freqMhzFromStr = RfMath.FREQ_MHZ_REGEX.find(freqRaw)?.groupValues?.get(1)?.toIntOrNull()
+                ?.takeIf { RfMath.isSupportedRfFrequency(it) }
+                ?: item.optInt("frequency", 0).takeIf { RfMath.isSupportedRfFrequency(it) }
             val rawChannel = item.optInt("channel", 0)
             val band = when {
-                freqMhzFromStr != null -> WifiFrequencyHelper.frequencyToBand(freqMhzFromStr)
+                freqMhzFromStr != null -> RfMath.frequencyToBand(freqMhzFromStr)
                 rawChannel in 1..14 -> WifiBand.BAND_2_4_GHZ
-                rawChannel in 36..165 -> WifiBand.BAND_5_GHZ
+                rawChannel in 32..177 -> WifiBand.BAND_5_GHZ
                 else -> fallbackBand
             }
             val channel = when {
                 rawChannel > 0 -> rawChannel
-                freqMhzFromStr != null -> WifiFrequencyHelper.frequencyToChannel(freqMhzFromStr)
+                freqMhzFromStr != null -> RfMath.frequencyToStandardChannel(freqMhzFromStr) ?: 0
                 else -> 0
             }
-            if (channel <= 0) continue
+            val freqMhz = freqMhzFromStr ?: if (channel > 0) WifiFrequencyHelper.channelToFrequency(channel, band) else null
+            if (freqMhz == null) continue
 
-            val freqMhz = freqMhzFromStr ?: WifiFrequencyHelper.channelToFrequency(channel, band)
+            // M8 fix: never fabricate -85 dBm when signal_level/signal is missing
+            val hasMeasuredSignal = (item.has("signal_level") && !item.isNull("signal_level")) ||
+                (item.has("signal") && !item.isNull("signal"))
             val signal = when {
-                item.has("signal_level") -> item.optInt("signal_level", -85)
-                item.has("signal") -> item.optInt("signal", -85)
-                else -> -85
+                item.has("signal_level") && !item.isNull("signal_level") -> item.optInt("signal_level", -100)
+                item.has("signal") && !item.isNull("signal") -> item.optInt("signal", -100)
+                else -> -100
             }.coerceIn(-110, -20)
 
             val encStr = item.optString("encryption", item.optString("security", ""))
-            val width = item.optInt("chanbw", 20).takeIf { it in listOf(10, 20, 40, 80, 160) } ?: 20
+            val width = item.optInt("chanbw", 20).takeIf { it in listOf(5, 10, 20, 40, 80, 160) } ?: 20
 
             aps.add(
                 WifiAccessPoint(
@@ -141,14 +152,16 @@ object UbiquitiAirOsParser {
                     channel = channel,
                     channelWidthMhz = width,
                     rssiDbm = signal,
+                    hasMeasuredRssi = hasMeasuredSignal,
                     band = band,
                     securityType = WifiFrequencyHelper.parseSecurityType(encStr),
                     capabilities = encStr.ifBlank { "OPEN" },
-                    timestamp = scannedAtEpochMs
+                    timestamp = scannedAtEpochMs,
+                    centerFreq0Mhz = RfMath.resolveCenterFreq0Mhz(freqMhz, width)
                 )
             )
         }
-        return aps.sortedByDescending { it.rssiDbm }
+        return aps.sortedByDescending { if (it.hasMeasuredRssi) it.rssiDbm else -999 }
     }
 
     /**
@@ -162,9 +175,9 @@ object UbiquitiAirOsParser {
                 map[line.substring(0, eq).trim().lowercase(Locale.ROOT)] = line.substring(eq + 1).trim()
             }
         }
-        val freq = map["freq"]?.toIntOrNull()?.takeIf { it in 2400..5900 }
-        val band = freq?.let { WifiFrequencyHelper.frequencyToBand(it) }
-        val channel = freq?.let { WifiFrequencyHelper.frequencyToChannel(it).takeIf { ch -> ch > 0 } }
+        val freq = map["freq"]?.toIntOrNull()?.takeIf { RfMath.isSupportedRfFrequency(it) }
+        val band = freq?.let { RfMath.frequencyToBand(it) }
+        val channel = freq?.let { RfMath.frequencyToStandardChannel(it) }
         val noise = map["noise"]?.toIntOrNull()?.takeIf { it in -125..-30 }
         val chanbw = map["chanbw"]?.toIntOrNull()?.takeIf { it in listOf(5, 10, 20, 40, 80, 160) }
         val rawCcq = map["ccq"]?.toIntOrNull()
@@ -174,6 +187,7 @@ object UbiquitiAirOsParser {
             rawCcq in 0..100 -> rawCcq
             else -> null
         }
+        val country = map["country"]?.trim()?.takeIf { it.isNotEmpty() && it != "0" }
         return ParsedAirOsStatus(
             interfaceName = fallbackInterface,
             noiseFloorDbm = noise,
@@ -181,7 +195,8 @@ object UbiquitiAirOsParser {
             channel = channel,
             channelWidthMhz = chanbw,
             ccqPercent = ccqPercent,
-            band = band
+            band = band,
+            countryCode = country
         )
     }
 
@@ -201,15 +216,16 @@ object UbiquitiAirOsParser {
                 ?: continue
             val ssid = Regex("""ESSID:"([^"]*)"""").find(block)?.groupValues?.get(1).orEmpty()
             val freqGhz = Regex("""Frequency:(\d+(?:\.\d+)?)\s*GHz""").find(block)?.groupValues?.get(1)?.toDoubleOrNull()
-            val freqMhz = freqGhz?.let { (it * 1000.0).toInt() }?.takeIf { it in 2400..5900 }
+            val freqMhz = freqGhz?.let { (it * 1000.0).toInt() }?.takeIf { RfMath.isSupportedRfFrequency(it) }
             val channel = Regex("""Channel\s*:?\s*(\d+)""").find(block)?.groupValues?.get(1)?.toIntOrNull()
-                ?: freqMhz?.let { WifiFrequencyHelper.frequencyToChannel(it).takeIf { ch -> ch > 0 } }
-                ?: continue
-            val band = freqMhz?.let { WifiFrequencyHelper.frequencyToBand(it) }
-                ?: if (channel <= 14) WifiBand.BAND_2_4_GHZ else WifiBand.BAND_5_GHZ
-            val resolvedFreq = freqMhz ?: WifiFrequencyHelper.channelToFrequency(channel, band)
-            val signal = Regex("""Signal level[=:]\s*(-\d+)\s*dBm""").find(block)?.groupValues?.get(1)?.toIntOrNull()
-                ?: -85
+                ?: freqMhz?.let { RfMath.frequencyToStandardChannel(it) }
+                ?: 0
+            val band = freqMhz?.let { RfMath.frequencyToBand(it) }
+                ?: if (channel in 1..14) WifiBand.BAND_2_4_GHZ else WifiBand.BAND_5_GHZ
+            val resolvedFreq = freqMhz ?: if (channel > 0) WifiFrequencyHelper.channelToFrequency(channel, band) else null
+            if (resolvedFreq == null) continue
+            // M8 fix: track whether signal was actually measured instead of fabricating -85 dBm
+            val measuredSignal = Regex("""Signal level[=:]\s*(-\d+)\s*dBm""").find(block)?.groupValues?.get(1)?.toIntOrNull()
             val isEncrypted = Regex("""Encryption key:on""", RegexOption.IGNORE_CASE).containsMatchIn(block)
             val sec = when {
                 block.contains("WPA2", ignoreCase = true) -> WifiSecurityType.WPA2
@@ -224,7 +240,8 @@ object UbiquitiAirOsParser {
                     frequencyMhz = resolvedFreq,
                     channel = channel,
                     channelWidthMhz = 20,
-                    rssiDbm = signal.coerceIn(-110, -20),
+                    rssiDbm = (measuredSignal ?: -100).coerceIn(-110, -20),
+                    hasMeasuredRssi = measuredSignal != null,
                     band = band,
                     securityType = sec,
                     capabilities = sec.displayName,
@@ -232,7 +249,7 @@ object UbiquitiAirOsParser {
                 )
             )
         }
-        return aps.sortedByDescending { it.rssiDbm }
+        return aps.sortedByDescending { if (it.hasMeasuredRssi) it.rssiDbm else -999 }
     }
 }
 
@@ -250,7 +267,8 @@ object UbiquitiAirOsSpectrumAdapter {
         band: WifiBand,
         mainRouterProfile: RouterConnectionProfile? = null,
         httpTransport: LanHttpTransport = PrivateLanHttpClient,
-        sshFallbackExecutor: (suspend (command: String) -> Result<String>)? = null
+        sshFallbackExecutor: (suspend (command: String) -> Result<String>)? = null,
+        scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE
     ): RemoteSpectrumResult = withContext(Dispatchers.IO) {
         val safeIp = PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
         val passwordChars = target.resolveCredentialPassword().toCharArray()
@@ -265,7 +283,8 @@ object UbiquitiAirOsSpectrumAdapter {
                     safeIp = safeIp,
                     password = String(passwordChars),
                     requestedBand = band,
-                    httpTransport = httpTransport
+                    httpTransport = httpTransport,
+                    scanIntensity = scanIntensity
                 )
             }
             val directErr = directAttempt.exceptionOrNull()
@@ -302,7 +321,8 @@ object UbiquitiAirOsSpectrumAdapter {
                     scanViaRouterSshFallback(
                         target = target,
                         requestedBand = band,
-                        executeReadOnlySsh = fallbackExecutor
+                        executeReadOnlySsh = fallbackExecutor,
+                        scanIntensity = scanIntensity
                     )
                 }
                 val fallbackErr = fallbackAttempt.exceptionOrNull()
@@ -328,7 +348,8 @@ object UbiquitiAirOsSpectrumAdapter {
         safeIp: String,
         password: String,
         requestedBand: WifiBand,
-        httpTransport: LanHttpTransport
+        httpTransport: LanHttpTransport,
+        scanIntensity: RemoteScanIntensity
     ): RemoteSpectrumResult {
         val webPort = PrivateIpGuard.requireValidPort(target.webManagementPort, 80)
         val useHttps = webPort == 443
@@ -427,26 +448,36 @@ object UbiquitiAirOsSpectrumAdapter {
                 fallbackInterface = target.preferredInterface.takeIf { PrivateIpGuard.isValidWirelessInterfaceName(it) } ?: "ath0"
             )
 
-            val surveyResp = runCatching {
-                httpTransport.execute(
-                    LanHttpRequest(
-                        host = safeIp,
-                        port = webPort,
-                        useHttps = useHttps,
-                        method = "GET",
-                        path = "/survey.json.cgi",
-                        headers = cookieHeader() + mapOf("Accept" to "application/json"),
-                        connectTimeoutMs = 5_000,
-                        readTimeoutMs = 10_000
-                    )
-                )
-            }.getOrNull()
-
+            // M9 fix: only invoke survey.json.cgi on active AP/ROUTER targets when DEEP_DISRUPTIVE is confirmed
+            val shouldRunActiveSurvey = scanIntensity == RemoteScanIntensity.DEEP_DISRUPTIVE || !target.isActiveApOrRouter
             val effectiveBand = parsedStatus.band ?: requestedBand
-            val accessPoints = if (surveyResp != null && surveyResp.statusCode in 200..299) {
-                UbiquitiAirOsParser.parseSurveyJson(surveyResp.body, effectiveBand)
+            val accessPoints = if (shouldRunActiveSurvey) {
+                val surveyResp = runCatching {
+                    httpTransport.execute(
+                        LanHttpRequest(
+                            host = safeIp,
+                            port = webPort,
+                            useHttps = useHttps,
+                            method = "GET",
+                            path = "/survey.json.cgi",
+                            headers = cookieHeader() + mapOf("Accept" to "application/json"),
+                            connectTimeoutMs = 5_000,
+                            readTimeoutMs = 10_000
+                        )
+                    )
+                }.getOrNull()
+                if (surveyResp != null && surveyResp.statusCode in 200..299) {
+                    UbiquitiAirOsParser.parseSurveyJson(surveyResp.body, effectiveBand)
+                } else {
+                    emptyList()
+                }
             } else {
                 emptyList()
+            }
+            val readiness = when {
+                !shouldRunActiveSurvey -> EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY
+                accessPoints.isEmpty() -> EvaluationReadiness.INSUFFICIENT_DATA
+                else -> EvaluationReadiness.READY_FULL_SCAN
             }
 
             val usedTunnel = (httpTransport as? com.example.data.network.remote.TunnelAwareLanHttpTransport)
@@ -463,11 +494,13 @@ object UbiquitiAirOsSpectrumAdapter {
                 txCcqPercent = parsedStatus.ccqPercent,
                 neighborCount = accessPoints.size,
                 transportPath = if (usedTunnel) RemoteScanTransportPath.CLOUD_RELAY_TUNNEL else RemoteScanTransportPath.DIRECT_LAN_HTTP,
-                statusNoteArabic = if (usedTunnel) {
-                    "Ubiquiti airOS • عبر نفق كلاود SamMikrotik"
-                } else {
-                    "Ubiquiti airOS • status.cgi & survey.json.cgi"
-                }
+                statusNoteArabic = buildString {
+                    append(if (usedTunnel) "Ubiquiti airOS • عبر نفق كلاود" else "Ubiquiti airOS • status.cgi")
+                    if (shouldRunActiveSurvey) append(" & survey.json.cgi") else append(" (قراءة آمنة بلا انقطاع)")
+                },
+                countryCode = parsedStatus.countryCode,
+                scanIntensity = scanIntensity,
+                readiness = readiness
             )
 
             return RemoteSpectrumResult(
@@ -475,7 +508,9 @@ object UbiquitiAirOsSpectrumAdapter {
                 band = effectiveBand,
                 accessPoints = accessPoints,
                 noiseFloor = snapshot,
-                detectedInterfaces = listOf(parsedStatus.interfaceName)
+                detectedInterfaces = listOf(parsedStatus.interfaceName),
+                readiness = readiness,
+                scanIntensity = scanIntensity
             )
         } finally {
             // Always close remote airOS session & wipe cookies from memory
@@ -500,7 +535,8 @@ object UbiquitiAirOsSpectrumAdapter {
     private suspend fun scanViaRouterSshFallback(
         target: RemoteScanTarget,
         requestedBand: WifiBand,
-        executeReadOnlySsh: suspend (command: String) -> Result<String>
+        executeReadOnlySsh: suspend (command: String) -> Result<String>,
+        scanIntensity: RemoteScanIntensity
     ): RemoteSpectrumResult {
         val candidateIface = target.preferredInterface
             .takeIf { it.isNotBlank() && !it.equals("bridge-LAN", ignoreCase = true) }
@@ -511,8 +547,18 @@ object UbiquitiAirOsSpectrumAdapter {
         val parsedStatus = UbiquitiAirOsParser.parseMcaStatusOutput(mcaOut, fallbackInterface = safeDev)
         val effectiveBand = parsedStatus.band ?: requestedBand
 
-        val iwlistOut = executeReadOnlySsh("iwlist $safeDev scan").getOrDefault("")
-        val accessPoints = UbiquitiAirOsParser.parseIwlistScanText(iwlistOut, effectiveBand)
+        val shouldRunActiveSurvey = scanIntensity == RemoteScanIntensity.DEEP_DISRUPTIVE || !target.isActiveApOrRouter
+        val accessPoints = if (shouldRunActiveSurvey) {
+            val iwlistOut = executeReadOnlySsh("iwlist $safeDev scan").getOrDefault("")
+            UbiquitiAirOsParser.parseIwlistScanText(iwlistOut, effectiveBand)
+        } else {
+            emptyList()
+        }
+        val readiness = when {
+            !shouldRunActiveSurvey -> EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY
+            accessPoints.isEmpty() -> EvaluationReadiness.INSUFFICIENT_DATA
+            else -> EvaluationReadiness.READY_FULL_SCAN
+        }
 
         val snapshot = RemoteNoiseFloorSnapshot(
             deviceName = target.displayName,
@@ -526,7 +572,13 @@ object UbiquitiAirOsSpectrumAdapter {
             txCcqPercent = parsedStatus.ccqPercent,
             neighborCount = accessPoints.size,
             transportPath = RemoteScanTransportPath.ROUTER_SSH_FALLBACK,
-            statusNoteArabic = "Ubiquiti airOS (عبر الميكروتك الرئيسي) • $safeDev"
+            statusNoteArabic = buildString {
+                append("Ubiquiti airOS (عبر الميكروتك الرئيسي) • $safeDev")
+                if (!shouldRunActiveSurvey) append(" • قراءة mca-status آمنة")
+            },
+            countryCode = parsedStatus.countryCode,
+            scanIntensity = scanIntensity,
+            readiness = readiness
         )
 
         return RemoteSpectrumResult(
@@ -534,7 +586,9 @@ object UbiquitiAirOsSpectrumAdapter {
             band = effectiveBand,
             accessPoints = accessPoints,
             noiseFloor = snapshot,
-            detectedInterfaces = listOf(safeDev)
+            detectedInterfaces = listOf(safeDev),
+            readiness = readiness,
+            scanIntensity = scanIntensity
         )
     }
 }

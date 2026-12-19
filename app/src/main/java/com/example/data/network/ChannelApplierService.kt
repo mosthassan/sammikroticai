@@ -68,7 +68,7 @@ object ChannelApplierService {
     }
 
     fun buildUbiquitiAirOsFrequencyCommand(frequencyMhz: Int): String {
-        val safeFreq = frequencyMhz.coerceIn(2400, 6100)
+        val safeFreq = frequencyMhz.coerceIn(2300, 6150)
         return "sed -i 's/^radio\\.1\\.freq=.*/radio.1.freq=$safeFreq/' /tmp/system.cfg && " +
             "(grep -q '^radio\\.1\\.freq=' /tmp/system.cfg || echo 'radio.1.freq=$safeFreq' >> /tmp/system.cfg) && " +
             "cfgmtd -w -p /etc/ && /usr/etc/rc.d/rc.softrestart save"
@@ -94,7 +94,9 @@ object ChannelApplierService {
         frequencyMhz: Int,
         mainRouterProfile: RouterConnectionProfile?,
         preferredInterfaceOverride: String? = null,
-        band: WifiBand? = null
+        band: WifiBand? = null,
+        widthMhz: Int? = null,
+        extensionLayout: String? = null
     ): ChannelApplyResult = withContext(Dispatchers.IO) {
         val webUrl = buildDeviceWebUrl(device)
         val freqLabel = formatFrequencyLabel(channel, frequencyMhz)
@@ -172,8 +174,11 @@ object ChannelApplierService {
                     password = effectivePassword,
                     mainRouterProfile = mainRouterProfile
                 )
-                client.setWirelessFrequency(
+                client.applyWirelessChannelPlan(
                     frequencyMhz = frequencyMhz,
+                    band = band ?: com.example.data.wifi.RfMath.frequencyToBand(frequencyMhz),
+                    widthMhz = widthMhz,
+                    extensionLayout = extensionLayout,
                     preferredInterface = safeInterfaceName
                 ).fold(
                     onSuccess = { msg ->

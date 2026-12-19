@@ -57,8 +57,10 @@ import androidx.compose.ui.unit.sp
 import com.example.data.wifi.ChannelRecommendation
 import com.example.data.wifi.ChannelScore
 import com.example.data.wifi.CurrentWifiConnection
+import com.example.data.wifi.EvaluationReadiness
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiBandWidthOption
+import kotlin.math.roundToInt
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCardElevated
 import com.example.ui.theme.CyberDarkSurface
@@ -91,11 +93,15 @@ fun WifiChannelRatingView(
     inspectedChannel: Int? = null,
     onChannelInspected: (Int?) -> Unit = {}
 ) {
+    val isReady = recommendation != null && recommendation.readiness == EvaluationReadiness.READY_FULL_SCAN
     val scores = recommendation?.allChannelScores ?: emptyList()
-    val top3 = remember(recommendation) {
-        val explicit = recommendation?.topRecommendedChannels.orEmpty()
-        if (explicit.isNotEmpty()) explicit.take(3)
-        else scores.sortedByDescending { it.starRating }.take(3)
+    val top3 = remember(recommendation, isReady) {
+        if (!isReady) emptyList()
+        else {
+            val explicit = recommendation?.topRecommendedChannels.orEmpty()
+            if (explicit.isNotEmpty()) explicit.take(3)
+            else scores.sortedByDescending { it.starRating }.take(3)
+        }
     }
 
     var selectedChannelForApply by remember(top3) {
@@ -103,10 +109,22 @@ fun WifiChannelRatingView(
     }
 
     val widthOptions = remember(selectedBand) {
-        if (selectedBand == WifiBand.BAND_2_4_GHZ) {
-            listOf(WifiBandWidthOption.WIDTH_20, WifiBandWidthOption.WIDTH_40)
+        if (selectedBand == WifiBand.BAND_2_4_GHZ || selectedBand == WifiBand.SUPERCHANNEL_2G) {
+            listOf(
+                WifiBandWidthOption.WIDTH_5,
+                WifiBandWidthOption.WIDTH_10,
+                WifiBandWidthOption.WIDTH_20,
+                WifiBandWidthOption.WIDTH_40
+            )
         } else {
-            listOf(WifiBandWidthOption.WIDTH_20, WifiBandWidthOption.WIDTH_40, WifiBandWidthOption.WIDTH_80)
+            listOf(
+                WifiBandWidthOption.WIDTH_5,
+                WifiBandWidthOption.WIDTH_10,
+                WifiBandWidthOption.WIDTH_20,
+                WifiBandWidthOption.WIDTH_40,
+                WifiBandWidthOption.WIDTH_80,
+                WifiBandWidthOption.WIDTH_160
+            )
         }
     }
 
@@ -154,7 +172,7 @@ fun WifiChannelRatingView(
                     )
                 }
 
-                // 20 / 40 / 80 MHz Bandwidth selector chips
+                // 5 / 10 / 20 / 40 / 80 / 160 MHz Bandwidth selector chips (scroll-safe)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -166,24 +184,75 @@ fun WifiChannelRatingView(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
-                    widthOptions.forEach { opt ->
-                        val active = targetWidthMhz == opt.mhz
-                        FilterChip(
-                            selected = active,
-                            onClick = { onSelectWidthMhz(opt.mhz) },
-                            label = {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(widthOptions, key = { it.mhz }) { opt ->
+                            val active = targetWidthMhz == opt.mhz
+                            FilterChip(
+                                selected = active,
+                                onClick = { onSelectWidthMhz(opt.mhz) },
+                                label = {
+                                    Text(
+                                        text = opt.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = BrandCyanPrimary.copy(alpha = 0.22f),
+                                    selectedLabelColor = BrandCyanPrimary
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("chip_width_${opt.mhz}")
+                            )
+                        }
+                    }
+                }
+
+                // Honest non-ready banner (fixes C4: never award 10/10 when scan is passive/insufficient/error)
+                if (recommendation != null && !isReady) {
+                    val bannerColor = if (recommendation.readiness == EvaluationReadiness.ERROR) {
+                        SemanticExpenseRed
+                    } else {
+                        Color(0xFFF59E0B)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = bannerColor.copy(alpha = 0.13f),
+                        border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("banner_evaluation_not_ready")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = recommendation.readiness.labelAr,
+                                tint = bannerColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = opt.label,
+                                    text = recommendation.readiness.labelAr,
+                                    color = bannerColor,
                                     fontSize = 11.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                    fontWeight = FontWeight.Bold
                                 )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = BrandCyanPrimary.copy(alpha = 0.22f),
-                                selectedLabelColor = BrandCyanPrimary
-                            ),
-                            modifier = Modifier.testTag("chip_width_${opt.mhz}")
-                        )
+                                Text(
+                                    text = recommendation.rationale,
+                                    color = Color.White.copy(alpha = 0.9f),
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -614,8 +683,8 @@ private fun CurrentConnectionBanner(currentConnection: CurrentWifiConnection) {
                         currentConnection.distanceMetersApprox.coerceIn(0.5, 99.0)
                     )
                     Text(
-                        text = "~$distFormatted",
-                        fontSize = 11.sp,
+                        text = "~$distFormatted (نسبي تقريبي)",
+                        fontSize = 10.sp,
                         color = Color(0xFF80D8FF),
                         fontFamily = FontFamily.Monospace
                     )
@@ -685,7 +754,9 @@ private fun ChannelRatingRowItem(
     isSelectedForApply: Boolean = false,
     onClick: () -> Unit
 ) {
+    val isRowReady = score.evaluationReadiness == EvaluationReadiness.READY_FULL_SCAN
     val starColor = when {
+        !isRowReady -> Color(0xFF607D8B)
         score.starRating >= 8 -> Color(0xFF00E676)
         score.starRating >= 5 -> Color(0xFFFFD700)
         else -> SemanticExpenseRed
@@ -697,79 +768,118 @@ private fun ChannelRatingRowItem(
         else -> Color.Transparent
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(rowBackground, RoundedCornerShape(8.dp))
             .clickable { onClick() }
             .padding(horizontal = 4.dp, vertical = 6.dp)
             .testTag("channel_row_${score.channel}"),
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        // 1. AP Count
-        Text(
-            text = score.totalApCount.toString(),
-            color = BrandCyanPrimary,
-            fontWeight = FontWeight.Bold,
-            fontSize = 13.sp,
-            modifier = Modifier.width(42.dp)
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 1. AP Count
+            Text(
+                text = score.totalApCount.toString(),
+                color = BrandCyanPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                modifier = Modifier.width(42.dp)
+            )
 
-        Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(6.dp))
 
-        // 2. Channel Number + optional "شبكتك الحالية" / "DFS" badge
-        Column(modifier = Modifier.width(102.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "${score.channelWidthMhz}M",
-                    color = Color.White.copy(alpha = 0.72f),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = "CH ${score.channel}",
-                    color = if (isCurrentNetworkChannel) Color(0xFF00E676) else BrandCyanPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
-                )
-                if (score.isDfs) {
+            // 2. Channel Number + optional "شبكتك الحالية" / "DFS" / "1/6/11" badges
+            Column(modifier = Modifier.width(114.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "${score.channelWidthMhz}M",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium
+                    )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "DFS",
-                        color = Color(0xFFF59E0B),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold
+                        text = "CH ${score.channel}",
+                        color = if (isCurrentNetworkChannel) Color(0xFF00E676) else BrandCyanPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
                     )
+                    if (score.isDfs) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (score.dfsCacSeconds >= 600) "DFS 600s" else "DFS",
+                            color = if (score.dfsCacSeconds >= 600) SemanticExpenseRed else Color(0xFFF59E0B),
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    } else if (score.isNonOverlappingStandard24) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "1/6/11",
+                            color = SemanticIncomeGreen,
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (isCurrentNetworkChannel) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = BrandCyanPrimary.copy(alpha = 0.22f),
+                        border = BorderStroke(0.5.dp, BrandCyanPrimary),
+                        modifier = Modifier.testTag("badge_current_network_channel")
+                    ) {
+                        Text(
+                            text = currentBadgeLabel,
+                            color = BrandCyanPrimary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
                 }
             }
-            if (isCurrentNetworkChannel) {
-                Spacer(modifier = Modifier.height(2.dp))
-                Surface(
-                    shape = RoundedCornerShape(4.dp),
-                    color = BrandCyanPrimary.copy(alpha = 0.22f),
-                    border = BorderStroke(0.5.dp, BrandCyanPrimary),
-                    modifier = Modifier.testTag("badge_current_network_channel")
-                ) {
-                    Text(
-                        text = currentBadgeLabel,
-                        color = BrandCyanPrimary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                    )
-                }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            // 3. 10-Star Rating Bar with color tiers (shows dash if not ready)
+            if (isRowReady) {
+                TenStarRatingBar(
+                    stars = score.starRating,
+                    starColor = starColor,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                Text(
+                    text = "بانتظار مسح كامل",
+                    color = Color.LightGray.copy(alpha = 0.7f),
+                    fontSize = 10.sp,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
 
-        Spacer(modifier = Modifier.width(6.dp))
-
-        // 3. 10-Star Rating Bar with color tiers
-        TenStarRatingBar(
-            stars = score.starRating,
-            starColor = starColor,
-            modifier = Modifier.weight(1f)
-        )
+        // Physical RF Metrics Strip (I+N dBm, CINR dB, Util %, DFS CAC)
+        val physParts = buildList {
+            score.noisePlusInterferenceDbm?.let { add("I+N ${it.roundToInt()} dBm") }
+            score.estimatedCinrDb?.let { add("CINR ${it.roundToInt()} dB") }
+            score.measuredUtilizationPercent?.let { add("Util $it%") }
+            if (score.isDfs && score.dfsCacSeconds > 0) add("CAC ${score.dfsCacSeconds}s")
+        }
+        if (physParts.isNotEmpty()) {
+            Text(
+                text = physParts.joinToString(" • "),
+                color = Color.LightGray.copy(alpha = 0.78f),
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(start = 48.dp)
+            )
+        }
     }
 }
 

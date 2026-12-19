@@ -1,7 +1,8 @@
 package com.example.data.wifi.remote
 
 import com.example.data.network.DeviceVendorProtocol
-import com.example.data.network.MikrotikApiClient
+import com.example.data.wifi.EvaluationReadiness
+import com.example.data.wifi.RfMath
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiFrequencyHelper
@@ -11,7 +12,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Raw RouterOS wireless telemetry returned by [MikrotikApiClient.fetchWirelessSpectrumTelemetry].
+ * Raw RouterOS wireless telemetry returned by [com.example.data.network.MikrotikApiClient.fetchWirelessSpectrumTelemetry].
  */
 data class RawMikrotikSpectrumPayload(
     val interfaceName: String,
@@ -19,17 +20,30 @@ data class RawMikrotikSpectrumPayload(
     val allInterfaceNames: List<String>,
     val interfaceConfigRow: Map<String, String>,
     val monitorRow: Map<String, String>,
-    val frequencyUsageRows: List<Map<String, String>>
+    val frequencyUsageRows: List<Map<String, String>>,
+    val stack: RouterOsWirelessStack = if (isWifiWave2) RouterOsWirelessStack.WIFI_V7 else RouterOsWirelessStack.LEGACY_WIRELESS,
+    val routerOsVersion: String? = null,
+    val registrationRows: List<Map<String, String>> = emptyList(),
+    val neighborScanRows: List<Map<String, String>> = emptyList(),
+    val spectralScanRows: List<Map<String, String>> = emptyList(),
+    val streamTrapError: String? = null,
+    val scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
+    val cpuLoadPercent: Int? = null,
+    val usedCloudRelay: Boolean = false
 )
 
 /**
- * Pure parser transforming MikroTik RouterOS legacy (`/interface/wireless`) and Wave2
- * (`/interface/wifi`) telemetry into unified [RemoteSpectrumResult].
+ * Pure parser transforming MikroTik RouterOS legacy (`/interface/wireless`), v7.1–7.12
+ * (`/interface/wifiwave2`), and v7.13+ (`/interface/wifi`) telemetry into unified [RemoteSpectrumResult].
  *
- * Merges passive `frequency-usage` occupancy (%) and `noise-floor` (dBm) into equivalent
- * [WifiAccessPoint] interference markers so `WifiSpectrumGraph` and `ChannelRecommendationEngine`
- * automatically highlight congested frequencies and recommend the cleanest channel—without
- * disconnecting any subscriber.
+ * Key integrity fixes:
+ * - C1: Structured [parseRouterOsChannelDescriptor] eliminates false substring matches (`5180` != `80 MHz`).
+ * - C2: Separates `SAFE_PASSIVE` (zero disconnect) from `DEEP_DISRUPTIVE` (`frequency-usage`/`frequency-scan`).
+ * - C3: Reads `load` alongside `usage`/`use`/`busy` and surfaces `streamTrapError` explicitly.
+ * - C4: Emits accurate [EvaluationReadiness] — never claims clean spectrum when data is absent/failed.
+ * - H2: Supports Superchannel & U-NII-4 & 6 GHz frequencies via [RfMath].
+ * - H7: Emits separate [FrequencyOccupancySample] list instead of fabricating synthetic AP dBm markers.
+ * - M1: Uses [RfMath.medianDbm] instead of arithmetic average on logarithmic dBm noise floors.
  */
 object MikrotikSpectrumParser {
 
@@ -48,22 +62,25 @@ object MikrotikSpectrumParser {
         }
 
         val bandMatches = enabled.filter { row ->
-            val inferred = inferBandFromRow(row)
-            inferred == targetBand
+            inferBandFromRow(row) == targetBand
         }
         return bandMatches.firstOrNull() ?: enabled.first()
     }
 
-    private fun inferBandFromRow(row: Map<String, String>): WifiBand? {
-        val freq = parseFrequencyMhz(
-            row["frequency"] ?: row["channel.frequency"] ?: row["channel"]
-        )
-        if (freq != null && freq in 2400..5900) {
-            return WifiFrequencyHelper.frequencyToBand(freq)
+    internal fun inferBandFromRow(row: Map<String, String>): WifiBand? {
+        val rawChan = row["channel"] ?: row["frequency"] ?: row["channel.frequency"]
+        val desc = parseRouterOsChannelDescriptor(rawChan)
+        if (desc != null) {
+            return RfMath.frequencyToBand(desc.primaryFreqMhz)
+        }
+        val freq = parseFrequencyMhz(row["frequency"] ?: row["channel.frequency"] ?: row["channel"])
+        if (freq != null && RfMath.isSupportedRfFrequency(freq)) {
+            return RfMath.frequencyToBand(freq)
         }
         val bandStr = (row["band"] ?: row["channel.band"] ?: row["configuration.mode"] ?: "")
             .lowercase(Locale.ROOT)
         return when {
+            bandStr.contains("6ghz") || bandStr.contains("6g") || bandStr.contains("6-") -> WifiBand.BAND_6_GHZ
             bandStr.contains("5ghz") || bandStr.contains("5g") || bandStr.contains("5-") -> WifiBand.BAND_5_GHZ
             bandStr.contains("2ghz") || bandStr.contains("2g") || bandStr.contains("2-") -> WifiBand.BAND_2_4_GHZ
             else -> null
@@ -80,111 +97,144 @@ object MikrotikSpectrumParser {
         val monitor = payload.monitorRow
         val config = payload.interfaceConfigRow
 
-        val currentFreqMhz = parseFrequencyMhz(
+        // Structured parse of monitor["channel"] first (fixes C1)
+        val descriptor = parseRouterOsChannelDescriptor(monitor["channel"])
+            ?: parseRouterOsChannelDescriptor(config["channel"])
+            ?: parseRouterOsChannelDescriptor(monitor["frequency"])
+
+        val currentFreqMhz = descriptor?.primaryFreqMhz ?: parseFrequencyMhz(
             monitor["channel"]
                 ?: monitor["frequency"]
                 ?: config["frequency"]
                 ?: config["channel.frequency"]
         )
-        val effectiveBand = currentFreqMhz?.let { WifiFrequencyHelper.frequencyToBand(it) } ?: requestedBand
-        val currentChannel = currentFreqMhz?.let { WifiFrequencyHelper.frequencyToChannel(it) }
-            ?.takeIf { it > 0 }
-        val channelWidthMhz = parseChannelWidthMhz(
-            monitor["channel"]
-                ?: config["channel-width"]
-                ?: config["channel.width"]
-        )
-        val monitorNoiseFloor = parseSignedDbm(monitor["noise-floor"])
-        val txCcqPercent = parsePercent(
-            monitor["overall-tx-ccq"] ?: monitor["tx-ccq"]
-        )
+        val effectiveBand = currentFreqMhz?.let { RfMath.frequencyToBand(it) } ?: requestedBand
+        val currentChannel = currentFreqMhz?.let { RfMath.frequencyToStandardChannel(it) }
+        val channelWidthMhz = descriptor?.widthMhz
+            ?: parseChannelWidthMhz(config["channel-width"] ?: config["channel.width"])
+        val centerFreq0Mhz = descriptor?.centerFreq0Mhz
+            ?: currentFreqMhz?.let { f ->
+                RfMath.resolveCenterFreq0Mhz(f, channelWidthMhz ?: 20, descriptor?.extensionLayout)
+            }
 
-        // Aggregate frequency-usage rows by frequency (take peak utilization & worst noise floor per freq)
+        val countryCode = (config["country"]
+            ?: config["configuration.country"]
+            ?: monitor["country"])?.trim()?.takeIf { it.isNotEmpty() }
+
+        val monitorNoiseFloor = parseSignedDbm(monitor["noise-floor"])
+        val txCcqPercent = parsePercent(monitor["overall-tx-ccq"] ?: monitor["tx-ccq"])
+
+        // Station stats from registration-table (SAFE_PASSIVE)
+        val stationSignals = payload.registrationRows.mapNotNull { row ->
+            parseSignedDbm(row["signal-strength"] ?: row["signal"])
+        }
+        val connectedStationCount = if (payload.registrationRows.isNotEmpty()) {
+            payload.registrationRows.size
+        } else {
+            monitor["registered-clients"]?.toIntOrNull()
+        }
+        val avgStationSignalDbm = RfMath.medianDbm(stationSignals)
+
+        // Aggregate real frequency-usage / frequency-scan rows (reads v7 `load` + legacy `usage`/`use`/`busy`)
         data class FreqBucket(
             val freqMhz: Int,
             val maxUsagePercent: Double,
-            val worstNoiseFloorDbm: Int?
+            val noiseSamples: MutableList<Int>
         )
 
         val buckets = LinkedHashMap<Int, FreqBucket>()
         for (row in payload.frequencyUsageRows) {
             val freq = parseFrequencyMhz(row["freq"] ?: row["frequency"]) ?: continue
-            if (freq !in 2400..5900) continue
-            val usage = parsePercentDouble(row["usage"] ?: row["use"] ?: row["busy"]) ?: 0.0
+            if (!RfMath.isSupportedRfFrequency(freq)) continue
+            val usage = parsePercentDouble(
+                row["load"] ?: row["usage"] ?: row["use"] ?: row["busy"]
+            ) ?: continue
             val rowNoise = parseSignedDbm(row["noise-floor"] ?: row["nf"])
 
             val existing = buckets[freq]
             if (existing == null) {
-                buckets[freq] = FreqBucket(freq, usage, rowNoise)
-            } else {
                 buckets[freq] = FreqBucket(
                     freqMhz = freq,
-                    maxUsagePercent = maxOf(existing.maxUsagePercent, usage),
-                    worstNoiseFloorDbm = when {
-                        existing.worstNoiseFloorDbm == null -> rowNoise
-                        rowNoise == null -> existing.worstNoiseFloorDbm
-                        else -> maxOf(existing.worstNoiseFloorDbm, rowNoise)
-                    }
+                    maxUsagePercent = usage,
+                    noiseSamples = if (rowNoise != null) mutableListOf(rowNoise) else mutableListOf()
+                )
+            } else {
+                existing.noiseSamples.apply { if (rowNoise != null) add(rowNoise) }
+                buckets[freq] = existing.copy(
+                    maxUsagePercent = maxOf(existing.maxUsagePercent, usage)
                 )
             }
         }
 
-        // Derive effective Noise Floor: monitor noise-floor preferred, else median/average of usage noise floors
-        val usageNoiseValues = buckets.values.mapNotNull { it.worstNoiseFloorDbm }
-        val resolvedNoiseFloor = monitorNoiseFloor ?: usageNoiseValues.takeIf { it.isNotEmpty() }?.average()?.roundToInt()
-
-        // Current channel utilization from matching frequency bucket
-        val currentUtilization = currentFreqMhz?.let { curF ->
-            buckets[curF]?.maxUsagePercent?.roundToInt()
-        } ?: buckets.values.maxOfOrNull { it.maxUsagePercent.roundToInt() }
-
-        // Merge frequency-usage occupancy + noise floor into WifiAccessPoint entries for graph & rating
-        val accessPoints = mutableListOf<WifiAccessPoint>()
-        val sortedBuckets = buckets.values.sortedBy { it.freqMhz }
-        for (bucket in sortedBuckets) {
-            val band = WifiFrequencyHelper.frequencyToBand(bucket.freqMhz)
-            val channel = WifiFrequencyHelper.frequencyToChannel(bucket.freqMhz)
-            if (channel <= 0) continue
-
-            // Only emit interference markers when measurable channel activity exists (>= 3% usage)
-            // or elevated noise floor (> -86 dBm) so clean channels still receive 10/10 stars.
-            val hasMeasurableActivity = bucket.maxUsagePercent >= 3.0 ||
-                (bucket.worstNoiseFloorDbm != null && bucket.worstNoiseFloorDbm > -86)
-            if (!hasMeasurableActivity) continue
-
-            val mappedRssi = mapUsageAndNoiseToEquivalentRssi(
-                usagePercent = bucket.maxUsagePercent,
-                noiseFloorDbm = bucket.worstNoiseFloorDbm ?: resolvedNoiseFloor
-            )
-            val usageInt = bucket.maxUsagePercent.roundToInt().coerceIn(0, 100)
-            val syntheticBssid = String.format(
-                Locale.US,
-                "02:4D:54:%02X:%02X:%02X",
-                (bucket.freqMhz shr 8) and 0xFF,
-                bucket.freqMhz and 0xFF,
-                channel and 0xFF
-            )
-            accessPoints.add(
-                WifiAccessPoint(
-                    ssid = "إشغال ميكروتك ${usageInt}% (${bucket.freqMhz}MHz)",
-                    bssid = syntheticBssid,
-                    frequencyMhz = bucket.freqMhz,
-                    channel = channel,
-                    channelWidthMhz = channelWidthMhz ?: 20,
-                    rssiDbm = mappedRssi,
-                    band = band,
-                    securityType = WifiSecurityType.UNKNOWN,
-                    capabilities = "MIKROTIK_FREQ_USAGE",
-                    timestamp = scannedAtEpochMs
+        val occupancySamples = buckets.values
+            .sortedBy { it.freqMhz }
+            .map { bucket ->
+                FrequencyOccupancySample(
+                    freqMhz = bucket.freqMhz,
+                    usagePercent = bucket.maxUsagePercent,
+                    noiseFloorDbm = RfMath.medianDbm(bucket.noiseSamples),
+                    channel = RfMath.frequencyToStandardChannel(bucket.freqMhz)
                 )
-            )
+            }
+
+        // Median noise floor (fixes M1: no arithmetic average on logarithmic dBm)
+        val usageNoiseMedians = occupancySamples.mapNotNull { it.noiseFloorDbm }
+        val resolvedNoiseFloor = monitorNoiseFloor ?: RfMath.medianDbm(usageNoiseMedians)
+
+        val currentUtilization = currentFreqMhz?.let { curF ->
+            occupancySamples.firstOrNull { it.freqMhz == curF }?.usagePercent?.roundToInt()
+        } ?: if (payload.scanIntensity == RemoteScanIntensity.DEEP_DISRUPTIVE) {
+            occupancySamples.maxOfOrNull { it.usagePercent.roundToInt() }
+        } else null
+
+        // Real neighbor APs ONLY when neighbor scan ran (never fabricate fake APs from occupancy %)
+        val neighborAps = parseNeighborScanRows(payload.neighborScanRows, effectiveBand, scannedAtEpochMs)
+
+        // Real spectral PSD points ONLY when spectral-scan/spectral-history returned data
+        val spectralPoints = parseSpectralScanRows(payload.spectralScanRows, scannedAtEpochMs)
+
+        // Accurate EvaluationReadiness (fixes C4)
+        val trapError = payload.streamTrapError?.trim()?.takeIf { it.isNotEmpty() }
+        val readiness = when {
+            payload.scanIntensity == RemoteScanIntensity.SAFE_PASSIVE ->
+                EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY
+            trapError != null && occupancySamples.isEmpty() && neighborAps.isEmpty() && spectralPoints.isEmpty() ->
+                EvaluationReadiness.ERROR
+            occupancySamples.isEmpty() && neighborAps.isEmpty() && spectralPoints.isEmpty() ->
+                EvaluationReadiness.INSUFFICIENT_DATA
+            else -> EvaluationReadiness.READY_FULL_SCAN
         }
 
+        val transportPath = if (payload.usedCloudRelay) {
+            RemoteScanTransportPath.CLOUD_RELAY_TUNNEL
+        } else {
+            RemoteScanTransportPath.DIRECT_MIKROTIK_API
+        }
+
+        val stackLabel = buildString {
+            append(payload.stack.labelAr)
+            if (!payload.routerOsVersion.isNullOrBlank()) {
+                append(" v${payload.routerOsVersion}")
+            }
+        }
         val statusNote = buildString {
-            append(if (payload.isWifiWave2) "RouterOS v7 (WiFi Wave2)" else "RouterOS Wireless")
-            append(" • مسح سلبي آمن بدون فصل المشتركين")
-            if (buckets.isEmpty()) {
-                append(" • تم جلب قراءة التشويش الحقيقي مباشرة")
+            append(stackLabel)
+            when (readiness) {
+                EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY ->
+                    append(" • قراءة سلبية آمنة للقناة الحالية (بلا انقطاع)")
+                EvaluationReadiness.READY_FULL_SCAN -> {
+                    append(" • مسح عميق للترددات (${occupancySamples.size} تردد")
+                    if (neighborAps.isNotEmpty()) append("، ${neighborAps.size} جار")
+                    if (spectralPoints.isNotEmpty()) append("، ${spectralPoints.size} نقطة طيف RF")
+                    append(")")
+                }
+                EvaluationReadiness.INSUFFICIENT_DATA ->
+                    append(" • لم تُرجع الواجهة بيانات ترددات كافية")
+                EvaluationReadiness.ERROR ->
+                    append(" • خطأ من RouterOS: ${trapError ?: "تعذر المسح"}")
+            }
+            if (payload.usedCloudRelay) {
+                append(" • عبر نفق كلاود")
             }
         }
 
@@ -197,70 +247,140 @@ object MikrotikSpectrumParser {
             currentFrequencyMhz = currentFreqMhz,
             currentChannel = currentChannel,
             channelWidthMhz = channelWidthMhz,
+            centerFreq0Mhz = centerFreq0Mhz,
+            extensionLayout = descriptor?.extensionLayout,
             txCcqPercent = txCcqPercent,
             channelUtilizationPercent = currentUtilization,
-            neighborCount = accessPoints.size,
-            transportPath = RemoteScanTransportPath.DIRECT_MIKROTIK_API,
+            neighborCount = neighborAps.size,
+            connectedStationCount = connectedStationCount,
+            avgStationSignalDbm = avgStationSignalDbm,
+            transportPath = transportPath,
             scannedAtEpochMs = scannedAtEpochMs,
-            statusNoteArabic = statusNote
+            statusNoteArabic = statusNote,
+            routerOsVersion = payload.routerOsVersion,
+            routerOsStack = payload.stack,
+            countryCode = countryCode,
+            scanIntensity = payload.scanIntensity,
+            readiness = readiness,
+            streamTrapError = trapError,
+            cpuLoadPercent = payload.cpuLoadPercent
         )
 
         return RemoteSpectrumResult(
             targetId = targetId,
             band = effectiveBand,
-            accessPoints = accessPoints.sortedByDescending { it.rssiDbm },
+            accessPoints = neighborAps.sortedByDescending { it.rssiDbm },
             noiseFloor = snapshot,
-            detectedInterfaces = payload.allInterfaceNames
+            detectedInterfaces = payload.allInterfaceNames,
+            occupancySamples = occupancySamples,
+            spectralSamples = spectralPoints,
+            readiness = readiness,
+            streamTrapError = trapError,
+            scanIntensity = payload.scanIntensity
         )
     }
 
-    /**
-     * Converts MikroTik frequency utilization (%) + noise floor (dBm) into an equivalent RSSI
-     * level (-92 dBm .. -45 dBm) so `WifiSpectrumGraph` and `ChannelRecommendationEngine`
-     * penalize busy/noisy frequencies proportionally.
-     */
-    internal fun mapUsageAndNoiseToEquivalentRssi(
-        usagePercent: Double,
-        noiseFloorDbm: Int?
-    ): Int {
-        val clampedUsage = usagePercent.coerceIn(0.0, 100.0)
-        val usageRssi = (-92.0 + (clampedUsage * 0.45)).roundToInt() // 10% -> -88, 50% -> -70, 90% -> -52
-        val noiseBoost = when {
-            noiseFloorDbm == null -> 0
-            noiseFloorDbm > -75 -> 8
-            noiseFloorDbm > -82 -> 5
-            noiseFloorDbm > -88 -> 2
-            else -> 0
+    internal fun parseNeighborScanRows(
+        rows: List<Map<String, String>>,
+        fallbackBand: WifiBand,
+        scannedAtEpochMs: Long
+    ): List<WifiAccessPoint> {
+        if (rows.isEmpty()) return emptyList()
+        val aps = mutableListOf<WifiAccessPoint>()
+        for (row in rows) {
+            val bssid = (row["address"] ?: row["bssid"] ?: row["mac-address"]).orEmpty().trim().uppercase(Locale.ROOT)
+            if (bssid.isBlank()) continue
+            val desc = parseRouterOsChannelDescriptor(row["channel"])
+            val freqMhz = desc?.primaryFreqMhz
+                ?: parseFrequencyMhz(row["channel"] ?: row["frequency"])
+                ?: continue
+            if (!RfMath.isSupportedRfFrequency(freqMhz)) continue
+            val signal = parseSignedDbm(row["sig"] ?: row["signal"] ?: row["signal-strength"])
+            val band = RfMath.frequencyToBand(freqMhz)
+            val ch = RfMath.frequencyToStandardChannel(freqMhz) ?: 0
+            val widthMhz = desc?.widthMhz ?: parseChannelWidthMhz(row["channel-width"]) ?: 20
+            val center0 = desc?.centerFreq0Mhz
+                ?: RfMath.resolveCenterFreq0Mhz(freqMhz, widthMhz, desc?.extensionLayout)
+            val ssid = (row["ssid"] ?: "").trim()
+            val secRaw = (row["radio-name"] ?: row["security"] ?: row["authentication"] ?: "")
+            aps.add(
+                WifiAccessPoint(
+                    bssid = bssid,
+                    ssid = ssid,
+                    frequencyMhz = freqMhz,
+                    channel = ch,
+                    channelWidthMhz = widthMhz,
+                    rssiDbm = signal ?: -100,
+                    hasMeasuredRssi = signal != null,
+                    securityType = if (secRaw.isBlank()) WifiSecurityType.UNKNOWN else WifiFrequencyHelper.parseSecurityType(secRaw),
+                    band = band,
+                    capabilities = "MIKROTIK_SCAN",
+                    timestamp = scannedAtEpochMs,
+                    centerFreq0Mhz = center0,
+                    extensionLayout = desc?.extensionLayout
+                )
+            )
         }
-        return (usageRssi + noiseBoost).coerceIn(-94, -42)
+        return aps
     }
+
+    internal fun parseSpectralScanRows(
+        rows: List<Map<String, String>>,
+        scannedAtEpochMs: Long
+    ): List<SpectralPsdPoint> {
+        if (rows.isEmpty()) return emptyList()
+        val points = mutableListOf<SpectralPsdPoint>()
+        for (row in rows) {
+            val freq = parseFrequencyMhz(row["freq"] ?: row["frequency"]) ?: continue
+            if (!RfMath.isSupportedRfFrequency(freq)) continue
+            val pwr = parseSignedDbmDouble(row["power"] ?: row["avg-power"] ?: row["peak"] ?: row["max-power"]) ?: continue
+            val maxPwr = parseSignedDbmDouble(row["max-power"] ?: row["peak"])
+            points.add(
+                SpectralPsdPoint(
+                    freqMhz = freq,
+                    powerDbm = pwr,
+                    maxPowerDbm = maxPwr,
+                    timestampEpochMs = scannedAtEpochMs
+                )
+            )
+        }
+        return points.sortedBy { it.freqMhz }
+    }
+
+    /**
+     * Exact structured parser for RouterOS `monitor["channel"]` (fixes C1).
+     */
+    fun parseRouterOsChannelDescriptor(raw: String?): RfMath.ParsedChannelDescriptor? =
+        RfMath.parseRouterOsChannelDescriptor(raw)
 
     internal fun parseFrequencyMhz(raw: String?): Int? {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
-        val match = Regex("""\b(24\d{2}|5\d{3})\b""").find(text)
-        return match?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return RfMath.FREQ_MHZ_REGEX.find(text)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.takeIf { RfMath.isSupportedRfFrequency(it) }
     }
 
+    /**
+     * Safe channel-width parser that never confuses frequency digits (`5180`, `2440`) with widths (C1).
+     */
     internal fun parseChannelWidthMhz(raw: String?): Int? {
-        val text = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (text.isEmpty()) return null
-        return when {
-            text.contains("160") -> 160
-            text.contains("80") -> 80
-            text.contains("40") -> 40
-            text.contains("20") -> 20
-            text.contains("10") -> 10
-            text.contains("5mhz") -> 5
-            else -> null
-        }
+        parseRouterOsChannelDescriptor(raw)?.let { return it.widthMhz }
+        return RfMath.parseChannelWidthConfigMhz(raw)
     }
 
     internal fun parseSignedDbm(raw: String?): Int? {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
         val match = Regex("""(-\d{2,3})""").find(text)
-        return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in -125..-30 }
+        return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in -125..-20 }
+    }
+
+    internal fun parseSignedDbmDouble(raw: String?): Double? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val match = Regex("""(-\d{2,3}(?:\.\d+)?)""").find(text)
+        return match?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.takeIf { it in -130.0..-10.0 }
     }
 
     internal fun parsePercent(raw: String?): Int? = parsePercentDouble(raw)?.roundToInt()
@@ -275,7 +395,8 @@ object MikrotikSpectrumParser {
 }
 
 /**
- * Adapter executing passive MikroTik wireless spectrum & Noise Floor capture over native RouterOS API.
+ * Adapter executing safe passive or user-confirmed deep MikroTik wireless spectrum telemetry
+ * over native RouterOS API.
  */
 object MikrotikRemoteSpectrumAdapter {
 
@@ -283,12 +404,16 @@ object MikrotikRemoteSpectrumAdapter {
         target: RemoteScanTarget,
         band: WifiBand,
         durationMs: Long = 3_500L,
-        mainRouterProfile: com.example.data.network.RouterConnectionProfile? = null
+        mainRouterProfile: com.example.data.network.RouterConnectionProfile? = null,
+        scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
+        includeNeighborScan: Boolean = false,
+        includeSpectralScan: Boolean = false
     ): RemoteSpectrumResult {
         val safeIp = PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
         val safePort = PrivateIpGuard.requireValidPort(target.managementPort, 8728)
         val safeWebPort = PrivateIpGuard.requireValidPort(target.webManagementPort, 80)
         val passwordChars = target.resolveCredentialPassword().toCharArray()
+        val isCloudRelay = mainRouterProfile?.hasCloudRelayConfig == true
         try {
             val client = if (target.isMainRouterProfile && target.sourceRouterProfile != null) {
                 com.example.data.network.remote.MikrotikClientFactory.createForProfile(
@@ -307,7 +432,11 @@ object MikrotikRemoteSpectrumAdapter {
             val rawResult = client.fetchWirelessSpectrumTelemetry(
                 targetBand = band,
                 preferredInterface = target.preferredInterface.ifBlank { null },
-                durationMs = durationMs.coerceIn(3_000L, 4_000L)
+                durationMs = durationMs.coerceIn(3_000L, 6_000L),
+                scanIntensity = scanIntensity,
+                includeNeighborScan = includeNeighborScan,
+                includeSpectralScan = includeSpectralScan,
+                isCloudRelay = isCloudRelay
             )
             val err = rawResult.exceptionOrNull()
             if (err is CancellationException) throw err

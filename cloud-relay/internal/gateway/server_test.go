@@ -66,16 +66,18 @@ func (m *memoryFirestore) DeleteCloudRouter(_ context.Context, _ string, _ strin
 func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 	fs := &memoryFirestore{
 		subs: map[string]*firestore.SubscriptionDoc{
+			"owner-ent":  {Tier: "ENTERPRISE", ExpirationEpochMs: time.Now().Add(24 * time.Hour).UnixMilli(), IsActive: true},
 			"owner-pro":  {Tier: "PRO", ExpirationEpochMs: time.Now().Add(24 * time.Hour).UnixMilli(), IsActive: true},
 			"owner-free": {Tier: "FREE", IsActive: true},
-			"other-pro":  {Tier: "PRO", ExpirationEpochMs: time.Now().Add(24 * time.Hour).UnixMilli(), IsActive: true},
+			"other-ent":  {Tier: "ENTERPRISE", ExpirationEpochMs: time.Now().Add(24 * time.Hour).UnixMilli(), IsActive: true},
 		},
 	}
 	verifier := &stubVerifier{
 		users: map[string]auth.VerifiedUser{
-			"tok-pro":  {UID: "owner-pro", Email: "pro@isp.com"},
-			"tok-free": {UID: "owner-free", Email: "free@isp.com"},
-			"tok-other": {UID: "other-pro", Email: "other@isp.com"},
+			"tok-ent":   {UID: "owner-ent", Email: "ent@isp.com"},
+			"tok-pro":   {UID: "owner-pro", Email: "pro@isp.com"},
+			"tok-free":  {UID: "owner-free", Email: "free@isp.com"},
+			"tok-other": {UID: "other-ent", Email: "other@isp.com"},
 		},
 	}
 	entChecker, err := entitlement.NewChecker(fs, "", 5*time.Minute)
@@ -121,9 +123,18 @@ func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 		t.Fatalf("expected 402 for free user, got %d (%s)", wFree.Code, wFree.Body.String())
 	}
 
-	// 2. Pro user pairs WireGuard router successfully
+	// 1b. Pro user rejected with 402 Payment Required (remote access is exclusive to ENTERPRISE / Pro Max)
+	reqPro := httptest.NewRequest(http.MethodPost, "/v1/pair", bytes.NewBufferString(`{"protocol":"SSTP","routerName":"R2"}`))
+	reqPro.Header.Set("Authorization", "Bearer tok-pro")
+	wPro := httptest.NewRecorder()
+	srv.ServeHTTP(wPro, reqPro)
+	if wPro.Code != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 for PRO user, got %d (%s)", wPro.Code, wPro.Body.String())
+	}
+
+	// 2. Enterprise (Pro Max) user pairs WireGuard router successfully
 	reqPair := httptest.NewRequest(http.MethodPost, "/v1/pair", bytes.NewBufferString(`{"routerId":"r-pro-1","protocol":"WIREGUARD","wgPublicKey":"CLIENT_PUB_KEY","routerName":"Tower-1"}`))
-	reqPair.Header.Set("Authorization", "Bearer tok-pro")
+	reqPair.Header.Set("Authorization", "Bearer tok-ent")
 	wPair := httptest.NewRecorder()
 	srv.ServeHTTP(wPair, reqPair)
 	if wPair.Code != http.StatusOK {
@@ -159,7 +170,7 @@ func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 
 	// 4. SSRF target rejected (400 Bad Request)
 	reqSSRF := httptest.NewRequest(http.MethodGet, "/v1/tunnel/r-pro-1?targetHost=169.254.169.254&targetPort=80", nil)
-	reqSSRF.Header.Set("Authorization", "Bearer tok-pro")
+	reqSSRF.Header.Set("Authorization", "Bearer tok-ent")
 	wSSRF := httptest.NewRecorder()
 	srv.ServeHTTP(wSSRF, reqSSRF)
 	if wSSRF.Code != http.StatusBadRequest {
@@ -168,7 +179,7 @@ func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 
 	// 5. Status check succeeds for owner
 	reqStatus := httptest.NewRequest(http.MethodGet, "/v1/routers/r-pro-1/status", nil)
-	reqStatus.Header.Set("Authorization", "Bearer tok-pro")
+	reqStatus.Header.Set("Authorization", "Bearer tok-ent")
 	wStatus := httptest.NewRecorder()
 	srv.ServeHTTP(wStatus, reqStatus)
 	if wStatus.Code != http.StatusOK || dialedTarget != "ROUTER_SELF" {
@@ -177,7 +188,7 @@ func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 
 	// 6. RouterOS v6 SSTP provisioning script includes TLS 1.2 compatibility flags
 	reqSstp := httptest.NewRequest(http.MethodPost, "/v1/pair", bytes.NewBufferString(`{"routerId":"r-v6-1","protocol":"SSTP","routerName":"Legacy-v6"}`))
-	reqSstp.Header.Set("Authorization", "Bearer tok-pro")
+	reqSstp.Header.Set("Authorization", "Bearer tok-ent")
 	wSstp := httptest.NewRecorder()
 	srv.ServeHTTP(wSstp, reqSstp)
 	if wSstp.Code != http.StatusOK {

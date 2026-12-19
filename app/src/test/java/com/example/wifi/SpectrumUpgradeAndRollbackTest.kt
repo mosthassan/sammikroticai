@@ -75,6 +75,7 @@ class SpectrumUpgradeAndRollbackTest {
         capabilities: String = "[WPA2-PSK-CCMP]"
     ): WifiAccessPoint {
         val freq = WifiFrequencyHelper.channelToFrequency(channel, band)
+            ?: error("Unsupported channel $channel on $band")
         return WifiAccessPoint(
             bssid = bssid,
             ssid = ssid,
@@ -95,8 +96,9 @@ class SpectrumUpgradeAndRollbackTest {
         assertTrue(WifiFrequencyHelper.isDfsChannel(144))
         assertFalse(WifiFrequencyHelper.isDfsChannel(36))
         assertFalse(WifiFrequencyHelper.isDfsChannel(149))
-        assertEquals("UNII-2 DFS", WifiFrequencyHelper.get5GhzSegmentLabel(56))
-        assertEquals("UNII-2e DFS", WifiFrequencyHelper.get5GhzSegmentLabel(116))
+        assertEquals("UNII-2A DFS", WifiFrequencyHelper.get5GhzSegmentLabel(56))
+        assertEquals("UNII-2C DFS", WifiFrequencyHelper.get5GhzSegmentLabel(116))
+        assertEquals("UNII-2C طقس DFS", WifiFrequencyHelper.get5GhzSegmentLabel(120))
         assertEquals("UNII-3", WifiFrequencyHelper.get5GhzSegmentLabel(153))
 
         // Congest all non-DFS channels cleanly except UNII-3 157/161 -> engine must prefer non-DFS over empty DFS
@@ -149,7 +151,7 @@ class SpectrumUpgradeAndRollbackTest {
             targetWidthMhz = 80
         )
         val ch36Score = rec80.allChannelScores.first { it.channel == 36 }
-        assertTrue("CH 36 at 80MHz must count interference from CH 44", ch36Score.adjacentChannelCount >= 1)
+        assertTrue("CH 36 at 80MHz must count true CCI overlap from CH 44", ch36Score.coChannelCount >= 1)
         assertTrue("Expected recommendation to avoid CH 36 block and pick UNII-3", rec80.recommendedChannel >= 149)
     }
 
@@ -172,7 +174,21 @@ class SpectrumUpgradeAndRollbackTest {
             accessPoints = emptyList(),
             band = WifiBand.BAND_2_4_GHZ,
             targetWidthMhz = 20,
-            remoteNoiseFloor = noiseSnapshot
+            remoteNoiseFloorDbm = noiseSnapshot.noiseFloorDbm,
+            remoteChannelUtilizationPercent = noiseSnapshot.channelUtilizationPercent,
+            currentChannel = noiseSnapshot.currentChannel,
+            occupancySamples = listOf(
+                com.example.data.wifi.remote.FrequencyOccupancySample(
+                    freqMhz = 2412,
+                    usagePercent = 82.0,
+                    noiseFloorDbm = -72
+                ),
+                com.example.data.wifi.remote.FrequencyOccupancySample(
+                    freqMhz = 2462,
+                    usagePercent = 2.0,
+                    noiseFloorDbm = -96
+                )
+            )
         )
         val ch1Score = rec.allChannelScores.first { it.channel == 1 }
         assertTrue("Noisy remote channel 1 should have elevated congestion", ch1Score.congestionPercent > 20)
@@ -302,13 +318,18 @@ class SpectrumUpgradeAndRollbackTest {
         val adjacent40Ap = fakeAp("24:5A:4C:44:55:66", "UBNT-Adj", channel = 40, band = WifiBand.BAND_5_GHZ, widthMhz = 40)
         val farAp = fakeAp("00:11:22:33:44:55", "Far-157", channel = 157, band = WifiBand.BAND_5_GHZ)
 
+        val edgeAdjAp = fakeAp("24:5A:4C:44:55:66", "UBNT-Adj", channel = 40, band = WifiBand.BAND_5_GHZ, widthMhz = 20)
         assertEquals(
             WifiSpectrumViewModel.Companion.ApInterferenceRelation.CO_CHANNEL,
             WifiSpectrumViewModel.classifyApInterference(coChannelAp, referenceChannel = 36, referenceWidthMhz = 20)
         )
         assertEquals(
-            WifiSpectrumViewModel.Companion.ApInterferenceRelation.ADJACENT,
+            WifiSpectrumViewModel.Companion.ApInterferenceRelation.CO_CHANNEL,
             WifiSpectrumViewModel.classifyApInterference(adjacent40Ap, referenceChannel = 36, referenceWidthMhz = 40)
+        )
+        assertEquals(
+            WifiSpectrumViewModel.Companion.ApInterferenceRelation.ADJACENT,
+            WifiSpectrumViewModel.classifyApInterference(edgeAdjAp, referenceChannel = 36, referenceWidthMhz = 20)
         )
         assertEquals(
             WifiSpectrumViewModel.Companion.ApInterferenceRelation.CLEAR,

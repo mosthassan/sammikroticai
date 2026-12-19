@@ -279,9 +279,22 @@ class SubscriptionAndLicenseTest {
     @Test
     fun testTemporary24HourReceiptAccess() {
         assertFalse(licenseManager.isPro())
+        assertFalse("FREE must not have remote router access", licenseManager.hasRemoteRouterAccess())
+        assertEquals("الباقة الشاملة Pro Max", SubscriptionTier.ENTERPRISE.titleAr)
+        assertEquals("Pro Max", SubscriptionTier.ENTERPRISE.shortBadgeAr)
+
+        // Verify PRO tier does NOT unlock remote router access
+        val proTemp = licenseManager.activateTemporaryReceiptAccess(SubscriptionTier.PRO)
+        assertTrue("Temp receipt for PRO unlocks Pro features", licenseManager.isPro())
+        assertFalse("PRO must NOT unlock remote router access", licenseManager.hasRemoteRouterAccess())
+        assertFalse("PRO TierEntitlements.hasRemoteRouterAccess must be false", proTemp.entitlements.hasRemoteRouterAccess)
+
+        // Verify ENTERPRISE (الباقة الشاملة Pro Max) DOES unlock remote router access
         val tempStatus = licenseManager.activateTemporaryReceiptAccess(SubscriptionTier.ENTERPRISE)
         assertTrue("Temp receipt must unlock Pro+ immediately", licenseManager.isPro())
         assertTrue("Temp receipt for ENTERPRISE unlocks Enterprise features", licenseManager.isEnterprise())
+        assertTrue("ENTERPRISE (Pro Max) must unlock remote router access", licenseManager.hasRemoteRouterAccess())
+        assertTrue("ENTERPRISE TierEntitlements.hasRemoteRouterAccess must be true", tempStatus.entitlements.hasRemoteRouterAccess)
         assertTrue(tempStatus.isTempReceiptActive)
         assertEquals("TEMP_RECEIPT_24H", tempStatus.activationKey)
     }

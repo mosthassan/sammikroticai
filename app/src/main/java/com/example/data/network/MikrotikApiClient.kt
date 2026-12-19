@@ -2093,91 +2093,159 @@ class MikrotikApiClient(
     }
 
     /**
-     * Updates the wireless frequency (in MHz) on a MikroTik RouterOS AP/Sector.
-     * Supports both legacy `/interface/wireless` (RouterOS v6/v7) and `/interface/wifi` (RouterOS v7 wifiwave2).
+     * Applies a complete wireless channel plan (frequency + width + extension layout) with
+     * strict interface name and RF band verification (fixes H8 — NO silent `.first()` fallback).
+     * Supports RouterOS legacy `/interface/wireless`, v7.1–7.12 `/interface/wifiwave2`,
+     * and v7.13+ `/interface/wifi`.
      */
-    suspend fun setWirelessFrequency(
+    suspend fun applyWirelessChannelPlan(
         frequencyMhz: Int,
+        band: com.example.data.wifi.WifiBand? = null,
+        widthMhz: Int? = null,
+        extensionLayout: String? = null,
         preferredInterface: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            withAuthenticatedApiSocket(readTimeoutMs = 10_000) { input, output ->
-                val legacyInterfaces = runCatching {
-                    runApiCommand(input, output, listOf("/interface/wireless/print"))
-                }.getOrDefault(emptyList())
-
-                if (legacyInterfaces.isNotEmpty()) {
-                    val target = legacyInterfaces.firstOrNull { iface ->
-                        !preferredInterface.isNullOrBlank() &&
-                            iface["name"].equals(preferredInterface.trim(), ignoreCase = true)
-                    } ?: legacyInterfaces.first()
-
-                    val targetId = target[".id"].orEmpty()
-                    val targetName = target["name"].orEmpty().ifBlank { "wlan1" }
-                    require(targetId.isNotBlank()) { "تعذر تحديد معرف واجهة الوايرلس على جهاز MikroTik." }
-
-                    runApiCommand(
-                        input,
-                        output,
-                        listOf(
-                            "/interface/wireless/set",
-                            "=.id=$targetId",
-                            "=frequency=$frequencyMhz"
-                        )
-                    )
-                    return@withAuthenticatedApiSocket "تم تحديث تردد واجهة ($targetName) إلى $frequencyMhz MHz بنجاح."
+            require(com.example.data.wifi.RfMath.isSupportedRfFrequency(frequencyMhz)) {
+                "التردد $frequencyMhz MHz خارج النطاقات المدعومة (2300–2750 أو 4900–7150 MHz)."
+            }
+            val requestedBand = band ?: com.example.data.wifi.RfMath.frequencyToBand(frequencyMhz)
+            withAuthenticatedApiSocket(readTimeoutMs = 12_000) { input, output ->
+                val allStacks = queryAllWirelessInterfaces(input, output)
+                if (allStacks.isEmpty()) {
+                    error("لم يتم العثور على أي واجهة وايرلس فعالة (wireless / wifiwave2 / wifi) على جهاز MikroTik ($host).")
                 }
 
-                // Fallback to RouterOS v7 /interface/wifi (wifiwave2)
-                val wifiInterfaces = runCatching {
-                    runApiCommand(input, output, listOf("/interface/wifi/print"))
-                }.getOrDefault(emptyList())
-
-                if (wifiInterfaces.isNotEmpty()) {
-                    val target = wifiInterfaces.firstOrNull { iface ->
-                        !preferredInterface.isNullOrBlank() &&
-                            iface["name"].equals(preferredInterface.trim(), ignoreCase = true)
-                    } ?: wifiInterfaces.first()
-
-                    val targetId = target[".id"].orEmpty()
-                    val targetName = target["name"].orEmpty().ifBlank { "wifi1" }
-                    require(targetId.isNotBlank()) { "تعذر تحديد معرف واجهة WiFi على جهاز MikroTik." }
-
-                    runApiCommand(
-                        input,
-                        output,
-                        listOf(
-                            "/interface/wifi/set",
-                            "=.id=$targetId",
-                            "=channel.frequency=$frequencyMhz"
+                val pref = preferredInterface?.trim().orEmpty()
+                val match = if (pref.isNotBlank()) {
+                    allStacks.firstOrNull { it.row["name"].equals(pref, ignoreCase = true) }
+                        ?: error("لم يتم العثور على الواجهة المحددة ($pref) على جهاز MikroTik. تم إيقاف التطبيق لحماية باقي الواجهات.")
+                } else {
+                    val bandMatches = allStacks.filter { entry ->
+                        !entry.row["disabled"].equals("true", ignoreCase = true) &&
+                            com.example.data.wifi.remote.MikrotikSpectrumParser.inferBandFromRow(entry.row) == requestedBand
+                    }
+                    when {
+                        bandMatches.size == 1 -> bandMatches.first()
+                        bandMatches.size > 1 -> error(
+                            "توجد عدة واجهات على نطاق ${requestedBand.title} (${bandMatches.joinToString { it.name }}). يرجى تحديد اسم الواجهة يدوياً قبل التطبيق."
                         )
-                    )
-                    return@withAuthenticatedApiSocket "تم تحديث تردد واجهة ($targetName) إلى $frequencyMhz MHz عبر RouterOS v7 بنجاح."
+                        else -> error("لم يتم العثور على واجهة مفعّلة مطابقة لنطاق ${requestedBand.title} على الجهاز.")
+                    }
                 }
 
-                error("لم يتم العثور على أي واجهة وايرلس فعالة على جهاز MikroTik ($host).")
+                // Strict cross-band guard: never apply 5 GHz onto a 2.4 GHz radio or vice versa.
+                val ifaceBand = com.example.data.wifi.remote.MikrotikSpectrumParser.inferBandFromRow(match.row)
+                val targetIs2g = requestedBand == com.example.data.wifi.WifiBand.BAND_2_4_GHZ ||
+                    requestedBand == com.example.data.wifi.WifiBand.SUPERCHANNEL_2G
+                val ifaceIs2g = ifaceBand == com.example.data.wifi.WifiBand.BAND_2_4_GHZ ||
+                    ifaceBand == com.example.data.wifi.WifiBand.SUPERCHANNEL_2G
+                if (ifaceBand != null && targetIs2g != ifaceIs2g) {
+                    error(
+                        "عدم تطابق النطاق الترددي: الواجهة (${match.name}) تعمل على ${ifaceBand.title} بينما التردد المطلوب $frequencyMhz MHz ينتمي إلى ${requestedBand.title}. تم إيقاف التطبيق لحماية السيكتور."
+                    )
+                }
+
+                val targetId = match.row[".id"].orEmpty()
+                require(targetId.isNotBlank()) { "تعذر تحديد معرف الواجهة (${match.name}) على جهاز MikroTik." }
+
+                val args = mutableListOf<String>()
+                when (match.stack) {
+                    com.example.data.wifi.remote.RouterOsWirelessStack.LEGACY_WIRELESS -> {
+                        args.add("/interface/wireless/set")
+                        args.add("=.id=$targetId")
+                        args.add("=frequency=$frequencyMhz")
+                        if (widthMhz != null && widthMhz in listOf(5, 10, 20, 40, 80, 160)) {
+                            args.add("=channel-width=${com.example.data.wifi.RfMath.buildLegacyChannelWidthConfig(widthMhz, extensionLayout)}")
+                        }
+                    }
+                    com.example.data.wifi.remote.RouterOsWirelessStack.WIFI_WAVE2,
+                    com.example.data.wifi.remote.RouterOsWirelessStack.WIFI_V7 -> {
+                        args.add("${match.stack.apiBasePath}/set")
+                        args.add("=.id=$targetId")
+                        args.add("=channel.frequency=$frequencyMhz")
+                        if (widthMhz != null && widthMhz in listOf(20, 40, 80, 160)) {
+                            args.add("=channel.width=${com.example.data.wifi.RfMath.buildWifiV7WidthConfig(widthMhz, extensionLayout)}")
+                        }
+                    }
+                }
+
+                runApiCommand(input, output, args)
+                val widthNote = widthMhz?.let { " • العرض $it MHz" }.orEmpty()
+                val layoutNote = extensionLayout?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                "تم تحديث خطة قناة (${match.name}) إلى $frequencyMhz MHz$widthNote$layoutNote عبر ${match.stack.labelAr} بنجاح."
             }
         }
     }
 
     /**
-     * Passive, non-disruptive wireless RF & Noise Floor telemetry for MikroTik RouterOS.
-     * - Never runs `/interface/wireless/scan` (which disconnects connected stations/clients).
-     * - Legacy `/interface/wireless`: executes `print`, `monitor =once=`, and `frequency-usage`
-     *   for 3–4 seconds (`durationMs.coerceIn(3_000L, 4_000L)`).
-     * - RouterOS v7 `wifiwave2` (`/interface/wifi`): executes `print`, `monitor =once=`,
-     *   and `frequency-monitor` when available.
-     * - ALWAYS sends `/cancel` with the command's `.tag` inside a `finally` block (even on
-     *   coroutine cancellation or timeout) before closing the socket.
+     * Backwards-compatible wrapper delegating strictly to [applyWirelessChannelPlan].
+     */
+    suspend fun setWirelessFrequency(
+        frequencyMhz: Int,
+        preferredInterface: String? = null
+    ): Result<String> = applyWirelessChannelPlan(
+        frequencyMhz = frequencyMhz,
+        preferredInterface = preferredInterface
+    )
+
+    private data class TaggedWirelessInterface(
+        val stack: com.example.data.wifi.remote.RouterOsWirelessStack,
+        val row: Map<String, String>
+    ) {
+        val name: String get() = row["name"].orEmpty()
+    }
+
+    private fun queryAllWirelessInterfaces(
+        input: InputStream,
+        output: OutputStream
+    ): List<TaggedWirelessInterface> {
+        val combined = mutableListOf<TaggedWirelessInterface>()
+        val stacks = listOf(
+            com.example.data.wifi.remote.RouterOsWirelessStack.LEGACY_WIRELESS,
+            com.example.data.wifi.remote.RouterOsWirelessStack.WIFI_V7,
+            com.example.data.wifi.remote.RouterOsWirelessStack.WIFI_WAVE2
+        )
+        for (stack in stacks) {
+            val rows = runCatching {
+                runApiCommand(input, output, listOf("${stack.apiBasePath}/print"))
+            }.getOrDefault(emptyList())
+            rows.forEach { row ->
+                combined.add(TaggedWirelessInterface(stack, row))
+            }
+        }
+        return combined
+    }
+
+    /**
+     * Wireless RF & Noise Floor telemetry for MikroTik RouterOS (v6 legacy, v7.1–7.12 wifiwave2,
+     * v7.13+ wifi, and hybrid dual-stack devices).
+     *
+     * Governance (fixes C2, C3, H9):
+     * - [com.example.data.wifi.remote.RemoteScanIntensity.SAFE_PASSIVE] (default): runs ONLY
+     *   `print`, `monitor =once=`, and `registration-table/print` (zero client disconnect).
+     * - [com.example.data.wifi.remote.RemoteScanIntensity.DEEP_DISRUPTIVE] (user must confirm "أوافق"):
+     *   enforces CPU <= 80% guard, runs `frequency-usage` (legacy) or `frequency-scan` (v7),
+     *   and optionally `scan` / `spectral-scan`. Captures `!trap`/`!fatal` `=message=` instead of
+     *   swallowing errors silently, and ALWAYS sends `/cancel` in `finally`.
      */
     suspend fun fetchWirelessSpectrumTelemetry(
         targetBand: com.example.data.wifi.WifiBand,
         preferredInterface: String? = null,
-        durationMs: Long = 3_500L
+        durationMs: Long = 3_500L,
+        scanIntensity: com.example.data.wifi.remote.RemoteScanIntensity =
+            com.example.data.wifi.remote.RemoteScanIntensity.SAFE_PASSIVE,
+        includeNeighborScan: Boolean = false,
+        includeSpectralScan: Boolean = false,
+        isCloudRelay: Boolean = false
     ): Result<com.example.data.wifi.remote.RawMikrotikSpectrumPayload> = withContext(Dispatchers.IO) {
-        val safeDurationMs = durationMs.coerceIn(3_000L, 4_000L)
+        val maxWindow = if (isCloudRelay) 6_000L else 4_500L
+        val safeDurationMs = durationMs.coerceIn(3_000L, maxWindow)
         runCatching {
-            val socket = openConnectedApiSocket(connectTimeoutMs = API_CONNECT_TIMEOUT_MS, readTimeoutMs = 10_000)
+            val socket = openConnectedApiSocket(
+                connectTimeoutMs = API_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = if (isCloudRelay) 15_000 else 10_000
+            )
             val inStream = socket.getInputStream()
             val outStream = socket.getOutputStream()
             var activeStreamTag: String? = null
@@ -2194,72 +2262,20 @@ class MikrotikApiClient(
                 }
             }
 
-            try {
-                loginRouterOs(inStream, outStream)
-
-                val legacyInterfaces = runCatching {
-                    runApiCommand(inStream, outStream, listOf("/interface/wireless/print"))
-                }.getOrDefault(emptyList())
-
-                val wifiV7Interfaces = if (legacyInterfaces.isEmpty()) {
-                    runCatching {
-                        runApiCommand(inStream, outStream, listOf("/interface/wifi/print"))
-                    }.getOrDefault(emptyList())
-                } else {
-                    emptyList()
-                }
-
-                val isWifiWave2 = legacyInterfaces.isEmpty() && wifiV7Interfaces.isNotEmpty()
-                val interfaces = if (isWifiWave2) wifiV7Interfaces else legacyInterfaces
-
-                if (interfaces.isEmpty()) {
-                    error("لم يتم العثور على واجهات لاسلكية (wireless / wifi) مفعّلة على جهاز MikroTik.")
-                }
-
-                val selectedInterface = com.example.data.wifi.remote.MikrotikSpectrumParser.selectInterfaceForBand(
-                    interfaces = interfaces,
-                    targetBand = targetBand,
-                    preferredInterface = preferredInterface
-                )
-                val ifaceName = selectedInterface["name"].orEmpty()
-                    .ifBlank { if (isWifiWave2) "wifi1" else "wlan1" }
-
-                val monitorCmd = if (isWifiWave2) {
-                    listOf("/interface/wifi/monitor", "=numbers=$ifaceName", "=once=")
-                } else {
-                    listOf("/interface/wireless/monitor", "=numbers=$ifaceName", "=once=")
-                }
-                val monitorRows = runCatching {
-                    runApiCommand(inStream, outStream, monitorCmd)
-                }.getOrDefault(emptyList())
-
-                // Run bounded 3–4s passive frequency-usage / frequency-monitor with guaranteed /cancel
-                val usageRows = mutableListOf<Map<String, String>>()
-                val usagePath = if (isWifiWave2) {
-                    "/interface/wifi/frequency-monitor"
-                } else {
-                    "/interface/wireless/frequency-usage"
-                }
+            fun runBoundedStream(
+                commandArgs: List<String>,
+                windowMs: Long
+            ): Pair<List<Map<String, String>>, String?> {
+                val rows = mutableListOf<Map<String, String>>()
+                var trapMsg: String? = null
                 val streamTag = "spec_${System.nanoTime()}"
                 activeStreamTag = streamTag
                 cancelSent = false
-
                 try {
-                    socket.soTimeout = 700
-                    writeSentence(
-                        outStream,
-                        listOf(
-                            usagePath,
-                            "=number=$ifaceName",
-                            ".tag=$streamTag"
-                        )
-                    )
-
-                    val deadlineMs = System.currentTimeMillis() + safeDurationMs
+                    socket.soTimeout = if (isCloudRelay) 1_200 else 700
+                    writeSentence(outStream, commandArgs + ".tag=$streamTag")
+                    val deadlineMs = System.currentTimeMillis() + windowMs
                     while (System.currentTimeMillis() < deadlineMs) {
-                        if (!currentCoroutineContext().isActive) {
-                            throw CancellationException("تم إلغاء فحص طيف MikroTik من قِبل المستخدم.")
-                        }
                         val sentence = try {
                             readSentence(inStream)
                         } catch (_: java.net.SocketTimeoutException) {
@@ -2267,32 +2283,29 @@ class MikrotikApiClient(
                         } catch (_: EOFException) {
                             break
                         }
-
                         if (sentence.isEmpty()) continue
                         when (sentence[0]) {
                             "!re" -> {
                                 val map = parseApiSentenceAttributes(sentence)
-                                if (map.isNotEmpty()) {
-                                    usageRows.add(map)
-                                }
+                                if (map.isNotEmpty()) rows.add(map)
                             }
                             "!done" -> {
                                 activeStreamTag = null
                                 break
                             }
                             "!trap", "!fatal" -> {
+                                val map = parseApiSentenceAttributes(sentence)
+                                trapMsg = map["message"]?.trim()?.takeIf { it.isNotEmpty() }
+                                    ?: "رفض RouterOS تنفيذ الأمر (${commandArgs.firstOrNull().orEmpty()})"
                                 activeStreamTag = null
                                 break
                             }
                         }
                     }
                 } finally {
-                    // CRITICAL: Always send /cancel so RouterOS stops frequency-usage cleanly
-                    // even when the coroutine is cancelled or times out.
                     sendCancelLocked()
                     if (activeStreamTag != null) {
-                        // Brief drain (max ~500ms) for !done acknowledgment
-                        val drainDeadline = System.currentTimeMillis() + 500L
+                        val drainDeadline = System.currentTimeMillis() + 600L
                         runCatching {
                             socket.soTimeout = 250
                             while (System.currentTimeMillis() < drainDeadline) {
@@ -2305,14 +2318,128 @@ class MikrotikApiClient(
                         activeStreamTag = null
                     }
                 }
+                return rows to trapMsg
+            }
+
+            try {
+                loginRouterOs(inStream, outStream)
+
+                // Read RouterOS version and CPU load for stack awareness & safety guard
+                val resourceRow = runCatching {
+                    runApiCommand(inStream, outStream, listOf("/system/resource/print")).firstOrNull().orEmpty()
+                }.getOrDefault(emptyMap())
+                val routerOsVersion = resourceRow["version"]?.trim()?.takeIf { it.isNotEmpty() }
+                val cpuLoadPercent = resourceRow["cpu-load"]?.toIntOrNull()
+
+                // Hybrid discovery across wireless + wifi + wifiwave2 (fixes H9)
+                val allTagged = queryAllWirelessInterfaces(inStream, outStream)
+                if (allTagged.isEmpty()) {
+                    error("لم يتم العثور على واجهات لاسلكية (wireless / wifiwave2 / wifi) مفعّلة على جهاز MikroTik.")
+                }
+
+                val allRows = allTagged.map { it.row }
+                val selectedRow = com.example.data.wifi.remote.MikrotikSpectrumParser.selectInterfaceForBand(
+                    interfaces = allRows,
+                    targetBand = targetBand,
+                    preferredInterface = preferredInterface
+                )
+                val selectedTagged = allTagged.firstOrNull { it.row === selectedRow }
+                    ?: allTagged.firstOrNull { it.name == selectedRow["name"] }
+                    ?: allTagged.first()
+                val stack = selectedTagged.stack
+                val ifaceName = selectedTagged.name.ifBlank {
+                    if (stack == com.example.data.wifi.remote.RouterOsWirelessStack.LEGACY_WIRELESS) "wlan1" else "wifi1"
+                }
+
+                // SAFE_PASSIVE reads (zero disconnect)
+                val monitorRows = runCatching {
+                    runApiCommand(
+                        inStream,
+                        outStream,
+                        listOf("${stack.apiBasePath}/monitor", "=numbers=$ifaceName", "=once=")
+                    )
+                }.getOrDefault(emptyList())
+
+                val registrationRows = runCatching {
+                    runApiCommand(
+                        inStream,
+                        outStream,
+                        listOf("${stack.apiBasePath}/registration-table/print", "?interface=$ifaceName")
+                    )
+                }.getOrDefault(emptyList())
+
+                val usageRows = mutableListOf<Map<String, String>>()
+                val neighborRows = mutableListOf<Map<String, String>>()
+                val spectralRows = mutableListOf<Map<String, String>>()
+                val trapErrors = mutableListOf<String>()
+
+                if (scanIntensity == com.example.data.wifi.remote.RemoteScanIntensity.DEEP_DISRUPTIVE) {
+                    if (cpuLoadPercent != null && cpuLoadPercent > 80) {
+                        trapErrors.add("تم إيقاف المسح العميق لحماية الراوتر: ضغط المعالج مرتفع (${cpuLoadPercent}% > 80%).")
+                    } else {
+                        val isLegacy = stack == com.example.data.wifi.remote.RouterOsWirelessStack.LEGACY_WIRELESS
+                        val usageCmd = if (isLegacy) {
+                            listOf("/interface/wireless/frequency-usage", "=number=$ifaceName")
+                        } else {
+                            // Documented RouterOS v7 command is `frequency-scan` (replaces undocumented `frequency-monitor`)
+                            listOf("${stack.apiBasePath}/frequency-scan", "=number=$ifaceName")
+                        }
+
+                        if (!currentCoroutineContext().isActive) {
+                            throw CancellationException("تم إلغاء فحص طيف MikroTik من قِبل المستخدم.")
+                        }
+
+                        val (uRows, uTrap) = runBoundedStream(usageCmd, safeDurationMs)
+                        usageRows.addAll(uRows)
+                        uTrap?.let { trapErrors.add(it) }
+
+                        // Optional neighbor scan (requires DEEP_DISRUPTIVE confirmation)
+                        if (includeNeighborScan && currentCoroutineContext().isActive) {
+                            val scanCmd = if (isLegacy) {
+                                listOf("/interface/wireless/scan", "=number=$ifaceName")
+                            } else {
+                                listOf("${stack.apiBasePath}/scan", "=number=$ifaceName")
+                            }
+                            val (nRows, nTrap) = runBoundedStream(scanCmd, safeDurationMs)
+                            neighborRows.addAll(nRows)
+                            nTrap?.let { trapErrors.add("مسح الجيران: $it") }
+                        }
+
+                        // Optional spectral-scan / spectral-history (Atheros chipsets on legacy wireless)
+                        if (includeSpectralScan && currentCoroutineContext().isActive) {
+                            val spectralCmd = listOf("/interface/wireless/spectral-scan", "=number=$ifaceName")
+                            val (sRows, sTrap) = runBoundedStream(spectralCmd, 3_000L)
+                            spectralRows.addAll(sRows)
+                            if (sRows.isEmpty() && sTrap != null) {
+                                val (hRows, hTrap) = runBoundedStream(
+                                    listOf("/interface/wireless/spectral-history", "=number=$ifaceName"),
+                                    2_500L
+                                )
+                                spectralRows.addAll(hRows)
+                                if (hRows.isEmpty()) {
+                                    trapErrors.add("spectral-scan غير مدعوم على هذه الشريحة: ${hTrap ?: sTrap}")
+                                }
+                            }
+                        }
+                    }
+                }
 
                 com.example.data.wifi.remote.RawMikrotikSpectrumPayload(
                     interfaceName = ifaceName,
-                    isWifiWave2 = isWifiWave2,
-                    allInterfaceNames = interfaces.mapNotNull { it["name"]?.trim()?.takeIf(String::isNotBlank) },
-                    interfaceConfigRow = selectedInterface,
+                    isWifiWave2 = stack != com.example.data.wifi.remote.RouterOsWirelessStack.LEGACY_WIRELESS,
+                    allInterfaceNames = allTagged.mapNotNull { it.name.trim().takeIf(String::isNotBlank) }.distinct(),
+                    interfaceConfigRow = selectedRow,
                     monitorRow = monitorRows.firstOrNull().orEmpty(),
-                    frequencyUsageRows = usageRows
+                    frequencyUsageRows = usageRows,
+                    stack = stack,
+                    routerOsVersion = routerOsVersion,
+                    registrationRows = registrationRows,
+                    neighborScanRows = neighborRows,
+                    spectralScanRows = spectralRows,
+                    streamTrapError = trapErrors.joinToString(" | ").takeIf { it.isNotBlank() },
+                    scanIntensity = scanIntensity,
+                    cpuLoadPercent = cpuLoadPercent,
+                    usedCloudRelay = isCloudRelay
                 )
             } finally {
                 sendCancelLocked()

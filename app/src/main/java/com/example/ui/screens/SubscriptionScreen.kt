@@ -197,8 +197,15 @@ fun SubscriptionScreen(
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
+                        val subtitleText = if (
+                            subscriptionStatus.tier.titleAr.contains(subscriptionStatus.badgeLabelAr, ignoreCase = true)
+                        ) {
+                            subscriptionStatus.tier.titleAr
+                        } else {
+                            "${subscriptionStatus.tier.titleAr} • ${subscriptionStatus.badgeLabelAr}"
+                        }
                         Text(
-                            text = "${subscriptionStatus.tier.titleAr} • ${subscriptionStatus.badgeLabelAr}",
+                            text = subtitleText,
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isPaidActive) Color(0xFFFFD700) else BrandCyanPrimary
                         )
@@ -581,19 +588,22 @@ fun SubscriptionScreen(
                 val entPriceText = subscriptionConfig.formatPrice(SubscriptionTier.ENTERPRISE, selectedCycle, selectedCurrency)
                 val entSavings = subscriptionConfig.savingsPercent(SubscriptionTier.ENTERPRISE, selectedCycle)
                 PlanOfferCard(
-                    title = "باقة الشركات والموزعين (Enterprise)",
+                    title = SubscriptionTier.ENTERPRISE.titleAr,
                     badgeText = "شامل ومتكامل",
                     badgeColor = BrandCyanPrimary,
                     priceText = "$entPriceText / ${selectedCycle.titleAr}",
                     savingsText = if (entSavings > 0) "توفير $entSavings% للشبكات متعددة الفروع" else "أقصى قدرة تشغيلية ومالية",
                     features = listOf(
                         "جميع ميزات باقة Pro ISP",
+                        "ربط الراوتر والدخول عن بُعد عبر نفق سحابي آمن (حصرياً بهذه الباقة)",
+                        "إدارة الراوتر والأكسسات من أي مكان خلف Starlink أو NAT بدون IP ثابت",
                         "عدد وكلاء وموزعين وفروع غير محدود",
                         "تقارير مالية ومحاسبية متقدمة كاملة (IFRS)",
                         "دعم فني ومراجعة تفعيل بأولوية قصوى"
                     ),
+                    highlightNotice = "ميزة ربط الراوتر والدخول عن بُعد متاحة حصرياً لمشتركي الباقة الشاملة Pro Max فقط.",
                     isCurrentPlan = isPaidActive && subscriptionStatus.tier == SubscriptionTier.ENTERPRISE,
-                    ctaLabel = "ترقية إلى Enterprise",
+                    ctaLabel = "ترقية إلى Pro Max الآن",
                     ctaColor = BrandCyanPrimary,
                     testTag = "plan_card_enterprise",
                     onSelectPlan = {
@@ -1329,6 +1339,7 @@ private fun PlanOfferCard(
     priceText: String,
     savingsText: String,
     features: List<String>,
+    highlightNotice: String? = null,
     isCurrentPlan: Boolean,
     ctaLabel: String,
     ctaColor: Color,
@@ -1380,6 +1391,35 @@ private fun PlanOfferCard(
                     Icon(Icons.Default.CheckCircle, contentDescription = null, tint = badgeColor, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(feat, style = MaterialTheme.typography.bodySmall, color = Color(0xFFE2E8F0))
+                }
+            }
+
+            if (!highlightNotice.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = badgeColor.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Star,
+                            contentDescription = null,
+                            tint = badgeColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = highlightNotice,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = badgeColor
+                        )
+                    }
                 }
             }
 

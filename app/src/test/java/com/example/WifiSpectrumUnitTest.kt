@@ -4,12 +4,14 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.wifi.ChannelRating
 import com.example.data.wifi.ChannelRecommendationEngine
+import com.example.data.wifi.EvaluationReadiness
 import com.example.data.wifi.ScanState
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiFrequencyHelper
 import com.example.data.wifi.WifiScannerManager
 import com.example.data.wifi.WifiSecurityType
+import com.example.data.wifi.remote.FrequencyOccupancySample
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -102,9 +104,12 @@ class WifiSpectrumUnitTest {
         )
 
         assertNotNull(recommendation)
-        // Channel 11 must be chosen as the cleanest non-overlapping channel
+        // Channel 11 must be chosen as the cleanest non-overlapping channel (EXCELLENT or GOOD due to distant -45 dBm on CH 6)
         assertEquals(11, recommendation.recommendedChannel)
-        assertEquals(ChannelRating.EXCELLENT, recommendation.rating)
+        assertTrue(
+            "CH 11 should be EXCELLENT or GOOD, got ${recommendation.rating}",
+            recommendation.rating == ChannelRating.EXCELLENT || recommendation.rating == ChannelRating.GOOD
+        )
         assertTrue(recommendation.rationale.contains("11"))
     }
 
@@ -205,8 +210,11 @@ class WifiSpectrumUnitTest {
         val scanner = WifiScannerManager(context)
         val state = scanner.scan()
         // Must never return 9 hardcoded fake APs
-        assertTrue(state is ScanState.Empty || state is ScanState.NoPermission || state is ScanState.WifiDisabled)
-        val aps = scanner.getScannedAccessPoints()
+        assertTrue(
+            state is ScanState.Empty || state is ScanState.NoPermission ||
+                state is ScanState.WifiDisabled || state is ScanState.LocationServicesDisabled
+        )
+        val aps = (state as? ScanState.Ready)?.accessPoints.orEmpty()
         assertTrue("Scanned access points must be empty when no physical APs broadcast", aps.isEmpty())
     }
 
@@ -261,12 +269,11 @@ class WifiSpectrumUnitTest {
     }
 
     @Test
-    fun testConnectedBssidExcludedFromInterferenceCalculation() {
-        val ownBssid = "EC:31:4A:1A:44:F9"
+    fun testExcludedCurrentChannelDoesNotPenalizeItself() {
         val aps = listOf(
-            // User's own very strong AP (-30 dBm) on Channel 6
+            // Own AP on Channel 6 should not disqualify Channel 6 when excluded
             WifiAccessPoint(
-                bssid = ownBssid,
+                bssid = "EC:31:4A:1A:44:F9",
                 ssid = "My-Sector-AP",
                 frequencyMhz = 2437,
                 channel = 6,
@@ -278,16 +285,83 @@ class WifiSpectrumUnitTest {
             )
         )
 
-        // When excludedBssid matches own AP (case-insensitive), Channel 6 must stay clean (10 stars)
         val recExcluded = ChannelRecommendationEngine.evaluateBand(
             accessPoints = aps,
             band = WifiBand.BAND_2_4_GHZ,
-            excludedBssid = ownBssid.lowercase()
+            excludeChannel = 6
         )
         val ch6Excluded = recExcluded.allChannelScores.first { it.channel == 6 }
-        assertEquals("Own AP must be excluded from co-channel count", 0, ch6Excluded.coChannelCount)
-        assertEquals("Clean channel with own AP excluded must get 10 stars", 10, ch6Excluded.starRating)
+        assertTrue("Excluded channel 6 must not be recommended", recExcluded.recommendedChannel != 6)
+        assertEquals("Physical AP on CH 6 is still counted in RF environment", 1, ch6Excluded.coChannelCount)
         assertEquals(3, recExcluded.topRecommendedChannels.size)
+    }
+
+    @Test
+    fun testC5_ThreeWeakApsBeatOneStrongApInPhysicsEngine() {
+        val aps = listOf(
+            // 3 very weak APs (-92 dBm) on Channel 1 (~1.9e-9 mW total -> far below CCA-PD -82 dBm)
+            WifiAccessPoint("00:00:00:00:01:01", "Far1", 2412, 1, 20, -92, WifiSecurityType.WPA2, WifiBand.BAND_2_4_GHZ, ""),
+            WifiAccessPoint("00:00:00:00:01:02", "Far2", 2412, 1, 20, -92, WifiSecurityType.WPA2, WifiBand.BAND_2_4_GHZ, ""),
+            WifiAccessPoint("00:00:00:00:01:03", "Far3", 2412, 1, 20, -92, WifiSecurityType.WPA2, WifiBand.BAND_2_4_GHZ, ""),
+            // 1 very strong AP (-40 dBm) on Channel 6 (1e-4 mW -> 50,000x stronger!)
+            WifiAccessPoint("00:00:00:00:06:01", "Near1", 2437, 6, 20, -40, WifiSecurityType.WPA2, WifiBand.BAND_2_4_GHZ, "")
+        )
+        val rec = ChannelRecommendationEngine.evaluateBand(aps, WifiBand.BAND_2_4_GHZ)
+        val ch1 = rec.allChannelScores.first { it.channel == 1 }
+        val ch6 = rec.allChannelScores.first { it.channel == 6 }
+        assertTrue("3x -92 dBm (CH 1) MUST score MUCH better than 1x -40 dBm (CH 6)", ch1.starRating > ch6.starRating)
+        assertTrue("CINR on CH 1 must exceed CINR on CH 6", (ch1.estimatedCinrDb ?: 0.0) > (ch6.estimatedCinrDb ?: 0.0))
+    }
+
+    @Test
+    fun testH4_80MhzOverlapCountsAsTrueCciNotAci() {
+        val wideAp = WifiAccessPoint(
+            bssid = "AA:BB:CC:DD:EE:42",
+            ssid = "Wide80",
+            frequencyMhz = 5180,
+            channel = 36,
+            channelWidthMhz = 80,
+            rssiDbm = -50,
+            securityType = WifiSecurityType.WPA2,
+            band = WifiBand.BAND_5_GHZ,
+            capabilities = "",
+            centerFreq0Mhz = 5210
+        )
+        val rec = ChannelRecommendationEngine.evaluateBand(listOf(wideAp), WifiBand.BAND_5_GHZ, targetWidthMhz = 20)
+        val ch44 = rec.allChannelScores.first { it.channel == 44 }
+        assertTrue("CH 44 falls inside 80 MHz block centered at 5210 -> must count as coChannelCount >= 1", ch44.coChannelCount >= 1)
+    }
+
+    @Test
+    fun testM2_PerFrequencyNoiseFloorNotSmearedAcrossBand() {
+        val occ = listOf(
+            FrequencyOccupancySample(freqMhz = 2412, usagePercent = 85.0, noiseFloorDbm = -72),
+            FrequencyOccupancySample(freqMhz = 2462, usagePercent = 2.0, noiseFloorDbm = -98)
+        )
+        val rec = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = emptyList(),
+            band = WifiBand.BAND_2_4_GHZ,
+            occupancySamples = occ
+        )
+        val ch1 = rec.allChannelScores.first { it.channel == 1 }
+        val ch11 = rec.allChannelScores.first { it.channel == 11 }
+        assertEquals(-72, ch1.effectiveNoiseFloorDbm)
+        assertEquals(-98, ch11.effectiveNoiseFloorDbm)
+        assertTrue(ch11.starRating > ch1.starRating)
+        assertEquals(EvaluationReadiness.READY_FULL_SCAN, rec.readiness)
+    }
+
+    @Test
+    fun testH6_ScanAgeComputationAndPassiveReadinessHonesty() {
+        val ageMs = WifiScannerManager.computeScanAgeMs(
+            resultTimestampUs = 50_000_000L, // 50s
+            nowElapsedUs = 120_000_000L // 120s
+        )
+        assertEquals(70_000L, ageMs)
+
+        val emptyRec = ChannelRecommendationEngine.evaluateBand(emptyList(), WifiBand.BAND_2_4_GHZ)
+        assertEquals(EvaluationReadiness.INSUFFICIENT_DATA, emptyRec.readiness)
+        assertEquals(0, emptyRec.allChannelScores.first().starRating)
     }
 
     @Test
@@ -333,8 +407,10 @@ class WifiSpectrumUnitTest {
         val ch2 = rec.allChannelScores.first { it.channel == 2 }
         val ch11 = rec.allChannelScores.first { it.channel == 11 }
 
+        val ch6 = rec.allChannelScores.first { it.channel == 6 }
         assertTrue("Heavily congested CH 1 should score <= 4 stars", ch1.starRating <= 4)
-        assertTrue("Adjacent CH 2 should suffer less than co-channel CH 1", ch2.starRating > ch1.starRating)
+        assertTrue("Overlapping CH 2 (15 MHz overlap with CH 1) must also suffer heavy CCI", ch2.coChannelCount >= 1)
+        assertTrue("Non-overlapping CH 6 should score well above CH 1", ch6.starRating > ch1.starRating)
         assertTrue("Clean CH 11 must score between 8 and 10 stars", ch11.starRating in 8..10)
     }
 

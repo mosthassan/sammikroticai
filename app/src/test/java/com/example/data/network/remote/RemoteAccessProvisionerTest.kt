@@ -403,7 +403,7 @@ class RemoteAccessProvisionerTest {
         }
 
         val httpClient = buildMockHttpClient(mutableListOf()) {
-            402 to """{"error":"يتطلب الوصول عن بُعد باقة Pro أو Enterprise"}"""
+            402 to """{"error":"ميزة ربط الراوتر والدخول عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط"}"""
         }
 
         val provisioner = RemoteAccessProvisioner(
@@ -421,7 +421,7 @@ class RemoteAccessProvisionerTest {
 
         assertTrue(result is CloudProvisioningResult.SubscriptionRequired402)
         val upgrade = result as CloudProvisioningResult.SubscriptionRequired402
-        assertTrue(upgrade.messageArabic.contains("Pro"))
+        assertTrue(upgrade.messageArabic.contains("Pro Max"))
 
         // Must NOT configure peers, firewall, socks, or masquerade
         assertFalse(routerCommands.any { it.firstOrNull() == "/interface/wireguard/peers/add" })

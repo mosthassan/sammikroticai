@@ -659,6 +659,12 @@ class LicenseManager(private val context: Context) {
         return current.isPro && !current.isExpired && current.tier == SubscriptionTier.ENTERPRISE
     }
 
+    /**
+     * Remote cloud router pairing & tunnel access is strictly exclusive to
+     * الباقة الشاملة Pro Max (SubscriptionTier.ENTERPRISE).
+     */
+    fun hasRemoteRouterAccess(): Boolean = isEnterprise()
+
     fun hasWatermark(): Boolean {
         return !isPro()
     }

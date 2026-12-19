@@ -472,7 +472,7 @@ fun AdminResellersTabSection(
                     QuotaDeltaField("Pro 3 شهور (PRO_3M)", addPro3m) { addPro3m = it }
                     QuotaDeltaField("Pro 6 شهور (PRO_6M)", addPro6m) { addPro6m = it }
                     QuotaDeltaField("Pro سنوي (PRO_1Y)", addPro1y) { addPro1y = it }
-                    QuotaDeltaField("Enterprise سنوي (ENTERPRISE_1Y)", addEnt1y) { addEnt1y = it }
+                    QuotaDeltaField("Pro Max سنوي (ENTERPRISE_1Y)", addEnt1y) { addEnt1y = it }
                 }
             },
             confirmButton = {

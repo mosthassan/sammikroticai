@@ -16,6 +16,7 @@ import java.util.UUID
 
 /**
  * Audit record of a remote channel/frequency change applied from WifiSpectrumScreen.
+ * Stores complete previous/new channel plan `(freq, width, extensionLayout)` for accurate rollback (H8).
  *
  * Security invariant: NEVER stores passwords, usernames, API keys, cookies, or tokens.
  * Wiped automatically by [com.example.data.auth.TenantIsolationManager] on sign-out or tenant switch.
@@ -31,9 +32,12 @@ data class ChannelChangeRecord(
     val band: WifiBand,
     val previousChannel: Int? = null,
     val previousFrequencyMhz: Int? = null,
+    val previousChannelWidthMhz: Int? = null,
+    val previousExtensionLayout: String? = null,
     val newChannel: Int,
     val newFrequencyMhz: Int,
     val channelWidthMhz: Int = 20,
+    val newExtensionLayout: String? = null,
     val timestampEpochMs: Long = System.currentTimeMillis(),
     val isRollback: Boolean = false,
     val rolledBackByRecordId: String? = null,
@@ -43,11 +47,12 @@ data class ChannelChangeRecord(
     val canRollback: Boolean
         get() = !isRollback &&
             rolledBackByRecordId.isNullOrBlank() &&
-            previousChannel != null &&
-            previousChannel > 0 &&
             previousFrequencyMhz != null &&
-            previousFrequencyMhz in 2400..6100 &&
-            (previousChannel != newChannel || previousFrequencyMhz != newFrequencyMhz)
+            RfMath.isSupportedRfFrequency(previousFrequencyMhz) &&
+            (previousChannel != newChannel ||
+                previousFrequencyMhz != newFrequencyMhz ||
+                (previousChannelWidthMhz != null && previousChannelWidthMhz != channelWidthMhz) ||
+                (!previousExtensionLayout.isNullOrBlank() && previousExtensionLayout != newExtensionLayout))
 }
 
 class ChannelChangeHistoryStore(context: Context) {
@@ -70,6 +75,8 @@ class ChannelChangeHistoryStore(context: Context) {
             deviceName = record.deviceName.trim(),
             deviceIp = record.deviceIp.trim(),
             interfaceName = record.interfaceName.trim(),
+            previousExtensionLayout = record.previousExtensionLayout?.trim()?.takeIf { it.isNotEmpty() },
+            newExtensionLayout = record.newExtensionLayout?.trim()?.takeIf { it.isNotEmpty() },
             transportSummary = RemoteSecretSanitizer.redactSecrets(record.transportSummary).take(120),
             statusMessage = RemoteSecretSanitizer.redactSecrets(record.statusMessage).take(220)
         )
@@ -146,8 +153,13 @@ class ChannelChangeHistoryStore(context: Context) {
                     obj.optInt("previousChannel", 0).takeIf { it > 0 }
                 } else null
                 val prevFreq = if (obj.has("previousFrequencyMhz") && !obj.isNull("previousFrequencyMhz")) {
-                    obj.optInt("previousFrequencyMhz", 0).takeIf { it in 2400..6100 }
+                    obj.optInt("previousFrequencyMhz", 0).takeIf { RfMath.isSupportedRfFrequency(it) }
                 } else null
+                val prevWidth = if (obj.has("previousChannelWidthMhz") && !obj.isNull("previousChannelWidthMhz")) {
+                    obj.optInt("previousChannelWidthMhz", 0).takeIf { it in RfMath.SUPPORTED_CHANNEL_WIDTHS_MHZ }
+                } else null
+                val prevLayout = obj.optString("previousExtensionLayout").ifBlank { null }
+                val newLayout = obj.optString("newExtensionLayout").ifBlank { null }
 
                 list.add(
                     ChannelChangeRecord(
@@ -160,9 +172,12 @@ class ChannelChangeHistoryStore(context: Context) {
                         band = band,
                         previousChannel = prevCh,
                         previousFrequencyMhz = prevFreq,
+                        previousChannelWidthMhz = prevWidth,
+                        previousExtensionLayout = prevLayout,
                         newChannel = obj.optInt("newChannel", 1),
                         newFrequencyMhz = obj.optInt("newFrequencyMhz", 2412),
                         channelWidthMhz = obj.optInt("channelWidthMhz", 20),
+                        newExtensionLayout = newLayout,
                         timestampEpochMs = obj.optLong("timestampEpochMs", 0L),
                         isRollback = obj.optBoolean("isRollback", false),
                         rolledBackByRecordId = obj.optString("rolledBackByRecordId").ifBlank { null },
@@ -188,9 +203,12 @@ class ChannelChangeHistoryStore(context: Context) {
                 .put("band", rec.band.name)
                 .put("previousChannel", rec.previousChannel ?: JSONObject.NULL)
                 .put("previousFrequencyMhz", rec.previousFrequencyMhz ?: JSONObject.NULL)
+                .put("previousChannelWidthMhz", rec.previousChannelWidthMhz ?: JSONObject.NULL)
+                .put("previousExtensionLayout", rec.previousExtensionLayout ?: "")
                 .put("newChannel", rec.newChannel)
                 .put("newFrequencyMhz", rec.newFrequencyMhz)
                 .put("channelWidthMhz", rec.channelWidthMhz)
+                .put("newExtensionLayout", rec.newExtensionLayout ?: "")
                 .put("timestampEpochMs", rec.timestampEpochMs)
                 .put("isRollback", rec.isRollback)
                 .put("rolledBackByRecordId", rec.rolledBackByRecordId ?: "")

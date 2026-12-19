@@ -726,6 +726,18 @@ fun RouterLoginScreen(
                                 isTestingConnection = true
                                 val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
                                 if (connectionType == RouterConnectionType.CLOUD) {
+                                    if (!com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()) {
+                                        val msg = com.example.domain.subscription.SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
+                                        cloudUpgradeDialogMessage = msg
+                                        connectionTestResult = ConnectionTestResult(
+                                            success = false,
+                                            latencyMs = 0L,
+                                            message = msg,
+                                            errorCode = "402"
+                                        )
+                                        isTestingConnection = false
+                                        return@launch
+                                    }
                                     val provisioner = RemoteAccessProvisioner.createDefault(context)
                                     val status = provisioner.verifyCloudStatus(
                                         routerId = hostInput.trim(),
@@ -734,7 +746,7 @@ fun RouterLoginScreen(
                                     )
                                     if (status.isSubscriptionRequired402) {
                                         val msg = status.errorMessage
-                                            ?: "يتطلب الوصول السحابي اشتراك Pro أو Enterprise فعّال (402)."
+                                            ?: com.example.domain.subscription.SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
                                         cloudUpgradeDialogMessage = msg
                                         connectionTestResult = ConnectionTestResult(
                                             success = false,
@@ -1174,7 +1186,7 @@ fun RouterLoginScreen(
                 ) {
                     Icon(Icons.Default.WorkspacePremium, contentDescription = null, tint = SemanticWarningAmber)
                     Text(
-                        text = "اشتراك Pro مطلوب للوصول السحابي",
+                        text = "الباقة الشاملة Pro Max مطلوبة",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimaryDark
@@ -1196,11 +1208,11 @@ fun RouterLoginScreen(
                             onOpenSubscription()
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = SemanticWarningAmber,
-                            contentColor = Color(0xFF1F1600)
+                            containerColor = MikroTikCyan,
+                            contentColor = Color(0xFF03252E)
                         )
                     ) {
-                        Text("ترقية الاشتراك (Pro)", fontWeight = FontWeight.Bold)
+                        Text("ترقية إلى Pro Max", fontWeight = FontWeight.Bold)
                     }
                 } else {
                     Button(

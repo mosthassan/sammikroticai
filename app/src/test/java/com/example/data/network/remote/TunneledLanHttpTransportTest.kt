@@ -7,6 +7,7 @@ import com.example.data.network.NetworkDevice
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.remote.LanHttpRequest
 import com.example.data.wifi.remote.OpenWrtUbusSpectrumAdapter
+import com.example.data.wifi.remote.RemoteScanIntensity
 import com.example.data.wifi.remote.RemoteScanTarget
 import com.example.data.wifi.remote.RemoteScanTransportPath
 import com.example.data.wifi.remote.RemoteSpectrumProvider
@@ -89,7 +90,8 @@ class TunneledLanHttpTransportTest {
                 target = RemoteScanTarget.fromNetworkDevice(device),
                 band = WifiBand.BAND_2_4_GHZ,
                 activeRole = AppUserRole.NETWORK_OWNER,
-                httpTransport = transport
+                httpTransport = transport,
+                scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
             ).getOrThrow()
 
             assertEquals(RemoteScanTransportPath.CLOUD_RELAY_TUNNEL, result.noiseFloor.transportPath)
@@ -140,7 +142,8 @@ class TunneledLanHttpTransportTest {
             val result = UbiquitiAirOsSpectrumAdapter.scan(
                 target = RemoteScanTarget.fromNetworkDevice(device),
                 band = WifiBand.BAND_5_GHZ,
-                httpTransport = transport
+                httpTransport = transport,
+                scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
             )
 
             assertEquals(RemoteScanTransportPath.CLOUD_RELAY_TUNNEL, result.noiseFloor.transportPath)

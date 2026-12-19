@@ -4,6 +4,7 @@ import com.example.data.network.DeviceType
 import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.OuiVendorLookup
 import com.example.data.wifi.ChannelRecommendationEngine
+import com.example.data.wifi.EvaluationReadiness
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.remote.LanHttpRequest
 import com.example.data.wifi.remote.LanHttpResponse
@@ -13,12 +14,15 @@ import com.example.data.wifi.remote.NoiseFloorQuality
 import com.example.data.wifi.remote.OpenWrtUbusParser
 import com.example.data.wifi.remote.OpenWrtUbusSpectrumAdapter
 import com.example.data.wifi.remote.RawMikrotikSpectrumPayload
+import com.example.data.wifi.remote.RemoteScanIntensity
 import com.example.data.wifi.remote.RemoteScanTarget
 import com.example.data.wifi.remote.RemoteScanTransportPath
+import com.example.data.wifi.remote.RouterOsWirelessStack
 import com.example.data.wifi.remote.UbiquitiAirOsParser
 import com.example.data.wifi.remote.UbiquitiAirOsSpectrumAdapter
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -36,6 +40,7 @@ class RemoteSpectrumParsersTest {
         val payload = RawMikrotikSpectrumPayload(
             interfaceName = "wlan1",
             isWifiWave2 = false,
+            stack = RouterOsWirelessStack.LEGACY_WIRELESS,
             allInterfaceNames = listOf("wlan1", "wlan2"),
             interfaceConfigRow = mapOf(
                 "name" to "wlan1",
@@ -52,7 +57,8 @@ class RemoteSpectrumParsersTest {
                 mapOf("freq" to "2412", "usage" to "82.5", "noise-floor" to "-78"),
                 mapOf("freq" to "2437", "usage" to "45.0", "noise-floor" to "-85"),
                 mapOf("freq" to "2462", "usage" to "0.5", "noise-floor" to "-98")
-            )
+            ),
+            scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
         )
 
         val result = MikrotikSpectrumParser.parsePayload(
@@ -67,15 +73,17 @@ class RemoteSpectrumParsersTest {
         assertEquals(94, result.noiseFloor.txCcqPercent)
         assertEquals(83, result.noiseFloor.channelUtilizationPercent)
         assertEquals(1, result.noiseFloor.currentChannel)
+        assertEquals(40, result.noiseFloor.channelWidthMhz)
         assertEquals(RemoteScanTransportPath.DIRECT_MIKROTIK_API, result.noiseFloor.transportPath)
-        // Busy frequencies 2412 (ch1) and 2437 (ch6) emitted; clean 2462 (ch11) remains unpenalized
-        assertEquals(2, result.accessPoints.size)
-        assertTrue(result.accessPoints.any { it.channel == 1 })
-        assertTrue(result.accessPoints.any { it.channel == 6 })
+        // H7 fix: frequency-usage emits real FrequencyOccupancySample, NEVER synthetic MIKROTIK_FREQ_USAGE AP markers
+        assertTrue("No synthetic MIKROTIK_FREQ_USAGE AP markers should be emitted", result.accessPoints.isEmpty())
+        assertEquals(3, result.occupancySamples.size)
+        assertEquals(EvaluationReadiness.READY_FULL_SCAN, result.readiness)
 
         val evaluation = ChannelRecommendationEngine.evaluateBand(
             accessPoints = result.accessPoints,
-            band = WifiBand.BAND_2_4_GHZ
+            band = WifiBand.BAND_2_4_GHZ,
+            occupancySamples = result.occupancySamples
         )
         val best = evaluation.topRecommendedChannels.first()
         assertNotEquals(1, best.channel)
@@ -157,7 +165,8 @@ class RemoteSpectrumParsersTest {
         val result = OpenWrtUbusSpectrumAdapter.scan(
             target = target,
             band = WifiBand.BAND_5_GHZ,
-            httpTransport = fakeTransport
+            httpTransport = fakeTransport,
+            scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
         )
 
         assertEquals(WifiBand.BAND_5_GHZ, result.band)
@@ -207,7 +216,8 @@ class RemoteSpectrumParsersTest {
                         Result.success("""{"results":[{"ssid":"Nearby24","bssid":"11:22:33:44:55:66","channel":1,"signal":-61}]}""")
                     else -> Result.failure(IllegalArgumentException("Unexpected command: $cmd"))
                 }
-            }
+            },
+            scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
         )
 
         assertEquals(RemoteScanTransportPath.ROUTER_SSH_FALLBACK, result.noiseFloor.transportPath)
@@ -261,7 +271,8 @@ class RemoteSpectrumParsersTest {
         val result = UbiquitiAirOsSpectrumAdapter.scan(
             target = target,
             band = WifiBand.BAND_5_GHZ,
-            httpTransport = fakeTransport
+            httpTransport = fakeTransport,
+            scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
         )
 
         assertEquals(-93, result.noiseFloor.noiseFloorDbm)
@@ -348,4 +359,95 @@ class RemoteSpectrumParsersTest {
             // expected
         }
     }
+
+    @Test
+    fun `MikroTik parser reads v7 load field, surfaces streamTrapError, and gates passive mode (C1 C3 C4)`() {
+        // C3: wifiwave2/wifi uses 'load' field
+        val v7Payload = RawMikrotikSpectrumPayload(
+            interfaceName = "wifi1",
+            isWifiWave2 = true,
+            stack = RouterOsWirelessStack.WIFI_V7,
+            routerOsVersion = "7.15.3",
+            allInterfaceNames = listOf("wifi1"),
+            interfaceConfigRow = mapOf(
+                "name" to "wifi1",
+                "configuration.country" to "etsi"
+            ),
+            monitorRow = mapOf(
+                "channel" to "5180/20-Ceee/ac",
+                "noise-floor" to "-94"
+            ),
+            frequencyUsageRows = listOf(
+                mapOf("freq" to "5180", "load" to "61", "noise-floor" to "-92"),
+                mapOf("freq" to "5745", "load" to "8", "noise-floor" to "-98")
+            ),
+            scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
+        )
+        val v7Result = MikrotikSpectrumParser.parsePayload("dev_v7", "hAP ax3", WifiBand.BAND_5_GHZ, v7Payload)
+        assertEquals(80, v7Result.noiseFloor.channelWidthMhz)
+        assertEquals(5210, v7Result.noiseFloor.centerFreq0Mhz)
+        assertEquals("Ceee", v7Result.noiseFloor.extensionLayout)
+        assertEquals("etsi", v7Result.noiseFloor.countryCode)
+        assertEquals(61, v7Result.noiseFloor.channelUtilizationPercent)
+        assertEquals(EvaluationReadiness.READY_FULL_SCAN, v7Result.readiness)
+
+        // C4: SAFE_PASSIVE returns PASSIVE_SINGLE_CHANNEL_ONLY, never READY_FULL_SCAN
+        val passiveResult = MikrotikSpectrumParser.parsePayload(
+            "dev_pass", "Sector Passive", WifiBand.BAND_5_GHZ,
+            v7Payload.copy(frequencyUsageRows = emptyList(), scanIntensity = RemoteScanIntensity.SAFE_PASSIVE)
+        )
+        assertEquals(EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY, passiveResult.readiness)
+
+        // C3: !trap message surfaces as ERROR readiness
+        val trapResult = MikrotikSpectrumParser.parsePayload(
+            "dev_trap", "Sector Trap", WifiBand.BAND_5_GHZ,
+            v7Payload.copy(frequencyUsageRows = emptyList(), streamTrapError = "no such command")
+        )
+        assertEquals(EvaluationReadiness.ERROR, trapResult.readiness)
+        assertEquals("no such command", trapResult.streamTrapError)
+    }
+
+    @Test
+    fun `OpenWrt SAFE_PASSIVE skips disruptive scan on active AP and preserves missing RSSI (M8 M9)`() = runTest {
+        val calls = mutableListOf<String>()
+        val transport = object : LanHttpTransport {
+            override fun execute(request: LanHttpRequest): LanHttpResponse {
+                val body = request.body.orEmpty()
+                return when {
+                    body.contains("\"login\"") -> LanHttpResponse(200, emptyMap(), """{"result":[0,{"ubus_rpc_session":"s1"}]}""")
+                    body.contains("\"devices\"") -> LanHttpResponse(200, emptyMap(), """{"result":[0,{"devices":["phy0-ap0"]}]}""")
+                    body.contains("\"info\"") -> {
+                        calls.add("info")
+                        LanHttpResponse(200, emptyMap(), """{"result":[0,{"frequency":2437,"channel":6,"noise":-92,"htmode":"HT20"}]}""")
+                    }
+                    body.contains("\"scan\"") -> {
+                        calls.add("scan")
+                        LanHttpResponse(200, emptyMap(), """{"result":[0,{"results":[]}]}""")
+                    }
+                    body.contains("\"destroy\"") -> LanHttpResponse(200, emptyMap(), """{"result":[0]}""")
+                    else -> LanHttpResponse(404, emptyMap(), "")
+                }
+            }
+        }
+        val apTarget = RemoteScanTarget(
+            id = "dev_ap", displayName = "AP", ipAddress = "192.168.10.20",
+            vendor = DeviceVendorProtocol.OPENWRT_KASDA, deviceType = DeviceType.ACCESS_POINT,
+            managementPort = 22, webManagementPort = 80, preferredInterface = "", username = "root", hasStoredPassword = true
+        )
+        val passive = OpenWrtUbusSpectrumAdapter.scan(
+            target = apTarget, band = WifiBand.BAND_2_4_GHZ, httpTransport = transport,
+            scanIntensity = RemoteScanIntensity.SAFE_PASSIVE
+        )
+        assertFalse("SAFE_PASSIVE must NEVER call iwinfo.scan on active AP", "scan" in calls)
+        assertEquals(EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY, passive.readiness)
+
+        // M8: missing signal must emit hasMeasuredRssi == false instead of fake -85 dBm
+        val parsedNoRssi = OpenWrtUbusParser.parseIwinfoScan(
+            org.json.JSONObject("""{"results":[{"ssid":"NoSig","bssid":"AA:BB:CC:DD:EE:99","channel":6}]}"""),
+            WifiBand.BAND_2_4_GHZ
+        )
+        assertEquals(1, parsedNoRssi.size)
+        assertFalse(parsedNoRssi.first().hasMeasuredRssi)
+    }
 }
+

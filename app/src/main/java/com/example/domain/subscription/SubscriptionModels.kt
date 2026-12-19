@@ -10,7 +10,7 @@ import org.json.JSONObject
 enum class SubscriptionTier(val titleAr: String, val badge: String, val shortBadgeAr: String) {
     FREE("الخطة المجانية (Starter)", "FREE", "مجاني"),
     PRO("الباقة الاحترافية (Pro ISP)", "PRO", "Pro"),
-    ENTERPRISE("باقة الشركات والموزعين (Enterprise)", "ENTERPRISE", "Enterprise");
+    ENTERPRISE("الباقة الشاملة Pro Max", "ENTERPRISE", "Pro Max");
 
     val isPaidTier: Boolean
         get() = this == PRO || this == ENTERPRISE
@@ -45,7 +45,8 @@ data class TierEntitlements(
     val maxFreeSpectrumScans: Int,
     val hasWatermark: Boolean,
     val hasAutoCloudBackup: Boolean,
-    val hasAdvancedFinancialReports: Boolean
+    val hasAdvancedFinancialReports: Boolean,
+    val hasRemoteRouterAccess: Boolean = false
 ) {
     val isUnlimitedInvoices: Boolean get() = maxMonthlyInvoices == Int.MAX_VALUE
     val isUnlimitedDevices: Boolean get() = maxDevices == Int.MAX_VALUE
@@ -74,7 +75,8 @@ data class TierEntitlements(
                     maxFreeSpectrumScans = Int.MAX_VALUE,
                     hasWatermark = false,
                     hasAutoCloudBackup = true,
-                    hasAdvancedFinancialReports = true
+                    hasAdvancedFinancialReports = true,
+                    hasRemoteRouterAccess = true
                 )
                 SubscriptionTier.PRO -> TierEntitlements(
                     effectiveTier = SubscriptionTier.PRO,
@@ -84,7 +86,8 @@ data class TierEntitlements(
                     maxFreeSpectrumScans = Int.MAX_VALUE,
                     hasWatermark = false,
                     hasAutoCloudBackup = true,
-                    hasAdvancedFinancialReports = false
+                    hasAdvancedFinancialReports = false,
+                    hasRemoteRouterAccess = false
                 )
                 SubscriptionTier.FREE -> TierEntitlements(
                     effectiveTier = SubscriptionTier.FREE,
@@ -98,7 +101,8 @@ data class TierEntitlements(
                     maxFreeSpectrumScans = SubscriptionLimits.FREE_MAX_SPECTRUM_SCANS,
                     hasWatermark = true,
                     hasAutoCloudBackup = false,
-                    hasAdvancedFinancialReports = false
+                    hasAdvancedFinancialReports = false,
+                    hasRemoteRouterAccess = false
                 )
             }
         }
@@ -135,6 +139,8 @@ object SubscriptionLimits {
         "وصلت إلى الحد الأقصى للوكلاء والموزعين في باقتك الحالية. يرجى ترقية الاشتراك لإضافة المزيد من الوكلاء."
     const val WIFI_SPECTRUM_LOCKED_MESSAGE_AR =
         "استهلكت الفحوصات المجانية (3 فحوصات) لمحلل طيف الواي فاي. فعّل تجربة Pro المجانية لمدة 7 أيام أو قم بالترقية لفتح التحليل الكامل.\n$ACTIVATION_WHATSAPP_MESSAGE_AR"
+    const val REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR =
+        "ميزة ربط الراوتر والدخول عن بُعد عبر النفق السحابي حصرية لمشتركي الباقة الشاملة Pro Max فقط. يرجى الترقية إلى الباقة الشاملة Pro Max للمتابعة."
 
     fun buildActivationWhatsAppMessage(hardwareDeviceId: String): String {
         return "مرحباً، أود تفعيل ترخيص تطبيق SamMikrotik.\nمعرف جهازي:\n$hardwareDeviceId"
@@ -575,7 +581,7 @@ enum class ResellerQuotaKey(
     PRO_3M("PRO_3M", SubscriptionTier.PRO, BillingCycle.QUARTERLY_3M, "Pro — 3 شهور"),
     PRO_6M("PRO_6M", SubscriptionTier.PRO, BillingCycle.SEMESTER_6M, "Pro — 6 شهور"),
     PRO_1Y("PRO_1Y", SubscriptionTier.PRO, BillingCycle.ANNUAL_12M, "Pro — سنة كاملة"),
-    ENTERPRISE_1Y("ENTERPRISE_1Y", SubscriptionTier.ENTERPRISE, BillingCycle.ANNUAL_12M, "Enterprise — سنة كاملة");
+    ENTERPRISE_1Y("ENTERPRISE_1Y", SubscriptionTier.ENTERPRISE, BillingCycle.ANNUAL_12M, "Pro Max — سنة كاملة");
 
     val durationMonths: Int get() = cycle.months
 

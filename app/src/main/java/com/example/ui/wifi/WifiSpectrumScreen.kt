@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -101,13 +102,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.network.DeviceSaveResult
 import com.example.data.wifi.ChannelChangeRecord
 import com.example.data.wifi.ChannelRating
+import com.example.data.wifi.EvaluationReadiness
 import com.example.data.wifi.NeighborApFilter
 import com.example.data.wifi.NeighborApSort
+import com.example.data.wifi.RegulatoryDomainPolicy
 import com.example.data.wifi.ScanRefreshInterval
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiFrequencyHelper
 import com.example.data.wifi.WifiSecurityType
+import com.example.data.wifi.remote.RemoteScanIntensity
 import com.example.data.wifi.remote.SpectrumScanSource
 import com.example.ui.components.AddEditDeviceDialog
 import com.example.ui.theme.BrandCyanPrimary
@@ -223,6 +227,26 @@ fun WifiSpectrumScreen(
             )
         }
 
+        // 0.35 Honest Data Provenance & Regulatory Domain Selector
+        item {
+            SpectrumProvenanceBanner(
+                scanSource = uiState.scanSource,
+                scanIntensity = uiState.remoteScanIntensity,
+                readiness = uiState.evaluationReadiness,
+                regulatoryResolution = uiState.regulatoryResolution,
+                remoteNoiseFloor = if (isRemoteMode) uiState.remoteNoiseFloor else null,
+                snapshotAgeSeconds = uiState.snapshotAgeSeconds,
+                isSnapshotExpired = uiState.isCachedSnapshotExpired
+            )
+        }
+        item {
+            RegulatoryDomainSelectorRow(
+                selectedPreference = uiState.regulatoryPreference,
+                resolution = uiState.regulatoryResolution,
+                onSelectPreference = { viewModel.setRegulatoryPreference(it) }
+            )
+        }
+
         // 0.5. Remote Device Selector & Real Noise Floor Card when Remote Mode is active
         if (isRemoteMode) {
             item {
@@ -248,7 +272,8 @@ fun WifiSpectrumScreen(
                     },
                     onRefreshTargets = { viewModel.refreshSectors() },
                     onStartScan = { viewModel.performRemoteScan() },
-                    onCancelScan = { viewModel.cancelRemoteScan() }
+                    onCancelScan = { viewModel.cancelRemoteScan() },
+                    onRequestDeepScan = { viewModel.requestDeepDisruptiveScan() }
                 )
             }
 
@@ -395,6 +420,97 @@ fun WifiSpectrumScreen(
                                 fontSize = 11.sp
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        // 1.55 Location Services Disabled Banner (Local Phone Mode only — M5)
+        if (!isRemoteMode && (!uiState.isLocationEnabled || uiState.scanState is ScanState.LocationServicesDisabled)) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("wifi_location_disabled_banner"),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF2E1A05)),
+                    shape = RoundedCornerShape(12.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFB300))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = Color(0xFFFFB300),
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "خدمات الموقع (GPS) متوقفة",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFFFB300)
+                            )
+                            Text(
+                                text = "يشترط أندرويد تفعيل الموقع لقراءة نتائج فحص شبكات الـ Wi-Fi المحيطة.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFB300)),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_open_location_settings")
+                        ) {
+                            Text("تشغيل", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1.58 Android Scan Throttle Notice Banner (4 scans / 120s)
+        val throttledState = uiState.scanState as? ScanState.Throttled
+        if (!isRemoteMode && (throttledState != null || uiState.throttleWaitSeconds > 0)) {
+            val waitSec = throttledState?.retryAfterSeconds ?: uiState.throttleWaitSeconds
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("wifi_throttled_banner"),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF172235)),
+                    shape = RoundedCornerShape(12.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.7f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Timer,
+                            contentDescription = "تقييد أندرويد",
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Text(
+                            text = "تم تقييد المسح مؤقتاً من نظام أندرويد (4 مسحات / دقيقتين). يُعرض آخر مسح محفوظ — المحاولة التالية بعد ~${waitSec} ثانية.",
+                            color = Color(0xFFFFD54F),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
@@ -627,9 +743,17 @@ fun WifiSpectrumScreen(
             }
         }
 
-        // View 2: Channel Recommendation & RF Spectrum Graph (M3 Graph)
+        // View 2: Channel Recommendation & Honest 3-Mode Spectrum Graph
         if (uiState.selectedViewTab == WifiSpectrumViewTab.CHANNEL_GRAPH) {
             uiState.recommendation?.let { rec ->
+                val isRecReady = rec.readiness == EvaluationReadiness.READY_FULL_SCAN
+                val recColor = when {
+                    !isRecReady -> Color(0xFFF59E0B)
+                    rec.rating == ChannelRating.EXCELLENT -> SemanticIncomeGreen
+                    rec.rating == ChannelRating.GOOD -> BrandCyanPrimary
+                    rec.rating == ChannelRating.MODERATE -> Color(0xFFFFB300)
+                    else -> SemanticExpenseRed
+                }
                 item {
                     Card(
                         modifier = Modifier
@@ -637,15 +761,7 @@ fun WifiSpectrumScreen(
                             .testTag("card_channel_recommendation"),
                         colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
                         shape = RoundedCornerShape(14.dp),
-                        border = androidx.compose.foundation.BorderStroke(
-                            1.5.dp,
-                            when (rec.rating) {
-                                ChannelRating.EXCELLENT -> SemanticIncomeGreen
-                                ChannelRating.GOOD -> BrandCyanPrimary
-                                ChannelRating.MODERATE -> Color(0xFFFFB300)
-                                ChannelRating.CONGESTED -> SemanticExpenseRed
-                            }
-                        )
+                        border = androidx.compose.foundation.BorderStroke(1.5.dp, recColor)
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(
@@ -653,52 +769,59 @@ fun WifiSpectrumScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
                                     Box(
                                         modifier = Modifier
                                             .size(36.dp)
                                             .clip(CircleShape)
-                                            .background(SemanticIncomeGreen.copy(alpha = 0.15f)),
+                                            .background(recColor.copy(alpha = 0.15f)),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Tune,
                                             contentDescription = null,
-                                            tint = SemanticIncomeGreen,
+                                            tint = recColor,
                                             modifier = Modifier.size(20.dp)
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column {
                                         Text(
-                                            text = "محرك التوصية الذكية بالقناة (Channel Recommendation)",
+                                            text = "محرك التوصية الفيزيائي بالقناة",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
-                                            text = "تحليل التداخل الكهرومغناطيسي وازدحام الترددات",
+                                            text = "${rec.regulatoryBadgeAr} • ${rec.readiness.labelAr}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontSize = 11.sp
+                                            fontSize = 10.sp
                                         )
                                     }
                                 }
 
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = SemanticIncomeGreen.copy(alpha = 0.15f),
-                                    border = androidx.compose.foundation.BorderStroke(1.5.dp, SemanticIncomeGreen)
+                                    color = recColor.copy(alpha = 0.15f),
+                                    border = androidx.compose.foundation.BorderStroke(1.5.dp, recColor)
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
-                                        Text("القناة الأفضل", fontSize = 9.sp, color = SemanticIncomeGreen)
                                         Text(
-                                            text = "CH ${rec.recommendedChannel}",
+                                            text = if (isRecReady) "القناة الأفضل" else "غير مكتمل",
+                                            fontSize = 9.sp,
+                                            color = recColor
+                                        )
+                                        Text(
+                                            text = if (isRecReady) "CH ${rec.recommendedChannel}" else "--",
                                             fontWeight = FontWeight.Black,
                                             fontSize = 15.sp,
-                                            color = SemanticIncomeGreen
+                                            color = recColor
                                         )
                                     }
                                 }
@@ -719,13 +842,20 @@ fun WifiSpectrumScreen(
             }
 
             item {
+                val activeGraphMode = resolveSpectrumGraphMode(
+                    occupancySamples = if (isRemoteMode) uiState.occupancySamples else emptyList(),
+                    spectralSamples = if (isRemoteMode) uiState.spectralSamples else emptyList()
+                )
                 Column {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.Sensors,
                                 contentDescription = null,
@@ -734,13 +864,15 @@ fun WifiSpectrumScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "مخطط طيف الترددات (RF Spectrum Graph)",
+                                text = activeGraphMode.titleAr,
                                 style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Text(
-                            text = "dBm vs Channel",
+                            text = activeGraphMode.axisLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontFamily = FontFamily.Monospace
@@ -757,6 +889,10 @@ fun WifiSpectrumScreen(
                         noiseFloorDbm = if (isRemoteMode) uiState.remoteNoiseFloor?.noiseFloorDbm else null,
                         currentChannel = activeReferenceChannel,
                         inspectedChannel = uiState.inspectedChannel,
+                        selectedChannelWidthMhz = uiState.selectedChannelWidthMhz,
+                        occupancySamples = if (isRemoteMode) uiState.occupancySamples else emptyList(),
+                        spectralSamples = if (isRemoteMode) uiState.spectralSamples else emptyList(),
+                        regulatoryResolution = uiState.regulatoryResolution,
                         onSelectChannel = { ch -> viewModel.setInspectedChannel(ch) },
                         modifier = Modifier.testTag("wifi_spectrum_canvas")
                     )
@@ -1284,7 +1420,13 @@ fun WifiSpectrumScreen(
                         color = Color.LightGray,
                         fontSize = 12.sp
                     )
-                    if (isTargetDfs) {
+                    val applyWarning = RegulatoryDomainPolicy.buildApplyWarningArabic(
+                        primaryFreqMhz = targetFreq,
+                        band = WifiFrequencyHelper.getBandForChannel(targetCh),
+                        widthMhz = uiState.selectedChannelWidthMhz,
+                        resolution = uiState.regulatoryResolution
+                    )
+                    if (!applyWarning.isNullOrBlank()) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = Color(0xFFF59E0B).copy(alpha = 0.14f),
@@ -1304,7 +1446,7 @@ fun WifiSpectrumScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "تحذير DFS: القناة $targetCh تتطلب فحص رادار CAC لمدة 60 ثانية قد ينقطع فيها البث مؤقتاً قبل عودة العميل.",
+                                    text = applyWarning,
                                     color = Color(0xFFF59E0B),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -1662,6 +1804,25 @@ fun WifiSpectrumScreen(
             onDismiss = { pendingRollbackRecord = null }
         )
     }
+
+    // 8. Disruptive Deep Spectrum Scan Confirmation Gate (requires typing "أوافق")
+    if (uiState.showDisruptiveScanConfirmDialog) {
+        val target = uiState.selectedRemoteTarget
+        DisruptiveSpectrumScanConfirmDialog(
+            targetName = target?.displayName ?: "الجهاز المحدد",
+            interfaceName = uiState.selectedRemoteInterface.ifBlank { target?.preferredInterface.orEmpty() },
+            vendor = target?.vendor ?: com.example.data.network.DeviceVendorProtocol.MIKROTIK_ROUTEROS,
+            initialIncludeNeighborScan = uiState.includeNeighborScan,
+            initialIncludeSpectralScan = uiState.includeSpectralScan,
+            onConfirm = { includeNeighbor, includeSpectral ->
+                viewModel.confirmDeepDisruptiveScan(
+                    includeNeighborScan = includeNeighbor,
+                    includeSpectralScan = includeSpectral
+                )
+            },
+            onDismiss = { viewModel.dismissDeepDisruptiveScanDialog() }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1756,19 +1917,28 @@ private fun AccessPointCard(
                     }
                 }
 
-                // RSSI & Signal Quality
+                // RSSI & Signal Indicator (fixes L6 & M8)
                 Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = "${ap.rssiDbm} dBm",
-                        fontWeight = FontWeight.Black,
-                        fontSize = 14.sp,
-                        color = signalColor
-                    )
-                    Text(
-                        text = "${ap.signalPercent}% جودة",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (ap.hasMeasuredRssi) {
+                        Text(
+                            text = "${ap.rssiDbm} dBm",
+                            fontWeight = FontWeight.Black,
+                            fontSize = 14.sp,
+                            color = signalColor
+                        )
+                        Text(
+                            text = "${ap.signalPercent}% مؤشر إشارة",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "إشارة غير متوفرة",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = Color.LightGray
+                        )
+                    }
                 }
             }
 
@@ -1788,6 +1958,9 @@ private fun AccessPointCard(
                     ApBadge(text = "القناة ${ap.channel}", color = BrandCyanPrimary)
                     ApBadge(text = "${ap.frequencyMhz} MHz", color = Color(0xFF80D8FF))
                     ApBadge(text = "${ap.channelWidthMhz} MHz", color = Color(0xFFB388FF))
+                    if (ap.isStale) {
+                        ApBadge(text = "قديمة (${(ap.ageMs / 1000L)}ث)", color = SemanticExpenseRed)
+                    }
                     if (isMikrotikOccupancyMarker) {
                         ApBadge(text = "قياس إشغال MikroTik", color = Color(0xFFF59E0B))
                     } else {

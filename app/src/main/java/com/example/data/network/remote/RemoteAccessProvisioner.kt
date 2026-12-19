@@ -281,7 +281,7 @@ class RemoteAccessProvisioner(
                 if (pairHttp.code == 402) {
                     return@withContext CloudProvisioningResult.SubscriptionRequired402(
                         parseServerErrorMessage(pairHttp.body)
-                            ?: "ميزة الدخول عن بُعد (كلاود SamMikrotik) متاحة لمشتركي باقة Pro أو Enterprise فقط. يرجى ترقية اشتراكك للمتابعة."
+                            ?: "ميزة ربط الراوتر والدخول عن بُعد (كلاود SamMikrotik) حصرية لمشتركي الباقة الشاملة Pro Max فقط. يرجى ترقية اشتراكك للمتابعة."
                     )
                 }
                 if (pairHttp.code == 401 || pairHttp.code == 403) {
@@ -521,7 +521,7 @@ class RemoteAccessProvisioner(
                 if (resp.code == 402) {
                     return@withContext CloudUnpairResult.SubscriptionRequired402(
                         parseServerErrorMessage(resp.body)
-                            ?: "يرجى تجديد اشتراك Pro لإدارة إعدادات النفق السحابي."
+                            ?: "يرجى الترقية أو تجديد الباقة الشاملة Pro Max لإدارة إعدادات النفق السحابي."
                     )
                 }
                 if (resp.code != 404) {
@@ -1085,7 +1085,7 @@ class RemoteAccessProvisioner(
                     "نفق WireGuard غير مستجيب حالياً (انتهت مهلة الوصول إلى الراوتر عبر النفق). تحقق من اتصال الإنترنت في الراوتر ومنفذ UDP 51820."
                 }
                 httpCode == 402 -> cleanRaw.ifBlank {
-                    "يتطلب الوصول السحابي اشتراك Pro أو Enterprise ساري المفعول (402)."
+                    "ميزة ربط الراوتر والدخول عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط (402)."
                 }
                 httpCode == 401 || httpCode == 403 ->
                     "رفضت البوابة السحابية المصادقة ($httpCode): تحقق من تسجيل الدخول وصلاحية الحساب."

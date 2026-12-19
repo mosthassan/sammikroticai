@@ -558,7 +558,7 @@ fun AdminDashboardScreen(
                                         PriceNumberField(value = pro12mText, onValueChange = { pro12mText = it }, label = "12 شهراً", modifier = Modifier.weight(1f))
                                     }
 
-                                    Text("باقة Enterprise (ر.س):", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
+                                    Text("الباقة الشاملة Pro Max (ر.س):", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         PriceNumberField(value = ent3mText, onValueChange = { ent3mText = it }, label = "3 شهور", modifier = Modifier.weight(1f))
                                         PriceNumberField(value = ent6mText, onValueChange = { ent6mText = it }, label = "6 شهور", modifier = Modifier.weight(1f))

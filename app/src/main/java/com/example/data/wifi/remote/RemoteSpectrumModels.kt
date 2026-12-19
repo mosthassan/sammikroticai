@@ -5,6 +5,7 @@ import com.example.data.network.DeviceType
 import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.NetworkDevice
 import com.example.data.network.RouterConnectionProfile
+import com.example.data.wifi.EvaluationReadiness
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
 import java.util.concurrent.ConcurrentHashMap
@@ -22,6 +23,54 @@ enum class RemoteScanTransportPath(val labelAr: String) {
     ROUTER_SSH_FALLBACK("عبر الراوتر الرئيسي (سبنت معزول)"),
     CLOUD_RELAY_TUNNEL("عبر نفق كلاود SamMikrotik")
 }
+
+/**
+ * Explicit governance mode for remote wireless telemetry (fixes C2, M9).
+ * - [SAFE_PASSIVE]: Default automatic mode. Reads only non-disruptive stats (`print`, `monitor =once=`,
+ *   `registration-table/print`, `iwinfo.info`, `status.cgi`, `mca-status`). Zero client disconnects.
+ * - [DEEP_DISRUPTIVE]: Gated behind explicit confirmation dialog requiring typing "أوافق".
+ *   Runs radio-sweeping commands (`frequency-usage`, `frequency-scan`, optional `scan`/`spectral-scan`,
+ *   or active-AP `iwinfo.scan`/`survey.json.cgi`/`iwlist scan`).
+ */
+@Keep
+enum class RemoteScanIntensity(val labelAr: String) {
+    SAFE_PASSIVE("قراءة سلبية آمنة (بلا انقطاع)"),
+    DEEP_DISRUPTIVE("مسح عميق للترددات (قد يفصل ~4 ث)")
+}
+
+/**
+ * RouterOS wireless stack detected per interface (fixes H9 / C3).
+ */
+@Keep
+enum class RouterOsWirelessStack(val labelAr: String, val apiBasePath: String) {
+    LEGACY_WIRELESS("RouterOS Wireless", "/interface/wireless"),
+    WIFI_WAVE2("RouterOS v7 wifiwave2", "/interface/wifiwave2"),
+    WIFI_V7("RouterOS v7.13+ wifi", "/interface/wifi")
+}
+
+/**
+ * Real per-frequency airtime utilization (%) and noise-floor (dBm) sample from `frequency-usage`
+ * or `frequency-scan` — strictly separated from synthetic AP RSSI markers (fixes H7, M2).
+ */
+@Keep
+data class FrequencyOccupancySample(
+    val freqMhz: Int,
+    val usagePercent: Double,
+    val noiseFloorDbm: Int? = null,
+    val channel: Int? = null
+)
+
+/**
+ * Real RF Power Spectral Density point from RouterOS `spectral-scan` / `spectral-history` (Atheros).
+ * Mode C graph is displayed ONLY when real samples are present.
+ */
+@Keep
+data class SpectralPsdPoint(
+    val freqMhz: Int,
+    val powerDbm: Double,
+    val maxPowerDbm: Double? = null,
+    val timestampEpochMs: Long = System.currentTimeMillis()
+)
 
 @Keep
 enum class NoiseFloorQuality(val labelAr: String) {
@@ -55,6 +104,9 @@ data class RemoteScanTarget(
     val towerLocation: String = "",
     val macAddress: String = ""
 ) {
+    val isActiveApOrRouter: Boolean
+        get() = deviceType == DeviceType.ACCESS_POINT || deviceType == DeviceType.ROUTER
+
     fun resolveCredentialPassword(): String {
         return sourceDevice?.password ?: sourceRouterProfile?.password.orEmpty()
     }
@@ -122,12 +174,23 @@ data class RemoteNoiseFloorSnapshot(
     val currentFrequencyMhz: Int? = null,
     val currentChannel: Int? = null,
     val channelWidthMhz: Int? = null,
+    val centerFreq0Mhz: Int? = null,
+    val extensionLayout: String? = null,
     val txCcqPercent: Int? = null,
     val channelUtilizationPercent: Int? = null,
     val neighborCount: Int = 0,
+    val connectedStationCount: Int? = null,
+    val avgStationSignalDbm: Int? = null,
     val transportPath: RemoteScanTransportPath,
     val scannedAtEpochMs: Long = System.currentTimeMillis(),
-    val statusNoteArabic: String = ""
+    val statusNoteArabic: String = "",
+    val routerOsVersion: String? = null,
+    val routerOsStack: RouterOsWirelessStack? = null,
+    val countryCode: String? = null,
+    val scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
+    val readiness: EvaluationReadiness = EvaluationReadiness.READY_FULL_SCAN,
+    val streamTrapError: String? = null,
+    val cpuLoadPercent: Int? = null
 ) {
     val quality: NoiseFloorQuality
         get() {
@@ -147,15 +210,28 @@ data class RemoteSpectrumResult(
     val band: WifiBand,
     val accessPoints: List<WifiAccessPoint>,
     val noiseFloor: RemoteNoiseFloorSnapshot,
-    val detectedInterfaces: List<String> = emptyList()
-)
+    val detectedInterfaces: List<String> = emptyList(),
+    val occupancySamples: List<FrequencyOccupancySample> = emptyList(),
+    val spectralSamples: List<SpectralPsdPoint> = emptyList(),
+    val readiness: EvaluationReadiness = noiseFloor.readiness,
+    val streamTrapError: String? = noiseFloor.streamTrapError,
+    val scanIntensity: RemoteScanIntensity = noiseFloor.scanIntensity
+) {
+    fun ageMs(nowEpochMs: Long = System.currentTimeMillis()): Long =
+        (nowEpochMs - noiseFloor.scannedAtEpochMs).coerceAtLeast(0L)
+
+    fun isExpired(ttlMs: Long = RemoteSpectrumSessionCache.DEFAULT_TTL_MS, nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        ageMs(nowEpochMs) > ttlMs
+}
 
 /**
- * Strictly in-memory session cache for remote spectrum snapshots.
+ * Strictly in-memory session cache for remote spectrum snapshots with TTL metadata (fixes L4).
  * Never persists credentials or tokens to disk, and is explicitly wiped by
  * [com.example.data.auth.TenantIsolationManager] on sign-out or tenant account switch.
  */
 object RemoteSpectrumSessionCache {
+
+    const val DEFAULT_TTL_MS = 5 * 60 * 1000L
 
     private val snapshots = ConcurrentHashMap<String, RemoteSpectrumResult>()
 
@@ -167,6 +243,16 @@ object RemoteSpectrumSessionCache {
 
     fun get(targetId: String, band: WifiBand): RemoteSpectrumResult? {
         return snapshots[cacheKey(targetId, band)]
+    }
+
+    fun getIfFresh(
+        targetId: String,
+        band: WifiBand,
+        ttlMs: Long = DEFAULT_TTL_MS,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): RemoteSpectrumResult? {
+        val snap = snapshots[cacheKey(targetId, band)] ?: return null
+        return if (!snap.isExpired(ttlMs, nowEpochMs)) snap else null
     }
 
     fun size(): Int = snapshots.size

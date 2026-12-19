@@ -49,6 +49,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -86,11 +88,15 @@ import com.example.data.network.DeviceVendorProtocol
 import com.example.data.wifi.ChannelChangeRecord
 import com.example.data.wifi.ChannelRecommendation
 import com.example.data.wifi.CurrentWifiConnection
+import com.example.data.wifi.EvaluationReadiness
+import com.example.data.wifi.RegulatoryDomainPreference
+import com.example.data.wifi.RegulatoryResolution
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiFrequencyHelper
 import com.example.data.wifi.remote.NoiseFloorQuality
 import com.example.data.wifi.remote.PrivateIpGuard
 import com.example.data.wifi.remote.RemoteNoiseFloorSnapshot
+import com.example.data.wifi.remote.RemoteScanIntensity
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -134,16 +140,21 @@ fun SpectrumOverviewHeroCard(
     onRequestQuickRollback: (ChannelChangeRecord) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val recReady = recommendation != null && recommendation.readiness == EvaluationReadiness.READY_FULL_SCAN
     val healthLabel = when {
+        recommendation != null && !recReady -> recommendation.readiness.labelAr
         recommendation != null && recommendation.overallHealthLabel.isNotBlank() -> recommendation.overallHealthLabel
+        remoteNoiseFloor != null && remoteNoiseFloor.readiness != EvaluationReadiness.READY_FULL_SCAN ->
+            remoteNoiseFloor.readiness.labelAr
         remoteNoiseFloor != null -> remoteNoiseFloor.quality.labelAr
         else -> "جاهز للتحليل"
     }
     val healthColor = when {
-        recommendation?.congestionScore != null && recommendation.congestionScore <= 15 -> SemanticIncomeGreen
-        recommendation?.congestionScore != null && recommendation.congestionScore <= 40 -> BrandCyanPrimary
-        recommendation?.congestionScore != null && recommendation.congestionScore <= 65 -> Color(0xFFF59E0B)
-        recommendation != null -> SemanticExpenseRed
+        recommendation != null && !recReady -> Color(0xFFF59E0B)
+        recReady && recommendation.congestionScore in 0..15 -> SemanticIncomeGreen
+        recReady && recommendation.congestionScore in 16..40 -> BrandCyanPrimary
+        recReady && recommendation.congestionScore in 41..65 -> Color(0xFFF59E0B)
+        recReady -> SemanticExpenseRed
         else -> BrandCyanPrimary
     }
 
@@ -266,19 +277,24 @@ fun SpectrumOverviewHeroCard(
                 )
                 NoiseMetricTile(
                     label = "أفضل توصية",
-                    value = recommendation?.let { "CH ${it.recommendedChannel} (${it.topRecommendedChannels.firstOrNull()?.starRating ?: "-"}★)" } ?: "--",
+                    value = when {
+                        recReady && recommendation != null ->
+                            "CH ${recommendation.recommendedChannel} (${recommendation.topRecommendedChannels.firstOrNull()?.starRating ?: "-"}★)"
+                        recommendation != null -> "غير مكتمل"
+                        else -> "--"
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }
 
             // Quick Actions Footer: 1-Tap Apply Best Channel + Channel History / Rollback
-            if (canApplyOrManageHistory && (recommendation != null || historyCount > 0)) {
+            if (canApplyOrManageHistory && (recReady || historyCount > 0)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (recommendation != null) {
+                    if (recReady && recommendation != null) {
                         Button(
                             onClick = {
                                 onQuickApplyRecommended(
@@ -499,7 +515,8 @@ fun RemoteDeviceSelectorCard(
     sortOption: DeviceSortOption = DeviceSortOption.IP_ASC,
     onSortOptionChange: (DeviceSortOption) -> Unit = {},
     onClearFilters: () -> Unit = {},
-    onEditTarget: ((RemoteScanTarget) -> Unit)? = null
+    onEditTarget: ((RemoteScanTarget) -> Unit)? = null,
+    onRequestDeepScan: (() -> Unit)? = null
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showPickerSheet by remember { mutableStateOf(false) }
@@ -1130,6 +1147,37 @@ fun RemoteDeviceSelectorCard(
                         }
                     }
                 }
+
+                // Explicit Disruptive Deep Scan Trigger (Decision 3: never runs automatically)
+                if (onRequestDeepScan != null) {
+                    OutlinedButton(
+                        onClick = onRequestDeepScan,
+                        enabled = selectedTarget != null && !isScanning,
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.78f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_request_deep_disruptive_scan")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "مسح عميق للترددات",
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "مسح عميق للترددات (قد يفصل ~4 ث)",
+                            color = Color(0xFFF59E0B),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
 
             if (!errorMessage.isNullOrBlank()) {
@@ -1640,6 +1688,76 @@ fun RemoteNoiseFloorCard(
                 )
             }
 
+            // Extra Radio Hardware Metadata Row (Connected Stations, Avg Signal, Stack/Version, Country)
+            if (snapshot.connectedStationCount != null || snapshot.avgStationSignalDbm != null ||
+                !snapshot.routerOsStack?.labelAr.isNullOrBlank() || !snapshot.countryCode.isNullOrBlank()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (snapshot.connectedStationCount != null) {
+                        NoiseMetricTile(
+                            label = "العملاء المتصلون",
+                            value = "${snapshot.connectedStationCount}" +
+                                (snapshot.avgStationSignalDbm?.let { " (${it}dBm)" } ?: ""),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (!snapshot.countryCode.isNullOrBlank()) {
+                        NoiseMetricTile(
+                            label = "الدولة التنظيمية",
+                            value = snapshot.countryCode,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (snapshot.routerOsStack != null) {
+                        NoiseMetricTile(
+                            label = "حزمة الراديو",
+                            value = buildString {
+                                append(snapshot.routerOsStack.name.replace("_", " "))
+                                if (!snapshot.routerOsVersion.isNullOrBlank()) {
+                                    append(" v")
+                                    append(snapshot.routerOsVersion)
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // Stream / !trap Error Alert when hardware scan reported an explicit error
+            if (!snapshot.streamTrapError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SemanticExpenseRed.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("banner_stream_trap_error")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "خطأ استجابة الجهاز",
+                            tint = SemanticExpenseRed,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "رسالة الجهاز (!trap): ${snapshot.streamTrapError}",
+                            color = SemanticExpenseRed,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
             // Transport Path & Passive Safety Footer
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1658,7 +1776,7 @@ fun RemoteNoiseFloorCard(
                         modifier = Modifier.size(13.dp)
                     )
                     Text(
-                        text = snapshot.transportPath.labelAr,
+                        text = "${snapshot.transportPath.labelAr} • ${snapshot.scanIntensity.labelAr}",
                         color = BrandCyanPrimary,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2101,4 +2219,346 @@ fun SafeRollbackConfirmDialog(
         }
     )
 }
+
+/**
+ * Transparent data-provenance strip shown above spectrum tabs (C2, C4, L4, M4):
+ * displays scan source, mode (SAFE_PASSIVE / DEEP_DISRUPTIVE), regulatory domain & DFS rule,
+ * snapshot age/TTL expiry, evaluation readiness, and explicit RouterOS `!trap` errors.
+ */
+@Composable
+fun SpectrumProvenanceBanner(
+    scanSource: SpectrumScanSource,
+    scanIntensity: RemoteScanIntensity,
+    readiness: EvaluationReadiness,
+    regulatoryResolution: RegulatoryResolution,
+    remoteNoiseFloor: RemoteNoiseFloorSnapshot?,
+    snapshotAgeSeconds: Long,
+    isSnapshotExpired: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val readinessColor = when (readiness) {
+        EvaluationReadiness.READY_FULL_SCAN -> SemanticIncomeGreen
+        EvaluationReadiness.PASSIVE_SINGLE_CHANNEL_ONLY -> Color(0xFFF59E0B)
+        EvaluationReadiness.INSUFFICIENT_DATA -> Color(0xFFFFB300)
+        EvaluationReadiness.ERROR -> SemanticExpenseRed
+    }
+    val hasTrap = !remoteNoiseFloor?.streamTrapError.isNullOrBlank()
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CyberDarkSurface,
+        border = BorderStroke(
+            1.dp,
+            if (hasTrap) SemanticExpenseRed.copy(alpha = 0.7f) else readinessColor.copy(alpha = 0.42f)
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("banner_spectrum_provenance")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = readiness.labelAr,
+                    color = readinessColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (snapshotAgeSeconds > 0L) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isSnapshotExpired) SemanticExpenseRed.copy(alpha = 0.16f) else CyberDarkCardElevated,
+                        border = BorderStroke(
+                            0.7.dp,
+                            if (isSnapshotExpired) SemanticExpenseRed.copy(alpha = 0.7f) else CyberBorder
+                        )
+                    ) {
+                        Text(
+                            text = if (isSnapshotExpired) "لقطة قديمة (${snapshotAgeSeconds}ث)" else "منذ ${snapshotAgeSeconds}ث",
+                            color = if (isSnapshotExpired) SemanticExpenseRed else TextSecondaryDark,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = buildString {
+                        append(scanSource.labelAr)
+                        if (scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+                            append(" • ")
+                            append(if (scanIntensity == RemoteScanIntensity.DEEP_DISRUPTIVE) "مسح عميق" else "سلبي آمن")
+                        }
+                    },
+                    color = TextSecondaryDark,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (regulatoryResolution.isSuperchannelWarning) {
+                        Color(0xFFF59E0B).copy(alpha = 0.16f)
+                    } else {
+                        BrandCyanPrimary.copy(alpha = 0.13f)
+                    },
+                    border = BorderStroke(
+                        0.7.dp,
+                        if (regulatoryResolution.isSuperchannelWarning) {
+                            Color(0xFFF59E0B).copy(alpha = 0.65f)
+                        } else {
+                            BrandCyanPrimary.copy(alpha = 0.45f)
+                        }
+                    )
+                ) {
+                    Text(
+                        text = regulatoryResolution.shortBadgeAr,
+                        color = if (regulatoryResolution.isSuperchannelWarning) Color(0xFFF59E0B) else BrandCyanPrimary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            if (hasTrap) {
+                Text(
+                    text = "تنبيه خطأ من الجهاز: ${remoteNoiseFloor?.streamTrapError}",
+                    color = SemanticExpenseRed,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Regulatory Domain Selector row (Decision 2: AUTO_FROM_ROUTER, FCC_US, ETSI, SUPERCHANNEL, countries).
+ */
+@Composable
+fun RegulatoryDomainSelectorRow(
+    selectedPreference: RegulatoryDomainPreference,
+    resolution: RegulatoryResolution,
+    onSelectPreference: (RegulatoryDomainPreference) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("section_regulatory_domain_selector"),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "النطاق التنظيمي وقواعد DFS:",
+                color = TextSecondaryDark,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = resolution.sourceLabelAr,
+                color = if (resolution.isSuperchannelWarning) Color(0xFFF59E0B) else BrandCyanPrimary,
+                fontSize = 9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            items(RegulatoryDomainPreference.entries, key = { it.name }) { pref ->
+                val isSelected = selectedPreference == pref
+                CompactFilterPill(
+                    label = pref.labelAr,
+                    selected = isSelected,
+                    onClick = { onSelectPreference(pref) },
+                    testTagName = "chip_reg_${pref.name.lowercase()}"
+                )
+            }
+        }
+        if (resolution.isSuperchannelWarning) {
+            Text(
+                text = "تحذير: Superchannel يتجاوز القنوات القياسية (2312–2732 / 4920–6100 MHz). تحقق من قانونية التردد وتوافق أجهزة العملاء.",
+                color = Color(0xFFF59E0B),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+/**
+ * Strict confirmation gate before executing a disruptive active radio scan (Decision 3).
+ * Requires typing exact word "أوافق" before unlocking execution.
+ */
+@Composable
+fun DisruptiveSpectrumScanConfirmDialog(
+    targetName: String,
+    interfaceName: String,
+    vendor: DeviceVendorProtocol,
+    initialIncludeNeighborScan: Boolean,
+    initialIncludeSpectralScan: Boolean,
+    onConfirm: (includeNeighborScan: Boolean, includeSpectralScan: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var confirmInput by remember { mutableStateOf("") }
+    var includeNeighborScan by remember { mutableStateOf(initialIncludeNeighborScan) }
+    var includeSpectralScan by remember { mutableStateOf(initialIncludeSpectralScan) }
+    val isConfirmedText = confirmInput.trim() == "أوافق"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CyberDarkSurface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = Color(0xFFF59E0B),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "تأكيد المسح العميق للترددات",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f))
+                ) {
+                    Text(
+                        text = "تحذير: سيؤدي المسح العميق على ($targetName" +
+                            (if (interfaceName.isNotBlank()) " • واجهة $interfaceName" else "") +
+                            ") إلى فصل مؤقت للمشتركين (~4 ثوانٍ). إذا كان اتصالك الإداري يمر عبر نفس الواجهة اللاسلكية فقد ينقطع لحظياً.",
+                        color = Color(0xFFFFD54F),
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+
+                if (vendor == DeviceVendorProtocol.MIKROTIK_ROUTEROS) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { includeNeighborScan = !includeNeighborScan }
+                            .testTag("toggle_include_neighbor_scan")
+                    ) {
+                        Checkbox(
+                            checked = includeNeighborScan,
+                            onCheckedChange = { includeNeighborScan = it },
+                            colors = CheckboxDefaults.colors(checkedColor = BrandCyanPrimary)
+                        )
+                        Text(
+                            text = "تضمين مسح الشبكات المجاورة (scan)",
+                            color = TextPrimaryDark,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { includeSpectralScan = !includeSpectralScan }
+                            .testTag("toggle_include_spectral_scan")
+                    ) {
+                        Checkbox(
+                            checked = includeSpectralScan,
+                            onCheckedChange = { includeSpectralScan = it },
+                            colors = CheckboxDefaults.colors(checkedColor = SemanticIncomeGreen)
+                        )
+                        Text(
+                            text = "محاولة المسح الطيفي الحقيقي (spectral-scan لبطاقات Atheros)",
+                            color = TextPrimaryDark,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                Text(
+                    text = "للمتابعة اكتب كلمة (أوافق) في الحقل أدناه:",
+                    color = TextSecondaryDark,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                OutlinedTextField(
+                    value = confirmInput,
+                    onValueChange = { confirmInput = it },
+                    placeholder = { Text("أوافق", fontSize = 12.sp) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(9.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = if (isConfirmedText) SemanticIncomeGreen else Color(0xFFF59E0B),
+                        unfocusedBorderColor = CyberBorder,
+                        focusedContainerColor = CyberDarkCardElevated,
+                        unfocusedContainerColor = CyberDarkCardElevated
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("input_confirm_disruptive_scan")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(includeNeighborScan, includeSpectralScan) },
+                enabled = isConfirmedText,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFF59E0B),
+                    contentColor = Color.Black
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_confirm_disruptive_scan")
+            ) {
+                Text("تنفيذ المسح العميق", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text("إلغاء", color = Color.LightGray)
+            }
+        }
+    )
+}
+
 

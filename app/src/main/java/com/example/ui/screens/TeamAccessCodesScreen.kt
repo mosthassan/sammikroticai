@@ -290,7 +290,7 @@ fun TeamAccessCodesScreen(
                                             val activeAgents = agentCodes.count { it.isActive }
                                             val agentLimit = subState.entitlements.maxAgents
                                             val quotaText = if (agentLimit == Int.MAX_VALUE) {
-                                                "الوكلاء النشطون: $activeAgents / غير محدود (Enterprise)"
+                                                "الوكلاء النشطون: $activeAgents / غير محدود (Pro Max)"
                                             } else {
                                                 "الوكلاء النشطون: $activeAgents / $agentLimit (${subState.tier.shortBadgeAr})"
                                             }

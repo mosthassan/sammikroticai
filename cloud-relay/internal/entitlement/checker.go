@@ -52,7 +52,7 @@ type cacheEntry struct {
 	expiresAt time.Time
 }
 
-// Checker enforces server-side Pro/Enterprise subscription validation across:
+// Checker enforces server-side الباقة الشاملة Pro Max (ENTERPRISE) subscription validation across:
 // 1. System Admin SHA-256 allowlist
 // 2. Cryptographically signed RSA-2048 offline license token (X-Sam-License-Token)
 // 3. Firestore users/{uid}/subscription/status
@@ -142,14 +142,14 @@ func (c *Checker) CheckAccess(
 			Allowed:   false,
 			Tier:      "FREE",
 			Source:    "NO_STORE",
-			Reason:    "يتطلب الوصول السحابي اشتراك Pro أو Enterprise ساري المفعول.",
+			Reason:    "ميزة ربط الراوتر والدخول عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط.",
 			CheckedAt: nowTime,
 		}
 	}
 
 	// 4. Firestore users/{uid}/subscription/status
 	sub, err := c.store.GetUserSubscription(ctx, cleanUID)
-	if err == nil && sub != nil && sub.IsActive && isPaidTier(sub.Tier) {
+	if err == nil && sub != nil && sub.IsActive && isEnterpriseTier(sub.Tier) {
 		graceLimitMs := int64(0)
 		if sub.ExpirationEpochMs > 0 {
 			graceLimitMs = sub.ExpirationEpochMs + (offlineGraceDays * dayMs)
@@ -170,7 +170,7 @@ func (c *Checker) CheckAccess(
 	vouchers, vErr := c.store.ListUsedVouchersByUID(ctx, cleanUID)
 	if vErr == nil {
 		for _, v := range vouchers {
-			if v.Status != "USED" || !isPaidTier(v.Tier) || v.UsedAtEpochMs <= 0 {
+			if v.Status != "USED" || !isEnterpriseTier(v.Tier) || v.UsedAtEpochMs <= 0 {
 				continue
 			}
 			months := int64(v.DurationMonths)
@@ -196,7 +196,7 @@ func (c *Checker) CheckAccess(
 		Allowed:   false,
 		Tier:      "FREE",
 		Source:    "EXPIRED_OR_FREE",
-		Reason:    "حسابك على الخطة المجانية أو انتهى اشتراكك. يرجى الترقية إلى باقة Pro لتشغيل الوصول عن بُعد.",
+		Reason:    "ميزة ربط الراوتر والدخول عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط. يرجى الترقية للمتابعة.",
 		CheckedAt: nowTime,
 	}
 	if err != nil && !errors.Is(err, firestore.ErrNotFound) {
@@ -244,7 +244,7 @@ func (c *Checker) verifyRSALicense(rawToken, deviceID string, nowMs int64, nowTi
 		return Decision{}, false
 	}
 	tier := strings.ToUpper(strings.TrimSpace(payload.Tier))
-	if !isPaidTier(tier) {
+	if !isEnterpriseTier(tier) {
 		return Decision{}, false
 	}
 
@@ -282,13 +282,8 @@ func isAdminEmail(cleanLowerEmail string) bool {
 	return ok
 }
 
-func isPaidTier(tier string) bool {
-	switch strings.ToUpper(strings.TrimSpace(tier)) {
-	case "PRO", "ENTERPRISE":
-		return true
-	default:
-		return false
-	}
+func isEnterpriseTier(tier string) bool {
+	return strings.ToUpper(strings.TrimSpace(tier)) == "ENTERPRISE"
 }
 
 func parseRSAPublicKey(b64 string) (*rsa.PublicKey, error) {
