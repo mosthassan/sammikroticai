@@ -333,7 +333,7 @@ fun DeepDiscoveryTabSection(
 
                         if (pingSweepProgress != null) {
                             val (done, total) = pingSweepProgress
-                            val fraction = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                            val fraction = com.example.ui.components.safeProgressRatio(done, total)
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
                                     text = "جاري فحص العناوين عبر الراوتر ($done / $total)...",

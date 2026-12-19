@@ -140,9 +140,9 @@ fun SubscriptionCapacityBanner(
     }
 
     val progress = if (showInvoiceWarning) {
-        (monthlyInvoicesCount.toFloat() / SubscriptionLimits.FREE_MAX_MONTHLY_INVOICES).coerceIn(0f, 1f)
+        safeProgressRatio(monthlyInvoicesCount, SubscriptionLimits.FREE_MAX_MONTHLY_INVOICES)
     } else {
-        (devicesCount.toFloat() / SubscriptionLimits.FREE_MAX_DEVICES).coerceIn(0f, 1f)
+        safeProgressRatio(devicesCount, SubscriptionLimits.FREE_MAX_DEVICES)
     }
 
     Card(

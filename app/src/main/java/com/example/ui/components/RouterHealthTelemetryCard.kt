@@ -328,7 +328,7 @@ fun RouterHealthTelemetryCard(
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             LinearProgressIndicator(
-                                progress = { (telemetry.memoryUsedMb / telemetry.memoryTotalMb).coerceIn(0f, 1f) },
+                                progress = { telemetry.memoryUsageRatio },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(4.dp)

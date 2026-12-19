@@ -561,7 +561,7 @@ fun CardQuotaAndExpiredDetailsCard(
                 }
 
                 LinearProgressIndicator(
-                    progress = { (telemetry.consumedPercent / 100f).coerceIn(0f, 1f) },
+                    progress = { safeProgressRatio(telemetry.consumedPercent, 100) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(10.dp)

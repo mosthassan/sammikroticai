@@ -389,7 +389,7 @@ fun SplashScreen(
                         .alpha(textAlpha.value)
                 ) {
                     LinearProgressIndicator(
-                        progress = { progress.value },
+                        progress = { if (progress.value.isFinite()) progress.value.coerceIn(0f, 1f) else 0f },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(3.dp)

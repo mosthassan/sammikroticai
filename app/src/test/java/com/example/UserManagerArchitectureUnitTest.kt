@@ -303,6 +303,135 @@ class UserManagerArchitectureUnitTest {
         assertFalse(legacySnapshot.toSanitizedPromptSummary().contains("اليوزرمانجر"))
     }
 
+    @Test
+    fun proplistAndActiveSessionCommandBuildersUseMinimalFields() {
+        val hotspotUsers = UserManagerRouterOsProtocol.buildHotspotUsersPrintWords()
+        assertEquals("/ip/hotspot/user/print", hotspotUsers[0])
+        assertTrue(hotspotUsers.any { it.startsWith("=.proplist=") && it.contains("profile") && it.contains("limit-bytes-total") })
+
+        val hotspotActive = UserManagerRouterOsProtocol.buildHotspotActivePrintWords()
+        assertEquals(listOf("/ip/hotspot/active/print", "=.proplist=user"), hotspotActive)
+
+        val v7ProfileCheck = UserManagerRouterOsProtocol.buildProfileCheckWords(UserManagerVersion.V7)
+        assertEquals(listOf("/user-manager/profile/print", "=.proplist=.id,name"), v7ProfileCheck)
+
+        val v6ProfileCheck = UserManagerRouterOsProtocol.buildProfileCheckWords(UserManagerVersion.V6)
+        assertEquals(listOf("/tool/user-manager/profile/print", "=.proplist=.id,name"), v6ProfileCheck)
+
+        val v7Users = UserManagerRouterOsProtocol.buildV7UsersPrintWords()
+        assertEquals("/user-manager/user/print", v7Users[0])
+        assertTrue(v7Users.any { it.startsWith("=.proplist=") })
+
+        val v7Profiles = UserManagerRouterOsProtocol.buildV7UserProfilesPrintWords()
+        assertEquals("/user-manager/user-profile/print", v7Profiles[0])
+        assertTrue(v7Profiles.any { it.startsWith("=.proplist=") && it.contains("state") })
+
+        val v7Sessions = UserManagerRouterOsProtocol.buildV7ActiveSessionsPrintWords()
+        assertEquals("/user-manager/session/print", v7Sessions[0])
+        assertTrue(v7Sessions.contains("?active=true"))
+        assertTrue(v7Sessions.any { it.startsWith("=.proplist=") })
+
+        val v6Users = UserManagerRouterOsProtocol.buildV6UsersPrintWords()
+        assertEquals("/tool/user-manager/user/print", v6Users[0])
+        assertTrue(v6Users.any { it.startsWith("=.proplist=") && it.contains("download-used") && it.contains("uptime-used") })
+
+        val v6Sessions = UserManagerRouterOsProtocol.buildV6ActiveSessionsPrintWords()
+        assertEquals("/tool/user-manager/session/print", v6Sessions[0])
+        assertTrue(v6Sessions.contains("?active=true"))
+        assertTrue(v6Sessions.any { it.startsWith("=.proplist=") && it.contains("till-time") })
+    }
+
+    @Test
+    fun userManagerErrorClassificationAndArabicFormattingWorkAccurately() {
+        val missingMsg = "خطأ من الراوتر: no such command prefix"
+        assertTrue(UserManagerRouterOsProtocol.isPackageMissingError(missingMsg))
+        assertTrue(UserManagerRouterOsProtocol.isDefinitiveRouterError(missingMsg))
+        val formattedMissing = UserManagerRouterOsProtocol.formatUserManagerErrorArabic(missingMsg, UserManagerVersion.V7)
+        assertTrue(formattedMissing.contains("غير مثبّتة"))
+        assertTrue(formattedMissing.contains("RouterOS v7"))
+
+        val permMsg = "not enough permissions (9)"
+        assertTrue(UserManagerRouterOsProtocol.isPermissionDeniedError(permMsg))
+        assertTrue(UserManagerRouterOsProtocol.isDefinitiveRouterError(permMsg))
+        val formattedPerm = UserManagerRouterOsProtocol.formatUserManagerErrorArabic(permMsg, UserManagerVersion.V6)
+        assertTrue(formattedPerm.contains("صلاحيات"))
+        assertTrue(formattedPerm.contains("RouterOS v6"))
+
+        val timeoutMsg = "Socket timed out"
+        assertTrue(UserManagerRouterOsProtocol.isTimeoutError(timeoutMsg))
+        assertFalse(UserManagerRouterOsProtocol.isDefinitiveRouterError(timeoutMsg))
+        val formattedTimeout = UserManagerRouterOsProtocol.formatUserManagerErrorArabic(timeoutMsg)
+        assertTrue(formattedTimeout.contains("انتهت مهلة"))
+
+        val genericMsg = "connection reset by peer"
+        assertFalse(UserManagerRouterOsProtocol.isDefinitiveRouterError(genericMsg))
+        assertTrue(UserManagerRouterOsProtocol.formatUserManagerErrorArabic(genericMsg).contains("connection reset"))
+    }
+
+    @Test
+    fun parseV6UsersDoesNotMarkClosedSessionOnlineWhenTillTimeOmitted() {
+        val users = listOf(
+            mapOf(".id" to "*1", "username" to "u_closed", "actual-profile" to "P500", "disabled" to "false"),
+            mapOf(".id" to "*2", "username" to "u_open_blank_till", "actual-profile" to "P500", "disabled" to "false"),
+            mapOf(".id" to "*3", "username" to "u_active_flag", "actual-profile" to "P500", "disabled" to "false")
+        )
+        val sessions = listOf(
+            mapOf("user" to "u_closed", "active" to "false", "uptime" to "10m"),
+            mapOf("user" to "u_open_blank_till", "till-time" to "", "uptime" to "2m"),
+            mapOf("user" to "u_active_flag", "active" to "true", "uptime" to "1m")
+        )
+        val parsed = UserManagerRouterOsProtocol.parseV6Users(users, sessions, emptySet())
+        assertFalse(parsed[0].isOnline)
+        assertTrue(parsed[1].isOnline)
+        assertTrue(parsed[2].isOnline)
+    }
+
+    @Test
+    fun computeProfileCountsTracksTotalsAndPreservesZeroCountProfiles() {
+        val allProfiles = listOf("1000", "200", "4000", "500")
+        val filteredMatches = listOf("1000", "1000", "200", "1000", "500")
+
+        val counts = UserManagerRouterOsProtocol.computeProfileCounts(allProfiles, filteredMatches)
+        assertEquals(5, counts.allCount)
+        assertEquals(3, counts.countByProfile["1000"])
+        assertEquals(1, counts.countByProfile["200"])
+        assertEquals(0, counts.countByProfile["4000"])
+        assertEquals(1, counts.countByProfile["500"])
+
+        val emptyCounts = UserManagerRouterOsProtocol.computeProfileCounts(allProfiles, emptyList())
+        assertEquals(0, emptyCounts.allCount)
+        assertEquals(0, emptyCounts.countByProfile["1000"])
+        assertEquals(0, emptyCounts.countByProfile["4000"])
+    }
+
+    @Test
+    fun parseAndCountLargeUserManagerDatasetCompletesEfficiently() {
+        val total = 5_000
+        val profiles = listOf("200", "500", "1000", "4000")
+        val v7Users = ArrayList<Map<String, String>>(total)
+        val v7UserProfiles = ArrayList<Map<String, String>>(total)
+        for (i in 0 until total) {
+            val uname = "card_$i"
+            val prof = profiles[i % profiles.size]
+            val state = when (i % 5) {
+                0 -> "running-active"
+                1 -> "used"
+                else -> "waiting"
+            }
+            v7Users.add(mapOf(".id" to "*$i", "name" to uname, "disabled" to "false"))
+            v7UserProfiles.add(mapOf(".id" to "*p$i", "user" to uname, "profile" to prof, "state" to state))
+        }
+        val activeSessions = listOf(mapOf("user" to "card_0", "active" to "true", "uptime" to "5m", "download" to "1024", "upload" to "256"))
+
+        val parsed = UserManagerRouterOsProtocol.parseV7Users(v7Users, v7UserProfiles, activeSessions, emptySet())
+        assertEquals(total, parsed.size)
+
+        val unusedOnlyProfiles = parsed.filter { it.status == UserManagerUserStatus.UNUSED }.map { it.profile }
+        val counts = UserManagerRouterOsProtocol.computeProfileCounts(profiles, unusedOnlyProfiles)
+        assertEquals(3_000, counts.allCount)
+        assertEquals(counts.allCount, counts.countByProfile.values.sum())
+    }
+
     private fun sampleUserManagerBatch(): CardBatch {
         val template = CardTemplate()
         val card = GeneratedCard(

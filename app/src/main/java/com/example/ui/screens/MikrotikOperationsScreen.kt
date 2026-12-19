@@ -709,7 +709,12 @@ private fun MikrotikOperationsOverviewContent(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text("الذاكرة", fontSize = 10.sp, color = Color(0xFFCBD5E1))
-                                        val formattedRam = String.format(java.util.Locale.US, "%.1f MB", telemetry.memoryUsedMb)
+                                        val safeRamMb = if (telemetry.memoryUsedMb.isFinite() && telemetry.memoryUsedMb >= 0f) {
+                                            telemetry.memoryUsedMb
+                                        } else {
+                                            0f
+                                        }
+                                        val formattedRam = String.format(java.util.Locale.US, "%.1f MB", safeRamMb)
                                         Text(
                                             text = formattedRam,
                                             fontSize = 10.sp,
@@ -719,7 +724,7 @@ private fun MikrotikOperationsOverviewContent(
                                     }
                                     Spacer(modifier = Modifier.height(3.dp))
                                     LinearProgressIndicator(
-                                        progress = { (telemetry.memoryUsedMb / telemetry.memoryTotalMb).coerceIn(0f, 1f) },
+                                        progress = { telemetry.memoryUsageRatio },
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(4.dp)

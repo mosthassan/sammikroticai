@@ -90,6 +90,24 @@ data class RouterTelemetry(
     val lastUpdated: Long = 0L
 ) {
     val needsCoolingFanAlert: Boolean get() = temperatureCelsius >= 45
+
+    /**
+     * Finite RAM usage ratio strictly in [0f, 1f], safe for Compose ProgressBarRangeInfo.
+     * Prevents IllegalArgumentException ("current must not be NaN") when disconnected or missing RAM data.
+     */
+    val memoryUsageRatio: Float
+        get() {
+            if (!memoryUsedMb.isFinite() || !memoryTotalMb.isFinite() || memoryTotalMb <= 0f) {
+                return 0f
+            }
+            val ratio = memoryUsedMb / memoryTotalMb
+            return when {
+                !ratio.isFinite() -> 0f
+                ratio < 0f -> 0f
+                ratio > 1f -> 1f
+                else -> ratio
+            }
+        }
 }
 
 data class RouterNeighborDevice(

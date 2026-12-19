@@ -1298,7 +1298,7 @@ private fun QuotaProgressRow(
     limit: Int?
 ) {
     val isUnlimited = limit == null
-    val ratio = if (limit == null) 0.15f else (used.toFloat() / limit.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val ratio = if (limit == null) 0.15f else com.example.ui.components.safeProgressRatio(used, limit.coerceAtLeast(1))
     val isNear = !isUnlimited && ratio >= 0.8f
     Column {
         Row(

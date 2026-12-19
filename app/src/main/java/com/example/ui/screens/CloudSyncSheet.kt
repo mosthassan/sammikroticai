@@ -69,6 +69,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.example.ui.components.toSafeProgress
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -551,14 +552,14 @@ fun CloudSyncSheet(
                                     )
                                 }
                                 Text(
-                                    text = "${(state.progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                    text = "${(state.progress.toSafeProgress() * 100).toInt()}%",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = BrandCyanPrimary,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                             LinearProgressIndicator(
-                                progress = { state.progress.coerceIn(0f, 1f) },
+                                progress = { state.progress.toSafeProgress() },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(6.dp)
@@ -1055,14 +1056,14 @@ fun CloudSyncSheet(
                                         modifier = Modifier.weight(1f)
                                     )
                                     Text(
-                                        text = "${(currentLocalProgress.progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                        text = "${(currentLocalProgress.progress.toSafeProgress() * 100).toInt()}%",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = BrandCyanPrimary
                                     )
                                 }
                                 LinearProgressIndicator(
-                                    progress = { currentLocalProgress.progress.coerceIn(0f, 1f) },
+                                    progress = { currentLocalProgress.progress.toSafeProgress() },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(6.dp)

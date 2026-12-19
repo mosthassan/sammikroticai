@@ -3,12 +3,15 @@ package com.example.data.network
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
@@ -49,6 +52,9 @@ class MikrotikApiClient(
         const val BULK_API_READ_TIMEOUT_MS = 20_000
         const val LIVE_POLL_READ_TIMEOUT_MS = 5_000
         const val API_CONNECT_TIMEOUT_MS = 3_000
+        const val HOTSPOT_FETCH_TIMEOUT_MS = 25_000L
+        const val USER_MANAGER_FETCH_TIMEOUT_MS = 28_000L
+        const val USER_MANAGER_MAX_ROWS = 100_000
         const val MAX_API_WORD_LENGTH = 16 * 1024 * 1024
         const val API_SSL_PORT = 8729
     }
@@ -84,19 +90,46 @@ class MikrotikApiClient(
     }
 
     suspend fun fetchHotspotUsers(): Result<List<HotspotUser>> = withContext(Dispatchers.IO) {
-        val socketResult = runCatching { fetchHotspotUsersViaApiSocket() }
-        if (socketResult.isSuccess) return@withContext Result.success(socketResult.getOrThrow())
+        val activeSocketRef = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
+        val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            runCatching { activeSocketRef.get()?.close() }
+        }
+        try {
+            withTimeout(HOTSPOT_FETCH_TIMEOUT_MS) {
+                val socketResult = runCatching { fetchHotspotUsersViaApiSocket(activeSocketRef) }
+                if (socketResult.isSuccess) return@withTimeout Result.success(socketResult.getOrThrow())
+                val socketErr = socketResult.exceptionOrNull()
+                if (socketErr is CancellationException) throw socketErr
+                if (UserManagerRouterOsProtocol.isDefinitiveRouterError(socketErr?.message) ||
+                    UserManagerRouterOsProtocol.isTimeoutError(socketErr?.message)
+                ) {
+                    return@withTimeout Result.failure(
+                        Exception(socketErr?.message ?: "انتهت مهلة قراءة مستخدمي الهوتسبوت من الراوتر.")
+                    )
+                }
 
-        val restResult = runCatching { fetchHotspotUsersViaRestApi() }
-        if (restResult.isSuccess) return@withContext Result.success(restResult.getOrThrow())
+                val restResult = runCatching { fetchHotspotUsersViaRestApi() }
+                if (restResult.isSuccess) return@withTimeout Result.success(restResult.getOrThrow())
+                val restErr = restResult.exceptionOrNull()
+                if (restErr is CancellationException) throw restErr
 
-        Result.failure(
-            Exception(
-                "تعذر قراءة مستخدمي الهوتسبوت عبر API أو REST: " +
-                    "${socketResult.exceptionOrNull()?.message ?: "فشل اتصال API"}؛ " +
-                    "${restResult.exceptionOrNull()?.message ?: "فشل اتصال REST"}"
+                Result.failure(
+                    Exception(
+                        "تعذر قراءة مستخدمي الهوتسبوت عبر API أو REST: " +
+                            "${socketErr?.message ?: "فشل اتصال API"}؛ " +
+                            "${restErr?.message ?: "فشل اتصال REST"}"
+                    )
+                )
+            }
+        } catch (_: TimeoutCancellationException) {
+            runCatching { activeSocketRef.get()?.close() }
+            Result.failure(
+                Exception("انتهت مهلة قراءة مستخدمي الهوتسبوت من الراوتر. قد يكون عدد الكروت كبيراً جداً أو الاتصال بطيئاً.")
             )
-        )
+        } finally {
+            completionHandle?.dispose()
+            runCatching { activeSocketRef.get()?.close() }
+        }
     }
 
     suspend fun <T> runApiSession(
@@ -180,14 +213,19 @@ class MikrotikApiClient(
         }
     }
 
-    private fun fetchHotspotUsersViaApiSocket(): List<HotspotUser> {
-        val socket = openConnectedApiSocket(connectTimeoutMs = 2500, readTimeoutMs = 5000)
+    private fun fetchHotspotUsersViaApiSocket(
+        socketRef: java.util.concurrent.atomic.AtomicReference<Socket?>? = null
+    ): List<HotspotUser> {
+        val deadlineEpochMs = System.currentTimeMillis() + HOTSPOT_FETCH_TIMEOUT_MS - 1_000L
+        val socket = openConnectedApiSocket(connectTimeoutMs = 3_000, readTimeoutMs = 8_000)
+        socketRef?.set(socket)
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
         try {
             loginRouterOs(input, output)
-            return readHotspotUsersFromApi(input, output)
+            return readHotspotUsersFromApi(input, output, deadlineEpochMs)
         } finally {
+            socketRef?.compareAndSet(socket, null)
             runCatching { input.close() }
             runCatching { output.close() }
             runCatching { socket.close() }
@@ -196,12 +234,25 @@ class MikrotikApiClient(
 
     private fun readHotspotUsersFromApi(
         input: InputStream,
-        output: OutputStream
+        output: OutputStream,
+        deadlineEpochMs: Long = System.currentTimeMillis() + HOTSPOT_FETCH_TIMEOUT_MS
     ): List<HotspotUser> {
-        val userRecords = executeCommand(input, output, listOf("/ip/hotspot/user/print"))
-        val activeUsernames = executeCommand(input, output, listOf("/ip/hotspot/active/print"))
-            .mapNotNull { it["user"] }
-            .toSet()
+        val userRecords = executeCommandBounded(
+            inStream = input,
+            outStream = output,
+            words = UserManagerRouterOsProtocol.buildHotspotUsersPrintWords(),
+            deadlineEpochMs = deadlineEpochMs,
+            maxRows = USER_MANAGER_MAX_ROWS,
+            abortMessage = "انتهت مهلة قراءة قائمة مستخدمي الهوتسبوت من الراوتر."
+        )
+        val activeUsernames = executeCommandBounded(
+            inStream = input,
+            outStream = output,
+            words = UserManagerRouterOsProtocol.buildHotspotActivePrintWords(),
+            deadlineEpochMs = deadlineEpochMs,
+            maxRows = USER_MANAGER_MAX_ROWS,
+            abortMessage = "انتهت مهلة قراءة الجلسات النشطة في الهوتسبوت."
+        ).mapNotNull { it["user"] }.toSet()
         return userRecords.map { record ->
             val username = record["name"].orEmpty()
             HotspotUser(
@@ -221,8 +272,14 @@ class MikrotikApiClient(
 
     private fun fetchHotspotUsersViaRestApi(): List<HotspotUser> {
         val authHeader = basicAuthHeader()
-        val userRecords = httpGetJsonArray("/rest/ip/hotspot/user", authHeader)
-        val activeUsers = httpGetJsonArray("/rest/ip/hotspot/active", authHeader)
+        val userRecords = httpGetJsonArray(
+            "/rest/ip/hotspot/user?.proplist=${UserManagerRouterOsProtocol.HOTSPOT_USER_PROPLIST}",
+            authHeader
+        )
+        val activeUsers = httpGetJsonArray(
+            "/rest/ip/hotspot/active?.proplist=${UserManagerRouterOsProtocol.HOTSPOT_ACTIVE_PROPLIST}",
+            authHeader
+        )
         val activeUsernames = (0 until activeUsers.length()).mapNotNull { index ->
             activeUsers.optJSONObject(index)?.optString("user")?.takeIf(String::isNotBlank)
         }.toSet()
@@ -338,19 +395,54 @@ class MikrotikApiClient(
     }
 
     suspend fun fetchUserManagerUsers(): Result<List<UserManagerUser>> = withContext(Dispatchers.IO) {
-        val socketResult = runCatching { fetchUserManagerUsersViaApiSocket() }
-        if (socketResult.isSuccess) return@withContext Result.success(socketResult.getOrThrow())
+        val activeSocketRef = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
+        val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            runCatching { activeSocketRef.get()?.close() }
+        }
+        try {
+            withTimeout(USER_MANAGER_FETCH_TIMEOUT_MS) {
+                val socketResult = runCatching { fetchUserManagerUsersViaApiSocket(activeSocketRef) }
+                if (socketResult.isSuccess) return@withTimeout Result.success(socketResult.getOrThrow())
 
-        val restResult = runCatching { fetchUserManagerUsersViaRestApi() }
-        if (restResult.isSuccess) return@withContext Result.success(restResult.getOrThrow())
+                val socketErr = socketResult.exceptionOrNull()
+                if (socketErr is CancellationException) throw socketErr
 
-        Result.failure(
-            Exception(
-                "تعذر قراءة مستخدمي اليوزرمانجر عبر API أو REST: " +
-                    "${socketResult.exceptionOrNull()?.message ?: "فشل اتصال API"}؛ " +
-                    "${restResult.exceptionOrNull()?.message ?: "فشل اتصال REST"}"
+                // Do not mask explicit RouterOS package-missing, permission-denied, or timeout errors
+                // by falling through to a v7-only REST call that can confuse the user.
+                if (UserManagerRouterOsProtocol.isDefinitiveRouterError(socketErr?.message) ||
+                    UserManagerRouterOsProtocol.isTimeoutError(socketErr?.message)
+                ) {
+                    return@withTimeout Result.failure(
+                        Exception(
+                            socketErr?.message
+                                ?: UserManagerRouterOsProtocol.formatUserManagerErrorArabic(null)
+                        )
+                    )
+                }
+
+                val restResult = runCatching { fetchUserManagerUsersViaRestApi() }
+                if (restResult.isSuccess) return@withTimeout Result.success(restResult.getOrThrow())
+
+                val restErr = restResult.exceptionOrNull()
+                if (restErr is CancellationException) throw restErr
+
+                Result.failure(
+                    Exception(
+                        "تعذر قراءة مستخدمي اليوزرمانجر عبر API أو REST: " +
+                            "${socketErr?.message ?: "فشل اتصال API"}؛ " +
+                            "${restErr?.message ?: "فشل اتصال REST"}"
+                    )
+                )
+            }
+        } catch (_: TimeoutCancellationException) {
+            runCatching { activeSocketRef.get()?.close() }
+            Result.failure(
+                Exception(UserManagerRouterOsProtocol.formatUserManagerErrorArabic("timeout"))
             )
-        )
+        } finally {
+            completionHandle?.dispose()
+            runCatching { activeSocketRef.get()?.close() }
+        }
     }
 
     suspend fun toggleUserManagerUserDisabled(
@@ -373,9 +465,9 @@ class MikrotikApiClient(
                     userId
                 } else {
                     val query = if (effectiveVersion == UserManagerVersion.V7) {
-                        listOf("$basePath/print", "?=name=$username")
+                        listOf("$basePath/print", "=.proplist=.id,name", "?name=$username")
                     } else {
-                        listOf("$basePath/print", "?=username=$username")
+                        listOf("$basePath/print", "=.proplist=.id,username", "?username=$username")
                     }
                     executeCommand(inStream, outStream, query).firstOrNull()?.get(".id")
                         ?: error("لم يتم العثور على الكرت '$username' في اليوزرمانجر.")
@@ -384,7 +476,11 @@ class MikrotikApiClient(
                 executeCommand(inStream, outStream, listOf("$basePath/$action", "=.id=$resolvedId"))
                 if (disable && username.isNotBlank()) {
                     val activeSessions = runCatching {
-                        executeCommand(inStream, outStream, listOf("/ip/hotspot/active/print", "?=user=$username"))
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/ip/hotspot/active/print", "=.proplist=.id,user", "?user=$username")
+                        )
                     }.getOrDefault(emptyList())
                     for (session in activeSessions) {
                         val activeId = session[".id"].orEmpty()
@@ -445,88 +541,167 @@ class MikrotikApiClient(
 
     private fun detectUserManagerVersionOrThrow(
         inStream: InputStream,
-        outStream: OutputStream
+        outStream: OutputStream,
+        deadlineEpochMs: Long = System.currentTimeMillis() + 10_000L
     ): UserManagerVersion {
         val resourceRow = runCatching {
-            executeCommand(inStream, outStream, listOf("/system/resource/print"))
-                .firstOrNull().orEmpty()
+            executeCommandBounded(
+                inStream = inStream,
+                outStream = outStream,
+                words = listOf("/system/resource/print", "=.proplist=version"),
+                deadlineEpochMs = deadlineEpochMs,
+                maxRows = 4,
+                abortMessage = "انتهت مهلة قراءة إصدار RouterOS من الراوتر."
+            ).firstOrNull().orEmpty()
         }.getOrDefault(emptyMap())
-        val guessed = UserManagerRouterOsProtocol.detectVersion(resourceRow["version"])
-        if (guessed == UserManagerVersion.V7) {
-            val v7Check = runCatching {
-                executeCommand(inStream, outStream, listOf("/user-manager/profile/print", "=.proplist=.id,name"))
-            }
-            if (v7Check.isSuccess) return UserManagerVersion.V7
-            val v6Fallback = runCatching {
-                executeCommand(inStream, outStream, listOf("/tool/user-manager/profile/print", "=.proplist=.id,name"))
-            }
-            if (v6Fallback.isSuccess) return UserManagerVersion.V6
-            val reason = v7Check.exceptionOrNull()?.message.orEmpty()
-            if (reason.contains("no such command", ignoreCase = true) ||
-                reason.contains("bad command", ignoreCase = true)
-            ) {
-                throw IllegalStateException("حزمة User Manager غير مثبّتة أو غير مفعّلة على هذا الراوتر (RouterOS v7).")
-            }
-            return UserManagerVersion.V7
-        } else {
-            val v6Check = runCatching {
-                executeCommand(inStream, outStream, listOf("/tool/user-manager/profile/print", "=.proplist=.id,name"))
-            }
-            if (v6Check.isSuccess) return UserManagerVersion.V6
-            val v7Fallback = runCatching {
-                executeCommand(inStream, outStream, listOf("/user-manager/profile/print", "=.proplist=.id,name"))
-            }
-            if (v7Fallback.isSuccess) return UserManagerVersion.V7
-            val reason = v6Check.exceptionOrNull()?.message.orEmpty()
-            if (reason.contains("no such command", ignoreCase = true) ||
-                reason.contains("bad command", ignoreCase = true)
-            ) {
-                throw IllegalStateException("حزمة User Manager غير مثبّتة أو غير مفعّلة على هذا الراوتر (RouterOS v6).")
-            }
-            return UserManagerVersion.V6
+
+        val primary = UserManagerRouterOsProtocol.detectVersion(resourceRow["version"])
+        val fallback = if (primary == UserManagerVersion.V7) UserManagerVersion.V6 else UserManagerVersion.V7
+
+        val primaryCheck = runCatching {
+            executeCommandBounded(
+                inStream = inStream,
+                outStream = outStream,
+                words = UserManagerRouterOsProtocol.buildProfileCheckWords(primary),
+                deadlineEpochMs = deadlineEpochMs,
+                maxRows = 500,
+                abortMessage = UserManagerRouterOsProtocol.formatUserManagerErrorArabic("timeout", primary)
+            )
         }
+        if (primaryCheck.isSuccess) return primary
+
+        val primaryReason = primaryCheck.exceptionOrNull()?.message.orEmpty()
+        if (UserManagerRouterOsProtocol.isPermissionDeniedError(primaryReason) ||
+            UserManagerRouterOsProtocol.isTimeoutError(primaryReason)
+        ) {
+            throw IllegalStateException(
+                UserManagerRouterOsProtocol.formatUserManagerErrorArabic(primaryReason, primary)
+            )
+        }
+
+        val fallbackCheck = runCatching {
+            executeCommandBounded(
+                inStream = inStream,
+                outStream = outStream,
+                words = UserManagerRouterOsProtocol.buildProfileCheckWords(fallback),
+                deadlineEpochMs = deadlineEpochMs,
+                maxRows = 500,
+                abortMessage = UserManagerRouterOsProtocol.formatUserManagerErrorArabic("timeout", fallback)
+            )
+        }
+        if (fallbackCheck.isSuccess) return fallback
+
+        val fallbackReason = fallbackCheck.exceptionOrNull()?.message.orEmpty()
+        val chosenReason = when {
+            UserManagerRouterOsProtocol.isPermissionDeniedError(fallbackReason) -> fallbackReason
+            primaryReason.isNotBlank() -> primaryReason
+            else -> fallbackReason
+        }
+        val versionHint = if (resourceRow["version"].isNullOrBlank()) null else primary
+        throw IllegalStateException(
+            UserManagerRouterOsProtocol.formatUserManagerErrorArabic(chosenReason, versionHint)
+        )
     }
 
-    private fun fetchUserManagerUsersViaApiSocket(): List<UserManagerUser> {
-        return withAuthenticatedApiSocket(readTimeoutMs = 8_000) { inStream, outStream ->
-            val version = detectUserManagerVersionOrThrow(inStream, outStream)
-            readUserManagerUsersFromApi(inStream, outStream, version)
+    private fun fetchUserManagerUsersViaApiSocket(
+        socketRef: java.util.concurrent.atomic.AtomicReference<Socket?>? = null
+    ): List<UserManagerUser> {
+        val deadlineEpochMs = System.currentTimeMillis() + USER_MANAGER_FETCH_TIMEOUT_MS - 1_500L
+        val socket = openConnectedApiSocket(connectTimeoutMs = API_CONNECT_TIMEOUT_MS, readTimeoutMs = 8_000)
+        socketRef?.set(socket)
+        val inStream = socket.getInputStream()
+        val outStream = socket.getOutputStream()
+        try {
+            loginRouterOs(inStream, outStream)
+            val version = detectUserManagerVersionOrThrow(inStream, outStream, deadlineEpochMs)
+            return readUserManagerUsersFromApi(inStream, outStream, version, deadlineEpochMs)
+        } finally {
+            socketRef?.compareAndSet(socket, null)
+            runCatching { inStream.close() }
+            runCatching { outStream.close() }
+            runCatching { socket.close() }
         }
     }
 
     private fun readUserManagerUsersFromApi(
         inStream: InputStream,
         outStream: OutputStream,
-        version: UserManagerVersion
+        version: UserManagerVersion,
+        deadlineEpochMs: Long = System.currentTimeMillis() + USER_MANAGER_FETCH_TIMEOUT_MS - 1_500L
     ): List<UserManagerUser> {
         val activeHotspotUsernames = runCatching {
-            executeCommand(inStream, outStream, listOf("/ip/hotspot/active/print", "=.proplist=user"))
-                .mapNotNull { it["user"] }
-                .toSet()
+            executeCommandBounded(
+                inStream = inStream,
+                outStream = outStream,
+                words = UserManagerRouterOsProtocol.buildHotspotActivePrintWords(),
+                deadlineEpochMs = deadlineEpochMs,
+                maxRows = USER_MANAGER_MAX_ROWS,
+                abortMessage = "انتهت مهلة قراءة الجلسات النشطة في الهوتسبوت."
+            ).mapNotNull { it["user"] }.toSet()
         }.getOrDefault(emptySet())
 
         return if (version == UserManagerVersion.V7) {
-            val users = executeCommand(inStream, outStream, listOf("/user-manager/user/print"))
+            val users = executeCommandBounded(
+                inStream = inStream,
+                outStream = outStream,
+                words = UserManagerRouterOsProtocol.buildV7UsersPrintWords(),
+                deadlineEpochMs = deadlineEpochMs,
+                maxRows = USER_MANAGER_MAX_ROWS,
+                abortMessage = UserManagerRouterOsProtocol.formatUserManagerErrorArabic("timeout", UserManagerVersion.V7)
+            )
             val userProfiles = runCatching {
-                executeCommand(inStream, outStream, listOf("/user-manager/user-profile/print"))
+                executeCommandBounded(
+                    inStream = inStream,
+                    outStream = outStream,
+                    words = UserManagerRouterOsProtocol.buildV7UserProfilesPrintWords(),
+                    deadlineEpochMs = deadlineEpochMs,
+                    maxRows = USER_MANAGER_MAX_ROWS,
+                    abortMessage = UserManagerRouterOsProtocol.formatUserManagerErrorArabic("timeout", UserManagerVersion.V7)
+                )
+            }.onFailure { err ->
+                if (UserManagerRouterOsProtocol.isTimeoutError(err.message)) throw err
             }.getOrDefault(emptyList())
-            val sessions = runCatching {
-                executeCommand(inStream, outStream, listOf("/user-manager/session/print"))
+            // Strictly query active sessions only to avoid dumping tens of thousands of closed historical rows.
+            val activeSessions = runCatching {
+                executeCommandBounded(
+                    inStream = inStream,
+                    outStream = outStream,
+                    words = UserManagerRouterOsProtocol.buildV7ActiveSessionsPrintWords(),
+                    deadlineEpochMs = minOf(deadlineEpochMs, System.currentTimeMillis() + 6_000L),
+                    maxRows = 20_000,
+                    abortMessage = "انتهت مهلة قراءة جلسات اليوزرمانجر النشطة."
+                )
             }.getOrDefault(emptyList())
             UserManagerRouterOsProtocol.parseV7Users(
                 userRows = users,
                 userProfileRows = userProfiles,
-                sessionRows = sessions,
+                sessionRows = activeSessions,
                 hotspotActiveUsernames = activeHotspotUsernames
             )
         } else {
-            val users = executeCommand(inStream, outStream, listOf("/tool/user-manager/user/print"))
-            val sessions = runCatching {
-                executeCommand(inStream, outStream, listOf("/tool/user-manager/session/print"))
+            val users = executeCommandBounded(
+                inStream = inStream,
+                outStream = outStream,
+                words = UserManagerRouterOsProtocol.buildV6UsersPrintWords(),
+                deadlineEpochMs = deadlineEpochMs,
+                maxRows = USER_MANAGER_MAX_ROWS,
+                abortMessage = UserManagerRouterOsProtocol.formatUserManagerErrorArabic("timeout", UserManagerVersion.V6)
+            )
+            // RouterOS v6 user rows already carry download-used/upload-used/uptime-used;
+            // only fetch active sessions with a strict short bound to enrich online state.
+            val activeSessions = runCatching {
+                executeCommandBounded(
+                    inStream = inStream,
+                    outStream = outStream,
+                    words = UserManagerRouterOsProtocol.buildV6ActiveSessionsPrintWords(),
+                    deadlineEpochMs = minOf(deadlineEpochMs, System.currentTimeMillis() + 5_000L),
+                    maxRows = 20_000,
+                    abortMessage = "انتهت مهلة قراءة جلسات اليوزرمانجر النشطة."
+                )
             }.getOrDefault(emptyList())
             UserManagerRouterOsProtocol.parseV6Users(
                 userRows = users,
-                sessionRows = sessions,
+                sessionRows = activeSessions,
                 hotspotActiveUsernames = activeHotspotUsernames
             )
         }
@@ -534,10 +709,28 @@ class MikrotikApiClient(
 
     private fun fetchUserManagerUsersViaRestApi(): List<UserManagerUser> {
         val authHeader = basicAuthHeader()
-        val userArr = httpGetJsonArray("/rest/user-manager/user", authHeader)
-        val userProfileArr = runCatching { httpGetJsonArray("/rest/user-manager/user-profile", authHeader) }.getOrDefault(JSONArray())
-        val sessionArr = runCatching { httpGetJsonArray("/rest/user-manager/session", authHeader) }.getOrDefault(JSONArray())
-        val activeArr = runCatching { httpGetJsonArray("/rest/ip/hotspot/active", authHeader) }.getOrDefault(JSONArray())
+        val userArr = httpGetJsonArray(
+            "/rest/user-manager/user?.proplist=${UserManagerRouterOsProtocol.V7_USER_PROPLIST}",
+            authHeader
+        )
+        val userProfileArr = runCatching {
+            httpGetJsonArray(
+                "/rest/user-manager/user-profile?.proplist=${UserManagerRouterOsProtocol.V7_USER_PROFILE_PROPLIST}",
+                authHeader
+            )
+        }.getOrDefault(JSONArray())
+        val sessionArr = runCatching {
+            httpGetJsonArray(
+                "/rest/user-manager/session?active=true&.proplist=${UserManagerRouterOsProtocol.V7_SESSION_PROPLIST}",
+                authHeader
+            )
+        }.getOrDefault(JSONArray())
+        val activeArr = runCatching {
+            httpGetJsonArray(
+                "/rest/ip/hotspot/active?.proplist=${UserManagerRouterOsProtocol.HOTSPOT_ACTIVE_PROPLIST}",
+                authHeader
+            )
+        }.getOrDefault(JSONArray())
 
         fun jsonArrayToMaps(arr: JSONArray): List<Map<String, String>> = (0 until arr.length()).mapNotNull { idx ->
             val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
@@ -1687,6 +1880,66 @@ class MikrotikApiClient(
         return executeCommandWithRet(inStream, outStream, words).first
     }
 
+    private fun executeCommandBounded(
+        inStream: InputStream,
+        outStream: OutputStream,
+        words: List<String>,
+        deadlineEpochMs: Long,
+        maxRows: Int = USER_MANAGER_MAX_ROWS,
+        abortMessage: String = "انتهت مهلة قراءة البيانات من الراوتر."
+    ): List<Map<String, String>> {
+        if (System.currentTimeMillis() > deadlineEpochMs) {
+            throw java.net.SocketTimeoutException(abortMessage)
+        }
+        writeSentence(outStream, words)
+        val list = ArrayList<Map<String, String>>()
+        var trapMsg: String? = null
+        var fatalMsg: String? = null
+        var completed = false
+        while (!completed) {
+            if (Thread.currentThread().isInterrupted || System.currentTimeMillis() > deadlineEpochMs) {
+                throw java.net.SocketTimeoutException(abortMessage)
+            }
+            val sentence = readSentence(inStream)
+            if (sentence.isEmpty()) throw EOFException("أرسل RouterOS استجابة API فارغة قبل اكتمال الأمر.")
+            val type = sentence.firstOrNull() ?: ""
+            when (type) {
+                "!done" -> completed = true
+                "!trap" -> {
+                    val msg = sentence.find { it.startsWith("=message=") }?.removePrefix("=message=") ?: "API Trap"
+                    trapMsg = msg
+                }
+                "!fatal" -> {
+                    val msg = sentence.drop(1).joinToString(" ").ifBlank { "API Fatal Error" }
+                    fatalMsg = msg
+                    completed = true
+                }
+                "!re" -> {
+                    if (list.size >= maxRows) {
+                        throw IllegalStateException("تجاوز عدد السجلات الحد الآمن ($maxRows) أثناء القراءة من الراوتر.")
+                    }
+                    val map = HashMap<String, String>()
+                    for (w in sentence.drop(1)) {
+                        if (w.startsWith("=")) {
+                            val eqIdx = w.indexOf('=', 1)
+                            if (eqIdx > 1) {
+                                map[w.substring(1, eqIdx)] = w.substring(eqIdx + 1)
+                            }
+                        }
+                    }
+                    list.add(map)
+                }
+            }
+        }
+        if (fatalMsg != null) {
+            throw Exception("خطأ حرج من الراوتر: $fatalMsg")
+        }
+        if (trapMsg != null) {
+            throw Exception("خطأ من الراوتر: $trapMsg")
+        }
+        return list
+    }
+
     private fun executeCommandWithRet(
         inStream: InputStream,
         outStream: OutputStream,
@@ -1695,6 +1948,7 @@ class MikrotikApiClient(
         writeSentence(outStream, words)
         val list = mutableListOf<Map<String, String>>()
         var trapMsg: String? = null
+        var fatalMsg: String? = null
         var retValue: String? = null
         var completed = false
         while (!completed) {
@@ -1710,6 +1964,10 @@ class MikrotikApiClient(
                 val msg = sentence.find { it.startsWith("=message=") }?.removePrefix("=message=") ?: "API Trap"
                 trapMsg = msg
             }
+            if (type == "!fatal") {
+                fatalMsg = sentence.drop(1).joinToString(" ").ifBlank { "API Fatal Error" }
+                completed = true
+            }
             if (type == "!re") {
                 val map = mutableMapOf<String, String>()
                 for (w in sentence.drop(1)) {
@@ -1724,6 +1982,9 @@ class MikrotikApiClient(
                 }
                 list.add(map)
             }
+        }
+        if (fatalMsg != null) {
+            throw Exception("خطأ حرج من الراوتر: $fatalMsg")
         }
         if (trapMsg != null) {
             throw Exception("خطأ من الراوتر: $trapMsg")
@@ -1964,16 +2225,20 @@ class MikrotikApiClient(
     private fun httpGetJsonArray(path: String, authHeader: String): JSONArray {
         ensureDirectRestAllowed()
         val conn = buildRestBaseUrl(path).openConnection() as HttpURLConnection
-        conn.connectTimeout = 2000
-        conn.readTimeout = 2500
-        conn.requestMethod = "GET"
-        conn.setRequestProperty("Authorization", authHeader)
-        conn.setRequestProperty("Accept", "application/json")
-        if (conn.responseCode !in 200..299) {
-            throw Exception("HTTP ${conn.responseCode} on $path")
+        try {
+            conn.connectTimeout = 2500
+            conn.readTimeout = 8000
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("Authorization", authHeader)
+            conn.setRequestProperty("Accept", "application/json")
+            if (conn.responseCode !in 200..299) {
+                throw Exception("HTTP ${conn.responseCode} on $path")
+            }
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            return JSONArray(text)
+        } finally {
+            conn.disconnect()
         }
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
-        return JSONArray(text)
     }
 
     private fun httpDelete(path: String, authHeader: String) {

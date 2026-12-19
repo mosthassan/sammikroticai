@@ -63,11 +63,142 @@ data class UserManagerUser(
         }
 }
 
+@Keep
+data class ProfileFilterCounts(
+    val allCount: Int,
+    val countByProfile: Map<String, Int>
+)
+
 /**
  * Pure, unit-testable MikroTik User Manager protocol engine supporting both
  * RouterOS v7 (`/user-manager`) and RouterOS v6 (`/tool/user-manager`).
  */
 object UserManagerRouterOsProtocol {
+
+    const val HOTSPOT_USER_PROPLIST =
+        ".id,name,profile,uptime,bytes-in,bytes-out,limit-bytes-total,limit-uptime,comment"
+    const val HOTSPOT_ACTIVE_PROPLIST = "user"
+
+    const val V7_PROFILE_CHECK_PROPLIST = ".id,name"
+    const val V7_USER_PROPLIST = ".id,name,username,group,shared-users,disabled,comment"
+    const val V7_USER_PROFILE_PROPLIST = ".id,user,profile,state"
+    const val V7_SESSION_PROPLIST = "user,active,uptime,upload,download"
+
+    const val V6_PROFILE_CHECK_PROPLIST = ".id,name"
+    const val V6_USER_PROPLIST =
+        ".id,username,name,customer,actual-profile,shared-users,download-used,upload-used,uptime-used,disabled,comment"
+    const val V6_SESSION_PROPLIST = "user,active,till-time,uptime,upload,download"
+
+    fun buildHotspotUsersPrintWords(): List<String> = listOf(
+        "/ip/hotspot/user/print",
+        "=.proplist=$HOTSPOT_USER_PROPLIST"
+    )
+
+    fun buildHotspotActivePrintWords(): List<String> = listOf(
+        "/ip/hotspot/active/print",
+        "=.proplist=$HOTSPOT_ACTIVE_PROPLIST"
+    )
+
+    fun buildProfileCheckWords(version: UserManagerVersion): List<String> =
+        if (version == UserManagerVersion.V7) {
+            listOf("/user-manager/profile/print", "=.proplist=$V7_PROFILE_CHECK_PROPLIST")
+        } else {
+            listOf("/tool/user-manager/profile/print", "=.proplist=$V6_PROFILE_CHECK_PROPLIST")
+        }
+
+    fun buildV7UsersPrintWords(): List<String> = listOf(
+        "/user-manager/user/print",
+        "=.proplist=$V7_USER_PROPLIST"
+    )
+
+    fun buildV7UserProfilesPrintWords(): List<String> = listOf(
+        "/user-manager/user-profile/print",
+        "=.proplist=$V7_USER_PROFILE_PROPLIST"
+    )
+
+    fun buildV7ActiveSessionsPrintWords(): List<String> = listOf(
+        "/user-manager/session/print",
+        "?active=true",
+        "=.proplist=$V7_SESSION_PROPLIST"
+    )
+
+    fun buildV6UsersPrintWords(): List<String> = listOf(
+        "/tool/user-manager/user/print",
+        "=.proplist=$V6_USER_PROPLIST"
+    )
+
+    fun buildV6ActiveSessionsPrintWords(): List<String> = listOf(
+        "/tool/user-manager/session/print",
+        "?active=true",
+        "=.proplist=$V6_SESSION_PROPLIST"
+    )
+
+    fun isPackageMissingError(rawMessage: String?): Boolean {
+        val msg = rawMessage?.lowercase().orEmpty()
+        return msg.contains("no such command") ||
+            msg.contains("bad command") ||
+            msg.contains("unknown command") ||
+            msg.contains("package is not installed")
+    }
+
+    fun isPermissionDeniedError(rawMessage: String?): Boolean {
+        val msg = rawMessage?.lowercase().orEmpty()
+        return msg.contains("not enough permissions") ||
+            msg.contains("permission denied") ||
+            msg.contains("insufficient permissions") ||
+            msg.contains("access denied")
+    }
+
+    fun isTimeoutError(rawMessage: String?): Boolean {
+        val msg = rawMessage?.lowercase().orEmpty()
+        return msg.contains("timeout") ||
+            msg.contains("timed out") ||
+            rawMessage.orEmpty().contains("انتهت المهلة")
+    }
+
+    fun isDefinitiveRouterError(rawMessage: String?): Boolean =
+        isPackageMissingError(rawMessage) || isPermissionDeniedError(rawMessage)
+
+    fun formatUserManagerErrorArabic(
+        rawMessage: String?,
+        versionHint: UserManagerVersion? = null
+    ): String {
+        val versionSuffix = when (versionHint) {
+            UserManagerVersion.V7 -> " (RouterOS v7)"
+            UserManagerVersion.V6 -> " (RouterOS v6)"
+            null -> ""
+        }
+        val clean = rawMessage?.trim().orEmpty()
+        return when {
+            isPackageMissingError(clean) ->
+                "حزمة User Manager غير مثبّتة أو غير مفعّلة على هذا الراوتر$versionSuffix."
+            isPermissionDeniedError(clean) ->
+                "حساب الاتصال بالراوتر لا يملك صلاحيات كافية لقراءة بيانات User Manager$versionSuffix."
+            isTimeoutError(clean) ->
+                "انتهت مهلة قراءة بيانات User Manager من الراوتر$versionSuffix. قد يكون عدد الجلسات أو الكروت كبيراً جداً أو الاتصال بطيئاً."
+            clean.isNotBlank() ->
+                "تعذر قراءة مستخدمي اليوزرمانجر من الراوتر$versionSuffix: $clean"
+            else ->
+                "تعذر قراءة مستخدمي اليوزرمانجر من الراوتر$versionSuffix."
+        }
+    }
+
+    fun computeProfileCounts(
+        availableProfiles: List<String>,
+        matchingItemsProfiles: List<String>
+    ): ProfileFilterCounts {
+        val counts = HashMap<String, Int>(availableProfiles.size * 2 + 1)
+        for (profile in availableProfiles) {
+            counts[profile] = 0
+        }
+        for (profile in matchingItemsProfiles) {
+            counts[profile] = (counts[profile] ?: 0) + 1
+        }
+        return ProfileFilterCounts(
+            allCount = matchingItemsProfiles.size,
+            countByProfile = counts
+        )
+    }
 
     fun detectVersion(versionRaw: String?): UserManagerVersion {
         val clean = versionRaw?.trim().orEmpty()
@@ -226,7 +357,9 @@ object UserManagerRouterOsProtocol {
             val username = row["username"].orEmpty().ifBlank { row["name"].orEmpty() }
             val actualProfile = row["actual-profile"].orEmpty().trim()
             val userSessions = sessionsByUser[username].orEmpty()
-            val sessionActive = userSessions.any { it["active"] == "true" || it["till-time"].isNullOrBlank() }
+            val sessionActive = userSessions.any {
+                it["active"] == "true" || (it.containsKey("till-time") && it["till-time"].isNullOrBlank())
+            }
 
             val downloadUsed = parseNonNegativeLong(row["download-used"]).takeIf { it > 0L }
                 ?: userSessions.fold(0L) { acc, s ->

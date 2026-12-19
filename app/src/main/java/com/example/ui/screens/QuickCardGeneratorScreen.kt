@@ -2009,7 +2009,7 @@ fun QuickCardGeneratorScreen(
                 ) {
                     val progress = uiState.injectProgress
                     if (progress != null && progress.second > 0) {
-                        val fraction = progress.first.toFloat() / progress.second.toFloat()
+                        val fraction = com.example.ui.components.safeProgressRatio(progress.first, progress.second)
                         LinearProgressIndicator(
                             progress = { fraction },
                             modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),

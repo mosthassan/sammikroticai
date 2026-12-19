@@ -1499,15 +1499,25 @@ private fun CloudSyncAndBackupView(viewModel: AppViewModel) {
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    val safeLocalProgress = if (activeLocalProgress.progress.isFinite()) {
+                                        activeLocalProgress.progress.coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
                                     Text(
-                                        text = "${(activeLocalProgress.progress.coerceIn(0f, 1f) * 100).toInt()}%",
+                                        text = "${(safeLocalProgress * 100).toInt()}%",
                                         color = MikroTikCyan,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
+                                val safeLocalBarProgress = if (activeLocalProgress.progress.isFinite()) {
+                                    activeLocalProgress.progress.coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
                                 LinearProgressIndicator(
-                                    progress = { activeLocalProgress.progress.coerceIn(0f, 1f) },
+                                    progress = { safeLocalBarProgress },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(6.dp),

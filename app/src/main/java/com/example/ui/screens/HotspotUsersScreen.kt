@@ -54,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.network.HotspotUser
 import com.example.data.network.HotspotUserStatus
+import com.example.data.network.UserManagerRouterOsProtocol
 import com.example.data.network.UserManagerUser
 import com.example.data.network.UserManagerUserStatus
 import com.example.data.network.UserManagerVersion
@@ -91,7 +93,10 @@ import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
 import com.example.ui.viewmodel.AppViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 enum class RouterUsersMode {
@@ -125,31 +130,72 @@ fun HotspotUsersScreen(
     var selectedStatusFilter by remember { mutableStateOf<HotspotUserStatus?>(null) }
     var selectedProfileFilter by remember { mutableStateOf<String?>(null) }
     var showCleanupConfirmDialog by remember { mutableStateOf(false) }
+    var activeLoadJob by remember { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeLoadJob?.cancel()
+            activeLoadJob = null
+        }
+    }
 
     fun reloadUsers(targetMode: RouterUsersMode = activeMode) {
-        scope.launch {
-            isLoading = true
-            errorMessage = null
-            when (targetMode) {
-                RouterUsersMode.HOTSPOT -> {
-                    viewModel.fetchHotspotUsers().fold(
-                        onSuccess = { loaded -> hotspotUsers = loaded },
-                        onFailure = { err ->
-                            errorMessage = err.message ?: "تعذر جلب مستخدمي الهوتسبوت من الراوتر."
+        activeLoadJob?.cancel()
+        isLoading = true
+        errorMessage = null
+        val job = scope.launch {
+            try {
+                when (targetMode) {
+                    RouterUsersMode.HOTSPOT -> {
+                        val timedResult = withTimeoutOrNull(32_000L) {
+                            viewModel.fetchHotspotUsers()
                         }
-                    )
+                        if (targetMode != activeMode) return@launch
+                        when {
+                            timedResult == null -> {
+                                errorMessage = "انتهت مهلة قراءة مستخدمي الهوتسبوت من الراوتر. يرجى إعادة المحاولة."
+                            }
+                            timedResult.isSuccess -> {
+                                hotspotUsers = timedResult.getOrThrow()
+                            }
+                            else -> {
+                                errorMessage = timedResult.exceptionOrNull()?.message
+                                    ?: "تعذر جلب مستخدمي الهوتسبوت من الراوتر."
+                            }
+                        }
+                    }
+                    RouterUsersMode.USER_MANAGER -> {
+                        val timedResult = withTimeoutOrNull(32_000L) {
+                            viewModel.fetchUserManagerUsers()
+                        }
+                        if (targetMode != activeMode) return@launch
+                        when {
+                            timedResult == null -> {
+                                errorMessage = UserManagerRouterOsProtocol.formatUserManagerErrorArabic("timeout")
+                            }
+                            timedResult.isSuccess -> {
+                                userManagerUsers = timedResult.getOrThrow()
+                            }
+                            else -> {
+                                errorMessage = timedResult.exceptionOrNull()?.message
+                                    ?: "تعذر جلب مستخدمي اليوزرمانجر من الراوتر."
+                            }
+                        }
+                    }
                 }
-                RouterUsersMode.USER_MANAGER -> {
-                    viewModel.fetchUserManagerUsers().fold(
-                        onSuccess = { loaded -> userManagerUsers = loaded },
-                        onFailure = { err ->
-                            errorMessage = err.message ?: "تعذر جلب مستخدمي اليوزرمانجر من الراوتر."
-                        }
-                    )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (targetMode == activeMode) {
+                    errorMessage = e.message ?: "تعذر قراءة بيانات المستخدمين من الراوتر."
+                }
+            } finally {
+                if (targetMode == activeMode) {
+                    isLoading = false
                 }
             }
-            isLoading = false
         }
+        activeLoadJob = job
     }
 
     LaunchedEffect(activeProfile?.id, activeMode) {
@@ -167,18 +213,6 @@ fun HotspotUsersScreen(
         }
     }
 
-    val filteredHotspotUsers = remember(hotspotUsers, searchQuery, selectedStatusFilter, selectedProfileFilter) {
-        hotspotUsers.filter { user ->
-            val matchesQuery = searchQuery.isBlank() ||
-                user.username.contains(searchQuery, ignoreCase = true) ||
-                user.profile.contains(searchQuery, ignoreCase = true) ||
-                user.comment.contains(searchQuery, ignoreCase = true)
-            val matchesStatus = selectedStatusFilter == null || user.status == selectedStatusFilter
-            val matchesProfile = selectedProfileFilter == null || user.profile == selectedProfileFilter
-            matchesQuery && matchesStatus && matchesProfile
-        }
-    }
-
     val umSelectedStatus: UserManagerUserStatus? = when (selectedStatusFilter) {
         HotspotUserStatus.ACTIVE -> UserManagerUserStatus.ACTIVE
         HotspotUserStatus.UNUSED -> UserManagerUserStatus.UNUSED
@@ -186,7 +220,26 @@ fun HotspotUsersScreen(
         null -> null
     }
 
-    val filteredUserManagerUsers = remember(userManagerUsers, searchQuery, umSelectedStatus, selectedProfileFilter) {
+    val statusAndSearchHotspotUsers = remember(hotspotUsers, searchQuery, selectedStatusFilter) {
+        hotspotUsers.filter { user ->
+            val matchesQuery = searchQuery.isBlank() ||
+                user.username.contains(searchQuery, ignoreCase = true) ||
+                user.profile.contains(searchQuery, ignoreCase = true) ||
+                user.comment.contains(searchQuery, ignoreCase = true)
+            val matchesStatus = selectedStatusFilter == null || user.status == selectedStatusFilter
+            matchesQuery && matchesStatus
+        }
+    }
+
+    val filteredHotspotUsers = remember(statusAndSearchHotspotUsers, selectedProfileFilter) {
+        if (selectedProfileFilter == null) {
+            statusAndSearchHotspotUsers
+        } else {
+            statusAndSearchHotspotUsers.filter { it.profile == selectedProfileFilter }
+        }
+    }
+
+    val statusAndSearchUserManagerUsers = remember(userManagerUsers, searchQuery, umSelectedStatus) {
         userManagerUsers.filter { user ->
             val matchesQuery = searchQuery.isBlank() ||
                 user.username.contains(searchQuery, ignoreCase = true) ||
@@ -194,9 +247,30 @@ fun HotspotUsersScreen(
                 user.comment.contains(searchQuery, ignoreCase = true) ||
                 user.customer.contains(searchQuery, ignoreCase = true)
             val matchesStatus = umSelectedStatus == null || user.status == umSelectedStatus
-            val matchesProfile = selectedProfileFilter == null || user.profile == selectedProfileFilter
-            matchesQuery && matchesStatus && matchesProfile
+            matchesQuery && matchesStatus
         }
+    }
+
+    val filteredUserManagerUsers = remember(statusAndSearchUserManagerUsers, selectedProfileFilter) {
+        if (selectedProfileFilter == null) {
+            statusAndSearchUserManagerUsers
+        } else {
+            statusAndSearchUserManagerUsers.filter { it.profile == selectedProfileFilter }
+        }
+    }
+
+    val profileFilterCounts = remember(
+        activeMode,
+        availableProfiles,
+        statusAndSearchHotspotUsers,
+        statusAndSearchUserManagerUsers
+    ) {
+        val matchingProfiles = if (isUserManagerMode) {
+            statusAndSearchUserManagerUsers.map { it.profile }
+        } else {
+            statusAndSearchHotspotUsers.map { it.profile }
+        }
+        UserManagerRouterOsProtocol.computeProfileCounts(availableProfiles, matchingProfiles)
     }
 
     val totalCount = if (isUserManagerMode) userManagerUsers.size else hotspotUsers.size
@@ -387,7 +461,13 @@ fun HotspotUsersScreen(
                     label = "الهوتسبوت (Hotspot)",
                     icon = Icons.Default.Wifi,
                     selected = !isUserManagerMode,
-                    onClick = { activeMode = RouterUsersMode.HOTSPOT },
+                    onClick = {
+                        if (activeMode != RouterUsersMode.HOTSPOT) {
+                            errorMessage = null
+                            isLoading = true
+                            activeMode = RouterUsersMode.HOTSPOT
+                        }
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("router_users_tab_hotspot")
@@ -396,7 +476,13 @@ fun HotspotUsersScreen(
                     label = "اليوزرمانجر (UserMgr)",
                     icon = Icons.Default.Security,
                     selected = isUserManagerMode,
-                    onClick = { activeMode = RouterUsersMode.USER_MANAGER },
+                    onClick = {
+                        if (activeMode != RouterUsersMode.USER_MANAGER) {
+                            errorMessage = null
+                            isLoading = true
+                            activeMode = RouterUsersMode.USER_MANAGER
+                        }
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("router_users_tab_user_manager")
@@ -472,35 +558,31 @@ fun HotspotUsersScreen(
                 }
             }
 
-            // Profile filter chips when multiple profiles exist
-            if (availableProfiles.size > 1) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        FilterChip(
+            // Profile filter chips with dynamic counts matching active status & search filters
+            if (availableProfiles.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.testTag("router_users_profile_chips_row")
+                ) {
+                    item(key = "__all_profiles__") {
+                        ProfileCountFilterChip(
+                            label = "كل الباقات",
+                            count = profileFilterCounts.allCount,
                             selected = selectedProfileFilter == null,
                             onClick = { selectedProfileFilter = null },
-                            label = { Text("كل الباقات") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFF0E7490),
-                                selectedLabelColor = Color.White,
-                                containerColor = CyberDarkSurface,
-                                labelColor = TextSecondaryDark
-                            )
+                            modifier = Modifier.testTag("router_users_profile_chip_all")
                         )
                     }
-                    items(availableProfiles) { profileName ->
-                        FilterChip(
+                    items(availableProfiles, key = { it }) { profileName ->
+                        val profileCount = profileFilterCounts.countByProfile[profileName] ?: 0
+                        ProfileCountFilterChip(
+                            label = profileName,
+                            count = profileCount,
                             selected = selectedProfileFilter == profileName,
                             onClick = {
                                 selectedProfileFilter = if (selectedProfileFilter == profileName) null else profileName
                             },
-                            label = { Text(profileName) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFF0E7490),
-                                selectedLabelColor = Color.White,
-                                containerColor = CyberDarkSurface,
-                                labelColor = TextSecondaryDark
-                            )
+                            modifier = Modifier.testTag("router_users_profile_chip_$profileName")
                         )
                     }
                 }
@@ -555,7 +637,8 @@ fun HotspotUsersScreen(
                             )
                             OutlinedButton(
                                 onClick = { reloadUsers() },
-                                border = BorderStroke(1.dp, MikroTikCyan)
+                                border = BorderStroke(1.dp, MikroTikCyan),
+                                modifier = Modifier.testTag("hotspot_users_retry_btn")
                             ) {
                                 Icon(Icons.Default.Refresh, contentDescription = null, tint = MikroTikCyan)
                                 Spacer(Modifier.width(6.dp))
@@ -688,6 +771,74 @@ private fun ModeSwitchTabChip(
             )
         }
     }
+}
+
+@Composable
+private fun ProfileCountFilterChip(
+    label: String,
+    count: Int,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = MaterialTheme.colorScheme.secondary
+    val selectedBg = Color(0xFF0E7490)
+    val badgeBg = if (selected) {
+        Color.White.copy(alpha = 0.22f)
+    } else if (count > 0) {
+        MikroTikCyan.copy(alpha = 0.14f)
+    } else {
+        CyberBorder.copy(alpha = 0.4f)
+    }
+    val badgeText = when {
+        selected -> Color.White
+        count > 0 -> MikroTikCyan
+        else -> TextMutedDark
+    }
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 48.dp),
+        label = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                )
+                Surface(
+                    color = badgeBg,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = count.toString(),
+                        color = badgeText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                }
+            }
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = selectedBg,
+            selectedLabelColor = Color.White,
+            containerColor = CyberDarkSurface,
+            labelColor = if (count > 0) TextSecondaryDark else TextMutedDark
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            borderColor = if (count > 0) CyberBorder else accent.copy(alpha = 0.12f),
+            selectedBorderColor = MikroTikCyan
+        )
+    )
 }
 
 @Composable

@@ -496,7 +496,7 @@ fun RemoteDeviceWebScreen(
 
                 if (loadProgress in 1..99) {
                     LinearProgressIndicator(
-                        progress = { loadProgress / 100f },
+                        progress = { com.example.ui.components.safeProgressRatio(loadProgress, 100) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2.dp),
