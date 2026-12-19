@@ -15,6 +15,7 @@
 
 {$VPN_DOMAIN} {
 	tls {
+		key_type rsa2048
 		protocols tls1.2 tls1.3
 	}
 	respond "SamMikrotik SSTP VPN Endpoint" 200

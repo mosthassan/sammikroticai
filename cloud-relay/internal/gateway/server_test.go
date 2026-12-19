@@ -174,4 +174,28 @@ func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 	if wStatus.Code != http.StatusOK || dialedTarget != "ROUTER_SELF" {
 		t.Fatalf("expected status 200 and dialedTarget=ROUTER_SELF, got %d / %s", wStatus.Code, dialedTarget)
 	}
+
+	// 6. RouterOS v6 SSTP provisioning script includes TLS 1.2 compatibility flags
+	reqSstp := httptest.NewRequest(http.MethodPost, "/v1/pair", bytes.NewBufferString(`{"routerId":"r-v6-1","protocol":"SSTP","routerName":"Legacy-v6"}`))
+	reqSstp.Header.Set("Authorization", "Bearer tok-pro")
+	wSstp := httptest.NewRecorder()
+	srv.ServeHTTP(wSstp, reqSstp)
+	if wSstp.Code != http.StatusOK {
+		t.Fatalf("expected 200 SSTP pair, got %d (%s)", wSstp.Code, wSstp.Body.String())
+	}
+	var sstpResp map[string]any
+	if err := json.Unmarshal(wSstp.Body.Bytes(), &sstpResp); err != nil {
+		t.Fatalf("unmarshal sstp pair: %v", err)
+	}
+	sstpScript, _ := sstpResp["routerOsScript"].(string)
+	for _, needle := range []string{
+		"tls-version=only-1.2",
+		"verify-server-certificate=no",
+		"verify-server-address-from-certificate=no",
+		"/ip service set api disabled=no port=8728",
+	} {
+		if !bytes.Contains([]byte(sstpScript), []byte(needle)) {
+			t.Fatalf("expected SSTP script to contain %q, got:\n%s", needle, sstpScript)
+		}
+	}
 }

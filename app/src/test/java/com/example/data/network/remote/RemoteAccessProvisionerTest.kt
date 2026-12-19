@@ -360,7 +360,10 @@ class RemoteAccessProvisionerTest {
                 it.contains("=name=sam_cloud") &&
                 it.contains("=connect-to=vpn.sammikrotik.com:443") &&
                 it.contains("=user=sstp_u_6") &&
-                it.contains("=password=sstp_sec_6")
+                it.contains("=password=sstp_sec_6") &&
+                it.contains("=verify-server-certificate=no") &&
+                it.contains("=verify-server-address-from-certificate=no") &&
+                it.contains("=tls-version=only-1.2")
         })
         assertFalse(routerCommands.any { it.firstOrNull()?.contains("wireguard") == true })
 

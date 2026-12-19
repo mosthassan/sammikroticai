@@ -735,17 +735,23 @@ class RemoteAccessProvisioner(
                         }
                     }
                 }
-                execute(
-                    listOf(
-                        "/interface/sstp-client/add",
-                        "=name=$TUNNEL_INTERFACE_NAME",
-                        "=connect-to=${pair.vpnHost}:443",
-                        "=user=${pair.sstpUsername}",
-                        "=password=${pair.sstpSecret}",
-                        "=disabled=no",
-                        "=comment=$COMMENT_MAIN"
-                    )
+                val sstpBaseCmd = listOf(
+                    "/interface/sstp-client/add",
+                    "=name=$TUNNEL_INTERFACE_NAME",
+                    "=connect-to=${pair.vpnHost}:443",
+                    "=user=${pair.sstpUsername}",
+                    "=password=${pair.sstpSecret}",
+                    "=verify-server-certificate=no",
+                    "=verify-server-address-from-certificate=no",
+                    "=disabled=no",
+                    "=comment=$COMMENT_MAIN"
                 )
+                val sstpWithTls12 = runCatching {
+                    execute(sstpBaseCmd + "=tls-version=only-1.2")
+                }.isSuccess
+                if (!sstpWithTls12) {
+                    execute(sstpBaseCmd)
+                }
             }
         }
 
