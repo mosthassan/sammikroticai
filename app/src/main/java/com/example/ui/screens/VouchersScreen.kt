@@ -69,6 +69,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -1158,7 +1159,19 @@ fun VoucherCreationBottomSheet(
     var selectedRecipientId by remember {
         mutableStateOf(parties.firstOrNull { it.isVendor }?.id ?: AppDatabase.WALK_IN_CASH_PARTY_ID)
     }
-    var selectedTreasuryId by remember { mutableStateOf(treasuries.firstOrNull()?.id ?: "TR_MAIN_YER") }
+    val baseCurrency = effectiveConfig.baseCurrency
+    val sortedTreasuries = remember(treasuries, baseCurrency) {
+        val (matchingBase, others) = treasuries.partition {
+            CurrencyCode.fromString(it.currency) == baseCurrency
+        }
+        matchingBase + others
+    }
+    var hasUserSelectedTreasury by remember { mutableStateOf(false) }
+    var selectedTreasuryId by remember {
+        mutableStateOf(
+            sortedTreasuries.firstOrNull()?.id ?: treasuries.firstOrNull()?.id ?: "TR_MAIN_YER"
+        )
+    }
     var amountText by remember { mutableStateOf("") }
     var exchangeSourceAmountText by remember { mutableStateOf("") }
     var exchangeDestAmountText by remember { mutableStateOf("") }
@@ -1253,9 +1266,12 @@ fun VoucherCreationBottomSheet(
         }
     }
 
-    LaunchedEffect(treasuries) {
-        if (treasuries.isNotEmpty() && treasuries.none { it.id == selectedTreasuryId }) {
-            selectedTreasuryId = treasuries.first().id
+    LaunchedEffect(sortedTreasuries) {
+        if (sortedTreasuries.isNotEmpty()) {
+            val currentExists = sortedTreasuries.any { it.id == selectedTreasuryId }
+            if (!hasUserSelectedTreasury || !currentExists) {
+                selectedTreasuryId = sortedTreasuries.first().id
+            }
         }
     }
 
@@ -1642,8 +1658,12 @@ fun VoucherCreationBottomSheet(
                     onExpandedChange = { treasuryDropdownExpanded = it },
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    val activeTreasuryLabel = activeTreasury?.let { tr ->
+                        if (tr.name.contains("(${tr.currency})", ignoreCase = true)) tr.name
+                        else "${tr.name} (${tr.currency})"
+                    } ?: selectedTreasuryId
                     OutlinedTextField(
-                        value = activeTreasury?.let { "${it.name} (${it.currency})" } ?: selectedTreasuryId,
+                        value = activeTreasuryLabel,
                         onValueChange = {},
                         readOnly = true,
                         label = { Text(if (isReceipt) "الصندوق / الخزينة المستلمة (1101)" else "صندوق الدفع المستعمل (1101)") },
@@ -1657,7 +1677,8 @@ fun VoucherCreationBottomSheet(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = treasuryDropdownExpanded) },
                         modifier = Modifier
                             .menuAnchor()
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .testTag("voucher_treasury_selector"),
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = themeColor,
@@ -1672,7 +1693,8 @@ fun VoucherCreationBottomSheet(
                         expanded = treasuryDropdownExpanded,
                         onDismissRequest = { treasuryDropdownExpanded = false }
                     ) {
-                        treasuries.forEach { tr ->
+                        sortedTreasuries.forEach { tr ->
+                            val isBaseTreasury = CurrencyCode.fromString(tr.currency) == baseCurrency
                             DropdownMenuItem(
                                 text = {
                                     Row(
@@ -1680,12 +1702,26 @@ fun VoucherCreationBottomSheet(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(tr.name, color = TextPrimaryDark, fontWeight = FontWeight.SemiBold)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(tr.name, color = TextPrimaryDark, fontWeight = FontWeight.SemiBold)
+                                            if (isBaseTreasury) {
+                                                Text(
+                                                    text = "أساسية",
+                                                    color = themeColor,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
                                         Text(tr.currency, color = themeColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                     }
                                 },
                                 onClick = {
                                     selectedTreasuryId = tr.id
+                                    hasUserSelectedTreasury = true
                                     treasuryDropdownExpanded = false
                                 }
                             )
@@ -1843,20 +1879,42 @@ fun VoucherCreationBottomSheet(
                         }
                     )
 
-                    // Smooth Horizontal LazyRow of Quick Amount Chips - eliminates stretched buttons!
+                    // Optional read-only approximate equivalent hint when using a foreign currency treasury
+                    if (
+                        currency != baseCurrency &&
+                        effectiveRate != null &&
+                        effectiveRate.toCurrency == baseCurrency &&
+                        amountMinor > 0L
+                    ) {
+                        val approxBaseMinor = effectiveRate.convert(amountMinor)
+                        Text(
+                            text = "المعادل التقريبي بالعملة الأساسية (${baseCurrency.name}): ≈ ${Money(approxBaseMinor, baseCurrency).format()} (للعرض الإرشادي فقط)",
+                            color = TextSecondaryDark,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .padding(horizontal = 4.dp)
+                                .testTag("voucher_base_currency_equivalent_hint")
+                        )
+                    }
+
+                    // Smooth Horizontal LazyRow of Currency-Aware Quick Amount Chips
+                    val quickAmounts = remember(currency) { quickAmountPresetsForCurrency(currency) }
                     LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("voucher_quick_amounts_row"),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val quickAmounts = listOf("1000", "5000", "10000", "20000", "50000", "100000", "250000", "500000")
                         items(quickAmounts) { amt ->
                             val amtInt = amt.toInt()
                             val label = if (amtInt >= 1000) "${amtInt / 1000}k" else amt
                             Surface(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable { amountText = amt }
-                                    .border(BorderStroke(1.dp, themeColor.copy(alpha = 0.35f)), RoundedCornerShape(10.dp)),
+                                    .border(BorderStroke(1.dp, themeColor.copy(alpha = 0.35f)), RoundedCornerShape(10.dp))
+                                    .testTag("voucher_quick_amount_$amt"),
                                 color = themeColor.copy(alpha = 0.12f)
                             ) {
                                 Text(
@@ -1959,6 +2017,12 @@ fun VoucherCreationBottomSheet(
             }
         }
     }
+}
+
+private fun quickAmountPresetsForCurrency(currency: CurrencyCode): List<String> = when (currency) {
+    CurrencyCode.YER, CurrencyCode.IQD -> listOf("1000", "5000", "10000", "20000", "50000", "100000")
+    CurrencyCode.USD, CurrencyCode.SAR -> listOf("10", "50", "100", "200", "500", "1000")
+    else -> listOf("10", "50", "100", "200", "500", "1000")
 }
 
 /**
