@@ -456,7 +456,7 @@ func (s *Server) buildProvisioningScript(rec registry.RouterRecord) string {
 			s.deps.Config.WGServerPublicKey, s.deps.Config.PublicVPNHost, s.deps.Config.WGListenPort, srvIP))
 		b.WriteString(fmt.Sprintf("/ip address add address=%s/16 interface=sam_cloud comment=\"SamMikrotik Cloud Tunnel\"\n", rec.TunnelIP))
 	} else {
-		b.WriteString(fmt.Sprintf("/interface sstp-client add name=sam_cloud connect-to=%s:443 user=\"%s\" password=\"%s\" disabled=no comment=\"SamMikrotik Cloud\"\n",
+		b.WriteString(fmt.Sprintf("/interface sstp-client add name=sam_cloud connect-to=%s:443 user=\"%s\" password=\"%s\" tls-version=only-1.2 verify-server-certificate=no verify-server-address-from-certificate=no disabled=no comment=\"SamMikrotik Cloud\"\n",
 			s.deps.Config.PublicVPNHost, rec.SSTPUsername, rec.SSTPSecret))
 	}
 	b.WriteString(fmt.Sprintf("/ip firewall filter add chain=input in-interface=sam_cloud src-address=%s/32 protocol=tcp dst-port=8728,8729,%d action=accept place-before=0 comment=\"SamMikrotik Cloud Relay\"\n",
