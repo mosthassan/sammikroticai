@@ -616,6 +616,13 @@ service cloud.firestore {
       allow write: if isSystemAdmin();
     }
 
+    // 8a. App Force Update & Version Control Config (Public Get for pre-login checks, System Admin Write)
+    match /app_config/version_control {
+      allow get: if true;
+      allow list: if isSystemAdmin();
+      allow write: if isSystemAdmin();
+    }
+
     // 9. Manual Transfer Activation Requests (User creates & reads own; Admin reviews, approves/rejects)
     match /subscription_requests/{requestId} {
       allow get: if signedIn() && (

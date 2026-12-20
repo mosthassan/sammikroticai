@@ -146,6 +146,7 @@ import com.example.ui.theme.AiGeminiPurple
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.theme.StatusOnline
 import com.example.ui.viewmodel.AppViewModel
+import kotlinx.coroutines.launch
 
 object AppBrand {
     const val NAME = "SAM MikroTik"
@@ -505,6 +506,33 @@ class MainActivity : FragmentActivity() {
                 // Keep dynamic subscription pricing & transfer methods fresh
                 LaunchedEffect(currentUser?.uid) {
                     appViewModel.refreshDynamicSubscriptionSettings()
+                }
+
+                // Remote Force Update check (`app_config/version_control`): cached instantly, non-blocking offline
+                val versionControlManager = remember {
+                    com.example.data.update.AppVersionControlManager.getInstance(this@MainActivity)
+                }
+                val versionControlConfig by versionControlManager.config.collectAsState()
+                val isCheckingVersion by versionControlManager.isRefreshing.collectAsState()
+                val forceUpdateScope = androidx.compose.runtime.rememberCoroutineScope()
+                val isForceUpdateBlocked = versionControlConfig.isForceUpdateRequired(BuildConfig.VERSION_CODE.toLong())
+
+                LaunchedEffect(versionControlManager) {
+                    versionControlManager.refreshFromCloud()
+                }
+
+                androidx.compose.runtime.DisposableEffect(this@MainActivity, versionControlManager, isForceUpdateBlocked) {
+                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                        if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                            forceUpdateScope.launch {
+                                versionControlManager.refreshIfStale(force = isForceUpdateBlocked)
+                            }
+                        }
+                    }
+                    this@MainActivity.lifecycle.addObserver(observer)
+                    onDispose {
+                        this@MainActivity.lifecycle.removeObserver(observer)
+                    }
                 }
 
                 // Handle system back navigation (navigate back to first visible tab if on sub-screens)
@@ -1668,9 +1696,20 @@ class MainActivity : FragmentActivity() {
                 }
                 com.example.ui.components.WhatsAppDispatchPickerHost()
                 com.example.ui.screens.RemoteDeviceWebHost()
-                if (!showSplashScreen && isAppLocked) {
+                if (!showSplashScreen && isAppLocked && !isForceUpdateBlocked) {
                     com.example.ui.screens.AppLockScreen(
                         appLockManager = appLockManager
+                    )
+                }
+                if (isForceUpdateBlocked) {
+                    com.example.ui.screens.ForceUpdateBlockingScreen(
+                        config = versionControlConfig,
+                        isRechecking = isCheckingVersion,
+                        onRecheck = {
+                            forceUpdateScope.launch {
+                                versionControlManager.refreshFromCloud()
+                            }
+                        }
                     )
                 }
             }

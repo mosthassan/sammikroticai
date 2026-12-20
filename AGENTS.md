@@ -223,4 +223,14 @@ Brand Name: `AppBrand.NAME = "SamMikrotik"`
     - Added quick filter chips (`الكل` | `محلي (LAN)` | `عن بُعد (Cloud)` with live counts), colored link-mode text badges (`محلي (LAN)`, `سحابي (عن بُعد)`, `تلقائي (محلي + عن بُعد)`), explicit connection path rows, and a manual route dropdown (`دخول محلي` / `دخول عن بُعد` with Pro Max 402 gating) beside «اتصال سريع» on `DUAL` routers (all controls `48.dp` touch-target compliant).
     - Added a compact binding status bar at the top of the «بيانات الدخول» tab displaying the currently open record's link state (`محفوظ تلقائياً (محلي + سحابي)`, `محلي فقط`, `سحابي فقط`, or unsaved new router) and routed `onLoginAndSave` through `saveAndMergeProfile`.
   - **Verification:** Added `RouterProfileDeduplicationTest` (`@Config(sdk = [34])`, 7 tests); **23/23** tests passed across `RouterProfileDeduplicationTest`, `SmartAutoRouteResolverTest`, `RouterProfileCloudFieldsPersistenceTest`, and `RemoteAccessProvisionerTest`; `compile_applet` verified green.
-
+- Phase 31 (Remote Force Update System via Firestore `app_config/version_control` — Zero Login/Sync/IFRS/Room/Gradle Changes):
+  - **Domain & Policy (`AppVersionControl.kt`):**
+    - Added `@Keep` `AppVersionControlConfig` parsing `minRequiredVersionCode`, `latestVersionCode`, `forceUpdateEnabled`, `updateTitle`, `updateMessage`, and `playStoreUrl` (defaulting to `market://details?id=com.samtecai.sammikrotic` with safe scheme validation and automatic HTTPS fallback `https://play.google.com/store/apps/details?id=com.samtecai.sammikrotic` inside `AppStoreLauncher`).
+  - **Cache & Non-Blocking Fetch (`AppVersionControlManager.kt`):**
+    - Loads cached config instantaneously from app-global SharedPreferences (`sammikrotik_version_control_prefs`, preserved across account sign-out) and fetches Firestore `app_config/version_control` (`Source.SERVER`) with a bounded `4.5s` timeout; offline/errors silently fall back to cache so healthy versions are never blocked, while `Missing` clears any stale flag.
+    - Supports throttled `refreshIfStale` (`60s` when unblocked, immediate when blocked).
+  - **Non-Dismissible Blocker & Security Rules (`ForceUpdateBlockingScreen.kt`, `MainActivity.kt`, `/firestore.rules`):**
+    - Rendered full-screen platform `Dialog` (`dismissOnBackPress = false`, `dismissOnClickOutside = false`, plus `BackHandler`) strictly above Splash, Login, AppLock, and all dialogs whenever `forceUpdateEnabled == true && BuildConfig.VERSION_CODE < minRequiredVersionCode`, with «التحديث الآن» and «إعادة التحقق» actions.
+    - Added `match /app_config/version_control` in `/firestore.rules` (`allow get: if true;` for pre-login checks; `allow list, write: if isSystemAdmin();`).
+    - No Play In-App Update library was added to Gradle (`build.gradle.kts` untouched); store update uses `market://` intent with automatic HTTPS fallback.
+  - **Verification:** Added `AppVersionControlTest` (`@Config(sdk = [34])`, **5/5** tests passed) and `compile_applet` verified green. Remember to deploy updated `/firestore.rules` (`firebase deploy --only firestore:rules`) and create document `app_config/version_control` in Firestore.
