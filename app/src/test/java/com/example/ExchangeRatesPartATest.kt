@@ -54,7 +54,7 @@ import org.robolectric.annotation.Config
  * 16. Rate change validation (> 10% requires confirmation, closed periods blocked).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class ExchangeRatesPartATest {
 
     private lateinit var db: AppDatabase

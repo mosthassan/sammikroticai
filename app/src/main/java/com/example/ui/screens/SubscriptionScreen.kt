@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -51,6 +53,7 @@ import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -73,6 +76,7 @@ import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -83,9 +87,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.launch
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -130,7 +137,9 @@ fun SubscriptionScreen(
     val subscriptionConfig by viewModel.subscriptionSettings.collectAsState()
     val userRequests by viewModel.userSubscriptionRequests.collectAsState()
     val isAdmin by viewModel.isAdmin.collectAsState()
+    val pendingAdminRequestsCount by viewModel.pendingAdminSubscriptionRequestsCount.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
+    val coroutineScope = rememberCoroutineScope()
 
     val totalDevices = networkDevices.size
     val activeAgentsCount = remember(accessCodes) {
@@ -144,10 +153,13 @@ fun SubscriptionScreen(
     var selectedCurrency by remember { mutableStateOf(PricingCurrency.SAR) }
     var selectedCycle by remember { mutableStateOf(BillingCycle.ANNUAL_12M) }
 
-    // Paywall Payment BottomSheet state
-    var showPaymentSheet by remember { mutableStateOf(false) }
-    var sheetTargetTier by remember { mutableStateOf(SubscriptionTier.PRO) }
-    var sheetPaymentTab by remember { mutableIntStateOf(1) } // 0: Electronic Instant, 1: Manual Transfer (Most Popular)
+    // Paywall Payment BottomSheet state (survives Activity recreation via rememberSaveable)
+    var showPaymentSheet by rememberSaveable { mutableStateOf(false) }
+    var sheetTargetTierName by rememberSaveable { mutableStateOf(SubscriptionTier.PRO.name) }
+    val sheetTargetTier = remember(sheetTargetTierName) {
+        runCatching { SubscriptionTier.valueOf(sheetTargetTierName) }.getOrDefault(SubscriptionTier.PRO)
+    }
+    var sheetPaymentTab by rememberSaveable { mutableIntStateOf(1) } // 0: Electronic Instant, 1: Manual Transfer (Most Popular)
     val activePaymentMethods = remember(subscriptionConfig) {
         subscriptionConfig.paymentMethods.filter { it.isActive }
             .ifEmpty { subscriptionConfig.paymentMethods }
@@ -155,18 +167,54 @@ fun SubscriptionScreen(
     var selectedMethodId by remember(activePaymentMethods) {
         mutableStateOf(activePaymentMethods.firstOrNull()?.id.orEmpty())
     }
-    var senderReferenceInput by remember { mutableStateOf("") }
-    var pickedReceiptUri by remember { mutableStateOf<Uri?>(null) }
+    var senderReferenceInput by rememberSaveable { mutableStateOf("") }
+    var stagedReceiptPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isStagingReceipt by remember { mutableStateOf(false) }
     var isSubmittingRequest by remember { mutableStateOf(false) }
     var sheetFeedback by remember { mutableStateOf<String?>(null) }
     var isSheetError by remember { mutableStateOf(false) }
+    var showResetLicenseConfirmDialog by remember { mutableStateOf(false) }
+
+    val handlePickedUri: (Uri?) -> Unit = { uri ->
+        if (uri != null) {
+            isStagingReceipt = true
+            sheetFeedback = null
+            isSheetError = false
+            val oldPath = stagedReceiptPath
+            coroutineScope.launch {
+                val res = ReceiptImageCodec.stageUriToCache(context, uri)
+                isStagingReceipt = false
+                res.fold(
+                    onSuccess = { stagedFile ->
+                        ReceiptImageCodec.deleteStagedFile(oldPath)
+                        stagedReceiptPath = stagedFile.absolutePath
+                    },
+                    onFailure = { err ->
+                        isSheetError = true
+                        sheetFeedback = err.message ?: "تعذر قراءة صورة الإيصال المختارة. أعد الاختيار."
+                    }
+                )
+            }
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            pickedReceiptUri = uri
-            sheetFeedback = null
+        contract = ActivityResultContracts.PickVisualMedia(),
+        onResult = handlePickedUri
+    )
+
+    val safDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+        onResult = handlePickedUri
+    )
+
+    // Decode preview bitmap asynchronously on Dispatchers.IO whenever stagedReceiptPath changes
+    LaunchedEffect(stagedReceiptPath) {
+        previewBitmap = if (stagedReceiptPath.isNullOrBlank()) {
+            null
+        } else {
+            ReceiptImageCodec.decodeStagedPreview(stagedReceiptPath, maxDimension = 640)
         }
     }
 
@@ -180,6 +228,7 @@ fun SubscriptionScreen(
     var isError by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        viewModel.syncSubscriptionFromCloud(silentIfFree = true)
         viewModel.refreshDynamicSubscriptionSettings()
         viewModel.refreshUserSubscriptionRequests()
     }
@@ -287,6 +336,7 @@ fun SubscriptionScreen(
                                 onClick = onNavigateToAdmin,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .height(48.dp)
                                     .testTag("open_admin_dashboard_btn"),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = Color(0xFFFFD700),
@@ -296,7 +346,14 @@ fun SubscriptionScreen(
                             ) {
                                 Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("فتح لوحة تحكم المسؤول والمدفوعات", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (pendingAdminRequestsCount > 0) {
+                                        "فتح لوحة تحكم المسؤول ($pendingAdminRequestsCount طلب معلق)"
+                                    } else {
+                                        "فتح لوحة تحكم المسؤول والمدفوعات"
+                                    },
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -577,7 +634,7 @@ fun SubscriptionScreen(
                     ctaColor = Color(0xFFFFD700),
                     testTag = "plan_card_pro",
                     onSelectPlan = {
-                        sheetTargetTier = SubscriptionTier.PRO
+                        sheetTargetTierName = SubscriptionTier.PRO.name
                         sheetFeedback = null
                         showPaymentSheet = true
                     }
@@ -607,7 +664,7 @@ fun SubscriptionScreen(
                     ctaColor = BrandCyanPrimary,
                     testTag = "plan_card_enterprise",
                     onSelectPlan = {
-                        sheetTargetTier = SubscriptionTier.ENTERPRISE
+                        sheetTargetTierName = SubscriptionTier.ENTERPRISE.name
                         sheetFeedback = null
                         showPaymentSheet = true
                     }
@@ -1019,11 +1076,11 @@ fun SubscriptionScreen(
                 }
             }
 
-            // 10. Deactivate Option if active paid/trial
-            if (isPaidActive) {
+            // 10. Deactivate Option: restricted strictly to Debug builds or Super Admin with confirmation dialog
+            if (isPaidActive && (com.example.BuildConfig.DEBUG || isAdmin)) {
                 item {
                     OutlinedButton(
-                        onClick = { viewModel.deactivateLicense() },
+                        onClick = { showResetLicenseConfirmDialog = true },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -1031,13 +1088,39 @@ fun SubscriptionScreen(
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = SemanticExpenseRed),
                         border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.5f))
                     ) {
-                        Text("إلغاء التفعيل والرجوع للخطة المجانية (Reset License)")
+                        Text("إلغاء التفعيل المحلي والرجوع للمجاني (للمطور/المسؤول)")
                     }
                 }
             }
 
             item { Spacer(modifier = Modifier.height(24.dp)) }
         }
+    }
+
+    if (showResetLicenseConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetLicenseConfirmDialog = false },
+            title = { Text("تأكيد إلغاء التفعيل المحلي", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("سيتم مسح حالة الاشتراك المخزنة محلياً على هذا الجهاز والرجوع للخطة المجانية مؤقتاً حتى تتم المزامنة السحابية التالية. هل تريد المتابعة؟")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetLicenseConfirmDialog = false
+                        viewModel.deactivateLicense()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed)
+                ) {
+                    Text("تأكيد الإلغاء", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetLicenseConfirmDialog = false }) {
+                    Text("إلغاء")
+                }
+            }
+        )
     }
 
     // =========================================================================
@@ -1181,12 +1264,33 @@ fun SubscriptionScreen(
                         color = Color.White
                     )
 
+                    if (sheetTargetTier == SubscriptionTier.ENTERPRISE) {
+                        Surface(
+                            color = BrandCyanPrimary.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "ملاحظة لباقة Pro Max: يُفعَّل الوصول السحابي عن بُعد للراوتر تلقائياً فور مراجعة الإدارة واعتماد الحوالة في السحابة.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = BrandCyanPrimary,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
                     OutlinedButton(
                         onClick = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
+                            runCatching {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            }.onFailure {
+                                safDocumentLauncher.launch(arrayOf("image/*"))
+                            }
                         },
+                        enabled = !isStagingReceipt && !isSubmittingRequest,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -1195,54 +1299,78 @@ fun SubscriptionScreen(
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = BrandCyanPrimary),
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
+                        if (isStagingReceipt) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BrandCyanPrimary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("جاري تجهيز الصورة...", fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (!stagedReceiptPath.isNullOrBlank()) "تغيير صورة سند التحويل ✓" else "اختيار صورة سند التحويل من المعرض",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    TextButton(
+                        onClick = { safDocumentLauncher.launch(arrayOf("image/*")) },
+                        enabled = !isStagingReceipt && !isSubmittingRequest,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("btn_pick_receipt_saf_fallback")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color.LightGray, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (pickedReceiptUri != null) "تغيير صورة سند التحويل ✓" else "اختيار صورة سند التحويل من المعرض",
-                            fontWeight = FontWeight.Bold
+                            text = "أو اختيار صورة الإيصال من مدير الملفات (بديل للأجهزة القديمة)",
+                            color = Color.LightGray,
+                            fontSize = 11.sp
                         )
                     }
 
-                    pickedReceiptUri?.let { uri ->
-                        val previewBitmap = remember(uri) {
-                            runCatching {
-                                context.contentResolver.openInputStream(uri)?.use { stream ->
-                                    android.graphics.BitmapFactory.decodeStream(stream)
-                                }
-                            }.getOrNull()
-                        }
-                        previewBitmap?.let { bmp ->
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = "معاينة إيصال التحويل",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(140.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .border(1.dp, SemanticIncomeGreen, RoundedCornerShape(10.dp))
-                            )
-                        }
+                    previewBitmap?.let { bmp ->
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "معاينة إيصال التحويل",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(140.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(1.dp, SemanticIncomeGreen, RoundedCornerShape(10.dp))
+                        )
+                    }
+
+                    if (stagedReceiptPath.isNullOrBlank() && !isStagingReceipt) {
+                        Text(
+                            text = "يرجى إرفاق صورة سند التحويل أولاً لتفعيل زر الإرسال.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SemanticWarningAmber
+                        )
                     }
 
                     sheetFeedback?.let { fb ->
                         Surface(
                             color = if (isSheetError) SemanticExpenseRed.copy(alpha = 0.2f) else SemanticIncomeGreen.copy(alpha = 0.2f),
                             shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (isSheetError) SemanticExpenseRed else SemanticIncomeGreen)
+                            border = BorderStroke(1.dp, if (isSheetError) SemanticExpenseRed else SemanticIncomeGreen),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = fb,
-                                color = if (isSheetError) SemanticExpenseRed else SemanticIncomeGreen,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(10.dp)
-                            )
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = fb,
+                                    color = if (isSheetError) SemanticExpenseRed else SemanticIncomeGreen,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
 
-                    Button(
-                        onClick = {
-                            val method = selectedMethod ?: return@Button
+                    val submitAction = {
+                        val method = selectedMethod
+                        if (method != null && !stagedReceiptPath.isNullOrBlank()) {
                             isSubmittingRequest = true
                             sheetFeedback = null
                             viewModel.submitManualTransferRequest(
@@ -1252,20 +1380,26 @@ fun SubscriptionScreen(
                                 expectedAmount = expectedAmount,
                                 paymentMethod = method,
                                 senderReference = senderReferenceInput,
-                                receiptUri = pickedReceiptUri
+                                receiptUri = null,
+                                stagedReceiptFilePath = stagedReceiptPath
                             ) { success, msg ->
                                 isSubmittingRequest = false
                                 isSheetError = !success
                                 sheetFeedback = msg
                                 if (success) {
                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    pickedReceiptUri = null
+                                    stagedReceiptPath = null
+                                    previewBitmap = null
                                     senderReferenceInput = ""
                                     showPaymentSheet = false
                                 }
                             }
-                        },
-                        enabled = !isSubmittingRequest && selectedMethod != null,
+                        }
+                    }
+
+                    Button(
+                        onClick = submitAction,
+                        enabled = !isSubmittingRequest && !isStagingReceipt && selectedMethod != null && !stagedReceiptPath.isNullOrBlank(),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD700)),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
@@ -1278,7 +1412,11 @@ fun SubscriptionScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                         }
                         Text(
-                            text = "إرسال طلب التفعيل (تفعيل فوري 24 ساعة)",
+                            text = if (isSheetError && !stagedReceiptPath.isNullOrBlank()) {
+                                "إعادة محاولة إرسال طلب التفعيل"
+                            } else {
+                                "إرسال طلب التفعيل للمراجعة"
+                            },
                             color = Color.Black,
                             fontWeight = FontWeight.Bold
                         )

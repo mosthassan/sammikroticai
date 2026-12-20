@@ -56,11 +56,11 @@ func TestChecker_FirestoreEnterpriseCachedForFiveMinutes(t *testing.T) {
 	}
 	checker.now = func() time.Time { return now }
 
-	d1 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", "", "SAM-1")
+	d1 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", true, "", "SAM-1")
 	if !d1.Allowed || d1.Tier != "ENTERPRISE" {
 		t.Fatalf("expected ENTERPRISE allowed, got %+v", d1)
 	}
-	d2 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", "", "SAM-1")
+	d2 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", true, "", "SAM-1")
 	if !d2.Allowed || store.calls.Load() != 1 {
 		t.Fatalf("expected cached hit with 1 store call, got calls=%d", store.calls.Load())
 	}
@@ -72,7 +72,7 @@ func TestChecker_FirestoreEnterpriseCachedForFiveMinutes(t *testing.T) {
 		ExpirationEpochMs: 0,
 		IsActive:          true,
 	}
-	d3 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", "", "SAM-1")
+	d3 := checker.CheckAccess(context.Background(), "uid-1", "owner@isp.com", true, "", "SAM-1")
 	if d3.Allowed {
 		t.Fatalf("expected expired/FREE to be denied, got %+v", d3)
 	}
@@ -94,7 +94,7 @@ func TestChecker_OfflineGraceAndResellerVoucher(t *testing.T) {
 	checker, _ := NewChecker(store, "", 5*time.Minute)
 	checker.now = func() time.Time { return now }
 
-	if d := checker.CheckAccess(context.Background(), "uid-grace", "", "", ""); !d.Allowed {
+	if d := checker.CheckAccess(context.Background(), "uid-grace", "", false, "", ""); !d.Allowed {
 		t.Fatalf("expected 3-day expired ENTERPRISE subscription to pass within 7-day grace, got %+v", d)
 	}
 
@@ -108,7 +108,7 @@ func TestChecker_OfflineGraceAndResellerVoucher(t *testing.T) {
 	}
 	checkerPro, _ := NewChecker(storePro, "", 5*time.Minute)
 	checkerPro.now = func() time.Time { return now }
-	if d := checkerPro.CheckAccess(context.Background(), "uid-pro", "", "", ""); d.Allowed {
+	if d := checkerPro.CheckAccess(context.Background(), "uid-pro", "", false, "", ""); d.Allowed {
 		t.Fatalf("expected PRO subscription to be denied for remote access, got %+v", d)
 	}
 
@@ -127,7 +127,7 @@ func TestChecker_OfflineGraceAndResellerVoucher(t *testing.T) {
 	}
 	checker2, _ := NewChecker(store2, "", 5*time.Minute)
 	checker2.now = func() time.Time { return now }
-	d := checker2.CheckAccess(context.Background(), "uid-v", "", "", "")
+	d := checker2.CheckAccess(context.Background(), "uid-v", "", false, "", "")
 	if !d.Allowed || d.Tier != "ENTERPRISE" || d.Source != "RESELLER_VOUCHER" {
 		t.Fatalf("expected active reseller voucher, got %+v", d)
 	}
@@ -166,19 +166,31 @@ func TestChecker_RSALicenseTokenAndAdminAllowlist(t *testing.T) {
 	token := base64.StdEncoding.EncodeToString(payload) + "." + base64.StdEncoding.EncodeToString(sig)
 
 	// Matching deviceId passes
-	d := checker.CheckAccess(context.Background(), "uid-rsa", "user@example.com", token, "SAM-AAAA-BBBB")
+	d := checker.CheckAccess(context.Background(), "uid-rsa", "user@example.com", true, token, "SAM-AAAA-BBBB")
 	if !d.Allowed || d.Source != "RSA_OFFLINE_TOKEN" {
 		t.Fatalf("expected RSA token allowed, got %+v", d)
 	}
 
+	// Same UID on a DIFFERENT deviceId MUST be rejected (RSA decision must not poison UID cache)
+	dSameUidOtherDev := checker.CheckAccess(context.Background(), "uid-rsa", "user@example.com", true, "", "SAM-OTHER")
+	if dSameUidOtherDev.Allowed {
+		t.Fatalf("expected same UID on different device without valid RSA token to be denied, got %+v", dSameUidOtherDev)
+	}
+
 	// Wrong deviceId rejected
-	dBad := checker.CheckAccess(context.Background(), "uid-rsa-2", "user@example.com", token, "SAM-OTHER")
+	dBad := checker.CheckAccess(context.Background(), "uid-rsa-2", "user@example.com", true, token, "SAM-OTHER")
 	if dBad.Allowed {
 		t.Fatalf("expected mismatched deviceId to be denied, got %+v", dBad)
 	}
 
-	// Super Admin email passes via SHA-256 allowlist
-	dAdmin := checker.CheckAccess(context.Background(), "uid-admin", "mosthassan.ye@gmail.com", "", "")
+	// Unverified admin email MUST be rejected
+	dAdminUnverified := checker.CheckAccess(context.Background(), "uid-admin", "mosthassan.ye@gmail.com", false, "", "")
+	if dAdminUnverified.Allowed {
+		t.Fatalf("expected unverified admin email to be denied, got %+v", dAdminUnverified)
+	}
+
+	// Verified Super Admin email passes via SHA-256 allowlist
+	dAdmin := checker.CheckAccess(context.Background(), "uid-admin", "mosthassan.ye@gmail.com", true, "", "")
 	if !dAdmin.Allowed || dAdmin.Source != "ADMIN_POLICY" {
 		t.Fatalf("expected admin allowlist, got %+v", dAdmin)
 	}

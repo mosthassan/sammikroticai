@@ -132,7 +132,7 @@ class RouterLogsViewModel(application: Application) : AndroidViewModel(applicati
 
     fun refreshLogs(silent: Boolean = false) {
         val profile = resolveActiveProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _uiState.update {
                 it.copy(
                     hasActiveRouter = false,

@@ -137,9 +137,9 @@ class BackupRestoreUseCase(
         }
         root.put("packages", pkgsArr)
 
-        // 3. Treasuries
+        // 3. Treasuries (including inactive treasuries referenced by historical journal lines)
         val treasuriesArr = JSONArray()
-        db.treasuryDao().getAllTreasuriesSync().forEach { tr ->
+        db.treasuryDao().getAllTreasuriesIncludingInactiveSync().forEach { tr ->
             val obj = JSONObject()
             obj.put("id", tr.id)
             obj.put("name", tr.name)
@@ -567,7 +567,7 @@ class BackupRestoreUseCase(
             // 2. Restore Packages
             val pkgsArr = root.optJSONArray("packages") ?: JSONArray()
             val pkgStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO card_packages 
+                INSERT INTO card_packages 
                 (id, name, durationOrQuota, wholesalePriceMinor, retailPriceMinor, isActive)
                 VALUES (?, ?, ?, ?, ?, ?)
             """.trimIndent())
@@ -732,7 +732,7 @@ class BackupRestoreUseCase(
             // 9. Restore Assets
             val assetsArr = root.optJSONArray("assets") ?: JSONArray()
             val assetStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO assets 
+                INSERT INTO assets 
                 (id, docId, name, purchaseDateEpochDay, purchaseCostMinor, salvageValueMinor, usefulLifeMonths, accumulatedDepreciationMinor, isDisposed)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent())
@@ -755,7 +755,7 @@ class BackupRestoreUseCase(
             // 10. Restore Depreciation Runs
             val depRunsArr = root.optJSONArray("depreciation_runs") ?: JSONArray()
             val depStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO depreciation_runs 
+                INSERT INTO depreciation_runs 
                 (id, periodYear, periodMonth, assetId, journalEntryId, depreciationAmountMinor)
                 VALUES (?, ?, ?, ?, ?, ?)
             """.trimIndent())
@@ -809,7 +809,7 @@ class BackupRestoreUseCase(
             // 13. Restore Currency Rates
             val ratesArr = root.optJSONArray("currency_rates") ?: JSONArray()
             val rateStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO currency_rates 
+                INSERT INTO currency_rates 
                 (id, currency, zone, rateMicros, effectiveDateEpochDay, createdAt, createdBy, reason)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent())
@@ -831,7 +831,7 @@ class BackupRestoreUseCase(
             // 14. Restore Stock Movements
             val stockArr = root.optJSONArray("stock_movements") ?: JSONArray()
             val stockStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO stock_movements 
+                INSERT INTO stock_movements 
                 (id, packageId, docId, type, quantity, movementDateEpochDay, createdAt)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             """.trimIndent())
@@ -849,122 +849,123 @@ class BackupRestoreUseCase(
             }
             stockStmt.close()
 
-            // 15. Restore Network Devices (preserve real timestamps & avoid hardcoded defaults)
-            val devJsonArr = root.optJSONArray("network_devices") ?: root.optJSONArray("networkDevices")
-            if (devJsonArr != null && devJsonArr.length() > 0) {
-                val restoreOwnerUid = runCatching {
-                    val ctx = context
-                    if (ctx != null && com.google.firebase.FirebaseApp.getApps(ctx).isNotEmpty()) {
-                        com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
-                    } else ""
-                }.getOrDefault("")
-                val restoredDevices = mutableListOf<NetworkDevice>()
-                for (i in 0 until devJsonArr.length()) {
-                    val dObj = devJsonArr.getJSONObject(i)
-                    val rawId = dObj.optString("id", "").trim()
-                    val resolvedId = rawId.ifBlank { UUID.randomUUID().toString() }
-                    val typeStr = dObj.optString("deviceType", DeviceType.ACCESS_POINT.name)
-                    val vendorStr = dObj.optString("vendor", DeviceVendorProtocol.MIKROTIK_ROUTEROS.name)
-                    val parsedVendor = runCatching { DeviceVendorProtocol.valueOf(vendorStr) }
-                        .getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
-                    val statusStr = dObj.optString("status", DeviceStatus.UNCHECKED.name)
-                    val encPass = dObj.optString("passwordEnc", "").trim()
-                    val decryptedPass = if (encPass.isNotBlank() && restoreOwnerUid.isNotBlank()) {
-                        com.example.util.DeviceCloudPasswordCrypto.decryptForAccount(
-                            cipherPayload = encPass,
-                            ownerUid = restoreOwnerUid,
-                            deviceId = rawId.ifBlank { resolvedId }
-                        )
-                    } else ""
-                    restoredDevices.add(
-                        NetworkDevice(
-                            id = resolvedId,
-                            name = dObj.optString("name", "").trim().ifBlank {
-                                dObj.optString("ipAddress", "جهاز ${i + 1}").trim()
-                            },
-                            ipAddress = dObj.optString("ipAddress", "0.0.0.0").trim(),
-                            deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
-                            vendor = parsedVendor,
-                            macAddress = dObj.optString("macAddress", "").trim(),
-                            towerLocation = dObj.optString("towerLocation", "").trim(),
-                            frequency = dObj.optString("frequency", "").trim(),
-                            channelWidth = dObj.optString("channelWidth", "").trim(),
-                            status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.UNCHECKED),
-                            notes = dObj.optString("notes", "").trim(),
-                            model = dObj.optString("model", "").trim(),
-                            managementPort = dObj.optInt("managementPort", parsedVendor.defaultPort),
-                            subnet = dObj.optString("subnet", "").trim(),
-                            credentials = dObj.optString("credentials", "").trim(),
-                            password = decryptedPass,
-                            webManagementPort = dObj.optInt("webManagementPort", 80),
-                            interfaceName = dObj.optString("interfaceName", "").trim(),
-                            source = dObj.optString("source", "استعادة نسخة احتياطية").trim(),
-                            arpStatusText = dObj.optString("arpStatusText", "").trim(),
-                            updatedAtEpochMs = dObj.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L)
-                        )
-                    )
-                }
-                val repoDao = effectiveDeviceDao as? NetworkRepository
-                if (repoDao != null) {
-                    repoDao.overwriteAllDevices(restoredDevices, stampMissingTimestamp = false)
-                } else {
-                    effectiveDeviceDao?.deleteAllDevices()
-                    effectiveDeviceDao?.insertAll(restoredDevices)
-                }
-            }
-
-            // 16. Restore Network Profile & FX Configuration
-            val profObj = root.optJSONObject("network_profile") ?: root.optJSONObject("networkProfile")
-            if (profObj != null) {
-                val profileDto = NetworkProfileBackupDto(
-                    networkName = profObj.optString("networkName", ""),
-                    ownerName = profObj.optString("ownerName", ""),
-                    location = profObj.optString("location", ""),
-                    welcomeMessage = profObj.optString("welcomeMessage", ""),
-                    supportPhone = profObj.optString("supportPhone", ""),
-                    supportWhatsapp = profObj.optString("supportWhatsapp", ""),
-                    mainRouterModel = profObj.optString("mainRouterModel", ""),
-                    routerOsVersion = profObj.optString("routerOsVersion", ""),
-                    hotspotDomain = profObj.optString("hotspotDomain", ""),
-                    hotspotServerName = profObj.optString("hotspotServerName", ""),
-                    adminPort = profObj.optInt("adminPort", 8728),
-                    primaryDns = profObj.optString("primaryDns", "8.8.8.8"),
-                    secondaryDns = profObj.optString("secondaryDns", "1.1.1.1"),
-                    approvedSubnet = profObj.optString("approvedSubnet", ""),
-                    rateZone = profObj.optString("rateZone", "SANAA"),
-                    defaultUsdRateMicros = profObj.optLong("defaultUsdRateMicros", 535_000_000L),
-                    defaultSarRateMicros = profObj.optLong("defaultSarRateMicros", 140_500_000L),
-                    updatedAt = profObj.optLong("updatedAt", System.currentTimeMillis())
-                )
-                saveProfileToPrefs(profileDto)
-                effectiveNetworkRepository?.restoreNetworkProfile(profileDto)
-            }
-
-            // 17 & 18. Restore Card Studio Templates, Custom Studio Background Images & Batches
-            context?.let { ctx ->
-                val templatesArr = root.optJSONArray("card_templates") ?: root.optJSONArray("cardTemplates")
-                val batchesArr = root.optJSONArray("card_batches") ?: root.optJSONArray("cardBatches")
-                if (templatesArr != null || batchesArr != null) {
-                    val studioRepo = com.example.data.card.CardStudioRepository.getInstance(ctx)
-                    if (templatesArr != null && templatesArr.length() > 0) {
-                        studioRepo.restoreTemplatesFromJsonArray(templatesArr)
-                    }
-                    if (batchesArr != null) {
-                        studioRepo.restoreBatchesFromJsonArray(batchesArr)
-                    }
-                }
-                val routerProfilesObj = root.optJSONObject("router_profiles")
-                if (routerProfilesObj != null) {
-                    val routerRepo = com.example.data.network.RouterProfilesRepository.getInstance(ctx)
-                    routerRepo.restoreEncryptedBackup(routerProfilesObj.toString())
-                }
-            }
-
             // Re-install SQLite triggers
             AppDatabase.installTriggers(sdb)
 
-            // Verify all mathematical and ledger invariants before finalizing
+            // Verify all mathematical and ledger invariants BEFORE committing SQLite or touching disk files
             invariants.verifyAll(failFast = true)
+        }
+
+        // Only restore non-SQLite files & preferences AFTER the SQLite transaction and IFRS invariants commit cleanly
+        // 15. Restore Network Devices (preserve real timestamps & avoid hardcoded defaults)
+        val devJsonArr = root.optJSONArray("network_devices") ?: root.optJSONArray("networkDevices")
+        if (devJsonArr != null && devJsonArr.length() > 0) {
+            val restoreOwnerUid = runCatching {
+                val ctx = context
+                if (ctx != null && com.google.firebase.FirebaseApp.getApps(ctx).isNotEmpty()) {
+                    com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                } else ""
+            }.getOrDefault("")
+            val restoredDevices = mutableListOf<NetworkDevice>()
+            for (i in 0 until devJsonArr.length()) {
+                val dObj = devJsonArr.getJSONObject(i)
+                val rawId = dObj.optString("id", "").trim()
+                val resolvedId = rawId.ifBlank { UUID.randomUUID().toString() }
+                val typeStr = dObj.optString("deviceType", DeviceType.ACCESS_POINT.name)
+                val vendorStr = dObj.optString("vendor", DeviceVendorProtocol.MIKROTIK_ROUTEROS.name)
+                val parsedVendor = runCatching { DeviceVendorProtocol.valueOf(vendorStr) }
+                    .getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
+                val statusStr = dObj.optString("status", DeviceStatus.UNCHECKED.name)
+                val encPass = dObj.optString("passwordEnc", "").trim()
+                val decryptedPass = if (encPass.isNotBlank() && restoreOwnerUid.isNotBlank()) {
+                    com.example.util.DeviceCloudPasswordCrypto.decryptForAccount(
+                        cipherPayload = encPass,
+                        ownerUid = restoreOwnerUid,
+                        deviceId = rawId.ifBlank { resolvedId }
+                    )
+                } else ""
+                restoredDevices.add(
+                    NetworkDevice(
+                        id = resolvedId,
+                        name = dObj.optString("name", "").trim().ifBlank {
+                            dObj.optString("ipAddress", "جهاز ${i + 1}").trim()
+                        },
+                        ipAddress = dObj.optString("ipAddress", "0.0.0.0").trim(),
+                        deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
+                        vendor = parsedVendor,
+                        macAddress = dObj.optString("macAddress", "").trim(),
+                        towerLocation = dObj.optString("towerLocation", "").trim(),
+                        frequency = dObj.optString("frequency", "").trim(),
+                        channelWidth = dObj.optString("channelWidth", "").trim(),
+                        status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.UNCHECKED),
+                        notes = dObj.optString("notes", "").trim(),
+                        model = dObj.optString("model", "").trim(),
+                        managementPort = dObj.optInt("managementPort", parsedVendor.defaultPort),
+                        subnet = dObj.optString("subnet", "").trim(),
+                        credentials = dObj.optString("credentials", "").trim(),
+                        password = decryptedPass,
+                        webManagementPort = dObj.optInt("webManagementPort", 80),
+                        interfaceName = dObj.optString("interfaceName", "").trim(),
+                        source = dObj.optString("source", "استعادة نسخة احتياطية").trim(),
+                        arpStatusText = dObj.optString("arpStatusText", "").trim(),
+                        updatedAtEpochMs = dObj.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L)
+                    )
+                )
+            }
+            val repoDao = effectiveDeviceDao as? NetworkRepository
+            if (repoDao != null) {
+                repoDao.overwriteAllDevices(restoredDevices, stampMissingTimestamp = false)
+            } else {
+                effectiveDeviceDao?.deleteAllDevices()
+                effectiveDeviceDao?.insertAll(restoredDevices)
+            }
+        }
+
+        // 16. Restore Network Profile & FX Configuration
+        val profObj = root.optJSONObject("network_profile") ?: root.optJSONObject("networkProfile")
+        if (profObj != null) {
+            val profileDto = NetworkProfileBackupDto(
+                networkName = profObj.optString("networkName", ""),
+                ownerName = profObj.optString("ownerName", ""),
+                location = profObj.optString("location", ""),
+                welcomeMessage = profObj.optString("welcomeMessage", ""),
+                supportPhone = profObj.optString("supportPhone", ""),
+                supportWhatsapp = profObj.optString("supportWhatsapp", ""),
+                mainRouterModel = profObj.optString("mainRouterModel", ""),
+                routerOsVersion = profObj.optString("routerOsVersion", ""),
+                hotspotDomain = profObj.optString("hotspotDomain", ""),
+                hotspotServerName = profObj.optString("hotspotServerName", ""),
+                adminPort = profObj.optInt("adminPort", 8728),
+                primaryDns = profObj.optString("primaryDns", "8.8.8.8"),
+                secondaryDns = profObj.optString("secondaryDns", "1.1.1.1"),
+                approvedSubnet = profObj.optString("approvedSubnet", ""),
+                rateZone = profObj.optString("rateZone", "SANAA"),
+                defaultUsdRateMicros = profObj.optLong("defaultUsdRateMicros", 535_000_000L),
+                defaultSarRateMicros = profObj.optLong("defaultSarRateMicros", 140_500_000L),
+                updatedAt = profObj.optLong("updatedAt", System.currentTimeMillis())
+            )
+            saveProfileToPrefs(profileDto)
+            effectiveNetworkRepository?.restoreNetworkProfile(profileDto)
+        }
+
+        // 17 & 18. Restore Card Studio Templates, Custom Studio Background Images & Batches
+        context?.let { ctx ->
+            val templatesArr = root.optJSONArray("card_templates") ?: root.optJSONArray("cardTemplates")
+            val batchesArr = root.optJSONArray("card_batches") ?: root.optJSONArray("cardBatches")
+            if (templatesArr != null || batchesArr != null) {
+                val studioRepo = com.example.data.card.CardStudioRepository.getInstance(ctx)
+                if (templatesArr != null && templatesArr.length() > 0) {
+                    studioRepo.restoreTemplatesFromJsonArray(templatesArr)
+                }
+                if (batchesArr != null) {
+                    studioRepo.restoreBatchesFromJsonArray(batchesArr)
+                }
+            }
+            val routerProfilesObj = root.optJSONObject("router_profiles")
+            if (routerProfilesObj != null) {
+                val routerRepo = com.example.data.network.RouterProfilesRepository.getInstance(ctx)
+                routerRepo.restoreEncryptedBackup(routerProfilesObj.toString())
+            }
         }
 
             onProgress?.invoke("اكتمال الاستعادة والتحقق المحاسبي ✓", 1.0f)

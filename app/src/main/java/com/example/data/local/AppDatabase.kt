@@ -140,18 +140,25 @@ abstract class AppDatabase : RoomDatabase() {
                 addColumnIfMissing(db, "journal_entries", "reversalOfEntryId", "TEXT")
                 // Temporarily drop update trigger to allow deduplicating entry numbers
                 db.execSQL("DROP TRIGGER IF EXISTS prevent_journal_entries_update")
-                // Resolve any duplicated entryNumber values across entries before creating unique index
-                db.execSQL("""
-                    UPDATE journal_entries
-                    SET entryNumber = (
-                        SELECT COUNT(*) FROM journal_entries j2
-                        WHERE j2.createdAt < journal_entries.createdAt
-                           OR (j2.createdAt = journal_entries.createdAt AND j2.rowid <= journal_entries.rowid)
-                    )
-                    WHERE entryNumber IN (
-                        SELECT entryNumber FROM journal_entries GROUP BY entryNumber HAVING COUNT(*) > 1
-                    )
-                """)
+                // Resolve any duplicated or non-positive entryNumber values without colliding with existing unique numbers
+                val rows = mutableListOf<Pair<Long, Long>>()
+                db.query("SELECT rowid, entryNumber FROM journal_entries ORDER BY createdAt ASC, rowid ASC").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        rows.add(cursor.getLong(0) to cursor.getLong(1))
+                    }
+                }
+                var nextEntryNum = (rows.maxOfOrNull { it.second } ?: 0L).coerceAtLeast(0L)
+                val seenNumbers = HashSet<Long>(rows.size)
+                for ((rowId, entryNum) in rows) {
+                    if (entryNum <= 0L || !seenNumbers.add(entryNum)) {
+                        nextEntryNum += 1L
+                        seenNumbers.add(nextEntryNum)
+                        db.execSQL(
+                            "UPDATE journal_entries SET entryNumber = ? WHERE rowid = ?",
+                            arrayOf<Any>(nextEntryNum, rowId)
+                        )
+                    }
+                }
                 // Re-install the immutable update trigger immediately after deduplication
                 db.execSQL("""
                     CREATE TRIGGER IF NOT EXISTS prevent_journal_entries_update
@@ -161,7 +168,7 @@ abstract class AppDatabase : RoomDatabase() {
                     END;
                 """)
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_journal_entries_entryNumber ON journal_entries(entryNumber)")
-                db.execSQL("INSERT OR REPLACE INTO number_sequences (docType, fiscalYear, nextVal) VALUES ('JOURNAL_ENTRY', 0, (SELECT COALESCE(MAX(entryNumber), 0) + 1 FROM journal_entries))")
+                db.execSQL("INSERT OR REPLACE INTO number_sequences (docType, fiscalYear, nextValue) VALUES ('JOURNAL_ENTRY', 0, (SELECT COALESCE(MAX(entryNumber), 0) + 1 FROM journal_entries))")
             }
         }
 

@@ -2,6 +2,7 @@ package com.example.data.sync
 
 import android.content.Context
 import android.util.Log
+import androidx.room.withTransaction
 import com.example.core.model.RateZone
 import com.example.data.local.AppDatabase
 import com.example.data.local.dao.DeviceDao
@@ -101,8 +102,36 @@ interface FirestoreAdapter {
     }
     suspend fun delete(path: String) {}
     suspend fun listCollection(collectionPath: String): List<Pair<String, Map<String, Any?>>> = emptyList()
+    suspend fun listCollectionResult(collectionPath: String): Result<List<Pair<String, Map<String, Any?>>>> =
+        runCatching { listCollection(collectionPath) }
+    suspend fun listSubscriptionRequestsResult(
+        statusFilter: String? = null,
+        limit: Long = 50L
+    ): Result<List<Pair<String, Map<String, Any?>>>> =
+        listCollectionResult("subscription_requests").map { rows ->
+            val filtered = if (statusFilter.isNullOrBlank() || statusFilter.equals("ALL", ignoreCase = true)) {
+                rows
+            } else {
+                rows.filter { (_, data) ->
+                    data["status"]?.toString()?.equals(statusFilter, ignoreCase = true) == true
+                }
+            }
+            filtered
+                .sortedByDescending { (_, data) -> (data["createdAtEpochMs"] as? Number)?.toLong() ?: 0L }
+                .take(limit.toInt().coerceAtLeast(1))
+        }
     suspend fun queryCollectionGroup(collectionId: String, field: String, value: Any): List<Map<String, Any?>> = emptyList()
     suspend fun queryCollection(collectionPath: String, field: String, value: Any): List<Map<String, Any?>> = emptyList()
+    suspend fun queryCollectionWithIds(
+        collectionPath: String,
+        field: String,
+        value: Any
+    ): Result<List<Pair<String, Map<String, Any?>>>> =
+        runCatching {
+            queryCollection(collectionPath, field, value).map { data ->
+                (data["id"]?.toString() ?: data["voucherCode"]?.toString() ?: data["uid"]?.toString().orEmpty()) to data
+            }
+        }
 }
 
 class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFirestore?) : FirestoreAdapter {
@@ -201,7 +230,12 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
     }
 
     override suspend fun listCollection(collectionPath: String): List<Pair<String, Map<String, Any?>>> {
-        val fs = firestoreProvider() ?: return emptyList()
+        return listCollectionResult(collectionPath).getOrDefault(emptyList())
+    }
+
+    override suspend fun listCollectionResult(collectionPath: String): Result<List<Pair<String, Map<String, Any?>>>> {
+        val fs = firestoreProvider()
+            ?: return Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو غير متاحة على هذا الجهاز."))
         return try {
             val colRef = getCollectionRef(fs, collectionPath)
             val snapshot = try {
@@ -213,10 +247,48 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
                     throw serverEx
                 }
             }
-            snapshot.documents.map { doc -> doc.id to (doc.data ?: emptyMap()) }
+            Result.success(snapshot.documents.map { doc -> doc.id to (doc.data ?: emptyMap()) })
+        } catch (e: FirebaseFirestoreException) {
+            Log.w("FirestoreSyncManager", "Firestore listCollectionResult error [code=${e.code}] at $collectionPath: ${e.message}")
+            Result.failure(classifyFirestoreException(e, "تعذر جلب البيانات من السحابة"))
         } catch (e: Exception) {
-            Log.w("FirestoreSyncManager", "Firestore listCollection error at $collectionPath: ${e.message}")
-            emptyList()
+            Log.w("FirestoreSyncManager", "Firestore listCollectionResult error at $collectionPath: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun listSubscriptionRequestsResult(
+        statusFilter: String?,
+        limit: Long
+    ): Result<List<Pair<String, Map<String, Any?>>>> {
+        val fs = firestoreProvider()
+            ?: return Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو لا يوجد اتصال بالإنترنت."))
+        return try {
+            val baseCol = fs.collection("subscription_requests")
+            val query = if (!statusFilter.isNullOrBlank() && !statusFilter.equals("ALL", ignoreCase = true)) {
+                baseCol.whereEqualTo("status", statusFilter.trim().uppercase()).limit(limit.coerceAtLeast(1L))
+            } else {
+                baseCol.limit(limit.coerceAtLeast(1L))
+            }
+            val snapshot = try {
+                query.get(com.google.firebase.firestore.Source.SERVER).await()
+            } catch (serverEx: FirebaseFirestoreException) {
+                if (serverEx.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
+                    query.get(com.google.firebase.firestore.Source.DEFAULT).await()
+                } else {
+                    throw serverEx
+                }
+            }
+            val rows = snapshot.documents
+                .map { doc -> doc.id to (doc.data ?: emptyMap()) }
+                .sortedByDescending { (_, data) -> (data["createdAtEpochMs"] as? Number)?.toLong() ?: 0L }
+            Result.success(rows)
+        } catch (e: FirebaseFirestoreException) {
+            Log.w("FirestoreSyncManager", "listSubscriptionRequestsResult error [code=${e.code}]: ${e.message}")
+            Result.failure(classifyFirestoreException(e, "تعذر تحميل طلبات التفعيل"))
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "listSubscriptionRequestsResult error: ${e.message}")
+            Result.failure(e)
         }
     }
 
@@ -232,15 +304,46 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
     }
 
     override suspend fun queryCollection(collectionPath: String, field: String, value: Any): List<Map<String, Any?>> {
-        val fs = firestoreProvider() ?: return emptyList()
+        return queryCollectionWithIds(collectionPath, field, value)
+            .getOrDefault(emptyList())
+            .map { it.second }
+    }
+
+    override suspend fun queryCollectionWithIds(
+        collectionPath: String,
+        field: String,
+        value: Any
+    ): Result<List<Pair<String, Map<String, Any?>>>> {
+        val fs = firestoreProvider()
+            ?: return Result.failure(IllegalStateException("خدمة Firebase غير متاحة على هذا الجهاز."))
         return try {
             val colRef = getCollectionRef(fs, collectionPath)
             val snapshot = colRef.whereEqualTo(field, value).get().await()
-            snapshot.documents.mapNotNull { it.data }
+            Result.success(snapshot.documents.map { doc -> doc.id to (doc.data ?: emptyMap()) })
+        } catch (e: FirebaseFirestoreException) {
+            Log.w("FirestoreSyncManager", "queryCollectionWithIds error [code=${e.code}] for $collectionPath: ${e.message}")
+            Result.failure(classifyFirestoreException(e, "تعذر الاستعلام من السحابة"))
         } catch (e: Exception) {
-            Log.w("FirestoreSyncManager", "queryCollection error for $collectionPath where $field=$value: ${e.message}")
-            emptyList()
+            Log.w("FirestoreSyncManager", "queryCollectionWithIds error for $collectionPath: ${e.message}")
+            Result.failure(e)
         }
+    }
+
+    private fun classifyFirestoreException(e: FirebaseFirestoreException, fallbackPrefix: String): Exception {
+        val msg = when (e.code) {
+            FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                "تم رفض الصلاحية (PERMISSION_DENIED). تأكد من تسجيل الدخول بحساب المسؤول الصحيح أو تحديث صلاحيات Firestore."
+            FirebaseFirestoreException.Code.UNAVAILABLE ->
+                "تعذر الاتصال بخادم السحابة (UNAVAILABLE). تحقق من اتصال الإنترنت وأعد المحاولة."
+            FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                "انتهت جلسة تسجيل الدخول بحساب Google. يرجى إعادة تسجيل الدخول والمحاولة مجدداً."
+            FirebaseFirestoreException.Code.INVALID_ARGUMENT ->
+                "البيانات المرسلة غير صالحة أو تتجاوز الحد المسموح به (INVALID_ARGUMENT)."
+            FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
+                "الاستعلام يتطلب تهيئة مسبقة أو فهرسة في Firestore (FAILED_PRECONDITION)."
+            else -> "$fallbackPrefix (${e.code}): ${e.message ?: "خطأ غير متوقع"}"
+        }
+        return IllegalStateException(msg, e)
     }
 
     private fun getDocRef(fs: FirebaseFirestore, path: String): com.google.firebase.firestore.DocumentReference {
@@ -478,31 +581,315 @@ class FirestoreSyncManager(
         }
     }
 
+    private fun tierPriorityRank(tier: com.example.domain.subscription.SubscriptionTier): Int = when (tier) {
+        com.example.domain.subscription.SubscriptionTier.ENTERPRISE -> 2
+        com.example.domain.subscription.SubscriptionTier.PRO -> 1
+        com.example.domain.subscription.SubscriptionTier.FREE -> 0
+    }
+
+    private fun isHardwareIdInput(raw: String): Boolean {
+        val upper = raw.trim().uppercase(java.util.Locale.US)
+        return upper.startsWith("SAM-") || upper.startsWith("SAM_")
+    }
+
     /**
-     * Sets or updates active subscription status under users/{uid}/subscription/status in Firestore.
+     * Resolves an admin-entered Google email or Firebase Auth UID into a verified `(uid, email)` pair.
+     * Strictly rejects `SAM-*` hardware fingerprints and `LOCAL_*` placeholder IDs.
+     */
+    suspend fun resolveUserUidByEmailOrUid(
+        emailOrUid: String
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val normalized = com.example.data.reseller.ResellerEmailUidResolver.normalizeInput(emailOrUid)
+        if (normalized.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("يرجى إدخال البريد الإلكتروني لحساب Google أو معرّف Firebase UID الخاص بالعميل.")
+            )
+        }
+        if (isHardwareIdInput(normalized) || com.example.data.reseller.ResellerEmailUidResolver.isLocalPlaceholderUid(normalized)) {
+            return@withContext Result.failure(
+                IllegalArgumentException("أدخل البريد الإلكتروني لحساب Google أو معرّف Firebase UID — لا تدخل بصمة الجهاز SAM- أو معرّفاً محلياً.")
+            )
+        }
+
+        val adapter = effectiveAdapter
+        if (!com.example.data.reseller.ResellerEmailUidResolver.isEmail(normalized)) {
+            if (!com.example.data.reseller.ResellerEmailUidResolver.isValidFirebaseAuthUid(normalized)) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("صيغة المعرّف غير صالحة. أدخل البريد الإلكتروني لحساب Google أو معرّف Firebase UID الصحيح.")
+                )
+            }
+            val knownEmail = runCatching {
+                adapter.get("users/$normalized")?.get("email")?.toString()?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+            }.getOrDefault("")
+            return@withContext Result.success(normalized to knownEmail)
+        }
+
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو لا يوجد اتصال بالإنترنت."))
+        }
+
+        val emailLower = com.example.data.reseller.ResellerEmailUidResolver.normalizeEmail(normalized)
+        val sanitizedKey = com.example.data.reseller.ResellerEmailUidResolver.sanitizeEmailDocId(emailLower)
+        var sawLocalPlaceholder = false
+
+        fun handleCandidate(candidate: com.example.data.reseller.ResellerEmailUidResolver.UidCandidate): String? {
+            return when (candidate) {
+                is com.example.data.reseller.ResellerEmailUidResolver.UidCandidate.Valid ->
+                    candidate.uid.takeUnless(::isHardwareIdInput)
+                is com.example.data.reseller.ResellerEmailUidResolver.UidCandidate.LocalPlaceholderOnly -> {
+                    sawLocalPlaceholder = true
+                    null
+                }
+                com.example.data.reseller.ResellerEmailUidResolver.UidCandidate.None -> null
+            }
+        }
+
+        // 1. Canonical users_by_email/{sanitizedEmail}
+        runCatching { adapter.get("users_by_email/$sanitizedKey") }.getOrNull()?.let { doc ->
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 2. global_role_directory/{emailLower}
+        runCatching { adapter.get("global_role_directory/$emailLower") }.getOrNull()?.let { doc ->
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromGlobalRoleDirectoryDoc(doc))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 3. Legacy raw users_by_email/{emailLower}
+        if (emailLower != sanitizedKey) {
+            runCatching { adapter.get("users_by_email/$emailLower") }.getOrNull()?.let { doc ->
+                handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
+                    ?.let { return@withContext Result.success(it to emailLower) }
+            }
+        }
+
+        // 4. users collection indexed by email (with scan fallback for case-variant/legacy docs)
+        val usersMatches = adapter.queryCollectionWithIds("users", "email", emailLower).getOrDefault(emptyList())
+        for ((docId, data) in usersMatches) {
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersDoc(docId, data, emailLower))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 5. subscription_requests matching userEmail
+        val reqMatches = adapter.queryCollectionWithIds("subscription_requests", "userEmail", emailLower).getOrDefault(emptyList())
+        for ((_, data) in reqMatches) {
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromSubscriptionRequestDoc(data, emailLower))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 6. app_resellers matching email
+        val resellerMatches = adapter.queryCollectionWithIds("app_resellers", "email", emailLower).getOrDefault(emptyList())
+        for ((docId, data) in resellerMatches) {
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromResellerDoc(docId, data, emailLower))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 7. Full scan fallback on users (handles uppercase emails or userEmail field)
+        val allUsers = adapter.listCollectionResult("users").getOrDefault(emptyList())
+        for ((docId, data) in allUsers) {
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersDoc(docId, data, emailLower))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        val errMsg = if (sawLocalPlaceholder) {
+            "الحساب ($emailLower) مسجل محلياً فقط بدون معرّف سحابي. اطلب من العميل تسجيل الدخول بحساب Google داخل التطبيق أولاً ثم أعد المحاولة."
+        } else {
+            "تعذر العثور على حساب Google مسجل بالبريد ($emailLower). تأكد من أن العميل قام بتسجيل الدخول بحساب Google في التطبيق مرة واحدة على الأقل."
+        }
+        Result.failure(IllegalArgumentException(errMsg))
+    }
+
+    /**
+     * Full-featured cloud subscription activation/update/suspension with:
+     * - Email -> Firebase Auth UID resolution & strict SAM-/LOCAL_ rejection
+     * - Cumulative duration extension when renewing an active same-or-higher tier
+     * - Full Firestore payload (`tier`, `isActive`, `expirationEpochMs`, `customerName`, `userEmail`, `activatedBy`, `source`, `updatedAt`)
+     * - Admin active-subscribers mirror index (`admin_active_subscriptions/{uid}`)
+     * - Instant client notification (`users/{uid}/notifications/{notifId}`)
+     */
+    suspend fun setCloudSubscriptionDetailed(
+        targetEmailOrUid: String,
+        tier: String,
+        durationMonths: Int = 12,
+        explicitExpirationEpochMs: Long? = null,
+        customerName: String = "",
+        userEmailHint: String = "",
+        adminEmail: String = "",
+        source: String = "DIRECT_ADMIN",
+        referenceId: String = "",
+        sendClientNotification: Boolean = true
+    ): Result<com.example.domain.subscription.CloudSubscriptionActivationResult> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو لا يوجد اتصال بالإنترنت."))
+        }
+        val (resolvedUid, resolvedEmailFromLookup) = resolveUserUidByEmailOrUid(targetEmailOrUid)
+            .getOrElse { return@withContext Result.failure(it) }
+
+        val parsedTier = runCatching {
+            com.example.domain.subscription.SubscriptionTier.valueOf(tier.trim().uppercase(java.util.Locale.US))
+        }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
+
+        val now = System.currentTimeMillis()
+        val isActive = parsedTier.isPaidTier
+        var extendedFromExisting = false
+
+        val existingDoc = runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
+        val existingTier = runCatching {
+            com.example.domain.subscription.SubscriptionTier.valueOf(
+                existingDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+            )
+        }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
+        val existingIsActive = (existingDoc?.get("isActive") as? Boolean) ?: existingTier.isPaidTier
+        val existingExpiry = (existingDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L
+        val existingEmail = existingDoc?.get("userEmail")?.toString()?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+        val existingCustomerName = existingDoc?.get("customerName")?.toString()?.trim().orEmpty()
+
+        val finalExpiryMs: Long = when {
+            !isActive -> -1L
+            explicitExpirationEpochMs != null -> explicitExpirationEpochMs
+            durationMonths <= 0 -> -1L
+            else -> {
+                val baseMs = if (
+                    existingIsActive &&
+                    existingTier.isPaidTier &&
+                    existingExpiry > now &&
+                    tierPriorityRank(existingTier) >= tierPriorityRank(parsedTier)
+                ) {
+                    extendedFromExisting = true
+                    maxOf(now, existingExpiry)
+                } else {
+                    now
+                }
+                baseMs + (durationMonths.toLong() * 30L * 24L * 60L * 60L * 1000L)
+            }
+        }
+
+        val finalEmail = listOf(
+            resolvedEmailFromLookup,
+            userEmailHint.trim().lowercase(java.util.Locale.US),
+            existingEmail
+        ).firstOrNull { it.contains("@") }.orEmpty()
+
+        val finalCustomerName = customerName.trim()
+            .ifBlank { existingCustomerName }
+            .ifBlank { finalEmail }
+
+        val resolvedAdminEmail = adminEmail.trim().ifBlank {
+            runCatching {
+                if (FirebaseApp.getApps(context).isNotEmpty()) {
+                    FirebaseAuth.getInstance().currentUser?.email.orEmpty()
+                } else ""
+            }.getOrDefault("")
+        }
+
+        val payload = mapOf<String, Any?>(
+            "tier" to parsedTier.name,
+            "isActive" to isActive,
+            "expirationEpochMs" to finalExpiryMs,
+            "customerName" to finalCustomerName,
+            "userEmail" to finalEmail,
+            "activatedBy" to resolvedAdminEmail,
+            "source" to source,
+            "updatedAt" to now
+        )
+
+        return@withContext try {
+            adapter.set("users/$resolvedUid/subscription/status", payload, false)
+
+            // Mirror to admin_active_subscriptions/{uid} for fast admin subscribers list & accurate paid counts
+            runCatching {
+                val mirrorPayload = payload.toMutableMap().apply {
+                    put("uid", resolvedUid)
+                }
+                adapter.set("admin_active_subscriptions/$resolvedUid", mirrorPayload, true)
+            }
+
+            // Send automatic instant client notification
+            if (sendClientNotification) {
+                runCatching {
+                    val senderUid = adapter.currentAuthUid().orEmpty()
+                    val durationLabel = if (finalExpiryMs <= 0L) {
+                        "دائم مدى الحياة"
+                    } else if (durationMonths > 0) {
+                        "$durationMonths شهر"
+                    } else {
+                        "ساري المفعول"
+                    }
+                    val (notifTitle, notifBody) = if (isActive) {
+                        val extSuffix = if (extendedFromExisting) " (تم تمديد المدة تلقائياً فوق اشتراكك السابق)" else ""
+                        "تم تفعيل ${parsedTier.titleAr} بنجاح" to
+                            "مبارك! تم تفعيل ${parsedTier.titleAr} لحسابك ($durationLabel)$extSuffix."
+                    } else {
+                        "تحديث حالة الاشتراك" to
+                            "تم تحديث حالة اشتراك حسابك إلى الباقة المجانية (Starter)."
+                    }
+                    val notif = com.example.data.notifications.AppNotification(
+                        recipientUid = resolvedUid,
+                        senderUid = senderUid,
+                        networkId = resolvedUid,
+                        title = notifTitle,
+                        body = notifBody,
+                        type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
+                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
+                        referenceId = referenceId.ifBlank { "sub_$now" }
+                    )
+                    adapter.set("users/$resolvedUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
+                }
+            }
+
+            Result.success(
+                com.example.domain.subscription.CloudSubscriptionActivationResult(
+                    resolvedUid = resolvedUid,
+                    resolvedEmail = finalEmail,
+                    tier = parsedTier,
+                    isActive = isActive,
+                    expirationEpochMs = finalExpiryMs,
+                    customerName = finalCustomerName,
+                    extendedFromExisting = extendedFromExisting
+                )
+            )
+        } catch (e: FirebaseFirestoreException) {
+            Log.w("FirestoreSyncManager", "setCloudSubscriptionDetailed Firestore error [code=${e.code}]: ${e.message}")
+            Result.failure(classifyFirestoreExceptionMessage(e, "فشل حفظ حالة الاشتراك في السحابة"))
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "setCloudSubscriptionDetailed error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Backward-compatible wrapper around [setCloudSubscriptionDetailed].
      */
     suspend fun setCloudSubscription(
         targetUid: String,
         tier: String,
         expirationEpochMs: Long?,
         customerName: String
-    ): Boolean = withContext(Dispatchers.IO) {
-        val adapter = effectiveAdapter
-        if (!adapter.isAvailable()) return@withContext false
-        val safeUid = targetUid.trim().replace("/", "_").takeIf { it.isNotBlank() } ?: return@withContext false
-        try {
-            val data = mapOf(
-                "tier" to tier,
-                "expirationEpochMs" to (expirationEpochMs ?: -1L),
-                "customerName" to customerName,
-                "updatedAt" to System.currentTimeMillis()
-            )
-            adapter.set("users/$safeUid/subscription/status", data, false)
-            true
-        } catch (e: Exception) {
-            Log.w("FirestoreSyncManager", "setCloudSubscription error: ${e.message}")
-            false
+    ): Boolean = setCloudSubscriptionDetailed(
+        targetEmailOrUid = targetUid,
+        tier = tier,
+        durationMonths = if (expirationEpochMs != null && expirationEpochMs > 0L) 1 else 0,
+        explicitExpirationEpochMs = expirationEpochMs ?: -1L,
+        customerName = customerName,
+        source = "DIRECT_ADMIN",
+        sendClientNotification = true
+    ).isSuccess
+
+    private fun classifyFirestoreExceptionMessage(e: FirebaseFirestoreException, fallbackPrefix: String): Exception {
+        val msg = when (e.code) {
+            FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                "تم رفض الصلاحية من السحابة (PERMISSION_DENIED). تأكد من تسجيل الدخول بحسابك الصحيح."
+            FirebaseFirestoreException.Code.UNAVAILABLE ->
+                "تعذر الاتصال بخادم Firebase (UNAVAILABLE). تحقق من اتصال الإنترنت وأعد المحاولة."
+            FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                "انتهت جلسة تسجيل الدخول بحساب Google. أعد تسجيل الدخول ثم حاول مجدداً."
+            FirebaseFirestoreException.Code.INVALID_ARGUMENT ->
+                "حجم البيانات أو صيغة الحقول غير صالحة (INVALID_ARGUMENT). جرّب صورة إيصال أصغر."
+            else -> "$fallbackPrefix (${e.code}): ${e.message ?: "خطأ غير متوقع"}"
         }
+        return IllegalStateException(msg, e)
     }
 
     /**
@@ -552,6 +939,14 @@ class FirestoreSyncManager(
     }
 
     /**
+     * Returns true if the authenticated user already has an open PENDING subscription request.
+     */
+    suspend fun hasPendingSubscriptionRequest(uid: String): Boolean = withContext(Dispatchers.IO) {
+        val existing = fetchUserSubscriptionRequests(uid)
+        existing.any { it.status.equals(com.example.domain.subscription.SubscriptionRequest.STATUS_PENDING, ignoreCase = true) }
+    }
+
+    /**
      * Submits a manual transfer activation request (with compressed Base64 receipt image) to `subscription_requests`.
      */
     suspend fun submitSubscriptionRequest(
@@ -559,7 +954,7 @@ class FirestoreSyncManager(
     ): Result<String> = withContext(Dispatchers.IO) {
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) {
-            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو لا يوجد اتصال بالإنترنت"))
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو لا يوجد اتصال بالإنترنت."))
         }
         val fbAuthUid = adapter.currentAuthUid()
         if (fbAuthUid.isNullOrBlank()) {
@@ -578,7 +973,7 @@ class FirestoreSyncManager(
                     senderUid = fbAuthUid,
                     networkId = fbAuthUid,
                     title = "تم استلام طلب الاشتراك #${normalized.id.take(8)}",
-                    body = "تم إرسال طلب تفعيل باقة (${normalized.requestedTier}) بنجاح وسيتم مراجعته واعتماده قريباً.",
+                    body = "تم إرسال طلب تفعيل ${normalized.requestedTier.titleAr} بنجاح وسيتم مراجعته واعتماده قريباً.",
                     type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
                     deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
                     referenceId = normalized.id
@@ -586,9 +981,12 @@ class FirestoreSyncManager(
                 adapter.set("users/$fbAuthUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
             }
             Result.success(normalized.id)
+        } catch (e: FirebaseFirestoreException) {
+            Log.w("FirestoreSyncManager", "submitSubscriptionRequest Firestore error [code=${e.code}]: ${e.message}")
+            Result.failure(classifyFirestoreExceptionMessage(e, "تعذر رفع طلب الاشتراك"))
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "submitSubscriptionRequest error: ${e.message}")
-            Result.failure(e)
+            Result.failure(IllegalStateException("تعذر رفع طلب الاشتراك: ${e.message ?: "تحقق من اتصال الإنترنت ثم أعد المحاولة."}", e))
         }
     }
 
@@ -614,28 +1012,47 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Fetches all incoming subscription activation requests for Admin review.
+     * Fetches incoming subscription activation requests for Admin review with explicit error reporting
+     * (never silently swallows PERMISSION_DENIED / UNAVAILABLE as an empty list).
      */
-    suspend fun fetchAllSubscriptionRequests(): Result<List<com.example.domain.subscription.SubscriptionRequest>> =
+    suspend fun fetchAllSubscriptionRequests(
+        statusFilter: String? = null,
+        limit: Long = 50L
+    ): Result<List<com.example.domain.subscription.SubscriptionRequest>> =
         withContext(Dispatchers.IO) {
             val adapter = effectiveAdapter
             if (!adapter.isAvailable()) {
-                return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
+                return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة أو لا يوجد اتصال بالإنترنت."))
             }
-            return@withContext try {
-                val docs = adapter.listCollection("subscription_requests")
-                val list = docs.map { (docId, map) ->
+            return@withContext adapter.listSubscriptionRequestsResult(statusFilter, limit).map { docs ->
+                docs.map { (docId, map) ->
                     com.example.domain.subscription.SubscriptionRequest.fromMap(docId, map)
                 }.sortedByDescending { it.createdAtEpochMs }
-                Result.success(list)
-            } catch (e: Exception) {
-                Log.w("FirestoreSyncManager", "fetchAllSubscriptionRequests error: ${e.message}")
-                Result.failure(e)
             }
         }
 
     /**
-     * Approves a manual transfer request: activates user's cloud subscription and marks request APPROVED.
+     * Fetches redeemed activation vouchers belonging to [uid] so reseller-activated subscriptions
+     * can be automatically recovered on reinstall or new device sign-in.
+     */
+    suspend fun fetchRedeemedVouchersForUser(
+        uid: String
+    ): List<com.example.domain.subscription.ActivationVoucher> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        val effectiveUid = adapter.currentAuthUid()?.takeIf { it.isNotBlank() } ?: uid.trim()
+        if (!adapter.isAvailable() || effectiveUid.isBlank()) return@withContext emptyList()
+        return@withContext adapter.queryCollectionWithIds("activation_vouchers", "usedByUid", effectiveUid)
+            .getOrDefault(emptyList())
+            .map { (docId, map) ->
+                com.example.domain.subscription.ActivationVoucher.fromMap(docId, map)
+            }
+            .filter { it.status == com.example.domain.subscription.ActivationVoucherStatus.USED && it.tier.isPaidTier }
+            .sortedByDescending { it.usedAtEpochMs ?: 0L }
+    }
+
+    /**
+     * Approves a manual transfer request: activates user's cloud subscription (with cumulative renewal,
+     * mirror index update, and automatic client notification) and marks request APPROVED.
      */
     suspend fun approveSubscriptionRequest(
         request: com.example.domain.subscription.SubscriptionRequest,
@@ -649,15 +1066,24 @@ class FirestoreSyncManager(
         }
         return@withContext try {
             val now = System.currentTimeMillis()
-            val expiryMs = if (durationMonths > 0) now + (durationMonths.toLong() * 30L * 24L * 60L * 60L * 1000L) else -1L
-            val subOk = setCloudSubscription(
-                targetUid = request.userId,
+            val targetIdentifier = request.userId.ifBlank { request.userEmail }
+            val activationResult = setCloudSubscriptionDetailed(
+                targetEmailOrUid = targetIdentifier,
                 tier = approvedTier.name,
-                expirationEpochMs = if (expiryMs > 0L) expiryMs else null,
-                customerName = request.customerName.ifBlank { request.userEmail }
+                durationMonths = durationMonths,
+                explicitExpirationEpochMs = null,
+                customerName = request.customerName.ifBlank { request.userEmail },
+                userEmailHint = request.userEmail,
+                adminEmail = adminEmail,
+                source = "REQUEST_APPROVED",
+                referenceId = request.id,
+                sendClientNotification = true
             )
-            if (!subOk) {
-                return@withContext Result.failure(IllegalStateException("فشل تفعيل اشتراك المستخدم في Firestore"))
+            if (activationResult.isFailure) {
+                return@withContext Result.failure(
+                    activationResult.exceptionOrNull()
+                        ?: IllegalStateException("فشل تفعيل اشتراك المستخدم في Firestore")
+                )
             }
             val updates = mapOf(
                 "status" to com.example.domain.subscription.SubscriptionRequest.STATUS_APPROVED,
@@ -668,22 +1094,6 @@ class FirestoreSyncManager(
                 "rejectionReason" to ""
             )
             adapter.set("subscription_requests/${request.id}", updates, true)
-            if (request.userId.isNotBlank()) {
-                runCatching {
-                    val senderUid = adapter.currentAuthUid().orEmpty()
-                    val notif = com.example.data.notifications.AppNotification(
-                        recipientUid = request.userId,
-                        senderUid = senderUid,
-                        networkId = request.userId,
-                        title = "تم اعتماد وتفعيل اشتراكك بنجاح",
-                        body = "مبارك! تم تفعيل باقة (${approvedTier.name}) لمدة ${if (durationMonths > 0) "$durationMonths شهر" else "دائم"} لحسابك.",
-                        type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
-                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
-                        referenceId = request.id
-                    )
-                    adapter.set("users/${request.userId}/notifications/${notif.id}", notif.toFirestoreMap(), false)
-                }
-            }
             Result.success(Unit)
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "approveSubscriptionRequest error: ${e.message}")
@@ -692,7 +1102,7 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Rejects a manual transfer request with an admin reason.
+     * Rejects a manual transfer request with an admin reason and notifies the customer immediately.
      */
     suspend fun rejectSubscriptionRequest(
         requestId: String,
@@ -712,20 +1122,25 @@ class FirestoreSyncManager(
                 "reviewedBy" to adminEmail
             )
             adapter.set("subscription_requests/$requestId", updates, true)
-            if (targetUserId.isNotBlank()) {
+            val resolvedTargetUid = targetUserId.trim().ifBlank {
+                runCatching {
+                    adapter.get("subscription_requests/$requestId")?.get("userId")?.toString()?.trim().orEmpty()
+                }.getOrDefault("")
+            }
+            if (resolvedTargetUid.isNotBlank()) {
                 runCatching {
                     val senderUid = adapter.currentAuthUid().orEmpty()
                     val notif = com.example.data.notifications.AppNotification(
-                        recipientUid = targetUserId,
+                        recipientUid = resolvedTargetUid,
                         senderUid = senderUid,
-                        networkId = targetUserId,
+                        networkId = resolvedTargetUid,
                         title = "تحديث حول طلب الاشتراك",
-                        body = "تعذر اعتماد طلب الاشتراك. السبب: ${reason.trim().ifBlank { "يرجى مراجعة بيانات الحوالة" }}",
+                        body = "تعذر اعتماد طلب الاشتراك. السبب: ${reason.trim().ifBlank { "يرجى مراجعة بيانات الحوالة وإعادة الإرسال" }}",
                         type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
                         deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
                         referenceId = requestId
                     )
-                    adapter.set("users/$targetUserId/notifications/${notif.id}", notif.toFirestoreMap(), false)
+                    adapter.set("users/$resolvedTargetUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
                 }
             }
             Result.success(Unit)
@@ -733,6 +1148,148 @@ class FirestoreSyncManager(
             Log.w("FirestoreSyncManager", "rejectSubscriptionRequest error: ${e.message}")
             Result.failure(e)
         }
+    }
+
+    /**
+     * Fetches the Super Admin list of active/managed cloud subscribers from `admin_active_subscriptions`
+     * enriched with live phone heartbeat metadata from `users/{uid}`.
+     */
+    suspend fun fetchActiveCloudSubscriptions(): Result<List<com.example.domain.subscription.AdminSubscriberRecord>> =
+        withContext(Dispatchers.IO) {
+            val adapter = effectiveAdapter
+            if (!adapter.isAvailable()) {
+                return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة أو لا يوجد اتصال بالإنترنت."))
+            }
+            val mirrorRes = adapter.listCollectionResult("admin_active_subscriptions")
+            if (mirrorRes.isFailure) {
+                return@withContext Result.failure(mirrorRes.exceptionOrNull() ?: IllegalStateException("تعذر جلب قائمة المشتركين."))
+            }
+            val userHeartbeatsByUid = adapter.listCollectionResult("users")
+                .getOrDefault(emptyList())
+                .toMap()
+
+            val byUid = linkedMapOf<String, com.example.domain.subscription.AdminSubscriberRecord>()
+
+            mirrorRes.getOrDefault(emptyList()).forEach { (docId, data) ->
+                val uid = data["uid"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: docId
+                val tier = runCatching {
+                    com.example.domain.subscription.SubscriptionTier.valueOf(
+                        data["tier"]?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+                    )
+                }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
+                val isActive = (data["isActive"] as? Boolean) ?: tier.isPaidTier
+                val expiry = (data["expirationEpochMs"] as? Number)?.toLong() ?: -1L
+                val updatedAt = (data["updatedAt"] as? Number)?.toLong() ?: 0L
+                val hb = userHeartbeatsByUid[uid]
+                val email = data["userEmail"]?.toString()?.trim().orEmpty()
+                    .ifBlank { hb?.get("email")?.toString()?.trim().orEmpty() }
+                byUid[uid] = com.example.domain.subscription.AdminSubscriberRecord(
+                    uid = uid,
+                    email = email,
+                    customerName = data["customerName"]?.toString()?.trim().orEmpty(),
+                    tier = tier,
+                    isActive = isActive,
+                    expirationEpochMs = expiry,
+                    updatedAtEpochMs = updatedAt,
+                    activatedBy = data["activatedBy"]?.toString()?.trim().orEmpty(),
+                    source = data["source"]?.toString()?.trim().orEmpty(),
+                    phoneLastPlan = hb?.get("currentPlan")?.toString()?.trim().orEmpty(),
+                    phoneLastActiveAtMs = (hb?.get("lastActiveAt") as? Number)?.toLong() ?: 0L,
+                    phoneAppVersion = hb?.get("appVersion")?.toString()?.trim().orEmpty(),
+                    phoneDeviceModel = hb?.get("deviceModel")?.toString()?.trim().orEmpty()
+                )
+            }
+
+            // Include legacy paid users visible in `users` heartbeats who were activated before mirror indexing
+            userHeartbeatsByUid.forEach { (uid, hb) ->
+                if (uid in byUid) return@forEach
+                val normalizedPlan = com.example.data.analytics.AnalyticsTracker.normalizePlanName(
+                    hb["currentPlan"]?.toString()
+                )
+                if (normalizedPlan == "PRO" || normalizedPlan == "ENTERPRISE") {
+                    val subDoc = runCatching { adapter.get("users/$uid/subscription/status") }.getOrNull()
+                    val tier = runCatching {
+                        com.example.domain.subscription.SubscriptionTier.valueOf(
+                            subDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US)
+                                ?: normalizedPlan
+                        )
+                    }.getOrDefault(com.example.domain.subscription.SubscriptionTier.PRO)
+                    val isActive = (subDoc?.get("isActive") as? Boolean) ?: tier.isPaidTier
+                    byUid[uid] = com.example.domain.subscription.AdminSubscriberRecord(
+                        uid = uid,
+                        email = subDoc?.get("userEmail")?.toString()?.trim().orEmpty()
+                            .ifBlank { hb["email"]?.toString()?.trim().orEmpty() },
+                        customerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty(),
+                        tier = tier,
+                        isActive = isActive,
+                        expirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
+                        updatedAtEpochMs = (subDoc?.get("updatedAt") as? Number)?.toLong()
+                            ?: (hb["lastActiveAt"] as? Number)?.toLong() ?: 0L,
+                        activatedBy = subDoc?.get("activatedBy")?.toString()?.trim().orEmpty(),
+                        source = subDoc?.get("source")?.toString()?.trim().orEmpty().ifBlank { "LEGACY_SYNC" },
+                        phoneLastPlan = normalizedPlan,
+                        phoneLastActiveAtMs = (hb["lastActiveAt"] as? Number)?.toLong() ?: 0L,
+                        phoneAppVersion = hb["appVersion"]?.toString()?.trim().orEmpty(),
+                        phoneDeviceModel = hb["deviceModel"]?.toString()?.trim().orEmpty()
+                    )
+                }
+            }
+
+            val sorted = byUid.values.sortedWith(
+                compareByDescending<com.example.domain.subscription.AdminSubscriberRecord> { it.isCurrentlyValid }
+                    .thenByDescending { it.updatedAtEpochMs }
+            )
+            Result.success(sorted)
+        }
+
+    /**
+     * Inspects a single customer's Cloud Subscription (`users/{uid}/subscription/status`),
+     * Phone Heartbeat (`users/{uid}`), and Redeemed Vouchers by Email or Firebase UID.
+     */
+    suspend fun inspectCustomerSubscription(
+        emailOrUid: String
+    ): Result<com.example.domain.subscription.AdminCustomerInspectionResult> = withContext(Dispatchers.IO) {
+        val adapter = effectiveAdapter
+        if (!adapter.isAvailable()) {
+            return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة أو لا يوجد اتصال بالإنترنت."))
+        }
+        val (resolvedUid, resolvedEmail) = resolveUserUidByEmailOrUid(emailOrUid)
+            .getOrElse { return@withContext Result.failure(it) }
+
+        val subDoc = runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
+        val hbDoc = runCatching { adapter.get("users/$resolvedUid") }.getOrNull()
+        val vouchers = fetchRedeemedVouchersForUser(resolvedUid)
+
+        val cloudTier = runCatching {
+            com.example.domain.subscription.SubscriptionTier.valueOf(
+                subDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+            )
+        }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
+        val cloudIsActive = (subDoc?.get("isActive") as? Boolean) ?: (subDoc != null && cloudTier.isPaidTier)
+        val finalEmail = resolvedEmail
+            .ifBlank { subDoc?.get("userEmail")?.toString()?.trim().orEmpty() }
+            .ifBlank { hbDoc?.get("email")?.toString()?.trim().orEmpty() }
+
+        Result.success(
+            com.example.domain.subscription.AdminCustomerInspectionResult(
+                resolvedUid = resolvedUid,
+                resolvedEmail = finalEmail,
+                cloudTier = cloudTier,
+                cloudIsActive = cloudIsActive,
+                cloudExpirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
+                cloudCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty(),
+                cloudUpdatedAtEpochMs = (subDoc?.get("updatedAt") as? Number)?.toLong() ?: 0L,
+                cloudActivatedBy = subDoc?.get("activatedBy")?.toString()?.trim().orEmpty(),
+                cloudSource = subDoc?.get("source")?.toString()?.trim().orEmpty(),
+                hasCloudSubscriptionDoc = subDoc != null,
+                phoneCurrentPlan = hbDoc?.get("currentPlan")?.toString()?.trim().orEmpty(),
+                phoneLastActiveAtMs = (hbDoc?.get("lastActiveAt") as? Number)?.toLong() ?: 0L,
+                phoneAppVersion = hbDoc?.get("appVersion")?.toString()?.trim().orEmpty(),
+                phoneDeviceModel = hbDoc?.get("deviceModel")?.toString()?.trim().orEmpty(),
+                hasHeartbeatDoc = hbDoc != null,
+                redeemedVouchers = vouchers
+            )
+        )
     }
 
     /**
@@ -781,7 +1338,8 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Fetches aggregated Platform User Statistics from `users` for the Super Admin Dashboard.
+     * Fetches aggregated Platform User Statistics from `users` union `admin_active_subscriptions`
+     * so `paidSubscribers` reflects real active cloud activations immediately.
      */
     suspend fun fetchPlatformUserStats(): Result<com.example.data.analytics.PlatformUserStats> =
         withContext(Dispatchers.IO) {
@@ -790,23 +1348,51 @@ class FirestoreSyncManager(
                 return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
             }
             return@withContext try {
-                val docs = adapter.listCollection("users")
-                val records = docs.map { (docId, map) ->
+                val now = System.currentTimeMillis()
+                val usersDocs = adapter.listCollectionResult("users").getOrElse { return@withContext Result.failure(it) }
+                val activeCloudPlansByUid = adapter.listCollectionResult("admin_active_subscriptions")
+                    .getOrDefault(emptyList())
+                    .mapNotNull { (docId, map) ->
+                        val uid = map["uid"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: docId
+                        val tier = map["tier"]?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+                        val isActive = (map["isActive"] as? Boolean) ?: (tier == "PRO" || tier == "ENTERPRISE")
+                        val expiry = (map["expirationEpochMs"] as? Number)?.toLong() ?: -1L
+                        val valid = isActive && (tier == "PRO" || tier == "ENTERPRISE") && (expiry <= 0L || expiry > now)
+                        if (valid) uid to tier else null
+                    }.toMap()
+
+                val recordsByUid = linkedMapOf<String, com.example.data.analytics.UserHeartbeatRecord>()
+                usersDocs.forEach { (docId, map) ->
                     val lastActive = (map["lastActiveAt"] as? Number)?.toLong() ?: 0L
                     val appVer = map["appVersion"]?.toString().orEmpty()
                     val devModel = map["deviceModel"]?.toString().orEmpty()
-                    val plan = map["currentPlan"]?.toString()
+                    val heartbeatPlan = map["currentPlan"]?.toString()
                         ?: map["tier"]?.toString()
                         ?: "FREE"
-                    com.example.data.analytics.UserHeartbeatRecord(
+                    val effectivePlan = activeCloudPlansByUid[docId] ?: heartbeatPlan
+                    recordsByUid[docId] = com.example.data.analytics.UserHeartbeatRecord(
                         uid = docId,
                         lastActiveAt = lastActive,
                         appVersion = appVer,
                         deviceModel = devModel,
-                        currentPlan = plan
+                        currentPlan = effectivePlan
                     )
                 }
-                Result.success(com.example.data.analytics.AnalyticsTracker.computePlatformUserStats(records))
+
+                // Include active cloud subscribers who have not yet sent a phone heartbeat
+                activeCloudPlansByUid.forEach { (uid, plan) ->
+                    if (uid !in recordsByUid) {
+                        recordsByUid[uid] = com.example.data.analytics.UserHeartbeatRecord(
+                            uid = uid,
+                            lastActiveAt = 0L,
+                            appVersion = "",
+                            deviceModel = "",
+                            currentPlan = plan
+                        )
+                    }
+                }
+
+                Result.success(com.example.data.analytics.AnalyticsTracker.computePlatformUserStats(recordsByUid.values.toList()))
             } catch (e: Exception) {
                 Log.w("FirestoreSyncManager", "fetchPlatformUserStats error: ${e.message}")
                 Result.failure(e)
@@ -1584,31 +2170,41 @@ class FirestoreSyncManager(
         try {
             val doc = adapter.get("users/$safeUid/exchange_rates/rates_data")
             val list = doc?.get("rates") as? List<Map<String, Any?>> ?: emptyList()
+            var insertedCount = 0
             if (list.isNotEmpty()) {
-                val sdb = db.openHelper.writableDatabase
-                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_update")
-                sdb.execSQL("DROP TRIGGER IF EXISTS prevent_currency_rates_delete")
-                val stmt = sdb.compileStatement("""
-                    INSERT OR REPLACE INTO currency_rates 
-                    (id, currency, zone, rateMicros, effectiveDateEpochDay, createdAt, createdBy, reason)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """.trimIndent())
-                list.forEach { m ->
-                    stmt.clearBindings()
-                    stmt.bindString(1, m["id"]?.toString() ?: UUID.randomUUID().toString())
-                    stmt.bindString(2, m["currency"]?.toString() ?: "USD")
-                    stmt.bindString(3, m["zone"]?.toString() ?: "SANAA")
-                    stmt.bindLong(4, (m["rateMicros"] as? Number)?.toLong() ?: 535_000_000L)
-                    stmt.bindLong(5, (m["effectiveDateEpochDay"] as? Number)?.toLong() ?: com.example.core.time.AppClock.todayEpochDay())
-                    stmt.bindLong(6, (m["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis())
-                    stmt.bindString(7, m["createdBy"]?.toString() ?: "SYSTEM")
-                    stmt.bindString(8, m["reason"]?.toString() ?: "")
-                    stmt.executeInsert()
+                db.withTransaction {
+                    val sdb = db.openHelper.writableDatabase
+                    val stmt = sdb.compileStatement("""
+                        INSERT OR IGNORE INTO currency_rates 
+                        (id, currency, zone, rateMicros, effectiveDateEpochDay, createdAt, createdBy, reason)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """.trimIndent())
+                    try {
+                        list.forEach { m ->
+                            val rateMicros = (m["rateMicros"] as? Number)?.toLong() ?: 0L
+                            val currency = m["currency"]?.toString()?.trim().orEmpty()
+                            if (rateMicros <= 0L || currency.isBlank()) {
+                                return@forEach
+                            }
+                            stmt.clearBindings()
+                            stmt.bindString(1, m["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString())
+                            stmt.bindString(2, currency)
+                            stmt.bindString(3, m["zone"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: "SANAA")
+                            stmt.bindLong(4, rateMicros)
+                            stmt.bindLong(5, (m["effectiveDateEpochDay"] as? Number)?.toLong() ?: com.example.core.time.AppClock.todayEpochDay())
+                            stmt.bindLong(6, (m["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis())
+                            stmt.bindString(7, m["createdBy"]?.toString() ?: "SYSTEM")
+                            stmt.bindString(8, m["reason"]?.toString() ?: "")
+                            if (stmt.executeInsert() != -1L) {
+                                insertedCount++
+                            }
+                        }
+                    } finally {
+                        stmt.close()
+                    }
                 }
-                stmt.close()
-                AppDatabase.installTriggers(sdb)
             }
-            Result.success(list.size)
+            Result.success(insertedCount)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -3568,25 +4164,44 @@ class FirestoreSyncManager(
                 IllegalStateException("خدمة Firebase السحابية غير متصلة. تأكد من الاتصال بالإنترنت.")
             )
 
-            selectedVouchers.chunked(400).forEachIndexed { idx, chunk ->
-                val batch = fs.batch()
-                chunk.forEach { v ->
-                    val docRef = fs.collection("wallet_vouchers").document(v.id)
-                    val updateFields = mutableMapOf<String, Any?>(
-                        "holderId" to cleanReceiverId,
-                        "holderName" to toHolderName,
-                        "holderRole" to toHolderRole.code
-                    )
-                    if (effectivePartyId != null) {
-                        updateFields["partyId"] = effectivePartyId
+            val chunks = selectedVouchers.chunked(240)
+            chunks.forEachIndexed { idx, chunk ->
+                fs.runTransaction { tx ->
+                    val refs = chunk.map { v -> fs.collection("wallet_vouchers").document(v.id) }
+                    // Phase 1: All reads MUST precede writes in Firestore transactions
+                    refs.forEach { docRef ->
+                        val snap = tx.get(docRef)
+                        if (!snap.exists()) {
+                            throw IllegalStateException("أحد الكروت المختارة غير موجود في السحابة. يرجى تحديث المحفظة والمحاولة مجدداً.")
+                        }
+                        val currentStatus = snap.getString("status").orEmpty()
+                        val currentHolder = snap.getString("holderId").orEmpty()
+                        val currentNet = snap.getString("networkId").orEmpty()
+                        if (currentStatus != com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code ||
+                            currentHolder != cleanSenderId ||
+                            currentNet != safeNetId
+                        ) {
+                            throw IllegalStateException("تم تعديل أو تحويل أحد الكروت المختارة في عملية متزامنة أخرى. يرجى تحديث الرصيد والمحاولة مجدداً.")
+                        }
                     }
-                    batch.update(docRef, updateFields)
-                }
-                if (idx == 0) {
-                    val transferRef = fs.collection("voucher_transfers").document(transferRecord.transferId)
-                    batch.set(transferRef, transferRecord.toMap())
-                }
-                batch.commit().await()
+
+                    // Phase 2: Atomic writes
+                    refs.forEach { docRef ->
+                        val updateFields = mutableMapOf<String, Any>(
+                            "holderId" to cleanReceiverId,
+                            "holderName" to toHolderName,
+                            "holderRole" to toHolderRole.code,
+                            "partyId" to (effectivePartyId ?: com.google.firebase.firestore.FieldValue.delete())
+                        )
+                        tx.update(docRef, updateFields)
+                    }
+
+                    if (idx == chunks.lastIndex) {
+                        val transferRef = fs.collection("voucher_transfers").document(transferRecord.transferId)
+                        tx.set(transferRef, transferRecord.toMap())
+                    }
+                    null
+                }.await()
             }
 
             // Update in-memory flows immediately
@@ -3597,7 +4212,7 @@ class FirestoreSyncManager(
                         holderId = cleanReceiverId,
                         holderName = toHolderName,
                         holderRole = toHolderRole,
-                        partyId = effectivePartyId ?: v.partyId
+                        partyId = effectivePartyId
                     )
                 } else v
             }

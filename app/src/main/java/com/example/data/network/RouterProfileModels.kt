@@ -55,6 +55,9 @@ data class RouterConnectionProfile(
             cloudRouterId.isNotBlank() &&
             cloudRelayEndpoint.isNotBlank()
 
+    val isConnectable: Boolean
+        get() = host.isNotBlank() || hasCloudRelayConfig
+
     val effectiveLanHost: String
         get() = host.trim().takeIf {
             connectionType != RouterConnectionType.CLOUD ||

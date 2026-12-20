@@ -12,7 +12,10 @@ object AiPiiSanitizer {
         """(?i)(?:bearer\s+[A-Za-z0-9._\-]{12,}|AIza[0-9A-Za-z\-_]{20,}|sk-[A-Za-z0-9\-_]{16,})"""
     )
     private val PASSWORD_KV_REGEX = Regex(
-        """(?i)\b(password|passwd|pass|secret|token|api[_-]?key|wifi[_-]?pass)\s*[:=]\s*("[^"]*"|'[^']*'|\S+)"""
+        """(?i)\b(password|passwd|pass|passphrase|secret|shared[_-]?secret|token|api[_-]?key|wifi[_-]?pass|preshared[_-]?key|private[_-]?key|public[_-]?key|auth[_-]?key|wpa2?[_-]?pre[_-]?shared[_-]?key)\s*[:=]\s*("[^"]*"|'[^']*'|\S+)"""
+    )
+    private val EMAIL_REGEX = Regex(
+        """\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"""
     )
     private val ARABIC_SECRET_REGEX = Regex(
         """(كلمة\s*(?:المرور|السر)|الباسوورد|الرمز\s*السري|باسوورد)\s*[:=\-]?\s*(\S+)"""
@@ -36,6 +39,7 @@ object AiPiiSanitizer {
         text = ARABIC_SECRET_REGEX.replace(text) { mr ->
             "${mr.groupValues[1]}: <SECRET>"
         }
+        text = EMAIL_REGEX.replace(text, "<EMAIL>")
         text = MAC_COLON_DASH_REGEX.replace(text, "<MAC>")
         text = MAC_CISCO_REGEX.replace(text, "<MAC>")
         text = IPV4_CIDR_REGEX.replace(text, "<IP>")

@@ -80,7 +80,11 @@ class PeriodicRevaluationUseCase(
         }
 
         // 2. Revalue all foreign receivables (1201)
-        val foreignReceivableParties = db.journalDao().getPartiesWithForeignBalance(AccountConstants.ACCOUNTS_RECEIVABLE, dateEpochDay)
+        val foreignReceivableParties = db.journalDao().getPartiesWithForeignBalance(
+            accountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
+            asOfEpochDay = dateEpochDay,
+            functionalCurrency = CurrencyCode.FUNCTIONAL.name
+        )
         for (item in foreignReceivableParties) {
             val curr = CurrencyCode.fromString(item.currency)
             val rate = resolver.resolve(curr, dateEpochDay, effectiveZone)
@@ -100,7 +104,11 @@ class PeriodicRevaluationUseCase(
         }
 
         // 3. Revalue all foreign payables (2101)
-        val foreignPayableParties = db.journalDao().getPartiesWithForeignBalance(AccountConstants.ACCOUNTS_PAYABLE, dateEpochDay)
+        val foreignPayableParties = db.journalDao().getPartiesWithForeignBalance(
+            accountCode = AccountConstants.ACCOUNTS_PAYABLE,
+            asOfEpochDay = dateEpochDay,
+            functionalCurrency = CurrencyCode.FUNCTIONAL.name
+        )
         for (item in foreignPayableParties) {
             val curr = CurrencyCode.fromString(item.currency)
             val rate = resolver.resolve(curr, dateEpochDay, effectiveZone)

@@ -41,7 +41,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class AccountingCoreSecurityRefactorTest {
 
     private lateinit var db: AppDatabase

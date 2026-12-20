@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	socksVersion4    = 0x04
 	socksVersion5    = 0x05
 	socksAuthNone    = 0x00
 	socksAuthUserPwd = 0x02
@@ -64,7 +65,14 @@ func DialTarget(
 		socksAddr := net.JoinHostPort(router.TunnelIP, strconv.Itoa(socksPort))
 		conn, err = DialSOCKS5(ctx, socksAddr, normHost, targetPort, router.SocksUsername, router.SocksPassword)
 		if err != nil {
-			return nil, fmt.Errorf("dial behind-router target %s:%d via socks %s: %w", normHost, targetPort, socksAddr, err)
+			// RouterOS v6 `/ip/socks` only implements SOCKS4; fall back when SOCKS5 negotiation fails.
+			s4Conn, s4Err := DialSOCKS4(ctx, socksAddr, normHost, targetPort, router.SocksUsername)
+			if s4Err == nil {
+				conn = s4Conn
+				err = nil
+			} else {
+				return nil, fmt.Errorf("dial behind-router target %s:%d via socks %s: socks5=%w; socks4=%v", normHost, targetPort, socksAddr, err, s4Err)
+			}
 		}
 	}
 
@@ -204,6 +212,64 @@ func DialSOCKS5(
 	discard := make([]byte, addrBytesLen+2)
 	if _, err := io.ReadFull(conn, discard); err != nil {
 		return nil, err
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+	success = true
+	return conn, nil
+}
+
+// DialSOCKS4 performs a SOCKS4 CONNECT handshake for legacy RouterOS v6 `/ip/socks` compatibility.
+func DialSOCKS4(
+	ctx context.Context,
+	proxyAddr string,
+	targetIPv4 string,
+	targetPort int,
+	userID string,
+) (net.Conn, error) {
+	ip := net.ParseIP(strings.TrimSpace(targetIPv4)).To4()
+	if ip == nil {
+		return nil, errors.New("SOCKS4 target must be IPv4")
+	}
+
+	d := &net.Dialer{Timeout: 8 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	success := false
+	defer func() {
+		if !success {
+			_ = conn.Close()
+		}
+	}()
+
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	// SOCKS4 request: VN(1)=0x04 | CD(1)=0x01 | DSTPORT(2) | DSTIP(4) | USERID(N) | 0x00
+	req := make([]byte, 0, 9+len(userID))
+	req = append(req, socksVersion4, socksCmdConnect)
+	var portBuf [2]byte
+	binary.BigEndian.PutUint16(portBuf[:], uint16(targetPort))
+	req = append(req, portBuf[:]...)
+	req = append(req, ip...)
+	req = append(req, userID...)
+	req = append(req, 0x00)
+
+	if _, err := conn.Write(req); err != nil {
+		return nil, err
+	}
+
+	var resp [8]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		return nil, err
+	}
+	if resp[0] != 0x00 {
+		return nil, fmt.Errorf("invalid SOCKS4 reply version 0x%02x", resp[0])
+	}
+	if resp[1] != 0x5A {
+		return nil, fmt.Errorf("SOCKS4 connect rejected with status 0x%02x", resp[1])
 	}
 
 	_ = conn.SetDeadline(time.Time{})

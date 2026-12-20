@@ -159,6 +159,18 @@ func (c *Conn) readFrame() (fin bool, opcode byte, payload []byte, err error) {
 	masked := (hdr[1] & 0x80) != 0
 	length := uint64(hdr[1] & 0x7F)
 
+	// RFC 6455 Section 5.1: All frames sent from client to server MUST be masked.
+	if !masked {
+		_ = c.WriteClose(1002, "unmasked_client_frame")
+		return false, 0, nil, errors.New("protocol error: client websocket frame must be masked")
+	}
+
+	// RFC 6455 Section 5.5: Control frames (opcode >= 0x8) MUST NOT be fragmented and payload MUST be <= 125 bytes.
+	if opcode >= 0x08 && (!fin || length > 125) {
+		_ = c.WriteClose(1002, "invalid_control_frame")
+		return false, 0, nil, errors.New("protocol error: invalid websocket control frame")
+	}
+
 	if length == 126 {
 		var ext [2]byte
 		if _, err := io.ReadFull(c.br, ext[:]); err != nil {

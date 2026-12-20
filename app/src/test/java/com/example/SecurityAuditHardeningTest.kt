@@ -38,7 +38,7 @@ import java.io.File
 import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class SecurityAuditHardeningTest {
 
     private lateinit var context: Context

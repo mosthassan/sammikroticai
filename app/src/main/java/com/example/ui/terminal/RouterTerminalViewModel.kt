@@ -365,7 +365,7 @@ class RouterTerminalViewModel(application: Application) : AndroidViewModel(appli
         parsed: RouterOsTerminalEngine.ParsedTerminalCommand
     ) {
         val profile = _uiState.value.activeRouter ?: resolveActiveRouterProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             appendEntry(
                 TerminalConsoleEntry.TrapError(
                     commandText = RouterOsTerminalEngine.sanitizeCommandForHistory(rawCommand),

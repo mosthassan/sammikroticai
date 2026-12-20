@@ -1471,8 +1471,9 @@ class PosWalletViewModel(
             )
             if (res.isSuccess) {
                 val savedCount = res.getOrThrow()
+                var stockWarning: String? = null
                 if (packageId.isNotBlank()) {
-                    runCatching {
+                    val stockRes = runCatching {
                         val today = AppClock.todayLocalDate().toEpochDay()
                         writer.receiveCardStock(
                             packageId = packageId,
@@ -1481,8 +1482,17 @@ class PosWalletViewModel(
                             notes = "تغذية خزينة الكروت السحابية ($profileName)"
                         )
                     }
+                    if (stockRes.isFailure) {
+                        val stockErr = stockRes.exceptionOrNull()
+                        Log.w("PosWalletViewModel", "Local stock receive failed after cloud save: ${stockErr?.message}", stockErr)
+                        stockWarning = stockErr?.message?.takeIf { it.isNotBlank() } ?: "تعذّر تحديث المخزون المحلي"
+                    }
                 }
-                sharedUserMessage.emit("✅ تم حفظ $savedCount كرت ($profileName) في الخزينة السحابية بنجاح")
+                if (stockWarning != null) {
+                    sharedUserMessage.emit("⚠️ تم حفظ $savedCount كرت ($profileName) سحابياً، لكن تعذّر تحديث مخزون الكروت المحلي: $stockWarning")
+                } else {
+                    sharedUserMessage.emit("✅ تم حفظ $savedCount كرت ($profileName) في الخزينة السحابية بنجاح")
+                }
                 onSuccess(savedCount)
             } else {
                 val err = res.exceptionOrNull()?.message ?: "فشل حفظ الكروت في الخزينة السحابية"
@@ -1539,6 +1549,7 @@ class PosWalletViewModel(
             )
             if (res.isSuccess) {
                 val record = res.getOrThrow()
+                var ledgerWarning: String? = null
                 if (effectiveAccountingUnitPriceMinor > 0L) {
                     runCatching {
                         val now = AppClock.todayLocalDate()
@@ -1605,7 +1616,8 @@ class PosWalletViewModel(
                         onRefreshDashboard()
                         publishPosPortalSnapshotForParty(targetParty.id)
                     }.onFailure { ledgerErr ->
-                        Log.w("PosWalletViewModel", "Ledger link on voucher transfer warning: ${ledgerErr.message}")
+                        Log.w("PosWalletViewModel", "Ledger link on voucher transfer warning: ${ledgerErr.message}", ledgerErr)
+                        ledgerWarning = ledgerErr.message?.takeIf { it.isNotBlank() } ?: "خطأ غير متوقع في ترحيل القيد المحاسبي"
                     }
                 }
                 val senderUid = currentUser.value?.uid?.trim().orEmpty()
@@ -1631,7 +1643,13 @@ class PosWalletViewModel(
                     context = getApplication(),
                     quantity = quantity
                 )
-                sharedUserMessage.emit("🔄 تم تحويل $quantity كرت ($profileName) إلى محفظة ($toHolderName) بنجاح")
+                if (ledgerWarning != null) {
+                    sharedUserMessage.emit(
+                        "⚠️ تم تحويل $quantity كرت ($profileName) سحابياً إلى ($toHolderName)، لكن تعذّر ترحيل القيد المحاسبي المحلي: $ledgerWarning — يرجى مراجعة القيود."
+                    )
+                } else {
+                    sharedUserMessage.emit("🔄 تم تحويل $quantity كرت ($profileName) إلى محفظة ($toHolderName) بنجاح")
+                }
                 onSuccess(record)
             } else {
                 val err = res.exceptionOrNull()?.message ?: "تعذر تحويل الكروت إلى المحفظة"

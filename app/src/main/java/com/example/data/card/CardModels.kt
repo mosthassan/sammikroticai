@@ -1,6 +1,7 @@
 package com.example.data.card
 
 import androidx.annotation.Keep
+import com.squareup.moshi.JsonClass
 import java.util.UUID
 
 /**
@@ -120,6 +121,7 @@ enum class CardCutLineStyle(val labelAr: String) {
 }
 
 @Keep
+@JsonClass(generateAdapter = true)
 data class CardPrintGridSettings(
     val isCustom: Boolean = false,
     val columns: Int = 3,
@@ -196,6 +198,7 @@ enum class CardPreviewMode(val displayNameAr: String) {
  * Element center and dimensions stored as normalized ratios of the card bounds.
  */
 @Keep
+@JsonClass(generateAdapter = true)
 data class ElementLayout(
     val xRatio: Float = 0.5f,
     val yRatio: Float = 0.5f,
@@ -234,6 +237,7 @@ data class ElementLayout(
  * Card Template Definition with rich styling attributes, optional Logo, and Cloud Sync metadata.
  */
 @Keep
+@JsonClass(generateAdapter = true)
 data class CardTemplate(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "قالب بطاقة قياسي",
@@ -320,6 +324,7 @@ fun defaultElementLayout(elementKey: String): ElementLayout {
  * Individual Generated Hotspot Card
  */
 @Keep
+@JsonClass(generateAdapter = true)
 data class GeneratedCard(
     val id: String = UUID.randomUUID().toString(),
     val serialNumber: String,
@@ -338,6 +343,7 @@ data class GeneratedCard(
  * Batch of Generated Cards
  */
 @Keep
+@JsonClass(generateAdapter = true)
 data class CardBatch(
     val id: String = UUID.randomUUID().toString(),
     val batchNumber: Long,
@@ -398,6 +404,7 @@ fun createMikrotikBatchComment(profileName: String, createdAt: Long, sequence: L
  * Read dynamically from tenant package configuration (No hardcoding)
  */
 @Keep
+@JsonClass(generateAdapter = true)
 data class NetworkPlanSpec(
     val id: String = UUID.randomUUID().toString(),
     val name: String,

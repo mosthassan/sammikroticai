@@ -22,6 +22,8 @@ import com.example.data.network.DeviceStatus
 import com.example.data.network.DeviceType
 import com.example.data.network.NetworkDevice
 import com.squareup.moshi.Json
+import java.math.BigDecimal
+import java.math.RoundingMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -131,7 +133,7 @@ object DataJsonHelper {
                 val creditLimit = if (obj.has("creditLimitMinor")) {
                     obj.optLong("creditLimitMinor", 0L)
                 } else if (obj.has("balanceOwed")) {
-                    (obj.optDouble("balanceOwed", 0.0) * 100.0).roundToLong().coerceAtLeast(0L)
+                    parseJsonMajorToMinor(obj, "balanceOwed")?.coerceAtLeast(0L) ?: 0L
                 } else {
                     0L
                 }
@@ -342,20 +344,17 @@ object DataJsonHelper {
 
                     val unitPriceMinor = when {
                         itObj.has("unitPriceMinor") -> itObj.optLong("unitPriceMinor")
-                        itObj.has("net") && itObj.optDouble("net", 0.0) > 0.0 -> {
-                            val net = itObj.optDouble("net")
-                            ((net / quantity) * 100.0).roundToLong()
+                        itObj.has("net") && (parseJsonDecimal(itObj, "net") ?: BigDecimal.ZERO) > BigDecimal.ZERO -> {
+                            parseJsonTotalToUnitMinor(itObj, "net", quantity) ?: 100L
                         }
-                        itObj.has("total_after_discount") && itObj.optDouble("total_after_discount", 0.0) > 0.0 -> {
-                            val net = itObj.optDouble("total_after_discount")
-                            ((net / quantity) * 100.0).roundToLong()
+                        itObj.has("total_after_discount") && (parseJsonDecimal(itObj, "total_after_discount") ?: BigDecimal.ZERO) > BigDecimal.ZERO -> {
+                            parseJsonTotalToUnitMinor(itObj, "total_after_discount", quantity) ?: 100L
                         }
-                        itObj.has("unit_price") -> (itObj.optDouble("unit_price", 1.0) * 100.0).roundToLong()
-                        itObj.has("unitPrice") -> (itObj.optDouble("unitPrice", 1.0) * 100.0).roundToLong()
-                        itObj.has("price") -> (itObj.optDouble("price", 1.0) * 100.0).roundToLong()
-                        itObj.has("total") && itObj.optDouble("total", 0.0) > 0.0 -> {
-                            val total = itObj.optDouble("total")
-                            ((total / quantity) * 100.0).roundToLong()
+                        itObj.has("unit_price") -> parseJsonMajorToMinor(itObj, "unit_price") ?: 100L
+                        itObj.has("unitPrice") -> parseJsonMajorToMinor(itObj, "unitPrice") ?: 100L
+                        itObj.has("price") -> parseJsonMajorToMinor(itObj, "price") ?: 100L
+                        itObj.has("total") && (parseJsonDecimal(itObj, "total") ?: BigDecimal.ZERO) > BigDecimal.ZERO -> {
+                            parseJsonTotalToUnitMinor(itObj, "total", quantity) ?: 100L
                         }
                         else -> 100L
                     }.coerceAtLeast(1L)
@@ -389,18 +388,20 @@ object DataJsonHelper {
                 }
             } else {
                 // Backward compatibility: If invoice was exported as a single flat total
-                val amountDouble = if (obj.has("originalAmount") && obj.getDouble("originalAmount") > 0.0) {
-                    obj.getDouble("originalAmount")
-                } else if (obj.has("totalAmount")) {
-                    obj.getDouble("totalAmount")
-                } else if (obj.optJSONObject("summary")?.has("net_amount") == true) {
-                    obj.getJSONObject("summary").getDouble("net_amount")
-                } else if (obj.optJSONObject("summary")?.has("total_amount") == true) {
-                    obj.getJSONObject("summary").getDouble("total_amount")
-                } else {
-                    100.0
+                val summaryObj = obj.optJSONObject("summary")
+                val amountDecimal = when {
+                    obj.has("originalAmount") && (parseJsonDecimal(obj, "originalAmount") ?: BigDecimal.ZERO) > BigDecimal.ZERO ->
+                        parseJsonDecimal(obj, "originalAmount")!!
+                    obj.has("totalAmount") -> parseJsonDecimal(obj, "totalAmount") ?: BigDecimal("100")
+                    summaryObj?.has("net_amount") == true -> parseJsonDecimal(summaryObj, "net_amount") ?: BigDecimal("100")
+                    summaryObj?.has("total_amount") == true -> parseJsonDecimal(summaryObj, "total_amount") ?: BigDecimal("100")
+                    else -> BigDecimal("100")
                 }
-                val minorAmount = (amountDouble * 100.0).roundToLong().coerceAtLeast(100L)
+                val minorAmount = amountDecimal
+                    .multiply(BigDecimal(100))
+                    .setScale(0, RoundingMode.HALF_UP)
+                    .toLong()
+                    .coerceAtLeast(100L)
                 val targetType = obj.optString("targetType", "SERVICE").uppercase()
                 val isFixedAsset = targetType.contains("ASSET") || targetType.contains("أصل")
                 val accCode = if (isFixedAsset) "1501" else "5101"
@@ -566,5 +567,32 @@ object DataJsonHelper {
             root.put("sha256", data.sha256)
         }
         return root.toString(2)
+    }
+
+    private fun parseJsonDecimal(obj: JSONObject, key: String): BigDecimal? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key) ?: return null
+        val text = when (raw) {
+            is BigDecimal -> return raw
+            is Number -> raw.toString()
+            else -> raw.toString().trim().replace(",", "")
+        }
+        if (text.isBlank()) return null
+        return runCatching { BigDecimal(text) }.getOrNull()
+    }
+
+    private fun parseJsonMajorToMinor(obj: JSONObject, key: String): Long? {
+        val dec = parseJsonDecimal(obj, key) ?: return null
+        return dec.multiply(BigDecimal(100))
+            .setScale(0, RoundingMode.HALF_UP)
+            .toLong()
+    }
+
+    private fun parseJsonTotalToUnitMinor(obj: JSONObject, key: String, quantity: Int): Long? {
+        val total = parseJsonDecimal(obj, key) ?: return null
+        val qty = BigDecimal(quantity.coerceAtLeast(1))
+        return total.multiply(BigDecimal(100))
+            .divide(qty, 0, RoundingMode.HALF_UP)
+            .toLong()
     }
 }

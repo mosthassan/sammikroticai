@@ -709,7 +709,7 @@ object RouterOSCopilotExecutor {
                 output,
                 listOf("/ip/hotspot/ip-binding/print", "?=mac-address=$mac")
             )
-            val blocked = existing.filter { it["type"] == "blocked" }.ifEmpty { existing }
+            val blocked = existing.filter { it["type"] == "blocked" }
             if (blocked.isEmpty()) {
                 throw IllegalStateException("لا توجد قاعدة حظر مسجلة لعنوان الماك `$mac`.")
             }

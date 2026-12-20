@@ -357,46 +357,50 @@ fun CloudSyncSheet(
                             )
                         }
 
+                        if (com.example.BuildConfig.DEBUG) {
+                            OutlinedButton(
+                                onClick = {
+                                    customEmailInput = currentUser?.email ?: ""
+                                    showEmailEditDialog = true
+                                },
+                                modifier = Modifier.testTag("btn_switch_account"),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = "تغيير البريد",
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+
+                    if (com.example.BuildConfig.DEBUG) {
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Safe fallback button for test/debug environments without matching SHA-1
                         OutlinedButton(
                             onClick = {
                                 customEmailInput = currentUser?.email ?: ""
                                 showEmailEditDialog = true
                             },
-                            modifier = Modifier.testTag("btn_switch_account"),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("btn_dev_fallback_login"),
                             shape = RoundedCornerShape(10.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = BrandCyanPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "تغيير البريد",
-                                fontSize = 12.sp
+                                text = "دخول بديل بالبريد (بيئة التطوير / بدون SHA-1)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Safe fallback button for test/debug environments without matching SHA-1
-                    OutlinedButton(
-                        onClick = {
-                            customEmailInput = currentUser?.email ?: ""
-                            showEmailEditDialog = true
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("btn_dev_fallback_login"),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Security,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = BrandCyanPrimary
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "دخول بديل بالبريد (بيئة التطوير / بدون SHA-1)",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
@@ -1308,8 +1312,8 @@ fun CloudSyncSheet(
         }
     }
 
-    // Dialog for changing / setting custom email
-    if (showEmailEditDialog) {
+    // Dialog for changing / setting custom email (Debug builds only)
+    if (com.example.BuildConfig.DEBUG && showEmailEditDialog) {
         AlertDialog(
             onDismissRequest = { showEmailEditDialog = false },
             title = { Text("تعيين بريد المزامنة السحابية", fontWeight = FontWeight.Bold) },

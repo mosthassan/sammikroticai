@@ -328,6 +328,8 @@ class LocalLoopbackDeviceProxy(
 
             if (isSwitchingProtocols) {
                 clientOut.flush()
+                runCatching { clientSocket.soTimeout = UPGRADE_IDLE_TIMEOUT_MS }
+                runCatching { upstreamSocket.soTimeout = UPGRADE_IDLE_TIMEOUT_MS }
                 relayBidirectionalUpgrade(clientIn, clientOut, upstreamIn, upstreamOut)
                 return
             }
@@ -367,11 +369,18 @@ class LocalLoopbackDeviceProxy(
         upstreamIn: InputStream,
         upstreamOut: OutputStream
     ) {
-        val reverseTask = workerPool.submit {
-            runCatching { copyUntilEof(clientIn, upstreamOut) }
+        val reverseThread = Thread(
+            { runCatching { copyUntilEof(clientIn, upstreamOut) } },
+            "sam-loopback-ws-rev-${threadSeq.incrementAndGet()}"
+        ).apply {
+            isDaemon = true
+            start()
         }
-        runCatching { copyUntilEof(upstreamIn, clientOut) }
-        reverseTask.cancel(true)
+        try {
+            runCatching { copyUntilEof(upstreamIn, clientOut) }
+        } finally {
+            reverseThread.interrupt()
+        }
     }
 
     override fun close() {
@@ -401,6 +410,7 @@ class LocalLoopbackDeviceProxy(
         private const val CLIENT_READ_TIMEOUT_MS = 20_000
         private const val UPSTREAM_CONNECT_TIMEOUT_MS = 8_000
         private const val UPSTREAM_READ_TIMEOUT_MS = 20_000
+        private const val UPGRADE_IDLE_TIMEOUT_MS = 120_000
         private const val MAX_HEADER_BYTES = 32 * 1024
         private const val MAX_HEADER_COUNT = 128
         private val secureRandom = SecureRandom()

@@ -38,7 +38,7 @@ import org.robolectric.annotation.Config
  * 4. Local functional currency YER parity lock (1.0).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class NetworkIdentityDefaultFxPurchasesTest {
 
     private lateinit var context: Context

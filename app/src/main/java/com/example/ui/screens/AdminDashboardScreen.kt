@@ -110,26 +110,30 @@ fun AdminDashboardScreen(
     viewModel: AppViewModel,
     onNavigateBack: () -> Unit,
     onOpenTeamAccessCodes: (() -> Unit)? = null,
+    initialTab: Int = 4,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val currentUser by viewModel.currentUser.collectAsState()
     val adminRequests by viewModel.adminSubscriptionRequests.collectAsState()
     val isLoadingRequests by viewModel.isLoadingSubscriptionRequests.collectAsState()
+    val adminRequestsError by viewModel.adminSubscriptionRequestsError.collectAsState()
+    val livePendingCount by viewModel.pendingAdminSubscriptionRequestsCount.collectAsState()
     val subscriptionSettings by viewModel.subscriptionSettings.collectAsState()
     val platformStats by viewModel.platformUserStats.collectAsState()
 
-    val pendingRequestsCount = remember(adminRequests) {
-        adminRequests.count { it.status == SubscriptionRequest.STATUS_PENDING }
+    val pendingRequestsCount = remember(adminRequests, livePendingCount) {
+        maxOf(livePendingCount, adminRequests.count { it.status == SubscriptionRequest.STATUS_PENDING })
     }
 
-    // 4: Incoming Requests (Default), 5: Dynamic Payment Methods & Prices, 1: Direct Cloud Activation, 2: History, 3: Inspector, 0: Security Notice
-    var selectedTab by remember { mutableIntStateOf(4) }
+    // 4: Incoming Requests (Default), 8: Subscribers & Account Status, 5: Dynamic Payment Methods & Prices, 1: Direct Cloud Activation, 6: Resellers, 7: AI Training, 3: Inspector, 2: History, 0: Security Notice
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
+    var requestStatusFilter by remember { mutableStateOf("ALL") }
 
-    // Tab 1: Direct Cloud Activation inputs
+    // Tab 1: Direct Cloud Activation inputs (defaults to Pro Max / ENTERPRISE)
     var cloudTargetUid by remember { mutableStateOf("") }
     var cloudCustomerName by remember { mutableStateOf("") }
-    var cloudTier by remember { mutableStateOf(SubscriptionTier.PRO) }
+    var cloudTier by remember { mutableStateOf(SubscriptionTier.ENTERPRISE) }
     var cloudDurationMonths by remember { mutableIntStateOf(12) }
     var isSubmittingCloud by remember { mutableStateOf(false) }
     var cloudActionMessage by remember { mutableStateOf<String?>(null) }
@@ -263,7 +267,9 @@ fun AdminDashboardScreen(
                     selected = selectedTab == 4,
                     onClick = {
                         selectedTab = 4
-                        viewModel.loadAdminSubscriptionRequests()
+                        viewModel.loadAdminSubscriptionRequests(
+                            statusFilter = requestStatusFilter.takeUnless { it == "ALL" }
+                        )
                     },
                     label = {
                         Text(
@@ -277,6 +283,19 @@ fun AdminDashboardScreen(
                         selectedLabelColor = Color.Black
                     ),
                     modifier = Modifier.testTag("admin_tab_requests")
+                )
+                FilterChip(
+                    selected = selectedTab == 8,
+                    onClick = {
+                        selectedTab = 8
+                        viewModel.loadAdminActiveSubscribers()
+                    },
+                    label = { Text("المشتركون وحالة الحسابات", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = SemanticIncomeGreen,
+                        selectedLabelColor = Color.Black
+                    ),
+                    modifier = Modifier.testTag("admin_tab_subscribers")
                 )
                 FilterChip(
                     selected = selectedTab == 5,
@@ -361,6 +380,11 @@ fun AdminDashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 when (selectedTab) {
+                    8 -> {
+                        item {
+                            AdminSubscribersTabSection(viewModel = viewModel)
+                        }
+                    }
                     6 -> {
                         item {
                             AdminResellersTabSection(viewModel = viewModel)
@@ -376,32 +400,70 @@ fun AdminDashboardScreen(
                     // =============================================================
                     4 -> {
                         item {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text(
-                                        text = "طلبات التفعيل الواردة (Hawal/Transfer)",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFFFFD700)
-                                    )
-                                    Text(
-                                        text = "الطلبات المعلقة: $pendingRequestsCount • الإجمالي: ${adminRequests.size}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.LightGray
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = { viewModel.loadAdminSubscriptionRequests() },
-                                    border = BorderStroke(1.dp, BrandCyanPrimary),
-                                    modifier = Modifier.testTag("btn_refresh_admin_requests")
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = BrandCyanPrimary, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("تحديث", color = BrandCyanPrimary, fontSize = 12.sp)
+                                    Column {
+                                        Text(
+                                            text = "طلبات التفعيل الواردة (Hawal/Transfer)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFFFFD700)
+                                        )
+                                        Text(
+                                            text = "الطلبات المعلقة: $pendingRequestsCount • المعروضة: ${adminRequests.size}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.LightGray
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            viewModel.loadAdminSubscriptionRequests(
+                                                statusFilter = requestStatusFilter.takeUnless { it == "ALL" }
+                                            )
+                                        },
+                                        border = BorderStroke(1.dp, BrandCyanPrimary),
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("btn_refresh_admin_requests")
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = BrandCyanPrimary, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("تحديث", color = BrandCyanPrimary, fontSize = 12.sp)
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(
+                                        "ALL" to "الكل",
+                                        SubscriptionRequest.STATUS_PENDING to "معلق",
+                                        SubscriptionRequest.STATUS_APPROVED to "معتمد",
+                                        SubscriptionRequest.STATUS_REJECTED to "مرفوض"
+                                    ).forEach { (filterKey, label) ->
+                                        FilterChip(
+                                            selected = requestStatusFilter == filterKey,
+                                            onClick = {
+                                                requestStatusFilter = filterKey
+                                                viewModel.loadAdminSubscriptionRequests(
+                                                    statusFilter = filterKey.takeUnless { it == "ALL" }
+                                                )
+                                            },
+                                            label = { Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = Color(0xFFFFD700),
+                                                selectedLabelColor = Color.Black
+                                            ),
+                                            modifier = Modifier.testTag("admin_req_filter_$filterKey")
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -415,6 +477,47 @@ fun AdminDashboardScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     CircularProgressIndicator(color = BrandCyanPrimary)
+                                }
+                            }
+                        } else if (adminRequestsError != null) {
+                            item {
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("admin_requests_error_card"),
+                                    colors = CardDefaults.cardColors(containerColor = SemanticExpenseRed.copy(alpha = 0.14f)),
+                                    border = BorderStroke(1.2.dp, SemanticExpenseRed),
+                                    shape = RoundedCornerShape(14.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(18.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Text(
+                                            text = "تعذر تحميل طلبات التفعيل من السحابة",
+                                            fontWeight = FontWeight.Bold,
+                                            color = SemanticExpenseRed
+                                        )
+                                        Text(
+                                            text = adminRequestsError.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.White
+                                        )
+                                        Button(
+                                            onClick = {
+                                                viewModel.loadAdminSubscriptionRequests(
+                                                    statusFilter = requestStatusFilter.takeUnless { it == "ALL" }
+                                                )
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = SemanticExpenseRed),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("btn_retry_admin_requests")
+                                        ) {
+                                            Text("إعادة المحاولة", color = Color.White, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
                                 }
                             }
                         } else if (adminRequests.isEmpty()) {
@@ -432,7 +535,7 @@ fun AdminDashboardScreen(
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Icon(Icons.Default.Inbox, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(36.dp))
-                                        Text("لا توجد طلبات تفعيل واردة حتى الآن", fontWeight = FontWeight.Bold, color = Color.White)
+                                        Text("لا توجد طلبات مطابقة للفلتر الحالي", fontWeight = FontWeight.Bold, color = Color.White)
                                         Text(
                                             text = "عندما يرسل العملاء إيصالات التحويل اليدوي ستظهر هنا للمراجعة والاعتماد الفوري.",
                                             style = MaterialTheme.typography.bodySmall,
@@ -652,7 +755,7 @@ fun AdminDashboardScreen(
                                         color = BrandCyanPrimary
                                     )
                                     Text(
-                                        text = "كتابة وثيقة الاشتراك مباشرة في المسار users/{uid}/subscription/status لتفعيل حساب العميل تلقائياً:",
+                                        text = "أدخل البريد الإلكتروني لحساب Google للعميل (أو Firebase UID). يتم التحقق التلقائي من المعرّف، تمديد المدة تراكمياً، وإرسال إشعار فوري لهاتف العميل:",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.LightGray
                                     )
@@ -662,9 +765,12 @@ fun AdminDashboardScreen(
                                     OutlinedTextField(
                                         value = cloudTargetUid,
                                         onValueChange = { cloudTargetUid = it.trim() },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        label = { Text("معرف المستخدم في Firebase (User UID)") },
-                                        placeholder = { Text("UID المسجل في Firebase Auth") },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("input_direct_cloud_target"),
+                                        label = { Text("البريد الإلكتروني (Google) أو معرّف Firebase UID") },
+                                        placeholder = { Text("customer@gmail.com — لا تدخل بصمة الجهاز SAM-") },
+                                        singleLine = true,
                                         colors = OutlinedTextFieldDefaults.colors(
                                             focusedBorderColor = BrandCyanPrimary,
                                             focusedTextColor = Color.White,
@@ -678,7 +784,7 @@ fun AdminDashboardScreen(
                                         value = cloudCustomerName,
                                         onValueChange = { cloudCustomerName = it },
                                         modifier = Modifier.fillMaxWidth(),
-                                        label = { Text("اسم العميل / الشبكة") },
+                                        label = { Text("اسم العميل / الشبكة (اختياري)") },
                                         colors = OutlinedTextFieldDefaults.colors(
                                             focusedBorderColor = BrandCyanPrimary,
                                             focusedTextColor = Color.White,
@@ -689,15 +795,16 @@ fun AdminDashboardScreen(
                                     Spacer(modifier = Modifier.height(12.dp))
                                     Text("اختر الباقة:", style = MaterialTheme.typography.labelMedium, color = Color.White)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        listOf(SubscriptionTier.PRO, SubscriptionTier.ENTERPRISE).forEach { tierOpt ->
+                                        listOf(SubscriptionTier.ENTERPRISE, SubscriptionTier.PRO).forEach { tierOpt ->
                                             FilterChip(
                                                 selected = cloudTier == tierOpt,
                                                 onClick = { cloudTier = tierOpt },
-                                                label = { Text(tierOpt.shortBadgeAr, fontWeight = FontWeight.Bold) },
+                                                label = { Text(tierOpt.titleAr, fontWeight = FontWeight.Bold, fontSize = 11.sp) },
                                                 colors = FilterChipDefaults.filterChipColors(
                                                     selectedContainerColor = Color(0xFFFFD700),
                                                     selectedLabelColor = Color.Black
-                                                )
+                                                ),
+                                                modifier = Modifier.testTag("direct_cloud_tier_${tierOpt.name}")
                                             )
                                         }
                                     }
@@ -726,11 +833,12 @@ fun AdminDashboardScreen(
                                     Button(
                                         onClick = {
                                             if (cloudTargetUid.isBlank()) {
-                                                cloudActionMessage = "يرجى إدخال معرف المستخدم المستهدف (UID)."
+                                                cloudActionMessage = "يرجى إدخال البريد الإلكتروني لحساب Google أو معرّف Firebase UID."
                                                 isCloudError = true
                                                 return@Button
                                             }
                                             isSubmittingCloud = true
+                                            cloudActionMessage = null
                                             viewModel.setCloudSubscriptionForUser(
                                                 targetUid = cloudTargetUid,
                                                 tier = cloudTier.name,
@@ -973,7 +1081,11 @@ fun AdminDashboardScreen(
                 Button(
                     onClick = {
                         isProcessingRequestAction = true
-                        viewModel.rejectAdminSubscriptionRequest(req.id, rejectionReasonInput) { _, msg ->
+                        viewModel.rejectAdminSubscriptionRequest(
+                            requestId = req.id,
+                            reason = rejectionReasonInput,
+                            targetUserId = req.userId
+                        ) { _, msg ->
                             isProcessingRequestAction = false
                             rejectingRequest = null
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()

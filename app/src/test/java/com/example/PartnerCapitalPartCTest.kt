@@ -54,7 +54,7 @@ import java.time.LocalDate
  *     and satisfies all double-entry ledger invariants.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class PartnerCapitalPartCTest {
 
     private lateinit var db: AppDatabase

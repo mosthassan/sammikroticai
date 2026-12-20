@@ -29,7 +29,9 @@ import com.example.data.auth.UserProfile
 import com.example.data.auth.UserSession
 import com.example.data.local.AppDatabase
 import com.example.data.notifications.AppNotification
+import com.example.data.notifications.NotificationChannels
 import com.example.data.notifications.NotificationRepository
+import com.example.data.notifications.NotificationType
 import com.example.data.reseller.AppResellerRepository
 import com.example.data.reseller.ResellerIssuanceOutcome
 import com.example.data.sync.CloudBackupMeta
@@ -41,6 +43,8 @@ import com.example.data.sync.SyncState
 import com.example.data.sync.SyncStatus
 import com.example.domain.subscription.ActivationVoucher
 import com.example.domain.subscription.AdminAuthPolicy
+import com.example.domain.subscription.AdminCustomerInspectionResult
+import com.example.domain.subscription.AdminSubscriberRecord
 import com.example.domain.subscription.AppResellerProfile
 import com.example.domain.subscription.DynamicSubscriptionConfig
 import com.example.domain.subscription.PaymentMethodConfig
@@ -60,6 +64,8 @@ import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -154,8 +160,54 @@ class CloudAuthSessionViewModel(
     private val _isLoadingSubscriptionRequests = MutableStateFlow(false)
     val isLoadingSubscriptionRequests: StateFlow<Boolean> = _isLoadingSubscriptionRequests.asStateFlow()
 
+    private val _adminSubscriptionRequestsError = MutableStateFlow<String?>(null)
+    val adminSubscriptionRequestsError: StateFlow<String?> = _adminSubscriptionRequestsError.asStateFlow()
+
+    private val _pendingAdminSubscriptionRequestsCount = MutableStateFlow(0)
+    val pendingAdminSubscriptionRequestsCount: StateFlow<Int> = _pendingAdminSubscriptionRequestsCount.asStateFlow()
+
+    private val _adminActiveSubscribers = MutableStateFlow<List<AdminSubscriberRecord>>(emptyList())
+    val adminActiveSubscribers: StateFlow<List<AdminSubscriberRecord>> = _adminActiveSubscribers.asStateFlow()
+
+    private val _isLoadingActiveSubscribers = MutableStateFlow(false)
+    val isLoadingActiveSubscribers: StateFlow<Boolean> = _isLoadingActiveSubscribers.asStateFlow()
+
+    private val _adminActiveSubscribersError = MutableStateFlow<String?>(null)
+    val adminActiveSubscribersError: StateFlow<String?> = _adminActiveSubscribersError.asStateFlow()
+
+    private val _inspectedCustomer = MutableStateFlow<AdminCustomerInspectionResult?>(null)
+    val inspectedCustomer: StateFlow<AdminCustomerInspectionResult?> = _inspectedCustomer.asStateFlow()
+
+    private val _isInspectingCustomer = MutableStateFlow(false)
+    val isInspectingCustomer: StateFlow<Boolean> = _isInspectingCustomer.asStateFlow()
+
+    private val _inspectCustomerError = MutableStateFlow<String?>(null)
+    val inspectCustomerError: StateFlow<String?> = _inspectCustomerError.asStateFlow()
+
+    private var subscriptionListenerRegistration: ListenerRegistration? = null
+    private var activeSubscriptionListenerUid: String? = null
+    private var adminPendingRequestsListenerRegistration: ListenerRegistration? = null
+    private var adminPendingInitialProcessed = false
+    private val notifiedAdminRequestIds = mutableSetOf<String>()
+
+    private fun isVerifiedCloudSession(session: UserSession?): Boolean {
+        if (session == null) return false
+        val uid = session.uid.trim()
+        val email = session.email.trim()
+        if (uid.isBlank() || email.isBlank()) return false
+        if (BuildConfig.DEBUG) return true
+        if (uid.startsWith("LOCAL_", ignoreCase = true)) return false
+        val fbUser = runCatching {
+            val appCtx = getApplication<Application>()
+            if (FirebaseApp.getApps(appCtx).isNotEmpty()) FirebaseAuth.getInstance().currentUser else null
+        }.getOrNull() ?: return false
+        return fbUser.uid == uid &&
+            fbUser.email.equals(email, ignoreCase = true) &&
+            fbUser.isEmailVerified
+    }
+
     val isAdmin: StateFlow<Boolean> = currentUser.map { user ->
-        AdminAuthPolicy.isAdmin(user?.email)
+        isVerifiedCloudSession(user) && AdminAuthPolicy.isAdmin(user?.email)
     }.stateIn(workScope, SharingStarted.WhileSubscribed(5000), false)
 
     private val _platformUserStats = MutableStateFlow(PlatformUserStats())
@@ -222,20 +274,201 @@ class CloudAuthSessionViewModel(
     init {
         workScope.launch {
             currentUser.collect { session ->
-                licenseManager.currentUserEmail = session?.email
+                val verifiedSession = isVerifiedCloudSession(session)
+                licenseManager.currentUserEmail = if (verifiedSession) session?.email else null
                 val uid = session?.uid?.trim().orEmpty()
                 if (uid.isNotBlank()) {
                     notificationRepository.startRealtimeListener(uid)
+                    startSubscriptionRealtimeListener(uid)
+                    launch { syncSubscriptionFromCloud(silentIfFree = true) }
                     launch { notificationRepository.syncCurrentFcmToken(uid) }
                     launch { recordActiveUserHeartbeat(uid) }
                     launch { refreshCurrentResellerProfile(uid) }
+                    if (verifiedSession && AdminAuthPolicy.isAdmin(session?.email)) {
+                        startAdminPendingRequestsListener()
+                    } else {
+                        stopAdminPendingRequestsListener()
+                    }
                 } else {
                     notificationRepository.stopRealtimeListener()
+                    stopSubscriptionRealtimeListener()
+                    stopAdminPendingRequestsListener()
                     _currentResellerProfile.value = null
                     _resellerVouchers.value = emptyList()
+                    _adminSubscriptionRequests.value = emptyList()
+                    _adminSubscriptionRequestsError.value = null
+                    _adminActiveSubscribers.value = emptyList()
+                    _adminActiveSubscribersError.value = null
+                    _inspectedCustomer.value = null
+                    _inspectCustomerError.value = null
                 }
             }
         }
+    }
+
+    private fun resolveFirestoreInstance(): FirebaseFirestore? {
+        return try {
+            val appCtx = getApplication<Application>()
+            FirebaseInitializer.ensureInitialized(appCtx)
+            if (FirebaseApp.getApps(appCtx).isNotEmpty()) {
+                val dbIdRes = appCtx.resources.getIdentifier("firestore_database_id", "string", appCtx.packageName)
+                val dbId = if (dbIdRes != 0) runCatching { appCtx.getString(dbIdRes) }.getOrNull() else null
+                if (!dbId.isNullOrBlank() && dbId != "(default)") {
+                    FirebaseFirestore.getInstance(FirebaseApp.getInstance(), dbId)
+                } else {
+                    FirebaseFirestore.getInstance()
+                }
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w("CloudAuthSessionVM", "Firestore unavailable for realtime listener: ${e.message}")
+            null
+        }
+    }
+
+    private fun startSubscriptionRealtimeListener(uid: String) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return
+        if (activeSubscriptionListenerUid == cleanUid && subscriptionListenerRegistration != null) return
+
+        stopSubscriptionRealtimeListener()
+        val fs = resolveFirestoreInstance() ?: return
+        activeSubscriptionListenerUid = cleanUid
+
+        runCatching {
+            subscriptionListenerRegistration = fs.collection("users")
+                .document(cleanUid)
+                .collection("subscription")
+                .document("status")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        Log.w("CloudAuthSessionVM", "Subscription SnapshotListener error: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null || !snapshot.exists()) return@addSnapshotListener
+                    val data = snapshot.data ?: return@addSnapshotListener
+                    val tierStr = data["tier"]?.toString()?.trim().orEmpty()
+                    if (tierStr.isBlank()) return@addSnapshotListener
+
+                    val expiry = (data["expirationEpochMs"] as? Number)?.toLong()
+                    val name = data["customerName"]?.toString()
+                    val isActive = data["isActive"] as? Boolean
+
+                    val previousStatus = licenseManager.subscriptionStatus.value
+                    licenseManager.applyCloudSubscription(
+                        tierName = tierStr,
+                        expirationEpochMs = expiry,
+                        customerName = name,
+                        isActive = isActive
+                    )
+                    val updatedStatus = licenseManager.subscriptionStatus.value
+                    recordActiveUserHeartbeat(cleanUid)
+
+                    val newlyActivatedPaid = updatedStatus.isPro && !updatedStatus.isExpired && (
+                        !previousStatus.isPro ||
+                            previousStatus.isTempReceiptActive ||
+                            previousStatus.tier != updatedStatus.tier
+                    )
+                    if (newlyActivatedPaid) {
+                        workScope.launch {
+                            sharedUserMessage.emit("مبارك! تم تفعيل ${updatedStatus.tier.titleAr} لحسابك بنجاح.")
+                        }
+                    }
+                }
+        }.onFailure {
+            Log.w("CloudAuthSessionVM", "Failed to attach subscription listener: ${it.message}")
+        }
+    }
+
+    private fun stopSubscriptionRealtimeListener() {
+        runCatching { subscriptionListenerRegistration?.remove() }
+        subscriptionListenerRegistration = null
+        activeSubscriptionListenerUid = null
+    }
+
+    private fun startAdminPendingRequestsListener() {
+        if (adminPendingRequestsListenerRegistration != null) return
+        val fs = resolveFirestoreInstance() ?: return
+        adminPendingInitialProcessed = false
+
+        runCatching {
+            adminPendingRequestsListenerRegistration = fs.collection("subscription_requests")
+                .whereEqualTo("status", SubscriptionRequest.STATUS_PENDING)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        Log.w("CloudAuthSessionVM", "Admin pending requests listener error: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null) return@addSnapshotListener
+                    val pendingList = snapshot.documents
+                        .map { doc -> SubscriptionRequest.fromMap(doc.id, doc.data.orEmpty()) }
+                        .sortedByDescending { it.createdAtEpochMs }
+
+                    _pendingAdminSubscriptionRequestsCount.value = pendingList.size
+
+                    if (!adminPendingInitialProcessed) {
+                        adminPendingInitialProcessed = true
+                        pendingList.forEach { req ->
+                            notifiedAdminRequestIds.add(req.id)
+                        }
+                        // Notify admin on fresh launch if there are unreviewed pending requests
+                        pendingList.firstOrNull()?.let { latest ->
+                            val countSuffix = if (pendingList.size > 1) " (+${pendingList.size - 1} طلبات أخرى)" else ""
+                            workScope.launch {
+                                notificationRepository.sendNotification(
+                                    targetUid = "",
+                                    notification = AppNotification(
+                                        id = "admin_pending_req_${latest.id}",
+                                        recipientUid = currentUser.value?.uid.orEmpty(),
+                                        senderUid = latest.userId,
+                                        networkId = "",
+                                        title = "يوجد طلب تفعيل جديد بانتظار المراجعة",
+                                        body = "${latest.customerName.ifBlank { latest.userEmail }} طلب باقة ${latest.requestedTier.shortBadgeAr} (${latest.expectedAmount} ${latest.currencyCode})$countSuffix.",
+                                        type = NotificationType.SUBSCRIPTION_ALERT.name,
+                                        deepLinkTarget = NotificationChannels.DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS,
+                                        referenceId = latest.id
+                                    ),
+                                    dispatchLocallyIfSelf = true
+                                )
+                            }
+                        }
+                    } else {
+                        pendingList.forEach { req ->
+                            if (req.id !in notifiedAdminRequestIds) {
+                                notifiedAdminRequestIds.add(req.id)
+                                workScope.launch {
+                                    notificationRepository.sendNotification(
+                                        targetUid = "",
+                                        notification = AppNotification(
+                                            id = "admin_pending_req_${req.id}",
+                                            recipientUid = currentUser.value?.uid.orEmpty(),
+                                            senderUid = req.userId,
+                                            networkId = "",
+                                            title = "طلب تفعيل اشتراك جديد!",
+                                            body = "${req.customerName.ifBlank { req.userEmail }} أرسل سند تحويل لباقة ${req.requestedTier.shortBadgeAr} (${req.expectedAmount} ${req.currencyCode}).",
+                                            type = NotificationType.SUBSCRIPTION_ALERT.name,
+                                            deepLinkTarget = NotificationChannels.DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS,
+                                            referenceId = req.id
+                                        ),
+                                        dispatchLocallyIfSelf = true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+        }.onFailure {
+            Log.w("CloudAuthSessionVM", "Failed to attach admin pending requests listener: ${it.message}")
+        }
+    }
+
+    private fun stopAdminPendingRequestsListener() {
+        runCatching { adminPendingRequestsListenerRegistration?.remove() }
+        adminPendingRequestsListenerRegistration = null
+        adminPendingInitialProcessed = false
+        notifiedAdminRequestIds.clear()
+        _pendingAdminSubscriptionRequestsCount.value = 0
     }
 
     fun refreshCurrentResellerProfile(uidOverride: String? = null) {
@@ -964,6 +1197,12 @@ class CloudAuthSessionViewModel(
     }
 
     fun signInDirectly(email: String, displayName: String = "") {
+        if (!BuildConfig.DEBUG) {
+            workScope.launch {
+                sharedUserMessage.emit("يرجى تسجيل الدخول عبر حساب Google الرسمي للتحقق من الهوية.")
+            }
+            return
+        }
         val user = authManager.signInDirectly(email, displayName)
         googleAuthManager.signInDirectWithEmail(email, displayName, user.uid)
         workScope.launch {
@@ -1449,7 +1688,10 @@ class CloudAuthSessionViewModel(
         workScope.launch { sharedUserMessage.emit("تم إلغاء تفعيل الترخيص والعودة إلى الخطة المجانية.") }
     }
 
-    fun syncSubscriptionFromCloud(onComplete: (Boolean, String) -> Unit = { _, _ -> }) {
+    fun syncSubscriptionFromCloud(
+        silentIfFree: Boolean = false,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
         val user = currentUser.value
         if (user == null || user.uid.isBlank()) {
             onComplete(false, "يجب تسجيل الدخول أولاً للتحقق من الاشتراك السحابي.")
@@ -1457,21 +1699,65 @@ class CloudAuthSessionViewModel(
         }
         workScope.launch {
             try {
+                val previousStatus = licenseManager.subscriptionStatus.value
                 val data = syncManager.getCloudSubscriptionStatus(user.uid, user.email)
                 if (data != null && data["tier"] != null) {
                     val tierStr = data["tier"].toString()
                     val expiry = (data["expirationEpochMs"] as? Number)?.toLong()
                     val name = data["customerName"]?.toString()
-                    licenseManager.applyCloudSubscription(tierStr, expiry, name)
-                    val msg = "تم مزامنة الاشتراك السحابي بنجاح: $tierStr"
-                    sharedUserMessage.emit(msg)
-                    onComplete(true, msg)
-                } else {
-                    onComplete(false, "لا يوجد اشتراك نشط مسجل في السحابة لهذا الحساب.")
+                    val isActive = data["isActive"] as? Boolean
+                    licenseManager.applyCloudSubscription(
+                        tierName = tierStr,
+                        expirationEpochMs = expiry,
+                        customerName = name,
+                        isActive = isActive
+                    )
+                    val updated = licenseManager.subscriptionStatus.value
+                    recordActiveUserHeartbeat(user.uid)
+
+                    if (updated.isPro && !updated.isExpired) {
+                        val msg = "مبارك! تم تفعيل ${updated.tier.titleAr} لحسابك بنجاح."
+                        if (!silentIfFree || !previousStatus.isPro || previousStatus.isTempReceiptActive || previousStatus.tier != updated.tier) {
+                            sharedUserMessage.emit(msg)
+                        }
+                        onComplete(true, msg)
+                        return@launch
+                    }
                 }
+
+                // Fallback recovery: check if the user redeemed a Reseller Activation Voucher previously
+                val redeemedVouchers = syncManager.fetchRedeemedVouchersForUser(user.uid)
+                val now = System.currentTimeMillis()
+                val validVoucher = redeemedVouchers.firstOrNull { voucher ->
+                    val months = voucher.durationMonths.coerceAtLeast(1)
+                    val baseTime = (voucher.usedAtEpochMs ?: 0L).takeIf { it > 0L } ?: now
+                    val expiryMs = baseTime + (months.toLong() * 30L * 24L * 60L * 60L * 1000L)
+                    expiryMs > now
+                }
+                if (validVoucher != null) {
+                    val recovered = licenseManager.activateFromResellerVoucher(validVoucher)
+                    if (recovered.isSuccess) {
+                        val updated = recovered.getOrThrow()
+                        recordActiveUserHeartbeat(user.uid)
+                        val msg = "تم استعادة اشتراك كود الوكيل (${updated.tier.titleAr}) تلقائياً بنجاح."
+                        if (!silentIfFree || !previousStatus.isPro || previousStatus.tier != updated.tier) {
+                            sharedUserMessage.emit(msg)
+                        }
+                        onComplete(true, msg)
+                        return@launch
+                    }
+                }
+
+                val freeMsg = "لا يوجد اشتراك مدفوع نشط مسجل في السحابة لهذا الحساب حالياً."
+                if (!silentIfFree) {
+                    sharedUserMessage.emit(freeMsg)
+                }
+                onComplete(false, freeMsg)
             } catch (e: Exception) {
                 val err = "فشل التحقق من السحابة: ${e.message}"
-                sharedUserMessage.emit(err)
+                if (!silentIfFree) {
+                    sharedUserMessage.emit(err)
+                }
                 onComplete(false, err)
             }
         }
@@ -1479,24 +1765,91 @@ class CloudAuthSessionViewModel(
 
     fun setCloudSubscriptionForUser(
         targetUid: String,
-        tier: String = "PRO",
+        tier: String = "ENTERPRISE",
         months: Int = 12,
         customerName: String = "",
         onComplete: (Boolean, String) -> Unit = { _, _ -> }
     ) {
-        val now = System.currentTimeMillis()
-        val expiryMs = if (months > 0) now + (months.toLong() * 30L * 24L * 60L * 60L * 1000L) else null
+        val adminEmail = currentUser.value?.email.orEmpty()
         workScope.launch {
-            val success = syncManager.setCloudSubscription(targetUid, tier, expiryMs, customerName)
-            if (success) {
-                val msg = "تم تفعيل الاشتراك السحابي للمستخدم [$targetUid] بنجاح."
-                sharedUserMessage.emit(msg)
-                onComplete(true, msg)
-            } else {
-                val err = "فشل تحديث الاشتراك السحابي في Firestore."
-                sharedUserMessage.emit(err)
-                onComplete(false, err)
-            }
+            val res = syncManager.setCloudSubscriptionDetailed(
+                targetEmailOrUid = targetUid,
+                tier = tier,
+                durationMonths = months,
+                explicitExpirationEpochMs = null,
+                customerName = customerName,
+                adminEmail = adminEmail,
+                source = "DIRECT_ADMIN",
+                sendClientNotification = true
+            )
+            res.fold(
+                onSuccess = { outcome ->
+                    val extText = if (outcome.extendedFromExisting) " (تم تمديد المدة فوق اشتراكه السابق)" else ""
+                    val identityLabel = outcome.resolvedEmail.ifBlank { outcome.resolvedUid }
+                    val msg = if (outcome.isActive) {
+                        "تم تفعيل ${outcome.tier.titleAr} للحساب ($identityLabel) وإرسال إشعار فوري للعميل$extText."
+                    } else {
+                        "تم إيقاف الاشتراك وإرجاع الحساب ($identityLabel) للباقة المجانية."
+                    }
+                    loadAdminActiveSubscribers()
+                    loadPlatformUserStats()
+                    sharedUserMessage.emit(msg)
+                    onComplete(true, msg)
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "فشل تحديث الاشتراك السحابي في Firestore."
+                    sharedUserMessage.emit(msg)
+                    onComplete(false, msg)
+                }
+            )
+        }
+    }
+
+    fun suspendCloudSubscriptionForUser(
+        targetEmailOrUid: String,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        setCloudSubscriptionForUser(
+            targetUid = targetEmailOrUid,
+            tier = SubscriptionTier.FREE.name,
+            months = 0,
+            customerName = "",
+            onComplete = onComplete
+        )
+    }
+
+    fun loadAdminActiveSubscribers() {
+        workScope.launch {
+            _isLoadingActiveSubscribers.value = true
+            _adminActiveSubscribersError.value = null
+            val res = syncManager.fetchActiveCloudSubscriptions()
+            res.fold(
+                onSuccess = { list ->
+                    _adminActiveSubscribers.value = list
+                },
+                onFailure = { err ->
+                    _adminActiveSubscribersError.value = err.message ?: "تعذر تحميل قائمة المشتركين."
+                }
+            )
+            _isLoadingActiveSubscribers.value = false
+        }
+    }
+
+    fun inspectCustomerSubscription(emailOrUid: String) {
+        workScope.launch {
+            _isInspectingCustomer.value = true
+            _inspectCustomerError.value = null
+            val res = syncManager.inspectCustomerSubscription(emailOrUid)
+            res.fold(
+                onSuccess = { result ->
+                    _inspectedCustomer.value = result
+                },
+                onFailure = { err ->
+                    _inspectedCustomer.value = null
+                    _inspectCustomerError.value = err.message ?: "تعذر فحص حالة حساب العميل."
+                }
+            )
+            _isInspectingCustomer.value = false
         }
     }
 
@@ -1552,6 +1905,7 @@ class CloudAuthSessionViewModel(
         paymentMethod: PaymentMethodConfig,
         senderReference: String,
         receiptUri: Uri?,
+        stagedReceiptFilePath: String? = null,
         onComplete: (Boolean, String) -> Unit
     ) {
         val user = currentUser.value
@@ -1561,15 +1915,29 @@ class CloudAuthSessionViewModel(
         }
         workScope.launch {
             try {
-                val base64 = if (receiptUri != null) {
-                    val encRes = ReceiptImageCodec.encodeUriToBase64(getApplication(), receiptUri)
-                    if (encRes.isFailure) {
-                        onComplete(false, encRes.exceptionOrNull()?.message ?: "فشل تجهيز صورة الإيصال")
-                        return@launch
-                    }
-                    encRes.getOrThrow()
-                } else ""
+                // Guard against duplicate pending requests (prevents abusing 24h temp access)
+                if (syncManager.hasPendingSubscriptionRequest(user.uid)) {
+                    val dupMsg = "لديك طلب تفعيل قيد المراجعة حالياً. يرجى انتظار اعتماد الإدارة قبل إرسال طلب جديد."
+                    sharedUserMessage.emit(dupMsg)
+                    onComplete(false, dupMsg)
+                    return@launch
+                }
 
+                val encRes: Result<String> = when {
+                    !stagedReceiptFilePath.isNullOrBlank() ->
+                        ReceiptImageCodec.encodeStagedFileToBase64(File(stagedReceiptFilePath))
+                    receiptUri != null ->
+                        ReceiptImageCodec.encodeUriToBase64Suspend(getApplication(), receiptUri)
+                    else ->
+                        Result.failure(IllegalArgumentException("يرجى إرفاق صورة إيصال التحويل قبل الإرسال."))
+                }
+
+                if (encRes.isFailure) {
+                    val imgErr = encRes.exceptionOrNull()?.message ?: "فشل تجهيز صورة الإيصال"
+                    onComplete(false, imgErr)
+                    return@launch
+                }
+                val base64 = encRes.getOrThrow()
                 if (base64.isBlank()) {
                     onComplete(false, "يرجى إرفاق صورة إيصال التحويل قبل الإرسال.")
                     return@launch
@@ -1593,9 +1961,17 @@ class CloudAuthSessionViewModel(
 
                 val res = syncManager.submitSubscriptionRequest(req)
                 if (res.isSuccess) {
-                    licenseManager.activateTemporaryReceiptAccess(tier)
+                    ReceiptImageCodec.deleteStagedFile(stagedReceiptFilePath)
+                    val tempResult = licenseManager.tryActivateTemporaryReceiptAccess(tier)
                     refreshUserSubscriptionRequests()
-                    val msg = "تم إرسال طلبك بنجاح وتفعيل الباقة مؤقتاً لمدة 24 ساعة لحين مراجعة الإدارة."
+                    val remoteNote = if (tier == SubscriptionTier.ENTERPRISE) {
+                        " (ملاحظة: ميزة الدخول عن بُعد للراوتر تُفعَّل سحابياً فور اعتماد الإدارة لطلبك)"
+                    } else ""
+                    val msg = if (tempResult.isSuccess) {
+                        "تم إرسال طلبك بنجاح وتفعيل الباقة مؤقتاً لمدة 24 ساعة لحين مراجعة الإدارة.$remoteNote"
+                    } else {
+                        "تم إرسال طلبك بنجاح للمراجعة الإدارية وسيتم تفعيل باقتك فور الاعتماد.$remoteNote"
+                    }
                     sharedUserMessage.emit(msg)
                     onComplete(true, msg)
                 } else {
@@ -1630,15 +2006,25 @@ class CloudAuthSessionViewModel(
         }
     }
 
-    fun loadAdminSubscriptionRequests() {
+    fun loadAdminSubscriptionRequests(statusFilter: String? = null) {
         workScope.launch {
             _isLoadingSubscriptionRequests.value = true
-            val res = syncManager.fetchAllSubscriptionRequests()
-            if (res.isSuccess) {
-                _adminSubscriptionRequests.value = res.getOrDefault(emptyList())
-            } else {
-                sharedUserMessage.emit(res.exceptionOrNull()?.message ?: "تعذر جلب طلبات التفعيل")
-            }
+            _adminSubscriptionRequestsError.value = null
+            val res = syncManager.fetchAllSubscriptionRequests(statusFilter = statusFilter)
+            res.fold(
+                onSuccess = { list ->
+                    _adminSubscriptionRequests.value = list
+                    if (statusFilter.isNullOrBlank() || statusFilter.equals("ALL", ignoreCase = true)) {
+                        _pendingAdminSubscriptionRequestsCount.value =
+                            list.count { it.status == SubscriptionRequest.STATUS_PENDING }
+                    }
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "تعذر جلب طلبات التفعيل من السحابة"
+                    _adminSubscriptionRequestsError.value = errMsg
+                    sharedUserMessage.emit(errMsg)
+                }
+            )
             _isLoadingSubscriptionRequests.value = false
         }
     }
@@ -1654,7 +2040,9 @@ class CloudAuthSessionViewModel(
             val res = syncManager.approveSubscriptionRequest(request, approvedTier, durationMonths, adminEmail)
             if (res.isSuccess) {
                 loadAdminSubscriptionRequests()
-                val msg = "تم اعتماد الطلب وتفعيل باقة ${approvedTier.shortBadgeAr} للعميل بنجاح."
+                loadAdminActiveSubscribers()
+                loadPlatformUserStats()
+                val msg = "تم اعتماد الطلب وتفعيل ${approvedTier.titleAr} للعميل وإشعاره بنجاح."
                 sharedUserMessage.emit(msg)
                 onComplete(true, msg)
             } else {
@@ -1668,14 +2056,20 @@ class CloudAuthSessionViewModel(
     fun rejectAdminSubscriptionRequest(
         requestId: String,
         reason: String,
+        targetUserId: String = "",
         onComplete: (Boolean, String) -> Unit
     ) {
         val adminEmail = currentUser.value?.email ?: "admin"
         workScope.launch {
-            val res = syncManager.rejectSubscriptionRequest(requestId, reason, adminEmail)
+            val res = syncManager.rejectSubscriptionRequest(
+                requestId = requestId,
+                reason = reason,
+                adminEmail = adminEmail,
+                targetUserId = targetUserId
+            )
             if (res.isSuccess) {
                 loadAdminSubscriptionRequests()
-                val msg = "تم رفض الطلب وإشعار العميل."
+                val msg = "تم رفض الطلب وإشعار العميل فوراً."
                 sharedUserMessage.emit(msg)
                 onComplete(true, msg)
             } else {
@@ -1869,6 +2263,8 @@ class CloudAuthSessionViewModel(
         devicePullRetryJob = null
         unregisterDevicePullConnectivityCallback()
         notificationRepository.stopRealtimeListener()
+        stopSubscriptionRealtimeListener()
+        stopAdminPendingRequestsListener()
     }
 
     override fun onCleared() {

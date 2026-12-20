@@ -209,4 +209,13 @@ func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
 			t.Fatalf("expected SSTP script to contain %q, got:\n%s", needle, sstpScript)
 		}
 	}
+
+	// 7. Invalid routerId with traversal / illegal chars rejected (400 Bad Request)
+	reqBadID := httptest.NewRequest(http.MethodPost, "/v1/pair", bytes.NewBufferString(`{"routerId":"../evil","protocol":"SSTP","routerName":"Bad"}`))
+	reqBadID.Header.Set("Authorization", "Bearer tok-ent")
+	wBadID := httptest.NewRecorder()
+	srv.ServeHTTP(wBadID, reqBadID)
+	if wBadID.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid routerId, got %d (%s)", wBadID.Code, wBadID.Body.String())
+	}
 }

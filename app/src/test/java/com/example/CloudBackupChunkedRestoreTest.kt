@@ -39,7 +39,7 @@ import java.io.IOException
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class CloudBackupChunkedRestoreTest {
 
     private lateinit var context: Context

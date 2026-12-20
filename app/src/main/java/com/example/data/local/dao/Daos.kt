@@ -731,10 +731,14 @@ internal interface JournalDao {
         SELECT DISTINCT jl.partyId, jl.currency
         FROM journal_lines jl
         INNER JOIN journal_entries je ON jl.entryId = je.id
-        WHERE jl.accountCode = :accountCode AND jl.currency != 'YER' AND jl.partyId IS NOT NULL
+        WHERE jl.accountCode = :accountCode AND jl.currency != :functionalCurrency AND jl.partyId IS NOT NULL
           AND (:asOfEpochDay IS NULL OR je.entryDateEpochDay <= :asOfEpochDay)
     """)
-    suspend fun getPartiesWithForeignBalance(accountCode: String, asOfEpochDay: Long? = null): List<PartyForeignBalanceItem>
+    suspend fun getPartiesWithForeignBalance(
+        accountCode: String,
+        asOfEpochDay: Long? = null,
+        functionalCurrency: String = "YER"
+    ): List<PartyForeignBalanceItem>
 
     @Query("""
         SELECT COALESCE(SUM(jl.baseCreditMinor - jl.baseDebitMinor), 0)
@@ -1245,6 +1249,9 @@ interface TreasuryDao {
 
     @Query("SELECT * FROM treasury_accounts WHERE isActive = 1 ORDER BY name ASC")
     suspend fun getAllTreasuriesSync(): List<TreasuryAccountEntity>
+
+    @Query("SELECT * FROM treasury_accounts ORDER BY name ASC")
+    suspend fun getAllTreasuriesIncludingInactiveSync(): List<TreasuryAccountEntity>
 
     @Update
     suspend fun updateTreasury(treasury: TreasuryAccountEntity)

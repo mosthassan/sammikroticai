@@ -68,7 +68,7 @@ class RouterBackupManagerViewModel(application: Application) : AndroidViewModel(
 
     fun refreshInventory() {
         val profile = resolveActiveProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _uiState.update {
                 it.copy(
                     hasActiveRouter = false,
@@ -125,7 +125,7 @@ class RouterBackupManagerViewModel(application: Application) : AndroidViewModel(
         showSensitiveRsc: Boolean = false
     ) {
         val profile = resolveActiveProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _uiState.update { it.copy(errorMessage = "لا يوجد راوتر متصل لتنفيذ النسخ الاحتياطي.") }
             return
         }
@@ -193,7 +193,7 @@ class RouterBackupManagerViewModel(application: Application) : AndroidViewModel(
 
     fun restoreBackup(file: RouterBackupFile, password: String? = null) {
         val profile = resolveActiveProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _uiState.update { it.copy(errorMessage = "لا يوجد راوتر متصل لتنفيذ الاستعادة.") }
             return
         }
@@ -233,7 +233,7 @@ class RouterBackupManagerViewModel(application: Application) : AndroidViewModel(
 
     fun deleteBackup(file: RouterBackupFile) {
         val profile = resolveActiveProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _uiState.update { it.copy(errorMessage = "لا يوجد راوتر متصل لحذف النسخة.") }
             return
         }

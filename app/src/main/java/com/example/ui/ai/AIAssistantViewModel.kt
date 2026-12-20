@@ -188,7 +188,7 @@ class AIAssistantViewModel internal constructor(
     fun refreshLiveRouterContext(forceRefresh: Boolean = false) {
         refreshActiveRouter()
         val profile = _activeRouterProfile.value
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _liveRouterContext.value = null
             return
         }
@@ -510,7 +510,7 @@ $intro$liveSummary
 
         refreshActiveRouter()
         val profile = _activeRouterProfile.value
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             updateCommandCard(messageId) { card ->
                 card.copy(
                     executionStatus = CommandExecutionStatus.ERROR,

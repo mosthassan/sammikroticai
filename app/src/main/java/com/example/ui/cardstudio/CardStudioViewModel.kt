@@ -313,6 +313,11 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(digitalWalletSummaryDialog = null) }
     }
 
+    fun releaseSubmissionLock() {
+        submissionGuard.release()
+        _uiState.update { it.copy(isSubmissionLocked = false) }
+    }
+
     fun startNewBatch() {
         submissionGuard.resetForNewBatch()
         _uiState.update { current ->
@@ -1577,8 +1582,15 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 val updatedBatch = batches.value.firstOrNull { it.id == batch.id } ?: batch
                 val postInjectionCallback = pendingPostInjectionCallbacks.remove(batch.id) ?: onInjectedToRouter
                 val summaryConfig = pendingSummaryConfigs.remove(batch.id)
+                var handedOffToPostInjectionCallback = false
                 if (postInjectionCallback != null) {
-                    postInjectionCallback.invoke(updatedBatch, stock)
+                    handedOffToPostInjectionCallback = true
+                    try {
+                        postInjectionCallback.invoke(updatedBatch, stock)
+                    } catch (callbackErr: Exception) {
+                        handedOffToPostInjectionCallback = false
+                        throw callbackErr
+                    }
                 } else if (summaryConfig != null) {
                     _uiState.update { current ->
                         current.copy(
@@ -1608,6 +1620,20 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                         }
                     )
                 }
+                if (handedOffToPostInjectionCallback) {
+                    // Keep submissionGuard & isSubmissionLocked held until the async callback calls
+                    // showDigitalWalletSummary(...) or releaseSubmissionLock() on completion/failure.
+                    activeInjectionIds.remove(batch.id)
+                    isAnyBatchInjecting.set(false)
+                    _uiState.update {
+                        it.copy(
+                            isInjectingToRouter = false,
+                            activeInjectionBatchId = null,
+                            injectProgress = null
+                        )
+                    }
+                    return@launch
+                }
             } catch (error: Exception) {
                 pendingPostInjectionCallbacks.remove(batch.id)
                 pendingSummaryConfigs.remove(batch.id)
@@ -1616,13 +1642,16 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 _userMessage.emit("تعذر إكمال حقن الدفعة أو تحديث حالتها: ${error.message}")
             } finally {
+                val stillHoldingAsyncLock = !isAnyBatchInjecting.get() && _uiState.value.isSubmissionLocked && routerInjectionSucceeded
                 activeInjectionIds.remove(batch.id)
                 isAnyBatchInjecting.set(false)
-                submissionGuard.release()
+                if (!stillHoldingAsyncLock) {
+                    submissionGuard.release()
+                }
                 _uiState.update {
                     it.copy(
                         isInjectingToRouter = false,
-                        isSubmissionLocked = false,
+                        isSubmissionLocked = if (stillHoldingAsyncLock) true else false,
                         activeInjectionBatchId = null,
                         injectProgress = null
                     )

@@ -509,7 +509,7 @@ class WebSocketTunnelSocket(
             val sanitizedExceptionMsg = sanitizeMessage(t, "")
             val detail = when (httpCode) {
                 401, 403 -> "رفضت البوابة السحابية المصادقة ($httpCode): تحقق من تسجيل الدخول وصلاحية الحساب."
-                402 -> "يتطلب الوصول السحابي اشتراك Pro أو Cloud ساري المفعول ($httpCode)."
+                402 -> "ميزة الوصول السحابي عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط (402)."
                 404 -> "الراوتر غير مسجل أو غير متصل حالياً بالنفق السحابي (404)."
                 502, 503, 504 -> RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
                     rawError = sanitizedBody.ifBlank { sanitizedExceptionMsg },

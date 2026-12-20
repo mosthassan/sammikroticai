@@ -440,18 +440,28 @@ class AccountingViewModel(
                 val destTreasury = db.treasuryDao().getTreasuryById(destTreasuryId) ?: error("Dest not found")
 
                 if (sourceTreasury.currency == destTreasury.currency) {
-                    val rate = ExchangeRate.parity(CurrencyCode.fromString(sourceTreasury.currency))
+                    val sharedCurrency = CurrencyCode.fromString(sourceTreasury.currency)
+                    val todayEpochDay = AppClock.todayEpochDay()
+                    val rate = if (sharedCurrency == CurrencyCode.FUNCTIONAL) {
+                        ExchangeRate.parity(sharedCurrency)
+                    } else {
+                        exchangeRateResolver.resolve(
+                            currency = sharedCurrency,
+                            dateEpochDay = todayEpochDay,
+                            zone = rateZone
+                        )
+                    }
                     writer.postTreasuryTransfer(
                         sourceTreasuryId = sourceTreasuryId,
                         sourceAmountOrigMinor = sourceAmountOrigMinor,
-                        sourceCurrency = CurrencyCode.fromString(sourceTreasury.currency),
+                        sourceCurrency = sharedCurrency,
                         sourceRate = rate,
                         destTreasuryId = destTreasuryId,
                         destAmountOrigMinor = destAmountOrigMinor,
-                        destCurrency = CurrencyCode.fromString(destTreasury.currency),
+                        destCurrency = sharedCurrency,
                         destRate = rate,
-                        fiscalYear = FiscalCalendar.DEFAULT.fiscalYearOf(AppClock.todayEpochDay()),
-                        dateEpochDay = AppClock.todayEpochDay(),
+                        fiscalYear = FiscalCalendar.DEFAULT.fiscalYearOf(todayEpochDay),
+                        dateEpochDay = todayEpochDay,
                         notes = notes,
                         rateZone = rateZone,
                         rateSource = rateSource,

@@ -100,6 +100,7 @@ func (c *Checker) CheckAccess(
 	ctx context.Context,
 	uid string,
 	email string,
+	emailVerified bool,
 	rsaLicenseToken string,
 	deviceID string,
 ) Decision {
@@ -108,8 +109,8 @@ func (c *Checker) CheckAccess(
 	nowTime := c.now()
 	nowMs := nowTime.UnixMilli()
 
-	// 1. Super Admin allowlist (matches AdminAuthPolicy)
-	if isAdminEmail(cleanEmail) {
+	// 1. Super Admin allowlist (matches AdminAuthPolicy, requires verified email claim)
+	if emailVerified && isAdminEmail(cleanEmail) {
 		return Decision{
 			Allowed:   true,
 			Tier:      "ENTERPRISE",
@@ -118,11 +119,11 @@ func (c *Checker) CheckAccess(
 		}
 	}
 
-	// 2. Cryptographic RSA-2048 token passed in header (zero Firestore round-trip)
+	// 2. Cryptographic RSA-2048 token passed in header (zero Firestore round-trip).
+	// Do NOT cache under cleanUID so a device-bound token never authorizes a different device.
 	cleanToken := strings.TrimSpace(rsaLicenseToken)
 	if cleanToken != "" && c.rsaPubKey != nil {
 		if dec, ok := c.verifyRSALicense(cleanToken, deviceID, nowMs, nowTime); ok {
-			c.putCache(cleanUID, dec, c.cacheTTL, nowTime)
 			return dec
 		}
 	}

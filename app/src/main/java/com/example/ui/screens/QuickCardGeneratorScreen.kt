@@ -1814,6 +1814,9 @@ fun QuickCardGeneratorScreen(
                                     paymentMode = targetPayMode,
                                     onSuccess = { summary ->
                                         viewModel.showDigitalWalletSummary(summary, injectedBatch)
+                                    },
+                                    onError = {
+                                        viewModel.releaseSubmissionLock()
                                     }
                                 )
                             }

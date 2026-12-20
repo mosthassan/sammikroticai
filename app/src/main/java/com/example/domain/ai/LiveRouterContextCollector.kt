@@ -109,10 +109,10 @@ object LiveRouterContextCollector {
                     walledCount = 0
                 } else {
                     activeCount = runCatching {
-                        client.runApiCommand(input, output, listOf("/ip/hotspot/active/print", ".proplist=.id")).size
+                        client.runApiCommand(input, output, listOf("/ip/hotspot/active/print", "=.proplist=.id")).size
                     }.getOrDefault(0)
                     totalUsersCount = runCatching {
-                        client.runApiCommand(input, output, listOf("/ip/hotspot/user/print", ".proplist=.id")).size
+                        client.runApiCommand(input, output, listOf("/ip/hotspot/user/print", "=.proplist=.id")).size
                     }.getOrDefault(0)
                     totalUmUsersCount = runCatching {
                         val guessed = UserManagerRouterOsProtocol.detectVersion(versionRaw)
@@ -134,11 +134,11 @@ object LiveRouterContextCollector {
                         client.runApiCommand(
                             input,
                             output,
-                            listOf("/ip/hotspot/ip-binding/print", "?=type=blocked", ".proplist=.id")
+                            listOf("/ip/hotspot/ip-binding/print", "?=type=blocked", "=.proplist=.id")
                         ).size
                     }.getOrDefault(0)
                     walledCount = runCatching {
-                        client.runApiCommand(input, output, listOf("/ip/hotspot/walled-garden/print", ".proplist=.id")).size
+                        client.runApiCommand(input, output, listOf("/ip/hotspot/walled-garden/print", "=.proplist=.id")).size
                     }.getOrDefault(0)
                 }
 

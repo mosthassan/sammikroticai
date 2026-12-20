@@ -131,7 +131,7 @@ func (s *Server) authenticateAndCheckSubscription(w http.ResponseWriter, r *http
 
 	rsaLicense := strings.TrimSpace(r.Header.Get("X-Sam-License-Token"))
 	deviceID := strings.TrimSpace(r.Header.Get("X-Sam-Device-Id"))
-	dec := s.deps.Entitlement.CheckAccess(r.Context(), user.UID, user.Email, rsaLicense, deviceID)
+	dec := s.deps.Entitlement.CheckAccess(r.Context(), user.UID, user.Email, user.EmailVerified, rsaLicense, deviceID)
 	if !dec.Allowed {
 		writeJSONError(w, http.StatusPaymentRequired, dec.Reason)
 		return user, dec, false
@@ -239,8 +239,8 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	routerID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/v1/pair/"))
-	if routerID == "" || strings.Contains(routerID, "/") {
-		writeJSONError(w, http.StatusBadRequest, "missing routerId")
+	if err := registry.ValidateRouterID(routerID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -277,8 +277,8 @@ func (s *Server) handleRouterStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	routerID := strings.TrimSpace(strings.TrimSuffix(trimmed, "/status"))
-	if routerID == "" || strings.Contains(routerID, "/") {
-		writeJSONError(w, http.StatusBadRequest, "invalid routerId")
+	if err := registry.ValidateRouterID(routerID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -336,8 +336,8 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	routerID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/v1/tunnel/"))
-	if routerID == "" || strings.Contains(routerID, "/") {
-		writeJSONError(w, http.StatusBadRequest, "invalid routerId")
+	if err := registry.ValidateRouterID(routerID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 

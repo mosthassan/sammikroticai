@@ -49,7 +49,7 @@ import org.robolectric.annotation.Config
  * 24. Partner paid out-of-pocket (PARTNER_PERSONAL): Dr AP 2101, Cr Partner Current 3201, cash boxes untouched.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class ForeignTreasuryPolicyPartBTest {
 
     private lateinit var db: AppDatabase

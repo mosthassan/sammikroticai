@@ -1598,7 +1598,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
 
     suspend fun refreshNeighborsFromRouter(): Result<List<RouterNeighborDevice>> = withContext(Dispatchers.IO) {
         val profile = resolveActiveRouterProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _isRouterReachable.value = false
             return@withContext Result.failure(
                 IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر في بوابة الراوترات.")
@@ -1618,7 +1618,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
 
     suspend fun refreshArpFromRouter(): Result<List<NetworkDevice>> = withContext(Dispatchers.IO) {
         val profile = resolveActiveRouterProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _isRouterReachable.value = false
             return@withContext Result.failure(
                 IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر في بوابة الراوترات.")
@@ -1645,7 +1645,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         extraPingResponsiveIps: Set<String> = emptySet()
     ): Result<DeepDiscoverySnapshot> = withContext(Dispatchers.IO) {
         val profile = resolveActiveRouterProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _isRouterReachable.value = false
             return@withContext Result.failure(
                 IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر في بوابة الراوترات.")
@@ -1684,7 +1684,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
      */
     suspend fun runManagementSubnetPingSweep(cidr: String): Result<DeepDiscoverySnapshot> = withContext(Dispatchers.IO) {
         val profile = resolveActiveRouterProfile()
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             return@withContext Result.failure(
                 IllegalStateException("لا يوجد ملف راوتر متصل. يرجى إعداد الراوتر أولاً.")
             )
@@ -1797,7 +1797,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         profile: RouterConnectionProfile?
     ): NetworkDevice {
         val checkedTime = currentArabicTimestamp()
-        if (profile == null || profile.host.isBlank() || device.ipAddress.isBlank()) {
+        if (profile == null || !profile.isConnectable || device.ipAddress.isBlank()) {
             _isRouterReachable.value = false
             return device.copy(
                 status = DeviceStatus.OFFLINE,
@@ -1843,7 +1843,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             return@withContext PingAllSummary(0, 0, 0, 0)
         }
 
-        if (profile == null || profile.host.isBlank()) {
+        if (profile == null || !profile.isConnectable) {
             _isRouterReachable.value = false
             return@withContext PingAllSummary(
                 totalCount = currentList.size,

@@ -918,6 +918,19 @@ class RemoteAccessProvisioner(
         removeByComment(execute, "/ip/firewall/nat", setOf(COMMENT_NAT_MASQ))
         removeByComment(execute, "/ip/firewall/filter", setOf(COMMENT_FW_ALLOW, COMMENT_FW_DROP))
         removeByComment(execute, "/ip/socks/access", setOf(COMMENT_SOCKS_ALLOW, COMMENT_SOCKS_DENY))
+        runCatching {
+            val socksUsers = execute(listOf("/ip/socks/users/print"))
+            for (row in socksUsers) {
+                val id = row[".id"].orEmpty()
+                val name = row["name"].orEmpty().trim()
+                if (id.isNotBlank() && name.startsWith("sam_", ignoreCase = true)) {
+                    runCatching { execute(listOf("/ip/socks/users/remove", "=.id=$id")) }
+                }
+            }
+        }
+        runCatching {
+            execute(listOf("/ip/socks/set", "=enabled=no"))
+        }
         removeByComment(execute, "/ip/address", setOf(COMMENT_TUNNEL_ADDR))
         removeByComment(execute, "/interface/wireguard/peers", setOf(COMMENT_PEER))
 

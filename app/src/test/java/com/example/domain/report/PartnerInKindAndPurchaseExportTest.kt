@@ -29,7 +29,7 @@ import java.io.FileInputStream
 import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], shadows = [ShadowPdfDocument::class])
+@Config(sdk = [34], shadows = [ShadowPdfDocument::class])
 class PartnerInKindAndPurchaseExportTest {
 
     private lateinit var db: AppDatabase

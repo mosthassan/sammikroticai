@@ -99,3 +99,40 @@ func TestUpgradeAndMaskedBinaryEcho(t *testing.T) {
 		t.Fatalf("unexpected echo payload %q", string(got))
 	}
 }
+
+func TestReadMessage_RejectsUnmaskedClientFrame(t *testing.T) {
+	readErrCh := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, err = conn.ReadMessage(2 * time.Second)
+		readErrCh <- err
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	rawConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer rawConn.Close()
+
+	req := "GET / HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	_, _ = rawConn.Write([]byte(req))
+	br := bufio.NewReader(rawConn)
+	if _, err := http.ReadResponse(br, nil); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	// Send unmasked client binary frame (bit 7 of byte 1 is 0)
+	unmasked := []byte{0x80 | OpBinary, 0x04, 't', 'e', 's', 't'}
+	_, _ = rawConn.Write(unmasked)
+
+	err = <-readErrCh
+	if err == nil || !strings.Contains(err.Error(), "masked") {
+		t.Fatalf("expected unmasked client frame error, got %v", err)
+	}
+}

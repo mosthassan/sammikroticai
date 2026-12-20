@@ -32,7 +32,7 @@ import org.robolectric.annotation.Config
 import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class AuditDefectsFixIntegrationTest {
 
     private lateinit var db: AppDatabase

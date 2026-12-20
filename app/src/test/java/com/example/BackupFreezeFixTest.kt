@@ -37,7 +37,7 @@ import java.io.File
 import java.security.MessageDigest
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class BackupFreezeFixTest {
 
     private lateinit var context: Context

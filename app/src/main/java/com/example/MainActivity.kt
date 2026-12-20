@@ -294,6 +294,7 @@ class MainActivity : FragmentActivity() {
                 val invariantResult by appViewModel.invariantResult.collectAsState()
                 val syncState by appViewModel.syncState.collectAsState()
                 val currentUser by appViewModel.currentUser.collectAsState()
+                val isAdmin by appViewModel.isAdmin.collectAsState()
                 val activeRole by appViewModel.activeRole.collectAsState()
                 val activeAgentPermissions by appViewModel.activeAgentPermissions.collectAsState()
                 val pendingPosInboxCount by appViewModel.pendingPosInboxCount.collectAsState()
@@ -337,8 +338,34 @@ class MainActivity : FragmentActivity() {
                 }
                 var showSplashScreen by rememberSaveable { mutableStateOf(true) }
 
-                val handleNotificationDeepLink: (String) -> Unit = { target ->
+                var adminDashboardInitialTab by rememberSaveable { mutableIntStateOf(4) }
+
+                val clearAllOverlays: () -> Unit = {
+                    showCloudSyncSheet = false
+                    showSettingsScreen = false
+                    showMoreMenuSheet = false
+                    showAiAssistant = false
+                    showSubscriptionScreen = false
+                    showAdminDashboard = false
+                    showTeamAccessCodesScreen = false
+                    showPosInboxScreen = false
                     showNotificationCenter = false
+                    showResellerPortal = false
+                    showCardStudio = false
+                    showQuickCardGeneratorScreen = false
+                    showDeviceMonitorScreen = false
+                    showHotspotUsersScreen = false
+                    showSmartEngineerScreen = false
+                    showRouterTerminalScreen = false
+                    showRouterBackupManagerScreen = false
+                    showRouterLogsScreen = false
+                    showYearEndClosingScreen = false
+                    showRouterLoginScreen = false
+                    pendingAiAssistantPrompt = null
+                }
+
+                val handleNotificationDeepLink: (String) -> Unit = { target ->
+                    clearAllOverlays()
                     when (target) {
                         com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS -> {
                             posInboxInitialTab = 0
@@ -356,6 +383,14 @@ class MainActivity : FragmentActivity() {
                         }
                         com.example.data.notifications.NotificationChannels.DEEP_LINK_DEVICE_MONITOR -> {
                             showDeviceMonitorScreen = true
+                        }
+                        com.example.data.notifications.NotificationChannels.DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS -> {
+                            if (isAdmin) {
+                                adminDashboardInitialTab = 4
+                                showAdminDashboard = true
+                            } else {
+                                showNotificationCenter = true
+                            }
                         }
                         else -> {
                             showNotificationCenter = true
@@ -424,21 +459,19 @@ class MainActivity : FragmentActivity() {
 
                 val triggerAccountSwitchToSplash: () -> Unit = {
                     appViewModel.logoutAndReturnToRoleGateway {
+                        clearAllOverlays()
                         showCloudAccountMenuDialog = false
-                        showSettingsScreen = false
-                        showMoreMenuSheet = false
                         showNetworkIdentitySetupDialog = false
                         dismissedIdentitySetupForUid = null
-                        showRouterLoginScreen = false
-                        showSmartEngineerScreen = false
-                        showRouterTerminalScreen = false
-                        showRouterBackupManagerScreen = false
-                        showRouterLogsScreen = false
-                        showYearEndClosingScreen = false
-                        pendingAiAssistantPrompt = null
                         isRouterSessionLoggedIn = false
                         skipSplashAnimation = true
                         showSplashScreen = true
+                    }
+                }
+
+                LaunchedEffect(isAdmin) {
+                    if (!isAdmin) {
+                        showAdminDashboard = false
                     }
                 }
 
@@ -540,23 +573,27 @@ class MainActivity : FragmentActivity() {
                         onSwitchOrLogoutRole = triggerAccountSwitchToSplash
                     )
                 } else if (showNotificationCenter) {
+                    BackHandler { showNotificationCenter = false }
                     com.example.ui.screens.NotificationCenterScreen(
                         viewModel = appViewModel,
                         onBack = { showNotificationCenter = false },
                         onDeepLink = handleNotificationDeepLink
                     )
                 } else if (showResellerPortal) {
+                    BackHandler { showResellerPortal = false }
                     com.example.ui.screens.ResellerPortalScreen(
                         viewModel = appViewModel,
                         onBack = { showResellerPortal = false }
                     )
                 } else if (showPosInboxScreen && (activeRole == AppUserRole.NETWORK_OWNER || activeRole == AppUserRole.DISTRIBUTOR_AGENT)) {
+                    BackHandler { showPosInboxScreen = false }
                     com.example.ui.screens.PosInboxScreen(
                         viewModel = appViewModel,
                         initialTab = posInboxInitialTab,
                         onBack = { showPosInboxScreen = false }
                     )
                 } else if (showTeamAccessCodesScreen && RoleAccessPolicy.canAccessTeamAndCodesManager(activeRole)) {
+                    BackHandler { showTeamAccessCodesScreen = false }
                     TeamAccessCodesScreen(
                         viewModel = appViewModel,
                         initialTab = teamAccessCodesInitialTab,
@@ -565,9 +602,11 @@ class MainActivity : FragmentActivity() {
                             showTeamAccessCodesScreen = false
                         }
                     )
-                } else if (showAdminDashboard && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                } else if (showAdminDashboard && isAdmin && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showAdminDashboard = false }
                     com.example.ui.screens.AdminDashboardScreen(
                         viewModel = appViewModel,
+                        initialTab = adminDashboardInitialTab,
                         onNavigateBack = { showAdminDashboard = false },
                         onOpenTeamAccessCodes = {
                             showAdminDashboard = false
@@ -576,15 +615,19 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 } else if (showSubscriptionScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showSubscriptionScreen = false }
                     com.example.ui.screens.SubscriptionScreen(
                         viewModel = appViewModel,
                         onNavigateBack = { showSubscriptionScreen = false },
                         onNavigateToAdmin = {
-                            showSubscriptionScreen = false
-                            showAdminDashboard = true
+                            if (isAdmin) {
+                                showSubscriptionScreen = false
+                                showAdminDashboard = true
+                            }
                         }
                     )
                 } else if (showAiAssistant && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showAiAssistant = false }
                     AIAssistantScreen(
                         onNavigateBack = { showAiAssistant = false },
                         initialMode = aiAssistantInitialMode,
@@ -592,6 +635,7 @@ class MainActivity : FragmentActivity() {
                         onInitialPromptConsumed = { pendingAiAssistantPrompt = null }
                     )
                 } else if (showRouterTerminalScreen && RoleAccessPolicy.canAccessRouterOsTerminal(activeRole)) {
+                    BackHandler { showRouterTerminalScreen = false }
                     com.example.ui.terminal.RouterTerminalScreen(
                         onNavigateBack = { showRouterTerminalScreen = false },
                         onAnalyzeErrorWithSamAi = { sanitizedPrompt ->
@@ -602,6 +646,7 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 } else if (showCardStudio && RoleAccessPolicy.canAccessCardStudioGeneration(activeRole)) {
+                    BackHandler { showCardStudio = false }
                     com.example.ui.cardstudio.CardStudioScreen(
                         onNavigateBack = { showCardStudio = false },
                         onGenerateWithTemplate = {
@@ -610,6 +655,7 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 } else if (showQuickCardGeneratorScreen && RoleAccessPolicy.canAccessCardStudioGeneration(activeRole)) {
+                    BackHandler { showQuickCardGeneratorScreen = false }
                     val cardStudioViewModel: com.example.ui.cardstudio.CardStudioViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
                     com.example.ui.screens.QuickCardGeneratorScreen(
                         viewModel = cardStudioViewModel,
@@ -621,6 +667,7 @@ class MainActivity : FragmentActivity() {
                         appViewModel = appViewModel
                     )
                 } else if (showDeviceMonitorScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showDeviceMonitorScreen = false }
                     com.example.ui.screens.NetworkDevicesScreen(
                         networkRepository = appViewModel.networkRepository,
                         onNavigateBack = { showDeviceMonitorScreen = false },
@@ -632,17 +679,20 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 } else if (showHotspotUsersScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showHotspotUsersScreen = false }
                     com.example.ui.screens.HotspotUsersScreen(
                         viewModel = appViewModel,
                         onNavigateBack = { showHotspotUsersScreen = false },
                         initialMode = hotspotUsersInitialMode
                     )
                 } else if (showSmartEngineerScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showSmartEngineerScreen = false }
                     com.example.ui.screens.SmartEngineerScreen(
                         viewModel = appViewModel,
                         onNavigateBack = { showSmartEngineerScreen = false }
                     )
                 } else if (showRouterBackupManagerScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showRouterBackupManagerScreen = false }
                     com.example.ui.screens.RouterBackupManagerScreen(
                         onNavigateBack = { showRouterBackupManagerScreen = false },
                         onOpenRouterLogin = {
@@ -652,6 +702,7 @@ class MainActivity : FragmentActivity() {
                         networkNameHint = onboardingNetworkConfig.networkName.ifBlank { onboardingOrganization?.name }
                     )
                 } else if (showRouterLogsScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
+                    BackHandler { showRouterLogsScreen = false }
                     com.example.ui.screens.RouterLogsScreen(
                         onNavigateBack = { showRouterLogsScreen = false },
                         onOpenRouterLogin = {
@@ -666,6 +717,7 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 } else if (showYearEndClosingScreen && RoleAccessPolicy.canAccessYearEndClosing(activeRole)) {
+                    BackHandler { showYearEndClosingScreen = false }
                     com.example.ui.screens.YearEndClosingWizardScreen(
                         viewModel = appViewModel,
                         onNavigateBack = { showYearEndClosingScreen = false },
@@ -675,6 +727,7 @@ class MainActivity : FragmentActivity() {
                         }
                     )
                 } else if (showSettingsScreen) {
+                    BackHandler { showSettingsScreen = false }
                     AppSettingsScreen(
                         viewModel = appViewModel,
                         appLockManager = appLockManager,

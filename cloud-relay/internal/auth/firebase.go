@@ -90,12 +90,19 @@ type FirebaseJWTVerifier struct {
 	projectNumber string
 	httpClient    *http.Client
 
-	mu            sync.RWMutex
-	idKeys        map[string]*rsa.PublicKey
-	idKeysExpires time.Time
-	acKeys        map[string]*rsa.PublicKey
-	acKeysExpires time.Time
+	mu              sync.RWMutex
+	idKeys          map[string]*rsa.PublicKey
+	idKeysExpires   time.Time
+	idKeysLastFetch time.Time
+	acKeys          map[string]*rsa.PublicKey
+	acKeysExpires   time.Time
+	acKeysLastFetch time.Time
+
+	idRefreshMu sync.Mutex
+	acRefreshMu sync.Mutex
 }
+
+const minKeyRefreshInterval = 30 * time.Second
 
 func NewFirebaseJWTVerifier(projectID string, projectNumber string) *FirebaseJWTVerifier {
 	return &FirebaseJWTVerifier{
@@ -196,28 +203,34 @@ func (v *FirebaseJWTVerifier) VerifyAppCheck(ctx context.Context, rawToken strin
 	if !strings.HasPrefix(claims.Iss, "https://firebaseappcheck.googleapis.com/") {
 		return errors.New("app check issuer mismatch")
 	}
-	if v.projectNumber != "" {
-		expectedAud := "projects/" + v.projectNumber
-		found := false
-		for _, a := range claims.Aud {
-			if a == expectedAud || a == "projects/"+v.projectID {
-				found = true
-				break
-			}
+	if v.projectNumber == "" && v.projectID == "" {
+		return errors.New("app check verification requires FIREBASE_PROJECT_NUMBER or FIREBASE_PROJECT_ID")
+	}
+	found := false
+	for _, a := range claims.Aud {
+		if (v.projectNumber != "" && a == "projects/"+v.projectNumber) ||
+			(v.projectID != "" && a == "projects/"+v.projectID) {
+			found = true
+			break
 		}
-		if !found {
-			return errors.New("app check audience mismatch")
-		}
+	}
+	if !found {
+		return errors.New("app check audience mismatch")
 	}
 	return nil
 }
 
 func (v *FirebaseJWTVerifier) getFirebasePublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	v.mu.RLock()
-	if time.Now().Before(v.idKeysExpires) {
+	now := time.Now()
+	if now.Before(v.idKeysExpires) {
 		if key, ok := v.idKeys[kid]; ok {
 			v.mu.RUnlock()
 			return key, nil
+		}
+		if !v.idKeysLastFetch.IsZero() && now.Sub(v.idKeysLastFetch) < minKeyRefreshInterval {
+			v.mu.RUnlock()
+			return nil, fmt.Errorf("unknown firebase signing key id %q", kid)
 		}
 	}
 	v.mu.RUnlock()
@@ -236,6 +249,16 @@ func (v *FirebaseJWTVerifier) getFirebasePublicKey(ctx context.Context, kid stri
 }
 
 func (v *FirebaseJWTVerifier) refreshFirebaseKeys(ctx context.Context) error {
+	v.idRefreshMu.Lock()
+	defer v.idRefreshMu.Unlock()
+
+	v.mu.RLock()
+	recentlyFetched := !v.idKeysLastFetch.IsZero() && time.Since(v.idKeysLastFetch) < minKeyRefreshInterval
+	v.mu.RUnlock()
+	if recentlyFetched {
+		return nil
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, firebaseSecureTokenCertsURL, nil)
 	if err != nil {
 		return err
@@ -277,19 +300,42 @@ func (v *FirebaseJWTVerifier) refreshFirebaseKeys(ctx context.Context) error {
 	}
 
 	ttl := parseMaxAge(resp.Header.Get("Cache-Control"), 1*time.Hour)
+	now := time.Now()
 	v.mu.Lock()
 	v.idKeys = parsed
-	v.idKeysExpires = time.Now().Add(ttl)
+	v.idKeysExpires = now.Add(ttl)
+	v.idKeysLastFetch = now
 	v.mu.Unlock()
 	return nil
 }
 
 func (v *FirebaseJWTVerifier) getAppCheckPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	v.mu.RLock()
+	now := time.Now()
+	if now.Before(v.acKeysExpires) {
+		if key, ok := v.acKeys[kid]; ok {
+			v.mu.RUnlock()
+			return key, nil
+		}
+		if !v.acKeysLastFetch.IsZero() && now.Sub(v.acKeysLastFetch) < minKeyRefreshInterval {
+			v.mu.RUnlock()
+			return nil, fmt.Errorf("unknown app check key id %q", kid)
+		}
+	}
+	v.mu.RUnlock()
+
+	v.acRefreshMu.Lock()
+	defer v.acRefreshMu.Unlock()
+
+	v.mu.RLock()
 	if time.Now().Before(v.acKeysExpires) {
 		if key, ok := v.acKeys[kid]; ok {
 			v.mu.RUnlock()
 			return key, nil
+		}
+		if !v.acKeysLastFetch.IsZero() && time.Since(v.acKeysLastFetch) < minKeyRefreshInterval {
+			v.mu.RUnlock()
+			return nil, fmt.Errorf("unknown app check key id %q", kid)
 		}
 	}
 	v.mu.RUnlock()
@@ -334,9 +380,11 @@ func (v *FirebaseJWTVerifier) getAppCheckPublicKey(ctx context.Context, kid stri
 	}
 
 	ttl := parseMaxAge(resp.Header.Get("Cache-Control"), 1*time.Hour)
+	fetchedAt := time.Now()
 	v.mu.Lock()
 	v.acKeys = parsed
-	v.acKeysExpires = time.Now().Add(ttl)
+	v.acKeysExpires = fetchedAt.Add(ttl)
+	v.acKeysLastFetch = fetchedAt
 	v.mu.Unlock()
 
 	key, ok := parsed[kid]

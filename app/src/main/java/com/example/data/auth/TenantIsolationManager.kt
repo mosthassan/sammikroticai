@@ -56,7 +56,8 @@ object TenantIsolationManager {
         "sammikrotik_outage_watchdog_prefs",
         "sammikrotik_card_template_sync_prefs",
         "sam_ai_encrypted_prefs",
-        "sam_ai_prefs_fallback"
+        "sam_ai_prefs_fallback",
+        "sam_ai_knowledge_cache"
     )
 
     private val TENANT_JSON_FILES = listOf(
@@ -71,7 +72,9 @@ object TenantIsolationManager {
         "card_batches.json.bak",
         "card_batch_injection_state.log",
         "channel_change_history.json",
-        "channel_change_history.json.bak"
+        "channel_change_history.json.bak",
+        "pending_wallet_vouchers_queue.json",
+        "pending_voucher_transfers_queue.json"
     )
 
     private val TENANT_DIRS = listOf(
@@ -280,14 +283,27 @@ object TenantIsolationManager {
                     if (d.exists()) d.deleteRecursively()
                 }
             }
-            listOf("docs", "exports", "cards_pdf").forEach { cacheSubDir ->
+            listOf(
+                "docs",
+                "exports",
+                "cards_pdf",
+                "backups",
+                "scripts",
+                "mikrotik_scripts",
+                "receipt_staging"
+            ).forEach { cacheSubDir ->
                 runCatching {
                     val d = File(appCtx.cacheDir, cacheSubDir)
                     if (d.exists()) d.deleteRecursively()
                 }
             }
 
-            // 5. Clear all tenant-scoped SharedPreferences
+            // 5. Clear all tenant-scoped SharedPreferences & cached subscription state
+            runCatching {
+                val lm = com.example.util.LicenseManager(appCtx)
+                lm.currentUserEmail = null
+                lm.deactivateLicense()
+            }
             TENANT_PREFS_FILES.forEach { prefsName ->
                 runCatching {
                     appCtx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)

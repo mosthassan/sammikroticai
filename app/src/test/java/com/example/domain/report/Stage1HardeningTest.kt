@@ -28,7 +28,7 @@ import java.time.Instant
 import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class Stage1HardeningTest {
 
     private lateinit var db: AppDatabase

@@ -54,12 +54,14 @@ class LicenseManager(private val context: Context) {
         private const val KEY_EMERGENCY_MONTH_TAG = "emergency_month_tag"
         private const val KEY_TEMP_RECEIPT_EXPIRY_MS = "temp_receipt_expiry_ms"
         private const val KEY_TEMP_RECEIPT_TIER = "temp_receipt_tier"
+        private const val KEY_TEMP_RECEIPT_LAST_GRANTED_MS = "temp_receipt_last_granted_ms"
         private const val KEY_SPECTRUM_SCANS_USED = "free_spectrum_scans_used"
         private const val KEY_LAST_VERIFIED_EPOCH_MS = "last_verified_epoch_ms"
         private const val KEY_CACHED_SUB_SETTINGS = "cached_subscription_settings_json"
 
         private const val DAY_MS = 24L * 60L * 60L * 1000L
         private const val HOUR_MS = 60L * 60L * 1000L
+        private const val TEMP_RECEIPT_COOLDOWN_DAYS = 30L
         private const val CLOCK_SKEW_TOLERANCE_MS = 120_000L // 2 minutes
 
         // Rotated Embedded Public Key (X.509 SubjectPublicKeyInfo Base64)
@@ -470,13 +472,14 @@ class LicenseManager(private val context: Context) {
     fun applyCloudSubscription(
         tierName: String,
         expirationEpochMs: Long?,
-        customerName: String? = null
+        customerName: String? = null,
+        isActive: Boolean? = null
     ) {
         val tier = runCatching { SubscriptionTier.valueOf(tierName.trim().uppercase()) }
             .getOrDefault(SubscriptionTier.FREE)
         val (now, clockTampered) = recordVerifiedTimestamp()
 
-        if (!tier.isPaidTier) {
+        if (isActive == false || !tier.isPaidTier) {
             deactivateLicense()
             return
         }
@@ -495,6 +498,8 @@ class LicenseManager(private val context: Context) {
             .putString(KEY_TIER, tier.name)
             .putLong(KEY_EXPIRY_MS, normalizedExpiry)
             .putString(KEY_CUSTOMER_NAME, customerName ?: "")
+            .remove(KEY_TEMP_RECEIPT_EXPIRY_MS)
+            .remove(KEY_TEMP_RECEIPT_TIER)
             .apply()
 
         refreshStatus()
@@ -516,16 +521,19 @@ class LicenseManager(private val context: Context) {
                 throw IllegalArgumentException("باقة كود التفعيل غير صالحة.")
             }
             val months = voucher.durationMonths.coerceAtLeast(1)
-            val expiryMs = now + (months.toLong() * 30L * DAY_MS)
+            val baseTime = (voucher.usedAtEpochMs ?: 0L).takeIf { it > 0L } ?: now
+            val expiryMs = baseTime + (months.toLong() * 30L * DAY_MS)
             prefs.edit()
                 .putString(KEY_ACTIVATION_KEY, "VOUCHER:${voucher.voucherCode}")
                 .putString(KEY_TIER, voucher.tier.name)
                 .putLong(KEY_EXPIRY_MS, expiryMs)
-                .putLong(KEY_ISSUED_AT, now)
+                .putLong(KEY_ISSUED_AT, baseTime)
                 .putString(
                     KEY_CUSTOMER_NAME,
                     voucher.issuedByResellerName.takeIf { it.isNotBlank() }?.let { "وكيل: $it" } ?: "كود وكيل معتمد"
                 )
+                .remove(KEY_TEMP_RECEIPT_EXPIRY_MS)
+                .remove(KEY_TEMP_RECEIPT_TIER)
                 .apply()
             refreshStatus()
             _subscriptionStatus.value
@@ -582,6 +590,44 @@ class LicenseManager(private val context: Context) {
     }
 
     /**
+     * Returns true if 24-hour temporary receipt access is eligible (max once every 30 days).
+     */
+    @Synchronized
+    fun canGrantTemporaryReceiptAccess(): Boolean {
+        val (now, clockTampered) = recordVerifiedTimestamp()
+        if (clockTampered) return false
+        val lastGranted = prefs.getLong(KEY_TEMP_RECEIPT_LAST_GRANTED_MS, 0L)
+        if (lastGranted <= 0L) return true
+        return (now - lastGranted) >= (TEMP_RECEIPT_COOLDOWN_DAYS * DAY_MS)
+    }
+
+    /**
+     * Grants 24-hour instant temporary paid access upon manual transfer receipt submission,
+     * strictly enforcing the 30-day cooldown guard to prevent infinite free renewals.
+     */
+    @Synchronized
+    fun tryActivateTemporaryReceiptAccess(
+        requestedTier: SubscriptionTier = SubscriptionTier.PRO
+    ): Result<SubscriptionStatus> {
+        val (now, clockTampered) = recordVerifiedTimestamp()
+        if (clockTampered) {
+            return Result.failure(
+                SecurityException("تم رصد تعديل في تاريخ الجهاز. يرجى ضبط الوقت التلقائي ثم إعادة المحاولة.")
+            )
+        }
+        val lastGranted = prefs.getLong(KEY_TEMP_RECEIPT_LAST_GRANTED_MS, 0L)
+        val cooldownMs = TEMP_RECEIPT_COOLDOWN_DAYS * DAY_MS
+        if (lastGranted > 0L && (now - lastGranted) < cooldownMs) {
+            val remainingDays = (((cooldownMs - (now - lastGranted)) + DAY_MS - 1L) / DAY_MS).coerceAtLeast(1L)
+            return Result.failure(
+                IllegalStateException("تم استخدام التفعيل المؤقت (24 ساعة) مؤخراً. يمكنك التقديم مرة أخرى خلال $remainingDays يوم، وسيتم اعتماد طلبك فور مراجعة الإدارة.")
+            )
+        }
+        val status = activateTemporaryReceiptAccess(requestedTier)
+        return Result.success(status)
+    }
+
+    /**
      * Grants 24-hour instant temporary paid access upon manual transfer receipt submission.
      */
     @Synchronized
@@ -592,6 +638,7 @@ class LicenseManager(private val context: Context) {
         prefs.edit()
             .putLong(KEY_TEMP_RECEIPT_EXPIRY_MS, tempEnd)
             .putString(KEY_TEMP_RECEIPT_TIER, targetTier.name)
+            .putLong(KEY_TEMP_RECEIPT_LAST_GRANTED_MS, now)
             .apply()
         refreshStatus()
         return _subscriptionStatus.value

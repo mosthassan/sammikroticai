@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -25,7 +26,17 @@ const (
 var (
 	ErrRouterNotFound = errors.New("router not found")
 	ErrForbidden      = errors.New("router does not belong to authenticated user")
+	ErrInvalidRouter  = errors.New("invalid routerId (must match [A-Za-z0-9_-]{3,64})")
+	validRouterIDRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{3,64}$`)
 )
+
+func ValidateRouterID(routerID string) error {
+	clean := strings.TrimSpace(routerID)
+	if !validRouterIDRe.MatchString(clean) {
+		return ErrInvalidRouter
+	}
+	return nil
+}
 
 type RouterRecord struct {
 	RouterID            string `json:"routerId"`
@@ -293,25 +304,29 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 	routerID := strings.TrimSpace(input.RouterID)
 	if routerID == "" {
 		routerID = "rtr_" + randomHex(8)
+	} else if err := ValidateRouterID(routerID); err != nil {
+		return RouterRecord{}, err
 	}
 
 	nowMs := time.Now().UnixMilli()
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	existing, exists := s.routers[routerID]
 	if exists && existing.OwnerUID != owner {
+		s.mu.Unlock()
 		return RouterRecord{}, ErrForbidden
 	}
 
 	tunnelIP := existing.TunnelIP
+	allocatedNewIP := false
 	if tunnelIP == "" {
 		allocated, err := s.allocateTunnelIPLocked(routerID)
 		if err != nil {
+			s.mu.Unlock()
 			return RouterRecord{}, err
 		}
 		tunnelIP = allocated
+		allocatedNewIP = true
 	}
 
 	socksPort := input.SocksPort
@@ -359,26 +374,44 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 		CreatedAtEpochMs:    createdAt,
 		UpdatedAtEpochMs:    nowMs,
 	}
+	s.mu.Unlock()
 
-	if err := s.provisioner.ApplyPeer(ctx, rec); err != nil {
+	provCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	if err := s.provisioner.ApplyPeer(provCtx, rec); err != nil {
+		if allocatedNewIP {
+			s.mu.Lock()
+			if s.usedIPs[tunnelIP] == routerID {
+				delete(s.usedIPs, tunnelIP)
+			}
+			s.mu.Unlock()
+		}
 		return RouterRecord{}, err
 	}
 	if exists && existing.Protocol == ProtocolWireGuard && existing.WGPublicKey != "" &&
 		(rec.Protocol != ProtocolWireGuard || rec.WGPublicKey != existing.WGPublicKey) {
-		_ = s.provisioner.RemovePeer(ctx, existing)
+		_ = s.provisioner.RemovePeer(provCtx, existing)
 	}
 
+	s.mu.Lock()
 	s.routers[routerID] = rec
 	s.usedIPs[tunnelIP] = routerID
-	if err := s.saveToDiskLocked(); err != nil {
-		return RouterRecord{}, err
-	}
-	if proto == ProtocolSSTP {
-		all := make([]RouterRecord, 0, len(s.routers))
+	saveErr := s.saveToDiskLocked()
+	var sstpSnapshot []RouterRecord
+	if saveErr == nil && proto == ProtocolSSTP {
+		sstpSnapshot = make([]RouterRecord, 0, len(s.routers))
 		for _, item := range s.routers {
-			all = append(all, item)
+			sstpSnapshot = append(sstpSnapshot, item)
 		}
-		if err := s.provisioner.SyncAll(ctx, all); err != nil {
+	}
+	s.mu.Unlock()
+
+	if saveErr != nil {
+		return RouterRecord{}, saveErr
+	}
+	if len(sstpSnapshot) > 0 {
+		if err := s.provisioner.SyncAll(provCtx, sstpSnapshot); err != nil {
 			return RouterRecord{}, err
 		}
 	}
@@ -388,11 +421,13 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 func (s *Store) UnpairRouter(ctx context.Context, routerID, ownerUID string) error {
 	cleanID := strings.TrimSpace(routerID)
 	cleanOwner := strings.TrimSpace(ownerUID)
+	if err := ValidateRouterID(cleanID); err != nil {
+		return err
+	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.mu.RLock()
 	rec, ok := s.routers[cleanID]
+	s.mu.RUnlock()
 	if !ok {
 		return ErrRouterNotFound
 	}
@@ -400,21 +435,40 @@ func (s *Store) UnpairRouter(ctx context.Context, routerID, ownerUID string) err
 		return ErrForbidden
 	}
 
-	if err := s.provisioner.RemovePeer(ctx, rec); err != nil {
+	provCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	if err := s.provisioner.RemovePeer(provCtx, rec); err != nil {
 		return err
+	}
+
+	s.mu.Lock()
+	cur, stillExists := s.routers[cleanID]
+	if !stillExists {
+		s.mu.Unlock()
+		return ErrRouterNotFound
+	}
+	if cur.OwnerUID != cleanOwner {
+		s.mu.Unlock()
+		return ErrForbidden
 	}
 	delete(s.routers, cleanID)
-	delete(s.usedIPs, rec.TunnelIP)
-
-	if err := s.saveToDiskLocked(); err != nil {
-		return err
-	}
-	if rec.Protocol == ProtocolSSTP {
-		all := make([]RouterRecord, 0, len(s.routers))
+	delete(s.usedIPs, cur.TunnelIP)
+	saveErr := s.saveToDiskLocked()
+	var sstpSnapshot []RouterRecord
+	if saveErr == nil && cur.Protocol == ProtocolSSTP {
+		sstpSnapshot = make([]RouterRecord, 0, len(s.routers))
 		for _, item := range s.routers {
-			all = append(all, item)
+			sstpSnapshot = append(sstpSnapshot, item)
 		}
-		_ = s.provisioner.SyncAll(ctx, all)
+	}
+	s.mu.Unlock()
+
+	if saveErr != nil {
+		return saveErr
+	}
+	if cur.Protocol == ProtocolSSTP {
+		_ = s.provisioner.SyncAll(provCtx, sstpSnapshot)
 	}
 	return nil
 }

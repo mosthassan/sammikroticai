@@ -69,7 +69,7 @@ import java.time.LocalDate
  *     reversal entry, restores previous book balance, and satisfies all ledger invariants.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class ForeignRevaluationPartDTest {
 
     private lateinit var db: AppDatabase

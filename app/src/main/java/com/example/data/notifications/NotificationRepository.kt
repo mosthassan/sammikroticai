@@ -359,8 +359,8 @@ class NotificationRepository(private val context: Context) {
     }
 
     suspend fun markAllAsRead(uid: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val unreadIds = _notifications.value.filter { !it.isRead }.map { it.id }
-        if (unreadIds.isEmpty()) return@withContext Result.success(Unit)
+        val unreadNotifications = _notifications.value.filter { !it.isRead }
+        if (unreadNotifications.isEmpty()) return@withContext Result.success(Unit)
 
         val updated = _notifications.value.map { it.copy(isRead = true) }
         saveCachedNotifications(updated)
@@ -369,16 +369,50 @@ class NotificationRepository(private val context: Context) {
         val cleanUid = uid.trim()
         if (db == null || cleanUid.isBlank()) return@withContext Result.success(Unit)
 
-        return@withContext try {
-            val batch = db.batch()
-            unreadIds.forEach { id ->
-                val ref = db.collection("users")
-                    .document(cleanUid)
-                    .collection("notifications")
-                    .document(id)
-                batch.update(ref, "isRead", true)
+        // Exclude local-only alerts that were never written to Firestore
+        val cloudUnreadIds = unreadNotifications
+            .filter { notif ->
+                notif.id.isNotBlank() &&
+                    notif.recipientUid.isNotBlank() &&
+                    !notif.id.startsWith("local_") &&
+                    !notif.id.startsWith("outage_") &&
+                    !notif.id.startsWith("low_stock_") &&
+                    !notif.id.startsWith("watchdog_")
             }
-            batch.commit().await()
+            .map { it.id }
+            .distinct()
+        if (cloudUnreadIds.isEmpty()) return@withContext Result.success(Unit)
+
+        return@withContext try {
+            cloudUnreadIds.chunked(400).forEach { chunk ->
+                try {
+                    val batch = db.batch()
+                    chunk.forEach { id ->
+                        val ref = db.collection("users")
+                            .document(cleanUid)
+                            .collection("notifications")
+                            .document(id)
+                        batch.update(ref, "isRead", true)
+                    }
+                    batch.commit().await()
+                } catch (batchErr: com.google.firebase.firestore.FirebaseFirestoreException) {
+                    if (batchErr.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND) {
+                        // One or more cached IDs do not exist in Firestore; update existing docs individually
+                        chunk.forEach { id ->
+                            runCatching {
+                                db.collection("users")
+                                    .document(cleanUid)
+                                    .collection("notifications")
+                                    .document(id)
+                                    .update("isRead", true)
+                                    .await()
+                            }
+                        }
+                    } else {
+                        throw batchErr
+                    }
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

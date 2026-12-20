@@ -532,11 +532,16 @@ class AppResellerRepository(context: Context) {
         salePriceSar: Long,
         directDeviceId: String? = null
     ): Result<ResellerIssuanceOutcome> = withContext(Dispatchers.IO) {
-        val db = firestore ?: return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
         val cleanUid = resellerUid.trim()
         if (cleanUid.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("معرف الوكيل غير صالح."))
         }
+        if (!directDeviceId.isNullOrBlank()) {
+            return@withContext Result.failure(
+                UnsupportedOperationException("التفعيل المباشر بمعرف الجهاز موقوف حالياً لضمان ربط الاشتراك بحساب العميل السحابي. يرجى إصدار كود تفعيل مكوّن من 12 خانة.")
+            )
+        }
+        val db = firestore ?: return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
         return@withContext try {
             val resellerRef = db.collection(COLLECTION_RESELLERS).document(cleanUid)
             val generatedCode = ActivationVoucherCodeGenerator.generate12CharCode()

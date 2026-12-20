@@ -42,7 +42,7 @@ import java.io.File
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class Stage2CloudAndRulesTest {
 
     private val testPassphrase = "test-passphrase-123"
@@ -620,7 +620,11 @@ class Stage2CloudAndRulesTest {
             deviceDao = networkRepository,
             firestoreAdapter = adapter
         )
-        val result = syncManager.syncPush(testUid, testEmail)
+        val result = syncManager.syncPush(
+            uid = testUid,
+            userEmail = testEmail,
+            allowAccountKeyFallbackOnMissingPassphrase = false
+        )
         assertTrue("Push must fail without a passphrase when encryption is enabled", result.isFailure)
         assertTrue(
             "Failure must request a passphrase: ${result.exceptionOrNull()?.message}",

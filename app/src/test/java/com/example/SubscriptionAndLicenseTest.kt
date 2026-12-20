@@ -26,7 +26,7 @@ import java.security.Signature
 import java.security.spec.PKCS8EncodedKeySpec
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class SubscriptionAndLicenseTest {
 
     private lateinit var context: Context

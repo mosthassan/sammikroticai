@@ -206,7 +206,7 @@ object DeviceOutageWatchdog {
                     ?: profilesRepo.profiles.value.firstOrNull { it.isDefault }
                     ?: profilesRepo.profiles.value.firstOrNull()
 
-                if (profile == null || profile.host.isBlank()) {
+                if (profile == null || !profile.isConnectable) {
                     return@withLock finishWithError(
                         prefs = prefs,
                         message = "لا يوجد ملف راوتر متصل حالياً لإجراء فحص الأجهزة."

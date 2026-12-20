@@ -143,6 +143,7 @@ fun AppSettingsScreen(
     val currentUser by viewModel.currentUser.collectAsState()
     val activeRole by viewModel.activeRole.collectAsState()
     val isAdmin by viewModel.isAdmin.collectAsState()
+    val pendingAdminRequestsCount by viewModel.pendingAdminSubscriptionRequestsCount.collectAsState()
     val currentResellerProfile by viewModel.currentResellerProfile.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
@@ -409,9 +410,15 @@ fun AppSettingsScreen(
                                 HorizontalDivider(color = CyberBorder.copy(alpha = 0.6f))
                                 SettingsRowItem(
                                     title = "لوحة تحكم المسؤول (Super Admin)",
-                                    subtitle = "إدارة المنصة والوكلاء وتدريب سام الذكي",
+                                    subtitle = if (pendingAdminRequestsCount > 0) {
+                                        "لديك $pendingAdminRequestsCount طلب تفعيل اشتراك بانتظار المراجعة"
+                                    } else {
+                                        "إدارة المنصة والوكلاء وتدريب سام الذكي"
+                                    },
                                     icon = Icons.Default.AdminPanelSettings,
                                     iconTint = Color(0xFFFFD700),
+                                    badgeText = if (pendingAdminRequestsCount > 0) "$pendingAdminRequestsCount معلق" else null,
+                                    badgeColor = SemanticWarningAmber,
                                     onClick = onOpenAdminDashboard,
                                     testTag = "settings_row_admin_dashboard"
                                 )

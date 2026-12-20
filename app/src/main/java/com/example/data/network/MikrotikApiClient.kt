@@ -1627,37 +1627,58 @@ class MikrotikApiClient(
 
         val responsive = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val completed = java.util.concurrent.atomic.AtomicInteger(0)
-        val semaphore = kotlinx.coroutines.sync.Semaphore(permits = 6)
+        val abortedByCpu = java.util.concurrent.atomic.AtomicBoolean(false)
+        val batches = safeTargets.chunked(16)
+        val batchQueue = java.util.concurrent.ConcurrentLinkedQueue(batches)
+        val workerCount = minOf(2, batches.size)
 
         try {
             coroutineScope {
-                val jobs = safeTargets.map { ip ->
+                val workers = (0 until workerCount).map {
                     async {
-                        currentCoroutineContext().ensureActive()
-                        semaphore.acquire()
-                        try {
+                        while (true) {
                             currentCoroutineContext().ensureActive()
-                            val pingRes = runCatching {
-                                withAuthenticatedApiSocket(readTimeoutMs = 4_500) { inStream, outStream ->
-                                    val rows = executeCommand(
-                                        inStream,
-                                        outStream,
-                                        listOf("/ping", "=address=$ip", "=count=1")
-                                    )
-                                    parsePingSentences(ip, rows, 1)
+                            if (abortedByCpu.get()) break
+                            val batch = batchQueue.poll() ?: break
+
+                            val batchSucceeded = runCatching {
+                                withAuthenticatedApiSocket(readTimeoutMs = 8_000) { iStream, oStream ->
+                                    val midCpu = runCatching {
+                                        executeCommand(iStream, oStream, listOf("/system/resource/print"))
+                                            .firstOrNull()?.get("cpu-load")?.trim()?.toIntOrNull()
+                                    }.getOrNull()
+                                    if (midCpu != null && midCpu > 85) {
+                                        abortedByCpu.set(true)
+                                        return@withAuthenticatedApiSocket
+                                    }
+                                    for (ip in batch) {
+                                        if (!isActive || abortedByCpu.get()) break
+                                        val pingRes = runCatching {
+                                            val rows = executeCommand(
+                                                iStream,
+                                                oStream,
+                                                listOf("/ping", "=address=$ip", "=count=1")
+                                            )
+                                            parsePingSentences(ip, rows, 1)
+                                        }.getOrNull()
+                                        if (pingRes != null && pingRes.receivedCount > 0) {
+                                            responsive.add(ip)
+                                        }
+                                        val done = completed.incrementAndGet()
+                                        onProgress(done, safeTargets.size)
+                                    }
                                 }
-                            }.getOrNull()
-                            if (pingRes != null && pingRes.receivedCount > 0) {
-                                responsive.add(ip)
+                            }.isSuccess
+
+                            if (!batchSucceeded && !abortedByCpu.get()) {
+                                // Account for any uncounted IPs in a failed socket batch
+                                val done = completed.addAndGet(batch.size).coerceAtMost(safeTargets.size)
+                                onProgress(done, safeTargets.size)
                             }
-                        } finally {
-                            semaphore.release()
-                            val done = completed.incrementAndGet()
-                            onProgress(done, safeTargets.size)
                         }
                     }
                 }
-                jobs.forEach { it.await() }
+                workers.forEach { it.await() }
             }
             Result.success(responsive.toSet())
         } catch (ce: CancellationException) {
@@ -3358,18 +3379,20 @@ class MikrotikApiClient(
                         )
                     }
                 } else {
-                    val v7HideSensitive = runCatching {
-                        executeCommand(
-                            inStream,
-                            outStream,
-                            listOf("/export", "=file=$targetPathNoExt")
-                        )
-                    }
-                    if (v7HideSensitive.isFailure) {
+                    // Try RouterOS v6 explicit hide-sensitive first so v6 never silently exports plaintext secrets;
+                    // RouterOS v7 rejects unknown =hide-sensitive= fast and defaults /export to hiding sensitive values.
+                    val v6HideSensitive = runCatching {
                         executeCommand(
                             inStream,
                             outStream,
                             listOf("/export", "=file=$targetPathNoExt", "=hide-sensitive=")
+                        )
+                    }
+                    if (v6HideSensitive.isFailure) {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/export", "=file=$targetPathNoExt")
                         )
                     }
                 }

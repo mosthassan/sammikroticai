@@ -99,8 +99,6 @@ fun ResellerPortalScreen(
     val subscriptionConfig by viewModel.subscriptionSettings.collectAsState()
 
     var selectedQuotaKey by rememberSaveable { mutableStateOf(ResellerQuotaKey.PRO_1Y) }
-    var isDirectDeviceMode by rememberSaveable { mutableStateOf(false) }
-    var directDeviceIdInput by rememberSaveable { mutableStateOf("") }
     var isIssuing by remember { mutableStateOf(false) }
     var lastIssuedVoucher by remember { mutableStateOf<ActivationVoucher?>(null) }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
@@ -366,59 +364,31 @@ fun ResellerPortalScreen(
                             color = Color.White
                         )
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Surface(
+                            color = BrandCyanPrimary.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.4f))
                         ) {
-                            FilterChip(
-                                selected = !isDirectDeviceMode,
-                                onClick = { isDirectDeviceMode = false },
-                                label = { Text("توليد كود 12 خانة", fontWeight = FontWeight.Bold) },
-                                leadingIcon = {
-                                    Icon(Icons.Default.ConfirmationNumber, contentDescription = null, modifier = Modifier.size(16.dp))
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BrandCyanPrimary,
-                                    selectedLabelColor = Color.Black
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("reseller_mode_voucher")
-                            )
-                            FilterChip(
-                                selected = isDirectDeviceMode,
-                                onClick = { isDirectDeviceMode = true },
-                                label = { Text("تفعيل مباشر لجهاز", fontWeight = FontWeight.Bold) },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(16.dp))
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Color(0xFFFFD700),
-                                    selectedLabelColor = Color.Black
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("reseller_mode_direct")
-                            )
-                        }
-
-                        if (isDirectDeviceMode) {
-                            OutlinedTextField(
-                                value = directDeviceIdInput,
-                                onValueChange = { directDeviceIdInput = it },
-                                label = { Text("معرف جهاز العميل (Hardware Device ID)") },
-                                placeholder = { Text("SAM-XXXX-XXXX-XXXX") },
-                                singleLine = true,
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("reseller_direct_device_input"),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = Color(0xFFFFD700),
-                                    unfocusedBorderColor = Color.Gray,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ConfirmationNumber,
+                                    contentDescription = null,
+                                    tint = BrandCyanPrimary,
+                                    modifier = Modifier.size(18.dp)
                                 )
-                            )
+                                Text(
+                                    text = "إصدار كود تفعيل فوري مكوّن من 12 خانة — يُرسل للعميل لتفعيل اشتراكه سحابياً ومزامنته مباشرة.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White,
+                                    modifier = Modifier.testTag("reseller_mode_voucher")
+                                )
+                            }
                         }
 
                         Surface(
@@ -441,28 +411,18 @@ fun ResellerPortalScreen(
                         val hasQuota = profile.quotaFor(selectedQuotaKey) >= 1
                         Button(
                             onClick = {
-                                if (isDirectDeviceMode && directDeviceIdInput.trim().isBlank()) {
-                                    isFeedbackError = true
-                                    feedbackMessage = "يرجى إدخال معرف جهاز العميل (Hardware Device ID) أولاً."
-                                    return@Button
-                                }
                                 isIssuing = true
                                 feedbackMessage = null
                                 viewModel.issueResellerVoucher(
                                     quotaKey = selectedQuotaKey,
-                                    directDeviceId = if (isDirectDeviceMode) directDeviceIdInput.trim() else null
+                                    directDeviceId = null
                                 ) { result ->
                                     isIssuing = false
                                     result.fold(
                                         onSuccess = { outcome ->
                                             lastIssuedVoucher = outcome.voucher
                                             isFeedbackError = false
-                                            feedbackMessage = if (isDirectDeviceMode) {
-                                                "تم تسجيل التفعيل المباشر للجهاز بنجاح وخصم 1 من الحصة."
-                                            } else {
-                                                "تم توليد كود التفعيل بنجاح وخصم 1 من الحصة."
-                                            }
-                                            directDeviceIdInput = ""
+                                            feedbackMessage = "تم توليد كود التفعيل بنجاح وخصم 1 من الحصة."
                                         },
                                         onFailure = { err ->
                                             isFeedbackError = true
@@ -484,7 +444,6 @@ fun ResellerPortalScreen(
                             } else {
                                 Text(
                                     text = if (!hasQuota) "الرصيد غير كافٍ لهذه الباقة"
-                                    else if (isDirectDeviceMode) "تفعيل مباشر للعميل الآن"
                                     else "توليد كود تفعيل (12 خانة)",
                                     color = Color.Black,
                                     fontWeight = FontWeight.ExtraBold

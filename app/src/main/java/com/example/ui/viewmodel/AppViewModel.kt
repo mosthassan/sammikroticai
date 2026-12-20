@@ -431,6 +431,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val userSubscriptionRequests: StateFlow<List<SubscriptionRequest>> get() = cloudAuthViewModel.userSubscriptionRequests
     val adminSubscriptionRequests: StateFlow<List<SubscriptionRequest>> get() = cloudAuthViewModel.adminSubscriptionRequests
     val isLoadingSubscriptionRequests: StateFlow<Boolean> get() = cloudAuthViewModel.isLoadingSubscriptionRequests
+    val adminSubscriptionRequestsError: StateFlow<String?> get() = cloudAuthViewModel.adminSubscriptionRequestsError
+    val pendingAdminSubscriptionRequestsCount: StateFlow<Int> get() = cloudAuthViewModel.pendingAdminSubscriptionRequestsCount
+    val adminActiveSubscribers: StateFlow<List<com.example.domain.subscription.AdminSubscriberRecord>> get() = cloudAuthViewModel.adminActiveSubscribers
+    val isLoadingActiveSubscribers: StateFlow<Boolean> get() = cloudAuthViewModel.isLoadingActiveSubscribers
+    val adminActiveSubscribersError: StateFlow<String?> get() = cloudAuthViewModel.adminActiveSubscribersError
+    val inspectedCustomer: StateFlow<com.example.domain.subscription.AdminCustomerInspectionResult?> get() = cloudAuthViewModel.inspectedCustomer
+    val isInspectingCustomer: StateFlow<Boolean> get() = cloudAuthViewModel.isInspectingCustomer
+    val inspectCustomerError: StateFlow<String?> get() = cloudAuthViewModel.inspectCustomerError
     val isAdmin: StateFlow<Boolean> get() = cloudAuthViewModel.isAdmin
     val platformUserStats: StateFlow<PlatformUserStats> get() = cloudAuthViewModel.platformUserStats
     val currentResellerProfile: StateFlow<AppResellerProfile?> get() = cloudAuthViewModel.currentResellerProfile
@@ -824,24 +832,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun activateLicenseKey(token: String, onResult: (Result<SubscriptionStatus>) -> Unit = {}) =
         cloudAuthViewModel.activateLicenseKey(token, onResult)
     fun deactivateLicense() = cloudAuthViewModel.deactivateLicense()
-    fun syncSubscriptionFromCloud(onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
-        cloudAuthViewModel.syncSubscriptionFromCloud(onComplete)
-    fun setCloudSubscriptionForUser(targetUid: String, tier: String = "PRO", months: Int = 12, customerName: String = "", onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
+    fun syncSubscriptionFromCloud(silentIfFree: Boolean = false, onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
+        cloudAuthViewModel.syncSubscriptionFromCloud(silentIfFree, onComplete)
+    fun setCloudSubscriptionForUser(targetUid: String, tier: String = "ENTERPRISE", months: Int = 12, customerName: String = "", onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
         cloudAuthViewModel.setCloudSubscriptionForUser(targetUid, tier, months, customerName, onComplete)
+    fun suspendCloudSubscriptionForUser(targetEmailOrUid: String, onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
+        cloudAuthViewModel.suspendCloudSubscriptionForUser(targetEmailOrUid, onComplete)
+    fun loadAdminActiveSubscribers() = cloudAuthViewModel.loadAdminActiveSubscribers()
+    fun inspectCustomerSubscription(emailOrUid: String) = cloudAuthViewModel.inspectCustomerSubscription(emailOrUid)
     fun startProTrial(onComplete: (Boolean, String) -> Unit = { _, _ -> }) = cloudAuthViewModel.startProTrial(onComplete)
     fun activateEmergencyInvoiceExtension(onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
         cloudAuthViewModel.activateEmergencyInvoiceExtension(onComplete)
     fun refreshDynamicSubscriptionSettings() = cloudAuthViewModel.refreshDynamicSubscriptionSettings()
     fun refreshUserSubscriptionRequests() = cloudAuthViewModel.refreshUserSubscriptionRequests()
-    fun submitManualTransferRequest(tier: SubscriptionTier, durationMonths: Int, currency: PricingCurrency, expectedAmount: Long, paymentMethod: PaymentMethodConfig, senderReference: String, receiptUri: Uri?, onComplete: (Boolean, String) -> Unit) =
-        cloudAuthViewModel.submitManualTransferRequest(tier, durationMonths, currency, expectedAmount, paymentMethod, senderReference, receiptUri, onComplete)
+    fun submitManualTransferRequest(tier: SubscriptionTier, durationMonths: Int, currency: PricingCurrency, expectedAmount: Long, paymentMethod: PaymentMethodConfig, senderReference: String, receiptUri: Uri?, stagedReceiptFilePath: String? = null, onComplete: (Boolean, String) -> Unit) =
+        cloudAuthViewModel.submitManualTransferRequest(tier, durationMonths, currency, expectedAmount, paymentMethod, senderReference, receiptUri, stagedReceiptFilePath, onComplete)
     fun saveAdminSubscriptionSettings(config: DynamicSubscriptionConfig, onComplete: (Boolean, String) -> Unit) =
         cloudAuthViewModel.saveAdminSubscriptionSettings(config, onComplete)
-    fun loadAdminSubscriptionRequests() = cloudAuthViewModel.loadAdminSubscriptionRequests()
+    fun loadAdminSubscriptionRequests(statusFilter: String? = null) = cloudAuthViewModel.loadAdminSubscriptionRequests(statusFilter)
     fun approveAdminSubscriptionRequest(request: SubscriptionRequest, approvedTier: SubscriptionTier, durationMonths: Int, onComplete: (Boolean, String) -> Unit) =
         cloudAuthViewModel.approveAdminSubscriptionRequest(request, approvedTier, durationMonths, onComplete)
-    fun rejectAdminSubscriptionRequest(requestId: String, reason: String, onComplete: (Boolean, String) -> Unit) =
-        cloudAuthViewModel.rejectAdminSubscriptionRequest(requestId, reason, onComplete)
+    fun rejectAdminSubscriptionRequest(requestId: String, reason: String, targetUserId: String = "", onComplete: (Boolean, String) -> Unit) =
+        cloudAuthViewModel.rejectAdminSubscriptionRequest(requestId, reason, targetUserId, onComplete)
     fun recoverOrBindEmailIdentity(email: String, displayName: String = "", selectedRole: AppUserRole? = null, onResult: (EmailIdentityResolution) -> Unit = {}, onError: (String) -> Unit = {}) =
         cloudAuthViewModel.recoverOrBindEmailIdentity(email, displayName, selectedRole, onResult, onError)
     fun signInWithGoogleForRoleGateway(context: Context, selectedRole: AppUserRole? = null, onResult: (EmailIdentityResolution) -> Unit = {}, onError: (String) -> Unit = {}) =

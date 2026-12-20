@@ -21,6 +21,7 @@ object NotificationChannels {
     const val DEEP_LINK_SUBSCRIPTION = "subscription"
     const val DEEP_LINK_NOTIFICATIONS = "notifications"
     const val DEEP_LINK_DEVICE_MONITOR = "device_monitor"
+    const val DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS = "admin_subscription_requests"
 }
 
 enum class NotificationType(
