@@ -49,6 +49,7 @@ class CardStudioRepository(
     private val templateMutex = Mutex()
     private val batchMutex = Mutex()
     private val injectedIdsByBatch = mutableMapOf<String, MutableSet<String>>()
+    private var pendingJournalSyncCount = 0
     private val database = AppDatabase.getInstance(context)
 
     private val _templates = MutableStateFlow<List<CardTemplate>>(emptyList())
@@ -80,6 +81,7 @@ class CardStudioRepository(
         runCatching { if (injectionJournalFile.exists()) injectionJournalFile.delete() }
         runCatching { File(context.filesDir, "card_templates").deleteRecursively() }
         injectedIdsByBatch.clear()
+        pendingJournalSyncCount = 0
         _batches.value = emptyList()
         _templates.value = getInitialTemplates()
     }
@@ -702,20 +704,31 @@ class CardStudioRepository(
         }
     }
 
-    suspend fun markBatchCardsInjected(batchId: String, cardIds: List<String>) = withContext(ioDispatcher) {
+    suspend fun markBatchCardsInjected(
+        batchId: String,
+        cardIds: List<String>,
+        forceSync: Boolean = false
+    ) = withContext(ioDispatcher) {
         if (cardIds.isEmpty()) return@withContext
         batchMutex.withLock {
             val batch = _batches.value.firstOrNull { it.id == batchId } ?: error("دفعة الكروت غير موجودة")
             val knownIds = injectedIdsByBatch.getOrPut(batchId) { batch.injectedCardIds.toMutableSet() }
             val newIds = cardIds.filterNot { it in knownIds }.distinct()
             if (newIds.isEmpty()) return@withLock
+            knownIds.addAll(newIds)
+            pendingJournalSyncCount += newIds.size
+            val shouldSync = forceSync ||
+                pendingJournalSyncCount >= JOURNAL_FSYNC_INTERVAL ||
+                knownIds.size >= batch.cardCount
             FileOutputStream(injectionJournalFile, true).use { output ->
                 newIds.forEach { id ->
                     output.write("$batchId\t$id\n".toByteArray(Charsets.UTF_8))
                 }
-                output.fd.sync()
+                if (shouldSync) {
+                    output.fd.sync()
+                    pendingJournalSyncCount = 0
+                }
             }
-            knownIds.addAll(newIds)
         }
     }
 
@@ -742,6 +755,7 @@ class CardStudioRepository(
             _batches.value = updated
             saveBatchesSync(updated)
             compactInjectionJournal()
+            pendingJournalSyncCount = 0
             com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_batches")
         }
     }
@@ -1024,6 +1038,7 @@ class CardStudioRepository(
 
     companion object {
         const val MAX_INLINE_BACKUP_BG_BYTES = 64 * 1024
+        private const val JOURNAL_FSYNC_INTERVAL = 20
 
         @Volatile
         private var instance: CardStudioRepository? = null

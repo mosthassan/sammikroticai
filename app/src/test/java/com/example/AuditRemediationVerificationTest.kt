@@ -12,10 +12,18 @@ import com.example.data.auth.AppUserRole
 import com.example.data.auth.TenantIsolationManager
 import com.example.data.auth.UserSession
 import com.example.data.local.AppDatabase
+import com.example.data.local.entity.AiTrainingExampleEntity
+import com.example.data.local.entity.AuditLogEntity
+import com.example.data.local.entity.DocumentEntity
+import com.example.data.local.entity.DocumentItemEntity
+import com.example.data.local.entity.FiscalPeriodEntity
+import com.example.data.local.entity.IdempotencyKeyEntity
+import com.example.data.local.entity.NumberSequenceEntity
 import com.example.data.local.entity.OrganizationEntity
 import com.example.data.local.entity.TreasuryAccountEntity
 import com.example.data.network.RouterConnectionProfile
 import com.example.data.network.RouterConnectionType
+import com.example.data.network.remote.FirebaseCloudTunnelAuthProvider
 import com.example.data.network.remote.RemoteAccessProvisioner
 import com.example.data.reseller.AppResellerRepository
 import com.example.data.reseller.ResellerTransactionEngine
@@ -31,10 +39,14 @@ import com.example.domain.subscription.ActivationVoucherStatus
 import com.example.domain.subscription.ResellerQuotaKey
 import com.example.domain.subscription.SubscriptionTier
 import com.example.domain.usecase.BackupRestoreUseCase
+import com.example.ui.cardstudio.CardStudioViewModel
 import com.example.ui.viewmodel.CloudAuthSessionViewModel
+import com.example.util.AppBackupData
 import com.example.util.DataJsonHelper
 import com.example.util.LicenseManager
+import com.example.util.PdfDocumentGenerator
 import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -586,6 +598,286 @@ class AuditRemediationVerificationTest {
         assertTrue(
             "Agent voucher_transfers queries must scope by networkId",
             syncSource.contains(".whereEqualTo(\"networkId\", safeNetId)")
+        )
+    }
+
+    @Test
+    fun cloudAuthSessionViewModel_stopsListenersWhenSessionIsNullEvenIfFirebaseUserExists() {
+        // Simulates performProtectedLogout calling authManager.signOut() before googleAuthManager.signOut()
+        val uidWhenLoggedOut = CloudAuthSessionViewModel.resolveActiveListenerUid(
+            session = null,
+            authenticatedFirebaseUid = "firebase_uid_still_signing_out"
+        )
+        assertEquals(
+            "Null session must always return empty UID so realtime listeners tear down immediately",
+            "",
+            uidWhenLoggedOut
+        )
+
+        val activeSession = UserSession(
+            email = "owner@isp.com",
+            displayName = "Owner",
+            uid = "owner_at_isp_com",
+            role = AppUserRole.NETWORK_OWNER,
+            networkId = "firebase_uid_real_999"
+        )
+        assertEquals(
+            "firebase_uid_real_999",
+            CloudAuthSessionViewModel.resolveActiveListenerUid(
+                session = activeSession,
+                authenticatedFirebaseUid = "firebase_uid_real_999"
+            )
+        )
+        assertEquals(
+            "owner_at_isp_com",
+            CloudAuthSessionViewModel.resolveActiveListenerUid(
+                session = activeSession,
+                authenticatedFirebaseUid = ""
+            )
+        )
+    }
+
+    @Test
+    fun firebaseCloudTunnelAuthProvider_doesNotCacheBlankAppCheckToken() {
+        var nowMs = 1_000_000L
+        var appCheckCalls = 0
+        var idTokenCalls = 0
+        var nextAppCheckToken = ""
+
+        val provider = FirebaseCloudTunnelAuthProvider(
+            contextProvider = { null },
+            uidFetcher = { "uid_tunnel_1" },
+            idTokenFetcher = {
+                idTokenCalls++
+                "valid_id_token"
+            },
+            appCheckTokenFetcher = {
+                appCheckCalls++
+                nextAppCheckToken
+            },
+            clockMs = { nowMs }
+        )
+
+        // First call: transient App Check timeout produces blank token -> must NOT poison the 60s cache
+        val first = provider.resolveAuthHeadersBlocking()
+        assertEquals("valid_id_token", first.firebaseIdToken)
+        assertEquals("", first.appCheckToken)
+        assertEquals(1, appCheckCalls)
+
+        // Immediate retry 1s later must fetch again instead of serving cached empty appCheckToken
+        nowMs += 1_000L
+        nextAppCheckToken = "fresh_app_check_token"
+        val second = provider.resolveAuthHeadersBlocking()
+        assertEquals("fresh_app_check_token", second.appCheckToken)
+        assertEquals(2, appCheckCalls)
+        assertEquals(2, idTokenCalls)
+
+        // Now that both tokens are non-blank, a call 5s later MUST hit the 60s cache
+        nowMs += 5_000L
+        val third = provider.resolveAuthHeadersBlocking()
+        assertEquals("fresh_app_check_token", third.appCheckToken)
+        assertEquals(2, appCheckCalls)
+        assertEquals(2, idTokenCalls)
+    }
+
+    @Test
+    fun cardStudioViewModel_digitalWalletHandoffKeepsLockHeldUntilExplicitReleaseAndReleasesOnThrow() {
+        val app = context.applicationContext as android.app.Application
+        val vm = CardStudioViewModel(app)
+
+        // 1. Successful handoff to async digital wallet callback keeps isSubmissionLocked = true
+        val handedOff = vm.runPostInjectionHandoffForLockLifecycle {
+            // Async upload started; does not release lock synchronously
+        }
+        assertTrue(handedOff)
+        assertTrue("Lock must remain held during async digital wallet upload", vm.uiState.value.isSubmissionLocked)
+        assertFalse("Router injection spinner should stop after handoff", vm.uiState.value.isInjectingToRouter)
+        // Re-acquiring while handed off must be rejected
+        assertFalse("Duplicate submission must be blocked while lock is handed off", vm.runPostInjectionHandoffForLockLifecycle {})
+
+        // Explicit release frees the lock cleanly
+        vm.releaseSubmissionLock()
+        assertFalse(vm.uiState.value.isSubmissionLocked)
+
+        // Reset debounce window for next batch and verify throwing callback releases lock immediately in finally
+        vm.startNewBatch()
+        var threw = false
+        try {
+            vm.runPostInjectionHandoffForLockLifecycle {
+                throw IllegalStateException("Simulated wallet handoff failure")
+            }
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertFalse("Lock must be released immediately when handoff callback throws", vm.uiState.value.isSubmissionLocked)
+    }
+
+    @Test
+    fun backupRestore_rollsBackOnInvariantViolationPreservingDiskAndWipesAllSixTablesAndBlocksAppBackupData() = runTest {
+        val useCase = BackupRestoreUseCase(db = db, context = context)
+        val cleanBackupJson = useCase.exportDatabaseToJson()
+
+        // 1. Pollute all 6 previously-unwiped tables + verify restore wipes every single one
+        db.treasuryDao().insertTreasury(
+            TreasuryAccountEntity(
+                id = "TR_POLLUTED_6",
+                name = "Polluted Vault",
+                currency = CurrencyCode.USD.name,
+                glAccountCode = "1101",
+                isActive = true,
+                allowNegative = false
+            )
+        )
+        db.fiscalPeriodDao().insertPeriod(
+            FiscalPeriodEntity(
+                id = "FP_POLLUTED_2099_01",
+                year = 2099,
+                month = 1,
+                isClosed = false
+            )
+        )
+        db.numberSequenceDao().insertSequence(
+            NumberSequenceEntity(docType = "POLLUTED_SEQ", fiscalYear = 2099, nextValue = 99L)
+        )
+        db.idempotencyDao().insertKey(
+            IdempotencyKeyEntity(key = "IDEM_POLLUTED_1", docId = "DOC_X", createdAt = 1000L)
+        )
+        db.auditLogDao().insertLog(
+            AuditLogEntity(
+                id = "AUD_POLLUTED_1",
+                entityType = "TEST",
+                entityId = "E1",
+                action = "POLLUTE",
+                timestamp = 1000L
+            )
+        )
+        db.openHelper.writableDatabase.execSQL(
+            """
+            INSERT INTO ai_training_examples
+            (id, mode, userQuerySanitized, assistantResponseSanitized, rating, adminCorrectionText, category, approvalStatus, syncStatus, sourceRole, createdAtEpochMs, updatedAtEpochMs)
+            VALUES ('AI_POLLUTED_1', 'NETWORK', 'stale', 'stale', 1, '', 'GENERAL', 'LOCAL_DRAFT', 'PENDING', 'NETWORK_OWNER', 1000, 1000)
+            """.trimIndent()
+        )
+
+        val cleanRestoreRes = useCase.restoreDatabaseFromJson(cleanBackupJson)
+        assertTrue("Clean restore must succeed: ${cleanRestoreRes.exceptionOrNull()}", cleanRestoreRes.isSuccess)
+        assertFalse(db.treasuryDao().getAllTreasuriesIncludingInactiveSync().any { it.id == "TR_POLLUTED_6" })
+        assertNull(db.fiscalPeriodDao().getPeriod(2099, 1))
+        assertNull(db.numberSequenceDao().getSequence("POLLUTED_SEQ", 2099))
+        assertNull(db.idempotencyDao().getDocIdForKey("IDEM_POLLUTED_1"))
+        val auditCount = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM audit_log WHERE id = 'AUD_POLLUTED_1'").use { c ->
+            c.moveToFirst(); c.getInt(0)
+        }
+        val aiCount = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM ai_training_examples WHERE id = 'AI_POLLUTED_1'").use { c ->
+            c.moveToFirst(); c.getInt(0)
+        }
+        assertEquals(0, auditCount)
+        assertEquals(0, aiCount)
+
+        // 2. Unbalanced journal entry in backup MUST fail invariants.verifyAll(), roll back SQLite, AND leave disk prefs untouched
+        val profilePrefs = context.getSharedPreferences("sammikrotik_network_prefs", Context.MODE_PRIVATE)
+        profilePrefs.edit().putString("network_name", "SafeBeforeInvariantFail").commit()
+
+        val unbalancedRoot = JSONObject(cleanBackupJson).apply {
+            put(
+                "journal_entries",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("id", "JE_UNBALANCED_1")
+                        put("docId", "DOC_UNBALANCED_1")
+                        put("entryNumber", 1)
+                        put("entryDateEpochDay", 20000L)
+                        put("type", "NORMAL")
+                        put("memo", "Broken unbalanced entry")
+                        put("reversalOfEntryId", JSONObject.NULL)
+                        put("createdAt", 1000L)
+                    }
+                )
+            )
+            put(
+                "journal_lines",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("id", "JL_UNBALANCED_1")
+                        put("entryId", "JE_UNBALANCED_1")
+                        put("lineNo", 1)
+                        put("accountCode", "1101")
+                        put("partyId", JSONObject.NULL)
+                        put("treasuryId", JSONObject.NULL)
+                        put("origMinor", 5000L)
+                        put("currency", "YER")
+                        put("exchangeRateMicros", 1_000_000L)
+                        put("baseDebitMinor", 5000L)
+                        put("baseCreditMinor", 0L)
+                        put("memo", "Unbalanced debit")
+                    }
+                )
+            )
+            put("network_profile", JSONObject().put("networkName", "OverwrittenByBrokenBackup"))
+            remove("sha256")
+        }
+
+        val failedRestore = useCase.restoreDatabaseFromJson(unbalancedRoot.toString())
+        assertTrue("Unbalanced backup must fail LedgerInvariants.verifyAll()", failedRestore.isFailure)
+        assertEquals(
+            "Disk prefs must remain untouched when SQLite invariants fail",
+            "SafeBeforeInvariantFail",
+            profilePrefs.getString("network_name", "")
+        )
+        assertTrue(
+            "Unbalanced journal entry must be rolled back from SQLite",
+            db.journalDao().getAllEntriesSync().none { it.id == "JE_UNBALANCED_1" }
+        )
+
+        // 3. Disabled AppBackupData overload must throw UnsupportedOperationException
+        var unsupportedThrown = false
+        try {
+            @Suppress("DEPRECATION")
+            useCase.restoreBackup(AppBackupData())
+        } catch (_: UnsupportedOperationException) {
+            unsupportedThrown = true
+        }
+        assertTrue("restoreBackup(AppBackupData) must throw UnsupportedOperationException", unsupportedThrown)
+    }
+
+    @Test
+    fun pdfGeneratorsAndWhatsAppDispatcher_enforceSafeClosingPaginationAndClipData() {
+        val repoRoot = resolveRepoRoot()
+        val waSource = File(repoRoot, "app/src/main/java/com/example/util/WhatsAppDispatcher.kt").readText()
+        assertTrue(
+            "WhatsAppDispatcher must attach ClipData.newRawUri for Android 12+ FileProvider sharing",
+            waSource.contains("clipData = ClipData.newRawUri(file.name, contentUri)")
+        )
+
+        val pdfSource = File(repoRoot, "app/src/main/java/com/example/util/PdfDocumentGenerator.kt").readText()
+        assertTrue(
+            "PdfDocumentGenerator must finish activePage before closing PdfDocument in finally",
+            pdfSource.contains("activePage?.let { runCatching { document.finishPage(it) } }")
+        )
+        assertTrue(
+            "generateSalesInvoicePdf must paginate multi-page invoices",
+            pdfSource.contains("fun startNextInvoicePage(redrawTableHeaders: Boolean)")
+        )
+
+        val reportsPdfSource = File(repoRoot, "app/src/main/java/com/example/util/ReportsPdfGenerator.kt").readText()
+        assertTrue(
+            "ReportsPdfGenerator must finish activePage before closing PdfDocument in finally",
+            reportsPdfSource.contains("activePage?.let { runCatching { document.finishPage(it) } }")
+        )
+        assertTrue(
+            "generateChangesInEquityPdf must paginate multi-page reports",
+            reportsPdfSource.contains("fun startNextEquityPage(redrawHeaders: Boolean)")
+        )
+        assertTrue(
+            "generateCashFlowStatementPdf must paginate multi-page reports",
+            reportsPdfSource.contains("fun startNextCashFlowPage(redrawHeaders: Boolean)")
+        )
+
+        val cardPdfSource = File(repoRoot, "app/src/main/java/com/example/util/CardPdfDocumentGenerator.kt").readText()
+        assertTrue(
+            "CardPdfDocumentGenerator must finish activePage before closing PdfDocument in finally",
+            cardPdfSource.contains("activePage?.let { runCatching { document.finishPage(it) } }")
         )
     }
 

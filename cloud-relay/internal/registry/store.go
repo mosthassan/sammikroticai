@@ -355,9 +355,11 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 		socksPass = randomHex(12)
 	}
 
-	sstpUser := existing.SSTPUsername
-	sstpSecret := existing.SSTPSecret
+	sstpUser := ""
+	sstpSecret := ""
 	if proto == ProtocolSSTP {
+		sstpUser = existing.SSTPUsername
+		sstpSecret = existing.SSTPSecret
 		if sstpUser == "" {
 			sstpUser = "sam_" + sanitizeIdent(routerID)
 		}
@@ -424,7 +426,7 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 	if saveErr != nil {
 		return RouterRecord{}, saveErr
 	}
-	if proto == ProtocolSSTP {
+	if proto == ProtocolSSTP || (exists && existing.Protocol == ProtocolSSTP && rec.Protocol != ProtocolSSTP) {
 		if err := s.syncSSTPChapSecretsSerialized(provCtx); err != nil {
 			return RouterRecord{}, err
 		}
@@ -453,15 +455,28 @@ func (s *Store) UnpairRouter(ctx context.Context, routerID, ownerUID string) err
 		return err
 	}
 
-	s.mu.RLock()
+	s.mu.Lock()
+	if s.inFlight[cleanID] {
+		s.mu.Unlock()
+		return errors.New("router operation already in progress")
+	}
 	rec, ok := s.routers[cleanID]
-	s.mu.RUnlock()
 	if !ok {
+		s.mu.Unlock()
 		return ErrRouterNotFound
 	}
 	if rec.OwnerUID != cleanOwner {
+		s.mu.Unlock()
 		return ErrForbidden
 	}
+	s.inFlight[cleanID] = true
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.inFlight, cleanID)
+		s.mu.Unlock()
+	}()
 
 	provCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

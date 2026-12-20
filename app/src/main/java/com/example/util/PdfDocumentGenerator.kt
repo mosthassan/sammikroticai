@@ -111,13 +111,14 @@ object PdfDocumentGenerator {
         val outputFile = File(docsDir, "statement_${sanitizedName}_${System.currentTimeMillis()}.pdf")
 
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        var page = document.startPage(pageInfo)
+        var page = document.startPage(pageInfo).also { activePage = it }
         var canvas = page.canvas
 
         // 1. Draw Header Bar
@@ -181,10 +182,11 @@ object PdfDocumentGenerator {
                     // Draw page footer and open new page
                     drawPageFooter(canvas, pageNumber, showWatermark)
                     document.finishPage(page)
+                    activePage = null
 
                     pageNumber++
                     pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-                    page = document.startPage(pageInfo)
+                    page = document.startPage(pageInfo).also { activePage = it }
                     canvas = page.canvas
 
                     drawHeaderBanner(
@@ -232,12 +234,14 @@ object PdfDocumentGenerator {
         // Draw Page Footer
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
 
         return outputFile
@@ -262,14 +266,15 @@ object PdfDocumentGenerator {
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         var pageNumber = 1
-        val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        val page = document.startPage(pageInfo)
-        val canvas = page.canvas
+        var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+        var page = document.startPage(pageInfo).also { activePage = it }
+        var canvas = page.canvas
 
         // 1. Header Bar
         drawHeaderBanner(
@@ -281,6 +286,27 @@ object PdfDocumentGenerator {
         )
 
         var currentY = 96f
+
+        fun startNextInvoicePage(redrawTableHeaders: Boolean) {
+            drawPageFooter(canvas, pageNumber, showWatermark)
+            document.finishPage(page)
+            activePage = null
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+            page = document.startPage(pageInfo).also { activePage = it }
+            canvas = page.canvas
+            drawHeaderBanner(
+                canvas = canvas,
+                orgName = resolvedOrgName,
+                titleAr = "فاتورة مبيعات كروت (تابع)",
+                titleEn = "SALES INVOICE (CONT.)",
+                contactInfo = resolvedOrgContact
+            )
+            currentY = 96f
+            if (redrawTableHeaders) {
+                currentY = drawInvoiceTableHeaders(canvas, currentY)
+            }
+        }
 
         // 2. Invoice Details Box
         currentY = drawInvoiceDetailsBox(
@@ -296,8 +322,10 @@ object PdfDocumentGenerator {
         // 3. Invoice Items Table Headers
         currentY = drawInvoiceTableHeaders(canvas, currentY)
 
+        val maxRowY = PAGE_HEIGHT - 120f
         // 4. Draw Items Rows
         if (items.isEmpty()) {
+            paint.style = Paint.Style.FILL
             paint.color = Color.WHITE
             canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + 36f, paint)
             paint.color = COLOR_BORDER
@@ -319,6 +347,9 @@ object PdfDocumentGenerator {
             currentY += 36f
         } else {
             items.forEachIndexed { index, item ->
+                if (currentY + 36f > maxRowY) {
+                    startNextInvoicePage(redrawTableHeaders = true)
+                }
                 currentY = drawInvoiceRow(
                     canvas = canvas,
                     startY = currentY,
@@ -331,6 +362,9 @@ object PdfDocumentGenerator {
         }
 
         currentY += 10f
+        if (currentY + 150f > PAGE_HEIGHT - 45f) {
+            startNextInvoicePage(redrawTableHeaders = false)
+        }
 
         // 5. Invoice Totals Summary Card
         currentY = drawInvoiceSummaryCard(
@@ -353,12 +387,14 @@ object PdfDocumentGenerator {
 
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
 
         return outputFile
@@ -387,9 +423,10 @@ object PdfDocumentGenerator {
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
         val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, 1).create()
-        val page = document.startPage(pageInfo)
+        val page = document.startPage(pageInfo).also { activePage = it }
         val canvas = page.canvas
 
         val titleAr = if (isReceipt) "سند قبض نقدي" else "سند صرف نقدي"
@@ -491,12 +528,14 @@ object PdfDocumentGenerator {
 
         drawPageFooter(canvas, 1, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
 
         return outputFile
@@ -521,10 +560,11 @@ object PdfDocumentGenerator {
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        var page = document.startPage(pageInfo)
+        var page = document.startPage(pageInfo).also { activePage = it }
         var canvas = page.canvas
 
         drawHeaderBanner(
@@ -585,9 +625,10 @@ object PdfDocumentGenerator {
             if (currentY + 60f > PAGE_HEIGHT - 100f) {
                 drawPageFooter(canvas, pageNumber, showWatermark)
                 document.finishPage(page)
+                activePage = null
                 pageNumber++
                 pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-                page = document.startPage(pageInfo)
+                page = document.startPage(pageInfo).also { activePage = it }
                 canvas = page.canvas
                 drawHeaderBanner(
                     canvas = canvas,
@@ -611,9 +652,10 @@ object PdfDocumentGenerator {
                 if (currentY + rowH > PAGE_HEIGHT - 120f) {
                     drawPageFooter(canvas, pageNumber, showWatermark)
                     document.finishPage(page)
+                    activePage = null
                     pageNumber++
                     pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-                    page = document.startPage(pageInfo)
+                    page = document.startPage(pageInfo).also { activePage = it }
                     canvas = page.canvas
                     drawHeaderBanner(
                         canvas = canvas,
@@ -642,9 +684,10 @@ object PdfDocumentGenerator {
         if (currentY + 120f > PAGE_HEIGHT - 45f) {
             drawPageFooter(canvas, pageNumber, showWatermark)
             document.finishPage(page)
+            activePage = null
             pageNumber++
             pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-            page = document.startPage(pageInfo)
+            page = document.startPage(pageInfo).also { activePage = it }
             canvas = page.canvas
             drawHeaderBanner(
                 canvas = canvas,
@@ -674,12 +717,14 @@ object PdfDocumentGenerator {
 
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
 
         return outputFile
@@ -704,12 +749,13 @@ object PdfDocumentGenerator {
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
         val curr = CurrencyCode.fromString(invoice.currency)
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        var page = document.startPage(pageInfo)
+        var page = document.startPage(pageInfo).also { activePage = it }
         var canvas = page.canvas
 
         drawHeaderBanner(
@@ -794,9 +840,10 @@ object PdfDocumentGenerator {
                 if (currentY + rowH > PAGE_HEIGHT - 150f) {
                     drawPageFooter(canvas, pageNumber, showWatermark)
                     document.finishPage(page)
+                    activePage = null
                     pageNumber++
                     pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-                    page = document.startPage(pageInfo)
+                    page = document.startPage(pageInfo).also { activePage = it }
                     canvas = page.canvas
 
                     drawHeaderBanner(
@@ -827,9 +874,10 @@ object PdfDocumentGenerator {
         if (currentY + 140f > PAGE_HEIGHT - 45f) {
             drawPageFooter(canvas, pageNumber, showWatermark)
             document.finishPage(page)
+            activePage = null
             pageNumber++
             pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-            page = document.startPage(pageInfo)
+            page = document.startPage(pageInfo).also { activePage = it }
             canvas = page.canvas
             drawHeaderBanner(
                 canvas = canvas,
@@ -859,12 +907,14 @@ object PdfDocumentGenerator {
 
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
 
         return outputFile

@@ -121,13 +121,15 @@ object CardPdfDocumentGenerator {
 
             for (chunk in chunkPlan.chunks) {
                 val document = PdfDocument()
+                var activePage: PdfDocument.Page? = null
                 try {
                     if (resolvedLayout.isThermal) {
                         val sliceCards = cards.subList(chunk.startCardIndex, chunk.endCardIndexExclusive)
                         if (sliceCards.isEmpty()) {
                             val pageInfo = PdfDocument.PageInfo.Builder(pageWidthPt, pageHeightPt, 1).create()
-                            val page = document.startPage(pageInfo)
+                            val page = document.startPage(pageInfo).also { activePage = it }
                             document.finishPage(page)
+                            activePage = null
                             completedPages++
                             onProgress?.invoke(completedPages, chunkPlan.totalPages)
                         } else {
@@ -137,7 +139,7 @@ object CardPdfDocumentGenerator {
                                     pageHeightPt,
                                     localIdx + 1
                                 ).create()
-                                val page = document.startPage(pageInfo)
+                                val page = document.startPage(pageInfo).also { activePage = it }
                                 val canvas = page.canvas
                                 val save = canvas.save()
                                 canvas.scale(1f / DPI_SCALE, 1f / DPI_SCALE)
@@ -151,6 +153,7 @@ object CardPdfDocumentGenerator {
                                 )
                                 canvas.restoreToCount(save)
                                 document.finishPage(page)
+                                activePage = null
                                 completedPages++
                                 onProgress?.invoke(completedPages, chunkPlan.totalPages)
                             }
@@ -174,7 +177,7 @@ object CardPdfDocumentGenerator {
                                 pageHeightPt,
                                 localPageIdx + 1
                             ).create()
-                            val page = document.startPage(pageInfo)
+                            val page = document.startPage(pageInfo).also { activePage = it }
                             val canvas = page.canvas
                             val save = canvas.save()
                             canvas.scale(1f / DPI_SCALE, 1f / DPI_SCALE)
@@ -191,6 +194,7 @@ object CardPdfDocumentGenerator {
                             )
                             canvas.restoreToCount(save)
                             document.finishPage(page)
+                            activePage = null
 
                             completedPages++
                             onProgress?.invoke(completedPages, chunkPlan.totalPages)
@@ -213,7 +217,8 @@ object CardPdfDocumentGenerator {
                     outputFiles.add(outFile)
                 } finally {
                     // Release native Skia memory immediately after each <= 20-page chunk!
-                    document.close()
+                    activePage?.let { runCatching { document.finishPage(it) } }
+                    runCatching { document.close() }
                 }
             }
         } finally {

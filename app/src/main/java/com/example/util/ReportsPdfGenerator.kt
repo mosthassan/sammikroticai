@@ -90,11 +90,12 @@ object ReportsPdfGenerator {
         val fileSuffix = selectedMonth?.let { "_m${it.monthIndex}" } ?: ""
         val file = File(docsDir, "monthly_profit_${report.fiscalYear}${fileSuffix}_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        var page = document.startPage(pageInfo)
+        var page = document.startPage(pageInfo).also { activePage = it }
         var canvas = page.canvas
 
         val reportTitle = if (selectedMonth != null) {
@@ -112,9 +113,10 @@ object ReportsPdfGenerator {
         fun startNextPage(subtitle: String) {
             drawPageFooter(canvas, pageNumber, showWatermark)
             document.finishPage(page)
+            activePage = null
             pageNumber++
             pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-            page = document.startPage(pageInfo)
+            page = document.startPage(pageInfo).also { activePage = it }
             canvas = page.canvas
             drawHeaderBanner(canvas, resolvedOrgName, subtitle, "MONTHLY PROFIT (CONT.)", resolvedOrgContact)
             currentY = 94f
@@ -303,10 +305,12 @@ object ReportsPdfGenerator {
 
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
         return file
     }
@@ -325,16 +329,40 @@ object ReportsPdfGenerator {
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "changes_in_equity_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        var page = document.startPage(pageInfo)
+        var page = document.startPage(pageInfo).also { activePage = it }
         var canvas = page.canvas
 
         drawHeaderBanner(canvas, resolvedOrgName, "قائمة التغيرات في حقوق الملكية", "STATEMENT OF CHANGES IN EQUITY", resolvedOrgContact)
 
         var currentY = 94f
+        val maxY = 720f
+        val equityCols = listOf(
+            Pair("بيان حركة حقوق الملكية", 153f),
+            Pair("رأس المال", 90f),
+            Pair("جاري الشركاء", 90f),
+            Pair("أرباح الفترة", 90f),
+            Pair("الإجمالي", 100f)
+        )
+
+        fun startNextEquityPage(redrawHeaders: Boolean) {
+            drawPageFooter(canvas, pageNumber, showWatermark)
+            document.finishPage(page)
+            activePage = null
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+            page = document.startPage(pageInfo).also { activePage = it }
+            canvas = page.canvas
+            drawHeaderBanner(canvas, resolvedOrgName, "قائمة التغيرات في حقوق الملكية (تابع)", "STATEMENT OF CHANGES IN EQUITY (CONT.)", resolvedOrgContact)
+            currentY = 94f
+            if (redrawHeaders) {
+                currentY = drawTableHeader(canvas = canvas, startY = currentY, columns = equityCols)
+            }
+        }
 
         // Header KPI box
         val fromDate = LocalDate.ofEpochDay(report.fromEpochDay).toString()
@@ -358,19 +386,16 @@ object ReportsPdfGenerator {
         currentY = drawTableHeader(
             canvas = canvas,
             startY = currentY,
-            columns = listOf(
-                Pair("بيان حركة حقوق الملكية", 153f),
-                Pair("رأس المال", 90f),
-                Pair("جاري الشركاء", 90f),
-                Pair("أرباح الفترة", 90f),
-                Pair("الإجمالي", 100f)
-            )
+            columns = equityCols
         )
 
         val rowH = 24f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         for ((idx, row) in report.rows.withIndex()) {
+            if (currentY + rowH > maxY) {
+                startNextEquityPage(redrawHeaders = true)
+            }
             if (idx % 2 == 1) {
                 paint.style = Paint.Style.FILL
                 paint.color = COLOR_ROW_ALT
@@ -408,6 +433,9 @@ object ReportsPdfGenerator {
 
         // Partner Summaries
         if (report.partnerSummaries.isNotEmpty()) {
+            if (currentY + 50f > maxY) {
+                startNextEquityPage(redrawHeaders = false)
+            }
             val partnersText = report.partnerSummaries.joinToString("\n") { p ->
                 "• ${p.partnerName} (${p.equityPercentageBasisPoints / 100}%): إجمالي الحقوق = ${Money(p.totalPartnerEquityMinor, CurrencyCode.YER).format()}"
             }
@@ -416,16 +444,21 @@ object ReportsPdfGenerator {
         }
 
         // Reconciliation
+        if (currentY + 36f > maxY) {
+            startNextEquityPage(redrawHeaders = false)
+        }
         val isRec = report.reconciliation.reconciled
         val msg = "${report.reconciliation.passedCount}/${report.reconciliation.checks.size} فحوصات معتمدة"
         drawReconciliationBadge(canvas, currentY, isRec, msg)
 
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
         return file
     }
@@ -444,16 +477,39 @@ object ReportsPdfGenerator {
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "cash_flow_statement_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        var page = document.startPage(pageInfo)
+        var page = document.startPage(pageInfo).also { activePage = it }
         var canvas = page.canvas
 
         drawHeaderBanner(canvas, resolvedOrgName, "قائمة التدفقات النقدية (IAS 7)", "STATEMENT OF CASH FLOWS", resolvedOrgContact)
 
         var currentY = 94f
+        val maxY = 720f
+        val cashFlowCols = listOf(
+            Pair("النشاط والتصنيف المحاسبي", 243f),
+            Pair("التدفق الداخل", 90f),
+            Pair("التدفق الخارج", 90f),
+            Pair("صافي التدفق", 100f)
+        )
+
+        fun startNextCashFlowPage(redrawHeaders: Boolean) {
+            drawPageFooter(canvas, pageNumber, showWatermark)
+            document.finishPage(page)
+            activePage = null
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+            page = document.startPage(pageInfo).also { activePage = it }
+            canvas = page.canvas
+            drawHeaderBanner(canvas, resolvedOrgName, "قائمة التدفقات النقدية (تابع)", "STATEMENT OF CASH FLOWS (CONT.)", resolvedOrgContact)
+            currentY = 94f
+            if (redrawHeaders) {
+                currentY = drawTableHeader(canvas = canvas, startY = currentY, columns = cashFlowCols)
+            }
+        }
 
         val fromDate = LocalDate.ofEpochDay(report.fromEpochDay).toString()
         val toDate = LocalDate.ofEpochDay(report.toEpochDay).toString()
@@ -477,19 +533,17 @@ object ReportsPdfGenerator {
         currentY = drawTableHeader(
             canvas = canvas,
             startY = currentY,
-            columns = listOf(
-                Pair("النشاط والتصنيف المحاسبي", 243f),
-                Pair("التدفق الداخل", 90f),
-                Pair("التدفق الخارج", 90f),
-                Pair("صافي التدفق", 100f)
-            )
+            columns = cashFlowCols
         )
 
         val rowH = 20f
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        // Helper to draw activity sections
+        // Helper to draw activity sections with multi-page overflow protection
         fun drawSection(title: String, netFlowMinor: Long, categories: List<com.example.domain.report.CashFlowCategorySummary>) {
+            if (currentY + rowH * 2f > maxY) {
+                startNextCashFlowPage(redrawHeaders = true)
+            }
             // Section header row
             paint.style = Paint.Style.FILL
             paint.color = 0xFFE2E8F0.toInt()
@@ -500,6 +554,9 @@ object ReportsPdfGenerator {
             currentY += rowH
 
             for ((idx, cat) in categories.withIndex()) {
+                if (currentY + rowH > maxY) {
+                    startNextCashFlowPage(redrawHeaders = true)
+                }
                 if (idx % 2 == 1) {
                     paint.style = Paint.Style.FILL
                     paint.color = COLOR_ROW_ALT
@@ -530,6 +587,9 @@ object ReportsPdfGenerator {
         drawSection("3. الأنشطة التمويلية", report.netFinancingCashFlowMinor, report.financingSection.categories)
 
         if (report.fxImpactOnCashMinor != 0L) {
+            if (currentY + rowH > maxY) {
+                startNextCashFlowPage(redrawHeaders = true)
+            }
             paint.style = Paint.Style.FILL
             paint.color = COLOR_ROW_ALT
             canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
@@ -539,12 +599,18 @@ object ReportsPdfGenerator {
         }
 
         currentY += 10f
+        if (currentY + 48f > maxY) {
+            startNextCashFlowPage(redrawHeaders = false)
+        }
 
         // Vault vs Bank breakdown
         val cashBreakdown = "الخزينة والصناديق (1101): ${Money(report.vaultCashClosingMinor, CurrencyCode.YER).format()}   |   الحسابات البنكية (1102): ${Money(report.bankCashClosingMinor, CurrencyCode.YER).format()}"
         currentY = drawInfoCard(canvas, currentY, "توزيع رصيد النقدية الختامي:", cashBreakdown, COLOR_NAVY_MEDIUM)
 
         currentY += 10f
+        if (currentY + 36f > maxY) {
+            startNextCashFlowPage(redrawHeaders = false)
+        }
 
         // Reconciliation
         val isRec = report.reconciliation.reconciled
@@ -553,10 +619,12 @@ object ReportsPdfGenerator {
 
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
         return file
     }
@@ -576,11 +644,12 @@ object ReportsPdfGenerator {
         val safeTreasuryId = report.treasuryId.trim().replace(Regex("""[/\\:*?"<>|\s]+"""), "_").ifBlank { "treasury" }
         val file = File(docsDir, "daily_cash_register_${safeTreasuryId}_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        var activePage: PdfDocument.Page? = null
         try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-        var page = document.startPage(pageInfo)
+        var page = document.startPage(pageInfo).also { activePage = it }
         var canvas = page.canvas
 
         drawHeaderBanner(canvas, resolvedOrgName, "سجل الصندوق اليومي", "DAILY CASH REGISTER", resolvedOrgContact)
@@ -630,9 +699,10 @@ object ReportsPdfGenerator {
             if (currentY + rowH > maxY) {
                 drawPageFooter(canvas, pageNumber, showWatermark)
                 document.finishPage(page)
+                activePage = null
                 pageNumber++
                 pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-                page = document.startPage(pageInfo)
+                page = document.startPage(pageInfo).also { activePage = it }
                 canvas = page.canvas
                 drawHeaderBanner(canvas, resolvedOrgName, "سجل الصندوق اليومي (تابع)", "DAILY CASH REGISTER (CONT.)", resolvedOrgContact)
                 currentY = 94f
@@ -689,6 +759,17 @@ object ReportsPdfGenerator {
         }
 
         currentY += 10f
+        if (currentY + 90f > PAGE_HEIGHT - 45f) {
+            drawPageFooter(canvas, pageNumber, showWatermark)
+            document.finishPage(page)
+            activePage = null
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
+            page = document.startPage(pageInfo).also { activePage = it }
+            canvas = page.canvas
+            drawHeaderBanner(canvas, resolvedOrgName, "سجل الصندوق اليومي (تابع)", "DAILY CASH REGISTER (CONT.)", resolvedOrgContact)
+            currentY = 94f
+        }
 
         // Value Estimation Note
         currentY = drawInfoCard(canvas, currentY, "ملاحظة القيمة التقديرية بسعر السوق:", report.valueEstimation.noteTextAr, COLOR_NAVY_MEDIUM)
@@ -700,10 +781,12 @@ object ReportsPdfGenerator {
 
         drawPageFooter(canvas, pageNumber, showWatermark)
         document.finishPage(page)
+        activePage = null
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
         } finally {
-            document.close()
+            activePage?.let { runCatching { document.finishPage(it) } }
+            runCatching { document.close() }
         }
         return file
     }

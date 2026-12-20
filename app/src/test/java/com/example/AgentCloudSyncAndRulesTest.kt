@@ -613,9 +613,9 @@ class AgentCloudSyncAndRulesTest {
         val syncRes = syncManager.syncAccessCodeToCloud(emailDerivedNetId, agentEntry)
         assertTrue("Expected syncAccessCodeToCloud to succeed: ${syncRes.exceptionOrNull()?.message}", syncRes.isSuccess)
 
-        // Verify all THREE documents exist with ownerUid == "uid_owner_1"
+        // Verify all THREE documents exist with ownerUid == "uid_owner_1" and migrated networkId == "uid_owner_1"
         val indexDoc = adapter.docs["access_codes_index/${agentEntry.code}"]
-        val netDoc = adapter.docs["networks/$emailDerivedNetId/access_codes/${agentEntry.code}"]
+        val netDoc = adapter.docs["networks/uid_owner_1/access_codes/${agentEntry.code}"]
         val globalDoc = adapter.docs["global_role_directory/mosthassan.ye3@gmail.com"]
 
         assertNotNull(indexDoc)
@@ -623,8 +623,11 @@ class AgentCloudSyncAndRulesTest {
         assertNotNull(globalDoc)
 
         assertEquals("uid_owner_1", indexDoc!!["ownerUid"])
+        assertEquals("uid_owner_1", indexDoc["networkId"])
         assertEquals("uid_owner_1", netDoc!!["ownerUid"])
+        assertEquals("uid_owner_1", netDoc["networkId"])
         assertEquals("uid_owner_1", globalDoc!!["ownerUid"])
+        assertEquals("uid_owner_1", globalDoc["networkId"])
 
         // Verify plain agentPin is NOT stored in public index or global_role_directory, while agentPinHash IS stored
         assertFalse(indexDoc.containsKey("agentPin"))
@@ -653,7 +656,7 @@ class AgentCloudSyncAndRulesTest {
 
         val restoredSession = (resolution as EmailIdentityResolution.RestoredFromCloud).session
         assertEquals(AppUserRole.DISTRIBUTOR_AGENT, restoredSession.role)
-        assertEquals(emailDerivedNetId, restoredSession.networkId)
+        assertEquals("uid_owner_1", restoredSession.networkId)
         assertEquals(agentEntry.code, restoredSession.accessCode)
         assertEquals(expectedPerms, restoredSession.agentPermissions)
         assertEquals(0, adapter.queryCollectionCallCount)

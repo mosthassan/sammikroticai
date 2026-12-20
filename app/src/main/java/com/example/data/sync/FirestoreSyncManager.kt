@@ -2412,7 +2412,7 @@ class FirestoreSyncManager(
             !isAgentActingForOwner &&
             callerAuthUid.isNotBlank() &&
             !callerAuthUid.startsWith("LOCAL_", ignoreCase = true) &&
-            rawNetId == "DEFAULT_ORG"
+            (rawNetId.isBlank() || rawNetId == "DEFAULT_ORG" || rawNetId.contains("_at_", ignoreCase = true))
         ) {
             callerAuthUid
         } else {

@@ -82,6 +82,24 @@ class FirebaseCloudTunnelAuthProvider(
     private val contextProvider: () -> Context?
 ) : CloudTunnelAuthProvider {
 
+    private var uidFetcher: ((hasFirebase: Boolean) -> String)? = null
+    private var idTokenFetcher: ((hasFirebase: Boolean) -> String)? = null
+    private var appCheckTokenFetcher: ((hasFirebase: Boolean) -> String)? = null
+    private var clockMs: () -> Long = { System.currentTimeMillis() }
+
+    internal constructor(
+        contextProvider: () -> Context?,
+        uidFetcher: ((hasFirebase: Boolean) -> String)?,
+        idTokenFetcher: ((hasFirebase: Boolean) -> String)?,
+        appCheckTokenFetcher: ((hasFirebase: Boolean) -> String)?,
+        clockMs: () -> Long = { System.currentTimeMillis() }
+    ) : this(contextProvider) {
+        this.uidFetcher = uidFetcher
+        this.idTokenFetcher = idTokenFetcher
+        this.appCheckTokenFetcher = appCheckTokenFetcher
+        this.clockMs = clockMs
+    }
+
     private val cacheLock = Any()
     @Volatile
     private var cachedUid: String = ""
@@ -97,30 +115,31 @@ class FirebaseCloudTunnelAuthProvider(
         } else {
             runCatching { FirebaseApp.getInstance(); true }.getOrDefault(false)
         }
-        val currentUid = if (hasFirebase) {
+        val currentUid = uidFetcher?.invoke(hasFirebase) ?: if (hasFirebase) {
             runCatching { FirebaseAuth.getInstance().currentUser?.uid.orEmpty() }.getOrDefault("")
         } else ""
 
-        val nowMs = System.currentTimeMillis()
+        val nowMs = clockMs()
         synchronized(cacheLock) {
             val existing = cachedHeaders
             if (existing != null &&
                 cachedUid == currentUid &&
                 existing.firebaseIdToken.isNotBlank() &&
+                existing.appCheckToken.isNotBlank() &&
                 (nowMs - cachedAtMs) in 0 until TOKEN_CACHE_TTL_MS
             ) {
                 return existing
             }
         }
 
-        val idToken = if (hasFirebase) {
+        val idToken = idTokenFetcher?.invoke(hasFirebase) ?: if (hasFirebase) {
             runCatching {
                 val user = FirebaseAuth.getInstance().currentUser ?: return@runCatching ""
                 Tasks.await(user.getIdToken(false), 3_000L, TimeUnit.MILLISECONDS)?.token.orEmpty()
             }.getOrDefault("")
         } else ""
 
-        val appCheckToken = if (hasFirebase) {
+        val appCheckToken = appCheckTokenFetcher?.invoke(hasFirebase) ?: if (hasFirebase) {
             runCatching {
                 Tasks.await(
                     FirebaseAppCheck.getInstance().getAppCheckToken(false),
@@ -149,11 +168,11 @@ class FirebaseCloudTunnelAuthProvider(
             rsaLicenseToken = rsaLicenseToken,
             deviceId = deviceId
         )
-        if (idToken.isNotBlank()) {
+        if (idToken.isNotBlank() && appCheckToken.isNotBlank()) {
             synchronized(cacheLock) {
                 cachedUid = currentUid
                 cachedHeaders = fresh
-                cachedAtMs = System.currentTimeMillis()
+                cachedAtMs = clockMs()
             }
         }
         return fresh

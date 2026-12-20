@@ -1031,11 +1031,18 @@ class BackupRestoreUseCase(
 
     suspend fun exportData(): String = exportDatabaseToJson()
 
+    @Deprecated(
+        message = "AppBackupData omits IFRS accounting tables; use restoreDatabaseFromJson(jsonString) instead."
+    )
     suspend fun restoreBackup(payload: AppBackupData): Result<String> {
-        val json = DataJsonHelper.exportBackupDataToJson(payload)
-        return restoreDatabaseFromJson(json)
+        throw UnsupportedOperationException(
+            "استعادة النسخة الاحتياطية عبر AppBackupData غير مدعومة لحماية الجداول المحاسبية؛ استخدم restoreDatabaseFromJson(jsonString)."
+        )
     }
 
+    @Deprecated(
+        message = "AppBackupData omits IFRS accounting tables; use restoreDatabaseFromJson(jsonString) instead."
+    )
     suspend fun importData(payload: AppBackupData): Result<String> = restoreBackup(payload)
 
     suspend fun restoreBackup(jsonString: String): Result<String> = restoreDatabaseFromJson(jsonString)

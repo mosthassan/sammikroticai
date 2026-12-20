@@ -601,6 +601,7 @@ object WhatsAppDispatcher {
                     val waIntent = Intent(Intent.ACTION_SEND).apply {
                         type = mimeType
                         putExtra(Intent.EXTRA_STREAM, contentUri)
+                        clipData = ClipData.newRawUri(file.name, contentUri)
                         if (!caption.isNullOrBlank()) {
                             putExtra(Intent.EXTRA_TEXT, caption)
                         }
@@ -624,6 +625,7 @@ object WhatsAppDispatcher {
             val fallbackIntent = Intent(Intent.ACTION_SEND).apply {
                 type = mimeType
                 putExtra(Intent.EXTRA_STREAM, contentUri)
+                clipData = ClipData.newRawUri(file.name, contentUri)
                 if (!caption.isNullOrBlank()) {
                     putExtra(Intent.EXTRA_TEXT, caption)
                 }

@@ -213,6 +213,14 @@ class CloudAuthSessionViewModel(
             val sanitizedEmailKey = com.example.data.auth.CloudUserIdentityBinding.sanitizeEmailKey(cleanFbEmail)
             return uid == cleanFbUid || uid.equals(sanitizedEmailKey, ignoreCase = true)
         }
+
+        internal fun resolveActiveListenerUid(
+            session: UserSession?,
+            authenticatedFirebaseUid: String
+        ): String {
+            if (session == null) return ""
+            return authenticatedFirebaseUid.trim().ifBlank { session.uid.trim() }
+        }
     }
 
     private fun resolveAuthenticatedFirebaseUid(): String {
@@ -308,7 +316,7 @@ class CloudAuthSessionViewModel(
             currentUser.collect { session ->
                 val verifiedSession = isVerifiedCloudSession(session)
                 licenseManager.currentUserEmail = if (verifiedSession) session?.email else null
-                val uid = resolveAuthenticatedFirebaseUid().ifBlank { session?.uid?.trim().orEmpty() }
+                val uid = resolveActiveListenerUid(session, resolveAuthenticatedFirebaseUid())
                 if (uid.isNotBlank()) {
                     notificationRepository.startRealtimeListener(uid)
                     startSubscriptionRealtimeListener(uid)

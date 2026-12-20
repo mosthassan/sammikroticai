@@ -1540,7 +1540,11 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                         preferredCustomer = preferredUmCustomer
                     ) { injected, _ ->
                         pendingCards.getOrNull(injected - 1)?.let { card ->
-                            repository.markBatchCardsInjected(batch.id, listOf(card.id))
+                            repository.markBatchCardsInjected(
+                                batchId = batch.id,
+                                cardIds = listOf(card.id),
+                                forceSync = injected >= pendingCards.size
+                            )
                         }
                         _uiState.update {
                             it.copy(injectProgress = (alreadyConfirmed + injected).coerceAtMost(batch.cardCount) to batch.cardCount)
@@ -1553,7 +1557,11 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
                         batchComment = batch.technicalMikrotikComment
                     ) { injected, _ ->
                         pendingCards.getOrNull(injected - 1)?.let { card ->
-                            repository.markBatchCardsInjected(batch.id, listOf(card.id))
+                            repository.markBatchCardsInjected(
+                                batchId = batch.id,
+                                cardIds = listOf(card.id),
+                                forceSync = injected >= pendingCards.size
+                            )
                         }
                         _uiState.update {
                             it.copy(injectProgress = (alreadyConfirmed + injected).coerceAtMost(batch.cardCount) to batch.cardCount)
@@ -1635,25 +1643,47 @@ class CardStudioViewModel(application: Application) : AndroidViewModel(applicati
             } finally {
                 activeInjectionIds.remove(batch.id)
                 isAnyBatchInjecting.set(false)
-                if (!handedOffToPostInjectionCallback) {
-                    submissionGuard.release()
-                    _uiState.update {
-                        it.copy(
-                            isInjectingToRouter = false,
-                            isSubmissionLocked = false,
-                            activeInjectionBatchId = null,
-                            injectProgress = null
-                        )
-                    }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            isInjectingToRouter = false,
-                            activeInjectionBatchId = null,
-                            injectProgress = null
-                        )
-                    }
-                }
+                finalizeInjectionLockOnExit(handedOffToPostInjectionCallback)
+            }
+        }
+    }
+
+    internal fun runPostInjectionHandoffForLockLifecycle(callback: () -> Unit): Boolean {
+        if (!submissionGuard.tryAcquire()) return false
+        _uiState.update { it.copy(isInjectingToRouter = true, isSubmissionLocked = true) }
+        var handedOff = false
+        try {
+            handedOff = true
+            try {
+                callback()
+            } catch (callbackErr: Exception) {
+                handedOff = false
+                throw callbackErr
+            }
+        } finally {
+            finalizeInjectionLockOnExit(handedOff)
+        }
+        return handedOff
+    }
+
+    internal fun finalizeInjectionLockOnExit(handedOffToPostInjectionCallback: Boolean) {
+        if (!handedOffToPostInjectionCallback) {
+            submissionGuard.release()
+            _uiState.update {
+                it.copy(
+                    isInjectingToRouter = false,
+                    isSubmissionLocked = false,
+                    activeInjectionBatchId = null,
+                    injectProgress = null
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    isInjectingToRouter = false,
+                    activeInjectionBatchId = null,
+                    injectProgress = null
+                )
             }
         }
     }
