@@ -455,15 +455,54 @@ object RouterOsTerminalEngine {
             )
         }
 
-        // 5. Disabling API service or deleting RouterOS admin users
+        // 5. Disabling/modifying API service or modifying/deleting RouterOS admin users
+        val touchesApiService = Regex("""\bapi(-ssl)?\b""").containsMatchIn(normalizedRaw)
         if (apiPath == "/user/remove" ||
-            (apiPath == "/ip/service/disable" && normalizedRaw.contains("api"))
+            apiPath == "/user/set" ||
+            Regex("""(^|[\s/])user[\s/]+(remove|set)\b""").containsMatchIn(normalizedRaw) ||
+            ((apiPath == "/ip/service/disable" || apiPath == "/ip/service/set") && touchesApiService)
         ) {
             return CommandRiskAssessment(
                 level = CommandRiskLevel.DESTRUCTIVE,
                 titleAr = "تحذير أمني: تعديل صلاحيات الوصول للراوتر",
-                warningAr = "هذا الأمر قد يؤدي إلى فقدان القدرة على إدارة الراوتر أو قطع اتصال التطبيق.",
+                warningAr = "هذا الأمر قد يؤدي إلى فقدان القدرة على إدارة الراوتر أو قطع اتصال التطبيق أو تغيير كلمات مرور المسؤول.",
                 matchedRule = "ACCESS_LOCKOUT_RISK"
+            )
+        }
+
+        // 5b. Backup restore, disk format, configuration import, or arbitrary script execution
+        if (apiPath == "/system/backup/load" ||
+            Regex("""(^|[\s/])system[\s/]+backup[\s/]+load\b""").containsMatchIn(normalizedRaw)
+        ) {
+            return CommandRiskAssessment(
+                level = CommandRiskLevel.DESTRUCTIVE,
+                titleAr = "تحذير حرج: استعادة نسخة احتياطية للراوتر",
+                warningAr = "أمر /system/backup/load سيستبدل جميع إعدادات الراوتر الحالية ويعيد تشغيله فوراً.",
+                matchedRule = "SYSTEM_BACKUP_LOAD"
+            )
+        }
+
+        if (apiPath == "/disk/format-drive" ||
+            Regex("""(^|[\s/])disk[\s/]+format-drive\b""").containsMatchIn(normalizedRaw)
+        ) {
+            return CommandRiskAssessment(
+                level = CommandRiskLevel.DESTRUCTIVE,
+                titleAr = "تحذير حرج: تهيئة قرص التخزين (Format)",
+                warningAr = "أمر /disk/format-drive سيمسح جميع الملفات والنسخ الاحتياطية على القرص بشكل نهائي.",
+                matchedRule = "DISK_FORMAT_DRIVE"
+            )
+        }
+
+        if (apiPath == "/import" ||
+            apiPath == "/system/script/run" ||
+            Regex("""^/?import(\s|$)""").containsMatchIn(normalizedRaw) ||
+            Regex("""(^|[\s/])system[\s/]+script[\s/]+run\b""").containsMatchIn(normalizedRaw)
+        ) {
+            return CommandRiskAssessment(
+                level = CommandRiskLevel.DESTRUCTIVE,
+                titleAr = "تحذير: تنفيذ سكربت أو استيراد إعدادات",
+                warningAr = "تنفيذ /import أو /system/script/run قد يعدّل قواعد الجدار الناري أو الهوتسبوت أو يقطع الاتصال.",
+                matchedRule = "SCRIPT_OR_IMPORT_EXECUTION"
             )
         }
 

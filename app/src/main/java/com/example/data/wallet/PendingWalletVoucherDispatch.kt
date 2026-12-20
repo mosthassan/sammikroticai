@@ -191,8 +191,11 @@ object PosWalletReservationPolicy {
         }
         if (cloudVouchers.isEmpty()) return pending
 
-        val match = cloudVouchers.firstOrNull { it.id == pending.voucherId } ?: return pending
-        return if (match.status == WalletVoucherStatus.AVAILABLE) pending else null
+        val match = cloudVouchers.firstOrNull { it.id == pending.voucherId } ?: return null
+        val ownedByHolder = activeHolderId.isBlank() ||
+            match.holderId == activeHolderId ||
+            (!match.partyId.isNullOrBlank() && match.partyId == activeHolderId)
+        return if (match.status == WalletVoucherStatus.AVAILABLE && ownedByHolder) pending else null
     }
 
     /**

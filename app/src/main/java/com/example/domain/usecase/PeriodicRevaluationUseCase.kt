@@ -1,5 +1,6 @@
 package com.example.domain.usecase
 
+import androidx.room.withTransaction
 import com.example.core.ledger.AccountConstants
 import com.example.core.model.CurrencyCode
 import com.example.core.model.ExchangeRate
@@ -53,7 +54,7 @@ class PeriodicRevaluationUseCase(
         dateEpochDay: Long,
         rateZone: RateZone? = null,
         notes: String? = null
-    ): List<DocumentEntity> {
+    ): List<DocumentEntity> = db.withTransaction {
         val effectiveZone = rateZone ?: resolveDefaultRateZone()
         val postedDocs = mutableListOf<DocumentEntity>()
 
@@ -127,7 +128,7 @@ class PeriodicRevaluationUseCase(
             }
         }
 
-        return postedDocs
+        postedDocs
     }
 
     private suspend fun resolveDefaultRateZone(): RateZone {

@@ -190,20 +190,52 @@ class CloudAuthSessionViewModel(
     private var adminPendingInitialProcessed = false
     private val notifiedAdminRequestIds = mutableSetOf<String>()
 
+    companion object {
+        internal fun evaluateVerifiedCloudSession(
+            session: UserSession?,
+            fbUid: String?,
+            fbEmail: String?,
+            fbEmailVerified: Boolean,
+            isDebugBuild: Boolean
+        ): Boolean {
+            if (session == null) return false
+            val uid = session.uid.trim()
+            val email = session.email.trim()
+            if (uid.isBlank() || email.isBlank()) return false
+            if (isDebugBuild) return true
+            if (uid.startsWith("LOCAL_", ignoreCase = true) || uid.equals("OWNER_LOCAL", ignoreCase = true)) {
+                return false
+            }
+            val cleanFbUid = fbUid?.trim().orEmpty()
+            val cleanFbEmail = fbEmail?.trim().orEmpty()
+            if (cleanFbUid.isBlank() || cleanFbEmail.isBlank() || !fbEmailVerified) return false
+            if (!cleanFbEmail.equals(email, ignoreCase = true)) return false
+            val sanitizedEmailKey = com.example.data.auth.CloudUserIdentityBinding.sanitizeEmailKey(cleanFbEmail)
+            return uid == cleanFbUid || uid.equals(sanitizedEmailKey, ignoreCase = true)
+        }
+    }
+
+    private fun resolveAuthenticatedFirebaseUid(): String {
+        return runCatching {
+            val appCtx = getApplication<Application>()
+            if (FirebaseApp.getApps(appCtx).isNotEmpty()) {
+                FirebaseAuth.getInstance().currentUser?.uid?.trim().orEmpty()
+            } else ""
+        }.getOrDefault("")
+    }
+
     private fun isVerifiedCloudSession(session: UserSession?): Boolean {
-        if (session == null) return false
-        val uid = session.uid.trim()
-        val email = session.email.trim()
-        if (uid.isBlank() || email.isBlank()) return false
-        if (BuildConfig.DEBUG) return true
-        if (uid.startsWith("LOCAL_", ignoreCase = true)) return false
         val fbUser = runCatching {
             val appCtx = getApplication<Application>()
             if (FirebaseApp.getApps(appCtx).isNotEmpty()) FirebaseAuth.getInstance().currentUser else null
-        }.getOrNull() ?: return false
-        return fbUser.uid == uid &&
-            fbUser.email.equals(email, ignoreCase = true) &&
-            fbUser.isEmailVerified
+        }.getOrNull()
+        return evaluateVerifiedCloudSession(
+            session = session,
+            fbUid = fbUser?.uid,
+            fbEmail = fbUser?.email,
+            fbEmailVerified = fbUser?.isEmailVerified == true,
+            isDebugBuild = BuildConfig.DEBUG
+        )
     }
 
     val isAdmin: StateFlow<Boolean> = currentUser.map { user ->
@@ -276,7 +308,7 @@ class CloudAuthSessionViewModel(
             currentUser.collect { session ->
                 val verifiedSession = isVerifiedCloudSession(session)
                 licenseManager.currentUserEmail = if (verifiedSession) session?.email else null
-                val uid = session?.uid?.trim().orEmpty()
+                val uid = resolveAuthenticatedFirebaseUid().ifBlank { session?.uid?.trim().orEmpty() }
                 if (uid.isNotBlank()) {
                     notificationRepository.startRealtimeListener(uid)
                     startSubscriptionRealtimeListener(uid)
@@ -328,7 +360,7 @@ class CloudAuthSessionViewModel(
     }
 
     private fun startSubscriptionRealtimeListener(uid: String) {
-        val cleanUid = uid.trim()
+        val cleanUid = resolveAuthenticatedFirebaseUid().ifBlank { uid.trim() }
         if (cleanUid.isBlank()) return
         if (activeSubscriptionListenerUid == cleanUid && subscriptionListenerRegistration != null) return
 
@@ -1651,7 +1683,12 @@ class CloudAuthSessionViewModel(
                 if (res.isSuccess) {
                     val profile = res.getOrNull()
                     if (profile != null) {
-                        val user = authManager.signInDirectly(profile.email, profile.displayName)
+                        val user = authManager.signInDirectly(
+                            email = profile.email,
+                            displayName = profile.displayName,
+                            photoUrl = profile.photoUrl,
+                            authUidHint = profile.uid
+                        )
                         sharedUserMessage.emit("تم تسجيل الدخول بنجاح بحساب Google: ${profile.email}")
                         triggerInitialCloudSyncOnLogin(user)
                     }
@@ -1665,6 +1702,12 @@ class CloudAuthSessionViewModel(
     }
 
     fun signInDirectWithEmail(email: String, displayName: String = "") {
+        if (!BuildConfig.DEBUG) {
+            workScope.launch {
+                sharedUserMessage.emit("يرجى تسجيل الدخول عبر حساب Google الرسمي للتحقق من الهوية.")
+            }
+            return
+        }
         googleAuthManager.signInDirectWithEmail(email, displayName)
         signInDirectly(email, displayName)
     }
@@ -2210,18 +2253,15 @@ class CloudAuthSessionViewModel(
         displayName: String = "",
         onCompleted: (UserSession) -> Unit = {}
     ) {
+        val fbUid = resolveAuthenticatedFirebaseUid()
         val session = authManager.completeOwnerOnboarding(
             email = email,
             displayName = displayName,
-            networkId = resolveCurrentNetworkId(),
-            networkName = resolveCurrentNetworkName()
+            networkId = fbUid.ifBlank { resolveCurrentNetworkId() },
+            networkName = resolveCurrentNetworkName(),
+            authUidHint = fbUid
         )
         workScope.launch {
-            val fbUid = runCatching {
-                if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
-                    FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
-                } else ""
-            }.getOrDefault("")
             ensureWorkspaceBoundWithPendingSwitchGuard(fbUid.ifBlank { session.uid }) { _ ->
                 authManager.buildCloudBindingForSession(session)?.let { binding ->
                     syncManager.bindUserEmailIdentityToCloud(binding)

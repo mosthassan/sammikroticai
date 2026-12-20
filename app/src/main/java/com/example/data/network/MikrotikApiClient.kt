@@ -1641,11 +1641,14 @@ class MikrotikApiClient(
                             if (abortedByCpu.get()) break
                             val batch = batchQueue.poll() ?: break
 
-                            val batchSucceeded = runCatching {
+                            var processedInBatch = 0
+                            val batchResult = runCatching {
                                 withAuthenticatedApiSocket(readTimeoutMs = 8_000) { iStream, oStream ->
                                     val midCpu = runCatching {
                                         executeCommand(iStream, oStream, listOf("/system/resource/print"))
                                             .firstOrNull()?.get("cpu-load")?.trim()?.toIntOrNull()
+                                    }.onFailure { err ->
+                                        if (err is CancellationException) throw err
                                     }.getOrNull()
                                     if (midCpu != null && midCpu > 85) {
                                         abortedByCpu.set(true)
@@ -1660,20 +1663,28 @@ class MikrotikApiClient(
                                                 listOf("/ping", "=address=$ip", "=count=1")
                                             )
                                             parsePingSentences(ip, rows, 1)
+                                        }.onFailure { err ->
+                                            if (err is CancellationException) throw err
                                         }.getOrNull()
                                         if (pingRes != null && pingRes.receivedCount > 0) {
                                             responsive.add(ip)
                                         }
-                                        val done = completed.incrementAndGet()
+                                        processedInBatch++
+                                        val done = completed.incrementAndGet().coerceAtMost(safeTargets.size)
                                         onProgress(done, safeTargets.size)
                                     }
                                 }
-                            }.isSuccess
+                            }
+                            batchResult.exceptionOrNull()?.let { err ->
+                                if (err is CancellationException) throw err
+                            }
 
-                            if (!batchSucceeded && !abortedByCpu.get()) {
-                                // Account for any uncounted IPs in a failed socket batch
-                                val done = completed.addAndGet(batch.size).coerceAtMost(safeTargets.size)
-                                onProgress(done, safeTargets.size)
+                            if (batchResult.isFailure && !abortedByCpu.get()) {
+                                val remaining = (batch.size - processedInBatch).coerceAtLeast(0)
+                                if (remaining > 0) {
+                                    val done = completed.addAndGet(remaining).coerceAtMost(safeTargets.size)
+                                    onProgress(done, safeTargets.size)
+                                }
                             }
                         }
                     }

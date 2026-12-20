@@ -1164,9 +1164,6 @@ interface DocumentDao {
     @Query("SELECT * FROM document_items WHERE docId = :docId ORDER BY itemIndex ASC")
     suspend fun getItemsForDocument(docId: String): List<DocumentItemEntity>
 
-    @Query("DELETE FROM document_items WHERE docId = :docId")
-    suspend fun deleteItemsForDoc(docId: String)
-
     @Query("SELECT COUNT(*) FROM documents WHERE fiscalYear = :fiscalYear AND status = 'DRAFT'")
     suspend fun getUnpostedDocumentsCountForYear(fiscalYear: Int): Int
 
@@ -1366,12 +1363,6 @@ interface AssetDao {
 
     @Query("UPDATE assets SET isDisposed = :isDisposed WHERE id = :id")
     suspend fun setAssetDisposed(id: String, isDisposed: Boolean)
-
-    @Query("DELETE FROM assets WHERE id = :id")
-    suspend fun deleteAsset(id: String)
-
-    @Query("DELETE FROM assets WHERE docId = :docId")
-    suspend fun deleteAssetsByDocId(docId: String)
 
     @Query("SELECT * FROM assets WHERE docId = :docId")
     suspend fun getAssetsForDoc(docId: String): List<AssetEntity>

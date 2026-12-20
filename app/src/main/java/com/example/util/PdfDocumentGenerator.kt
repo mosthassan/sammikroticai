@@ -86,6 +86,15 @@ object PdfDocumentGenerator {
         return effectiveName to effectiveContact
     }
 
+    private fun sanitizePdfFilenamePart(raw: String): String {
+        return raw.trim()
+            .replace(Regex("""[/\\:*?"<>|\s]+"""), "_")
+            .replace(Regex("""\.{2,}"""), "_")
+            .trim('_')
+            .take(48)
+            .ifBlank { "doc" }
+    }
+
     /**
      * Generates a Pixel-Perfect Branded Agent Account Statement PDF.
      */
@@ -98,10 +107,11 @@ object PdfDocumentGenerator {
     ): File {
         val (resolvedOrgName, resolvedOrgContact) = resolvePdfIdentity(context, organizationName, organizationContact)
         val docsDir = getDocsDirectory(context)
-        val sanitizedName = (party?.name ?: report.partyName).replace("\\s+".toRegex(), "_")
+        val sanitizedName = sanitizePdfFilenamePart(party?.name ?: report.partyName)
         val outputFile = File(docsDir, "statement_${sanitizedName}_${System.currentTimeMillis()}.pdf")
 
         val document = PdfDocument()
+        try {
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -226,7 +236,9 @@ object PdfDocumentGenerator {
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
-        document.close()
+        } finally {
+            document.close()
+        }
 
         return outputFile
     }
@@ -250,6 +262,7 @@ object PdfDocumentGenerator {
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        try {
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -344,7 +357,9 @@ object PdfDocumentGenerator {
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
-        document.close()
+        } finally {
+            document.close()
+        }
 
         return outputFile
     }
@@ -372,6 +387,7 @@ object PdfDocumentGenerator {
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        try {
         val pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, 1).create()
         val page = document.startPage(pageInfo)
         val canvas = page.canvas
@@ -479,7 +495,9 @@ object PdfDocumentGenerator {
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
-        document.close()
+        } finally {
+            document.close()
+        }
 
         return outputFile
     }
@@ -498,11 +516,12 @@ object PdfDocumentGenerator {
         val docsDir = getDocsDirectory(context)
         val outputFile = File(
             docsDir,
-            "partner_contribution_${line.docNumber}_${System.currentTimeMillis()}.pdf"
+            "partner_contribution_${sanitizePdfFilenamePart(line.docNumber.toString())}_${System.currentTimeMillis()}.pdf"
         )
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        try {
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
         var page = document.startPage(pageInfo)
@@ -659,7 +678,9 @@ object PdfDocumentGenerator {
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
-        document.close()
+        } finally {
+            document.close()
+        }
 
         return outputFile
     }
@@ -683,6 +704,7 @@ object PdfDocumentGenerator {
 
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val document = PdfDocument()
+        try {
         val curr = CurrencyCode.fromString(invoice.currency)
 
         var pageNumber = 1
@@ -841,7 +863,9 @@ object PdfDocumentGenerator {
         FileOutputStream(outputFile).use { out ->
             document.writeTo(out)
         }
-        document.close()
+        } finally {
+            document.close()
+        }
 
         return outputFile
     }
@@ -2526,19 +2550,19 @@ object PdfDocumentGenerator {
     fun renderPdfPages(file: File): List<Bitmap> {
         val bitmaps = mutableListOf<Bitmap>()
         try {
-            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            val renderer = PdfRenderer(pfd)
-            for (i in 0 until renderer.pageCount) {
-                val page = renderer.openPage(i)
-                val bitmap = Bitmap.createBitmap(page.width, page.height, Bitmap.Config.ARGB_8888)
-                // Fill background white
-                bitmap.eraseColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                bitmaps.add(bitmap)
-                page.close()
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    for (i in 0 until renderer.pageCount) {
+                        renderer.openPage(i).use { page ->
+                            val bitmap = Bitmap.createBitmap(page.width, page.height, Bitmap.Config.ARGB_8888)
+                            // Fill background white
+                            bitmap.eraseColor(Color.WHITE)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            bitmaps.add(bitmap)
+                        }
+                    }
+                }
             }
-            renderer.close()
-            pfd.close()
         } catch (_: Exception) {
             // Fallback gracefully on Robolectric or environments without full native PDF renderer
         }

@@ -90,6 +90,7 @@ object ReportsPdfGenerator {
         val fileSuffix = selectedMonth?.let { "_m${it.monthIndex}" } ?: ""
         val file = File(docsDir, "monthly_profit_${report.fiscalYear}${fileSuffix}_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
@@ -304,7 +305,9 @@ object ReportsPdfGenerator {
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
-        document.close()
+        } finally {
+            document.close()
+        }
         return file
     }
 
@@ -322,6 +325,7 @@ object ReportsPdfGenerator {
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "changes_in_equity_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
@@ -368,6 +372,7 @@ object ReportsPdfGenerator {
 
         for ((idx, row) in report.rows.withIndex()) {
             if (idx % 2 == 1) {
+                paint.style = Paint.Style.FILL
                 paint.color = COLOR_ROW_ALT
                 canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
             }
@@ -419,7 +424,9 @@ object ReportsPdfGenerator {
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
-        document.close()
+        } finally {
+            document.close()
+        }
         return file
     }
 
@@ -437,6 +444,7 @@ object ReportsPdfGenerator {
         val docsDir = getDocsDirectory(context)
         val file = File(docsDir, "cash_flow_statement_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
@@ -483,6 +491,7 @@ object ReportsPdfGenerator {
         // Helper to draw activity sections
         fun drawSection(title: String, netFlowMinor: Long, categories: List<com.example.domain.report.CashFlowCategorySummary>) {
             // Section header row
+            paint.style = Paint.Style.FILL
             paint.color = 0xFFE2E8F0.toInt()
             canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
             drawText(canvas, title, MARGIN_RIGHT - 240f, currentY + 4f, 230, 9.5f, COLOR_NAVY_DARK, Layout.Alignment.ALIGN_NORMAL, true)
@@ -492,6 +501,7 @@ object ReportsPdfGenerator {
 
             for ((idx, cat) in categories.withIndex()) {
                 if (idx % 2 == 1) {
+                    paint.style = Paint.Style.FILL
                     paint.color = COLOR_ROW_ALT
                     canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
                 }
@@ -520,6 +530,7 @@ object ReportsPdfGenerator {
         drawSection("3. الأنشطة التمويلية", report.netFinancingCashFlowMinor, report.financingSection.categories)
 
         if (report.fxImpactOnCashMinor != 0L) {
+            paint.style = Paint.Style.FILL
             paint.color = COLOR_ROW_ALT
             canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
             drawText(canvas, "4. أثر تقلبات أسعار الصرف على النقدية", MARGIN_RIGHT - 240f, currentY + 4f, 230, 9f, COLOR_TEXT_PRIMARY, Layout.Alignment.ALIGN_NORMAL, true)
@@ -544,7 +555,9 @@ object ReportsPdfGenerator {
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
-        document.close()
+        } finally {
+            document.close()
+        }
         return file
     }
 
@@ -560,8 +573,10 @@ object ReportsPdfGenerator {
         val (resolvedOrgName, resolvedOrgContact) = resolveReportIdentity(context, organizationName, organizationContact)
         val showWatermark = runCatching { LicenseManager.getInstance(context).hasWatermark() }.getOrDefault(false)
         val docsDir = getDocsDirectory(context)
-        val file = File(docsDir, "daily_cash_register_${report.treasuryId}_${System.currentTimeMillis()}.pdf")
+        val safeTreasuryId = report.treasuryId.trim().replace(Regex("""[/\\:*?"<>|\s]+"""), "_").ifBlank { "treasury" }
+        val file = File(docsDir, "daily_cash_register_${safeTreasuryId}_${System.currentTimeMillis()}.pdf")
         val document = PdfDocument()
+        try {
 
         var pageNumber = 1
         var pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
@@ -619,7 +634,7 @@ object ReportsPdfGenerator {
                 pageInfo = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
                 page = document.startPage(pageInfo)
                 canvas = page.canvas
-                drawHeaderBanner(canvas, organizationName, "سجل الصندوق اليومي (تابع)", "DAILY CASH REGISTER (CONT.)", organizationContact)
+                drawHeaderBanner(canvas, resolvedOrgName, "سجل الصندوق اليومي (تابع)", "DAILY CASH REGISTER (CONT.)", resolvedOrgContact)
                 currentY = 94f
                 currentY = drawTableHeader(
                     canvas = canvas,
@@ -637,6 +652,7 @@ object ReportsPdfGenerator {
             }
 
             if (idx % 2 == 1) {
+                paint.style = Paint.Style.FILL
                 paint.color = COLOR_ROW_ALT
                 canvas.drawRect(MARGIN_LEFT.toFloat(), currentY, MARGIN_RIGHT.toFloat(), currentY + rowH, paint)
             }
@@ -686,7 +702,9 @@ object ReportsPdfGenerator {
         document.finishPage(page)
 
         FileOutputStream(file).use { out -> document.writeTo(out) }
-        document.close()
+        } finally {
+            document.close()
+        }
         return file
     }
 

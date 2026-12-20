@@ -82,12 +82,35 @@ class FirebaseCloudTunnelAuthProvider(
     private val contextProvider: () -> Context?
 ) : CloudTunnelAuthProvider {
 
+    private val cacheLock = Any()
+    @Volatile
+    private var cachedUid: String = ""
+    @Volatile
+    private var cachedHeaders: CloudTunnelAuthHeaders? = null
+    @Volatile
+    private var cachedAtMs: Long = 0L
+
     override fun resolveAuthHeadersBlocking(): CloudTunnelAuthHeaders {
         val ctx = runCatching { contextProvider() }.getOrNull()
         val hasFirebase = if (ctx != null) {
             runCatching { FirebaseApp.getApps(ctx).isNotEmpty() }.getOrDefault(false)
         } else {
             runCatching { FirebaseApp.getInstance(); true }.getOrDefault(false)
+        }
+        val currentUid = if (hasFirebase) {
+            runCatching { FirebaseAuth.getInstance().currentUser?.uid.orEmpty() }.getOrDefault("")
+        } else ""
+
+        val nowMs = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val existing = cachedHeaders
+            if (existing != null &&
+                cachedUid == currentUid &&
+                existing.firebaseIdToken.isNotBlank() &&
+                (nowMs - cachedAtMs) in 0 until TOKEN_CACHE_TTL_MS
+            ) {
+                return existing
+            }
         }
 
         val idToken = if (hasFirebase) {
@@ -120,12 +143,24 @@ class FirebaseCloudTunnelAuthProvider(
             }
         }
 
-        return CloudTunnelAuthHeaders(
+        val fresh = CloudTunnelAuthHeaders(
             firebaseIdToken = idToken,
             appCheckToken = appCheckToken,
             rsaLicenseToken = rsaLicenseToken,
             deviceId = deviceId
         )
+        if (idToken.isNotBlank()) {
+            synchronized(cacheLock) {
+                cachedUid = currentUid
+                cachedHeaders = fresh
+                cachedAtMs = System.currentTimeMillis()
+            }
+        }
+        return fresh
+    }
+
+    companion object {
+        private const val TOKEN_CACHE_TTL_MS = 60_000L
     }
 }
 

@@ -8,15 +8,30 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.model.CurrencyCode
 import com.example.core.model.RateZone
+import com.example.data.auth.AppUserRole
 import com.example.data.auth.TenantIsolationManager
+import com.example.data.auth.UserSession
 import com.example.data.local.AppDatabase
+import com.example.data.local.entity.OrganizationEntity
 import com.example.data.local.entity.TreasuryAccountEntity
 import com.example.data.network.RouterConnectionProfile
 import com.example.data.network.RouterConnectionType
+import com.example.data.network.remote.RemoteAccessProvisioner
 import com.example.data.reseller.AppResellerRepository
+import com.example.data.reseller.ResellerTransactionEngine
+import com.example.data.sync.FirestoreSyncManager
+import com.example.data.wallet.PendingWalletVoucherDispatch
+import com.example.data.wallet.PosWalletReservationPolicy
+import com.example.data.wallet.WalletVoucher
+import com.example.data.wallet.WalletVoucherStatus
 import com.example.domain.ai.AiPiiSanitizer
+import com.example.domain.network.RouterOsTerminalEngine
+import com.example.domain.subscription.ActivationVoucher
+import com.example.domain.subscription.ActivationVoucherStatus
+import com.example.domain.subscription.ResellerQuotaKey
 import com.example.domain.subscription.SubscriptionTier
 import com.example.domain.usecase.BackupRestoreUseCase
+import com.example.ui.viewmodel.CloudAuthSessionViewModel
 import com.example.util.DataJsonHelper
 import com.example.util.LicenseManager
 import kotlinx.coroutines.test.runTest
@@ -24,6 +39,8 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -276,7 +293,300 @@ class AuditRemediationVerificationTest {
         val indexesFile = File(repoRoot, "firestore.indexes.json")
         assertTrue("firestore.indexes.json must exist at repo root", indexesFile.exists())
         val indexesJson = JSONObject(indexesFile.readText())
-        assertTrue(indexesJson.getJSONArray("indexes").length() >= 4)
+        assertTrue(indexesJson.getJSONArray("indexes").length() >= 5)
+
+        // Direct field access in allow list (no resource.data.get(...) which breaks Firestore query validation)
+        assertTrue(rules.contains("resource.data.userId == request.auth.uid"))
+        assertTrue(rules.contains("resource.data.issuedByResellerUid == request.auth.uid"))
+        assertTrue(rules.contains("resource.data.usedByUid == request.auth.uid"))
+        assertTrue(rules.contains("resource.data.resellerUid == request.auth.uid"))
+        assertFalse(rules.contains("allow list: if isSystemAdmin() || resource.data.get("))
+        // Activation voucher timestamp bounded by server request.time
+        assertTrue(rules.contains("request.time.toMillis() - 86400000"))
+        assertTrue(rules.contains("request.time.toMillis() + 300000"))
+        // Composite index for agent issuedByUid voucher_transfers query
+        assertTrue(indexesFile.readText().contains("\"fieldPath\": \"issuedByUid\""))
+    }
+
+    @Test
+    fun cloudSessionVerification_acceptsRealUidAndLegacySanitizedEmailUidInRelease() {
+        val email = "admin@samtecai.com"
+        val realUidSession = UserSession(
+            email = email,
+            displayName = "Admin",
+            uid = "firebase_uid_real_123",
+            role = AppUserRole.NETWORK_OWNER,
+            networkId = "firebase_uid_real_123"
+        )
+        val legacySanitizedSession = UserSession(
+            email = email,
+            displayName = "Admin",
+            uid = "admin_at_samtecai_com",
+            role = AppUserRole.NETWORK_OWNER,
+            networkId = "admin_at_samtecai_com"
+        )
+        val localPlaceholderSession = UserSession(
+            email = email,
+            displayName = "Admin",
+            uid = "LOCAL_ABC123",
+            role = AppUserRole.NETWORK_OWNER,
+            networkId = "DEFAULT_ORG"
+        )
+
+        assertTrue(
+            CloudAuthSessionViewModel.evaluateVerifiedCloudSession(
+                session = realUidSession,
+                fbUid = "firebase_uid_real_123",
+                fbEmail = email,
+                fbEmailVerified = true,
+                isDebugBuild = false
+            )
+        )
+        assertTrue(
+            CloudAuthSessionViewModel.evaluateVerifiedCloudSession(
+                session = legacySanitizedSession,
+                fbUid = "firebase_uid_real_123",
+                fbEmail = email,
+                fbEmailVerified = true,
+                isDebugBuild = false
+            )
+        )
+        assertFalse(
+            "Unverified email must be rejected in Release",
+            CloudAuthSessionViewModel.evaluateVerifiedCloudSession(
+                session = realUidSession,
+                fbUid = "firebase_uid_real_123",
+                fbEmail = email,
+                fbEmailVerified = false,
+                isDebugBuild = false
+            )
+        )
+        assertFalse(
+            "Mismatched email must be rejected in Release",
+            CloudAuthSessionViewModel.evaluateVerifiedCloudSession(
+                session = legacySanitizedSession,
+                fbUid = "firebase_uid_real_123",
+                fbEmail = "other@samtecai.com",
+                fbEmailVerified = true,
+                isDebugBuild = false
+            )
+        )
+        assertFalse(
+            "LOCAL_* placeholder session must be rejected in Release",
+            CloudAuthSessionViewModel.evaluateVerifiedCloudSession(
+                session = localPlaceholderSession,
+                fbUid = "firebase_uid_real_123",
+                fbEmail = email,
+                fbEmailVerified = true,
+                isDebugBuild = false
+            )
+        )
+    }
+
+    @Test
+    fun backupRestore_wipesPreviouslyUnwipedTablesAndSyncsFunctionalCurrency() = runTest {
+        val originalCurrency = CurrencyCode.FUNCTIONAL
+        val originalZone = RateZone.DEFAULT
+        try {
+            // Export a clean SAR/ADEN organization snapshot
+            val existingOrg = db.organizationDao().getOrganizationSync()
+            if (existingOrg != null) {
+                db.organizationDao().updateOrganization(
+                    existingOrg.copy(
+                        name = "Test Restored Net",
+                        functionalCurrency = CurrencyCode.SAR.name,
+                        primaryRateZone = RateZone.ADEN.name
+                    )
+                )
+            } else {
+                db.organizationDao().insertOrganization(
+                    OrganizationEntity(
+                        id = "ORG_DEFAULT",
+                        name = "Test Restored Net",
+                        functionalCurrency = CurrencyCode.SAR.name,
+                        primaryRateZone = RateZone.ADEN.name,
+                        createdAt = 1000L
+                    )
+                )
+            }
+            val useCase = BackupRestoreUseCase(db = db, context = context)
+            val cleanBackupJson = useCase.exportDatabaseToJson()
+
+            // Pollute local DB with extra treasury + reset organization to YER/SANAA
+            db.treasuryDao().insertTreasury(
+                TreasuryAccountEntity(
+                    id = "TR_STALE_EXTRA",
+                    name = "Stale Extra Vault",
+                    currency = CurrencyCode.USD.name,
+                    glAccountCode = "1101",
+                    isActive = true,
+                    allowNegative = false
+                )
+            )
+            CurrencyCode.FUNCTIONAL = CurrencyCode.YER
+            RateZone.DEFAULT = RateZone.SANAA
+
+            val restoreResult = useCase.restoreDatabaseFromJson(cleanBackupJson)
+            assertTrue("Restore must succeed: ${restoreResult.exceptionOrNull()}", restoreResult.isSuccess)
+
+            val remainingTreasuries = db.treasuryDao().getAllTreasuriesIncludingInactiveSync()
+            assertFalse(
+                "Stale treasury not present in backup must be wiped on restore",
+                remainingTreasuries.any { it.id == "TR_STALE_EXTRA" }
+            )
+            assertEquals(CurrencyCode.SAR, CurrencyCode.FUNCTIONAL)
+            assertEquals(RateZone.ADEN, RateZone.DEFAULT)
+
+            // Static guardrail: BackupRestoreUseCase must never use INSERT OR REPLACE
+            val repoRoot = resolveRepoRoot()
+            val backupSource = File(
+                repoRoot,
+                "app/src/main/java/com/example/domain/usecase/BackupRestoreUseCase.kt"
+            ).readText()
+            assertFalse(backupSource.contains("INSERT OR REPLACE", ignoreCase = true))
+        } finally {
+            CurrencyCode.FUNCTIONAL = originalCurrency
+            RateZone.DEFAULT = originalZone
+        }
+    }
+
+    @Test
+    fun routerOsTerminalEngine_flagsHighRiskCommandsAsDestructive() {
+        val dangerousCommands = listOf(
+            "/system backup load name=old.backup",
+            "/disk format-drive 0",
+            "/import file-name=config.rsc",
+            "/system script run script1",
+            "/user set admin password=newpass",
+            "/ip service set api disabled=yes"
+        )
+        dangerousCommands.forEach { cmd ->
+            val assessment = RouterOsTerminalEngine.assessCommandRisk(cmd)
+            assertEquals(
+                "Expected DESTRUCTIVE risk level for command: $cmd",
+                RouterOsTerminalEngine.CommandRiskLevel.DESTRUCTIVE,
+                assessment.level
+            )
+        }
+    }
+
+    @Test
+    fun posWalletReconciliation_clearsPendingWhenVoucherDisappearsFromCloudList() {
+        val pending = PendingWalletVoucherDispatch(
+            voucherId = "v_missing",
+            code = "12345678",
+            profileName = "500",
+            price = 500L,
+            networkId = "net_1",
+            holderId = "merchant_1",
+            formattedMessage = "msg"
+        )
+        val otherVoucher = WalletVoucher(
+            id = "v_other",
+            code = "87654321",
+            profileName = "500",
+            price = 500L,
+            networkId = "net_1",
+            holderId = "merchant_1",
+            status = WalletVoucherStatus.AVAILABLE
+        )
+        assertNull(
+            PosWalletReservationPolicy.reconcilePendingWithCloud(
+                pending = pending,
+                cloudVouchers = listOf(otherVoucher),
+                activeHolderId = "merchant_1",
+                activeNetworkId = "net_1"
+            )
+        )
+        // Still preserved when cloud list is empty (offline / initial sync)
+        assertNotNull(
+            PosWalletReservationPolicy.reconcilePendingWithCloud(
+                pending = pending,
+                cloudVouchers = emptyList(),
+                activeHolderId = "merchant_1",
+                activeNetworkId = "net_1"
+            )
+        )
+    }
+
+    @Test
+    fun resellerVoucherRedemption_isIdempotentForSameUserAndDeviceOnly() {
+        val usedVoucher = ActivationVoucher(
+            voucherCode = "ABCD1234EFGH",
+            quotaKey = ResellerQuotaKey.PRO_3M.key,
+            tier = SubscriptionTier.PRO,
+            durationMonths = 3,
+            issuedByResellerUid = "reseller_1",
+            status = ActivationVoucherStatus.USED,
+            usedByUid = "user_1",
+            usedByDeviceId = "dev_1",
+            usedAtEpochMs = 1_700_000_000_000L
+        )
+        val retrySame = ResellerTransactionEngine.executeVoucherRedemption(
+            voucher = usedVoucher,
+            redeemerUid = "user_1",
+            hardwareDeviceId = "dev_1"
+        )
+        assertTrue("Same user+device retry must succeed idempotently", retrySame.isSuccess)
+
+        val retryOtherUser = ResellerTransactionEngine.executeVoucherRedemption(
+            voucher = usedVoucher,
+            redeemerUid = "user_2",
+            hardwareDeviceId = "dev_1"
+        )
+        assertTrue("Different user must be rejected", retryOtherUser.isFailure)
+    }
+
+    @Test
+    fun dataJsonHelper_classifiesPurchasesByExplicitFieldsNotKeywords() {
+        val json = """
+            [
+              {
+                "vendorName": "Hardware Vendor",
+                "currency": "YER",
+                "exchangeRate": 1.0,
+                "items": [
+                  { "description": "صيانة راوتر رئيسي", "quantity": 1, "unit_price": 5000, "isAsset": false },
+                  { "description": "MikroTik CCR2004", "quantity": 1, "unit_price": 100000, "isAsset": true }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val drafts = DataJsonHelper.parsePurchasesFromJson(json)
+        assertEquals(1, drafts.size)
+        val items = drafts.first().items
+        assertEquals(2, items.size)
+        assertFalse("Explicit isAsset=false must override keyword matching", items[0].isAsset)
+        assertEquals("5101", items[0].accountCode)
+        assertTrue("Explicit isAsset=true must classify as fixed asset", items[1].isAsset)
+        assertEquals("1501", items[1].accountCode)
+    }
+
+    @Test
+    fun remoteAccessProvisioner_sanitizeRouterIdMatchesCloudRelayContract() {
+        val sanitized = RemoteAccessProvisioner.sanitizeRouterId("rtr.bad/id:01!")
+        assertTrue(
+            "Sanitized routerId '$sanitized' must match ^[A-Za-z0-9_-]{3,64}$",
+            Regex("^[A-Za-z0-9_-]{3,64}$").matches(sanitized)
+        )
+        assertFalse(sanitized.contains("."))
+    }
+
+    @Test
+    fun firestoreSyncManager_sourceGuardrailsVerifyExplicitTargetUidAndNetworkScopedAgentQueries() {
+        val repoRoot = resolveRepoRoot()
+        val syncSource = File(
+            repoRoot,
+            "app/src/main/java/com/example/data/sync/FirestoreSyncManager.kt"
+        ).readText()
+        assertTrue(
+            "fetchRedeemedVouchersForUser must prefer explicit uid parameter over currentAuthUid",
+            syncSource.contains("val effectiveUid = uid.trim().ifBlank { adapter.currentAuthUid()?.trim().orEmpty() }")
+        )
+        assertTrue(
+            "Agent voucher_transfers queries must scope by networkId",
+            syncSource.contains(".whereEqualTo(\"networkId\", safeNetId)")
+        )
     }
 
     private fun resolveRepoRoot(): File {

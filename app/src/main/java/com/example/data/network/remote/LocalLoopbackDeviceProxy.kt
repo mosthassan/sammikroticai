@@ -78,9 +78,11 @@ class LocalLoopbackDeviceProxy(
         get() = "http://127.0.0.1:$localPort/?$BOOT_PARAM=$bootstrapToken"
 
     private val closed = AtomicBoolean(false)
+    private val bootstrapConsumed = AtomicBoolean(false)
     private val lastActivityMs = AtomicLong(System.currentTimeMillis())
     private val trackedSockets: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+    private val upstreamSemaphore = java.util.concurrent.Semaphore(MAX_CONCURRENT_UPSTREAMS)
 
     private val threadSeq = AtomicInteger(0)
     private val workerPool = Executors.newFixedThreadPool(MAX_WORKER_THREADS, ThreadFactory { r ->
@@ -169,14 +171,33 @@ class LocalLoopbackDeviceProxy(
 
             lastActivityMs.set(System.currentTimeMillis())
 
-            // 1. Strict bootstrap / cookie authentication gate
+            // 0. Host header pinning to block DNS rebinding attacks
+            val hostHeader = requestHeaders
+                .firstOrNull { it.first.equals("Host", ignoreCase = true) }
+                ?.second?.trim()?.lowercase(Locale.ROOT)
+            val expectedHost = "127.0.0.1:$localPort"
+            if (hostHeader != null && hostHeader != expectedHost && hostHeader != "127.0.0.1") {
+                sendSimpleResponse(clientOut, 403, "Forbidden", "Invalid Host header")
+                return
+            }
+
+            // 1. Strict one-time bootstrap / cookie authentication gate
             val bootCheck = inspectBootstrapParam(rawTarget)
             if (bootCheck.hasParam) {
                 if (!constantTimeEquals(bootCheck.tokenValue, bootstrapToken)) {
                     sendSimpleResponse(clientOut, 403, "Forbidden", "Invalid session token")
                     return
                 }
-                val cleanLocation = bootCheck.strippedTarget.ifBlank { "/" }
+                if (!bootstrapConsumed.compareAndSet(false, true)) {
+                    sendSimpleResponse(clientOut, 403, "Forbidden", "Bootstrap token already used")
+                    return
+                }
+                val rawCleanLoc = bootCheck.strippedTarget.ifBlank { "/" }
+                val cleanLocation = if (rawCleanLoc.startsWith("//") || !rawCleanLoc.startsWith("/")) {
+                    "/"
+                } else {
+                    rawCleanLoc
+                }
                 val redirectHeaders = buildString {
                     append("HTTP/1.1 302 Found\r\n")
                     append("Location: ").append(cleanLocation).append("\r\n")
@@ -199,7 +220,13 @@ class LocalLoopbackDeviceProxy(
                 return
             }
 
-            // 2. Open upstream socket (only after auth check passes)
+            // 2. Acquire bounded upstream concurrency permit (stays safely below server MAX_SESSIONS_PER_USER)
+            if (!upstreamSemaphore.tryAcquire(UPSTREAM_CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)) {
+                sendSimpleResponse(clientOut, 503, "Service Unavailable", "Too many concurrent tunnel requests")
+                return
+            }
+            var acquiredUpstreamPermit = true
+            try {
             upstreamSocket = upstreamSocketOpener(UPSTREAM_CONNECT_TIMEOUT_MS, UPSTREAM_READ_TIMEOUT_MS)
             trackedSockets.add(upstreamSocket)
             upstreamSocket.soTimeout = UPSTREAM_READ_TIMEOUT_MS
@@ -236,6 +263,7 @@ class LocalLoopbackDeviceProxy(
                 when {
                     lower == "host" -> continue
                     lower == "connection" && !isWebSocketUpgrade -> continue
+                    lower == "content-length" && isChunkedReq -> continue // RFC 7230: strip Content-Length when Transfer-Encoding: chunked
                     lower == "accept-encoding" -> continue // keep uncompressed or let device decide cleanly
                     lower == "cookie" -> {
                         val sanitizedCookie = stripAuthCookie(rawVal)
@@ -302,10 +330,15 @@ class LocalLoopbackDeviceProxy(
             respBuilder.append(statusLine).append("\r\n")
             val isSwitchingProtocols = statusCode == 101
 
+            val isChunkedRespHeader = responseHeaders.any {
+                it.first.equals("Transfer-Encoding", ignoreCase = true) &&
+                    it.second.contains("chunked", ignoreCase = true)
+            }
             for ((rawName, rawVal) in responseHeaders) {
                 val lower = rawName.lowercase(Locale.ROOT)
                 when {
                     lower == "connection" && !isSwitchingProtocols -> continue
+                    lower == "content-length" && isChunkedRespHeader -> continue
                     lower == "location" -> {
                         val rewrittenLoc = rewriteResponseLocation(rawVal, safeTargetIp, safeTargetPort, localPort)
                         respBuilder.append("Location: ").append(rewrittenLoc).append("\r\n")
@@ -328,29 +361,30 @@ class LocalLoopbackDeviceProxy(
 
             if (isSwitchingProtocols) {
                 clientOut.flush()
-                runCatching { clientSocket.soTimeout = UPGRADE_IDLE_TIMEOUT_MS }
-                runCatching { upstreamSocket.soTimeout = UPGRADE_IDLE_TIMEOUT_MS }
+                runCatching { clientSocket.soTimeout = 0 }
+                runCatching { upstreamSocket.soTimeout = 0 }
                 relayBidirectionalUpgrade(clientIn, clientOut, upstreamIn, upstreamOut)
                 return
             }
 
             val hasBody = method != "HEAD" && statusCode != 204 && statusCode != 304 && statusCode !in 100..199
             if (hasBody) {
-                val isChunkedResp = responseHeaders.any {
-                    it.first.equals("Transfer-Encoding", ignoreCase = true) &&
-                        it.second.contains("chunked", ignoreCase = true)
-                }
                 val respContentLength = responseHeaders
                     .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
                     ?.second?.toLongOrNull()
 
                 when {
-                    isChunkedResp -> copyChunkedStream(upstreamIn, clientOut)
+                    isChunkedRespHeader -> copyChunkedStream(upstreamIn, clientOut)
                     respContentLength != null && respContentLength >= 0L -> copyFixedBytes(upstreamIn, clientOut, respContentLength)
                     else -> copyUntilEof(upstreamIn, clientOut)
                 }
             }
             clientOut.flush()
+            } finally {
+                if (acquiredUpstreamPermit) {
+                    upstreamSemaphore.release()
+                }
+            }
         } catch (_: Exception) {
             // Silently close aborted client/upstream legs on teardown or timeout
         } finally {
@@ -407,10 +441,10 @@ class LocalLoopbackDeviceProxy(
         const val AUTH_COOKIE_NAME = "__sam_proxy_auth"
         const val DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000L
         private const val MAX_WORKER_THREADS = 8
+        private const val MAX_CONCURRENT_UPSTREAMS = 3
         private const val CLIENT_READ_TIMEOUT_MS = 20_000
         private const val UPSTREAM_CONNECT_TIMEOUT_MS = 8_000
         private const val UPSTREAM_READ_TIMEOUT_MS = 20_000
-        private const val UPGRADE_IDLE_TIMEOUT_MS = 120_000
         private const val MAX_HEADER_BYTES = 32 * 1024
         private const val MAX_HEADER_COUNT = 128
         private val secureRandom = SecureRandom()

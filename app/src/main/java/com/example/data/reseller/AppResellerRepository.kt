@@ -129,9 +129,19 @@ object ResellerTransactionEngine {
             return Result.failure(IllegalArgumentException("تعذر قراءة معرف الجهاز لتفعيل الكود."))
         }
         return when (voucher.status) {
-            ActivationVoucherStatus.USED -> Result.failure(
-                IllegalStateException("عذراً، هذا الكود مستخدم مسبقاً ولا يمكن إعادة استخدامه.")
-            )
+            ActivationVoucherStatus.USED -> {
+                val cleanUid = redeemerUid.trim()
+                if (cleanUid.isNotBlank() &&
+                    voucher.usedByUid == cleanUid &&
+                    voucher.usedByDeviceId == cleanDevice
+                ) {
+                    Result.success(voucher)
+                } else {
+                    Result.failure(
+                        IllegalStateException("عذراً، هذا الكود مستخدم مسبقاً ولا يمكن إعادة استخدامه.")
+                    )
+                }
+            }
             ActivationVoucherStatus.REVOKED -> Result.failure(
                 IllegalStateException("عذراً، تم إلغاء هذا الكود من قبل الإدارة.")
             )
@@ -325,7 +335,7 @@ class AppResellerRepository(context: Context) {
                     ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
             }
             if (exactUsers.isEmpty) {
-                val allUsers = db.collection(COLLECTION_USERS).get().await()
+                val allUsers = db.collection(COLLECTION_USERS).limit(200).get().await()
                 for (doc in allUsers.documents) {
                     inspectCandidate(ResellerEmailUidResolver.extractUidFromUsersDoc(doc.id, doc.data, resolvedEmail))
                         ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
@@ -349,7 +359,7 @@ class AppResellerRepository(context: Context) {
                     ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
             }
             if (reqSnap.isEmpty) {
-                val allReqs = db.collection(COLLECTION_SUBSCRIPTION_REQUESTS).get().await()
+                val allReqs = db.collection(COLLECTION_SUBSCRIPTION_REQUESTS).limit(200).get().await()
                 for (doc in allReqs.documents) {
                     inspectCandidate(ResellerEmailUidResolver.extractUidFromSubscriptionRequestDoc(doc.data, resolvedEmail))
                         ?.let { return ResellerEmailUidResolver.UidCandidate.Valid(it) }
@@ -610,7 +620,9 @@ class AppResellerRepository(context: Context) {
                     redeemerUid = userUid,
                     hardwareDeviceId = hardwareDeviceId
                 ).getOrThrow()
-                tx.set(voucherRef, next.toFirestoreMap())
+                if (voucher?.status != ActivationVoucherStatus.USED) {
+                    tx.set(voucherRef, next.toFirestoreMap())
+                }
                 next
             }.await()
             Result.success(redeemed)

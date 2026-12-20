@@ -3,6 +3,7 @@ package com.example.ui.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.example.core.ledger.AccountConstants
 import com.example.core.model.CurrencyCode
 import com.example.core.model.EquityShareMode
@@ -277,31 +278,33 @@ class AccountingViewModel(
                 val now = getLocalNow()
                 val fiscalYear = now.year
                 val today = now.toEpochDay()
-                val doc = writer.postSalesInvoice(
-                    partyId = partyId,
-                    fiscalYear = fiscalYear,
-                    dateEpochDay = today,
-                    currency = currency,
-                    exchangeRate = exchangeRate,
-                    cardItems = cardItems,
-                    serviceItems = serviceItems,
-                    notes = notes,
-                    idempotencyKey = "${opKey}_inv"
-                )
-                if (cashPaidMinor > 0L) {
-                    val allocAmount = minOf(cashPaidMinor, doc.totalMinor)
-                    writer.postCustomerReceipt(
+                db.withTransaction {
+                    val doc = writer.postSalesInvoice(
                         partyId = partyId,
-                        treasuryId = treasuryId,
                         fiscalYear = fiscalYear,
                         dateEpochDay = today,
-                        amountOrigMinor = cashPaidMinor,
                         currency = currency,
                         exchangeRate = exchangeRate,
-                        allocations = listOf(InvoiceAllocationSpec(doc.id, allocAmount)),
-                        notes = "سند قبض سداد/دفعة مقدمة لفاتورة مبيعات #${doc.docNumber}",
-                        idempotencyKey = "${opKey}_rcv"
+                        cardItems = cardItems,
+                        serviceItems = serviceItems,
+                        notes = notes,
+                        idempotencyKey = "${opKey}_inv"
                     )
+                    if (cashPaidMinor > 0L) {
+                        val allocAmount = minOf(cashPaidMinor, doc.totalMinor)
+                        writer.postCustomerReceipt(
+                            partyId = partyId,
+                            treasuryId = treasuryId,
+                            fiscalYear = fiscalYear,
+                            dateEpochDay = today,
+                            amountOrigMinor = cashPaidMinor,
+                            currency = currency,
+                            exchangeRate = exchangeRate,
+                            allocations = listOf(InvoiceAllocationSpec(doc.id, allocAmount)),
+                            notes = "سند قبض سداد/دفعة مقدمة لفاتورة مبيعات #${doc.docNumber}",
+                            idempotencyKey = "${opKey}_rcv"
+                        )
+                    }
                 }
                 sharedUserMessage.emit("تم إصدار الفاتورة وخصم المخزن بنجاح")
                 onRefreshDashboard()
@@ -801,48 +804,54 @@ class AccountingViewModel(
                 val fiscalYear = now.year
                 val today = now.toEpochDay()
 
-                val allVendors = db.partyDao().getAllPartiesSync()
-                var vendor = allVendors.find { it.name.trim().equals(vendorName.trim(), ignoreCase = true) }
-                if (vendor == null) {
-                    val newVendor = PartyEntity(
-                        id = UuidUtils.newTimeOrderedId(),
-                        name = vendorName.trim().ifBlank { "مورد عام" },
-                        isVendor = true,
-                        createdAt = System.currentTimeMillis()
-                    )
-                    db.partyDao().insertParty(newVendor)
-                    vendor = newVendor
-                }
+                val (doc, resolvedVendor) = db.withTransaction {
+                    val allVendors = db.partyDao().getAllPartiesSync()
+                    var vendor = allVendors.find { it.name.trim().equals(vendorName.trim(), ignoreCase = true) }
+                    if (vendor == null) {
+                        val newVendor = PartyEntity(
+                            id = UuidUtils.newTimeOrderedId(),
+                            name = vendorName.trim().ifBlank { "مورد عام" },
+                            isVendor = true,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        db.partyDao().insertParty(newVendor)
+                        vendor = newVendor
+                    }
 
-                val doc = writer.postPurchaseInvoice(
-                    vendorPartyId = vendor.id,
-                    fiscalYear = fiscalYear,
-                    dateEpochDay = today,
-                    currency = currency,
-                    exchangeRate = exchangeRate,
-                    items = items,
-                    notes = notes,
-                    idempotencyKey = "${opKey}_inv"
-                )
-
-                if (isCash && !treasuryId.isNullOrBlank()) {
-                    val totalOrig = items.fold(0L) { acc, it -> Math.addExact(acc, it.totalMinor) }
-                    writer.postPaymentVoucher(
-                        recipientPartyId = vendor.id,
-                        treasuryId = treasuryId,
+                    val postedDoc = writer.postPurchaseInvoice(
+                        vendorPartyId = vendor.id,
                         fiscalYear = fiscalYear,
                         dateEpochDay = today,
-                        amountOrigMinor = totalOrig,
                         currency = currency,
                         exchangeRate = exchangeRate,
-                        paymentType = PaymentVoucherType.VENDOR_SETTLEMENT,
-                        invoiceAllocations = listOf(InvoiceAllocationSpec(invoiceDocId = doc.id, allocatedOrigMinor = totalOrig)),
-                        notes = "سداد نقدي فوري لفاتورة المشتريات #${doc.docNumber}",
-                        idempotencyKey = "${opKey}_pmt"
+                        items = items,
+                        notes = notes,
+                        idempotencyKey = "${opKey}_inv"
                     )
+
+                    if (isCash && !treasuryId.isNullOrBlank()) {
+                        val totalOrig = items.fold(0L) { acc, it -> Math.addExact(acc, it.totalMinor) }
+                        writer.postPaymentVoucher(
+                            recipientPartyId = vendor.id,
+                            treasuryId = treasuryId,
+                            fiscalYear = fiscalYear,
+                            dateEpochDay = today,
+                            amountOrigMinor = totalOrig,
+                            currency = currency,
+                            exchangeRate = exchangeRate,
+                            paymentType = PaymentVoucherType.VENDOR_SETTLEMENT,
+                            invoiceAllocations = listOf(InvoiceAllocationSpec(invoiceDocId = postedDoc.id, allocatedOrigMinor = totalOrig)),
+                            notes = "سداد نقدي فوري لفاتورة المشتريات #${postedDoc.docNumber}",
+                            idempotencyKey = "${opKey}_pmt"
+                        )
+                    }
+                    postedDoc to vendor
+                }
+
+                if (isCash && !treasuryId.isNullOrBlank()) {
                     sharedUserMessage.emit("تم ترحيل فاتورة المشتريات #${doc.docNumber} وسدادها نقداً بنجاح")
                 } else {
-                    sharedUserMessage.emit("تم ترحيل فاتورة المشتريات الآجلة #${doc.docNumber} في حساب المورد '${vendor.name}' بنجاح")
+                    sharedUserMessage.emit("تم ترحيل فاتورة المشتريات الآجلة #${doc.docNumber} في حساب المورد '${resolvedVendor.name}' بنجاح")
                 }
 
                 onRefreshDashboard()
@@ -1379,22 +1388,32 @@ class AccountingViewModel(
                 val now = AppClock.todayLocalDate()
                 val todayEpoch = now.toEpochDay()
                 val currentYear = FiscalCalendar.fiscalYearOf(todayEpoch)
-                val allVendors = db.partyDao().getAllPartiesSync()
+                val vendorsByName = db.partyDao().getAllPartiesSync()
+                    .associateBy { it.name.trim().lowercase() }
+                    .toMutableMap()
+                val functionalCurrency = CurrencyCode.FUNCTIONAL
 
                 for (draft in drafts) {
-                    var vendor = allVendors.find { it.name.trim().equals(draft.vendorName.trim(), ignoreCase = true) }
+                    val normalizedVendorName = draft.vendorName.trim().ifBlank { "مورد عام" }
+                    val vendorKey = normalizedVendorName.lowercase()
+                    var vendor = vendorsByName[vendorKey]
                     if (vendor == null) {
                         val newVendor = PartyEntity(
                             id = UuidUtils.newTimeOrderedId(),
-                            name = draft.vendorName.trim(),
+                            name = normalizedVendorName,
                             isVendor = true,
                             createdAt = System.currentTimeMillis()
                         )
                         db.partyDao().insertParty(newVendor)
+                        vendorsByName[vendorKey] = newVendor
                         vendor = newVendor
                     }
 
-                    val rate = ExchangeRate(draft.currencyCode, CurrencyCode.YER, draft.exchangeRateMicros)
+                    val rate = when {
+                        draft.currencyCode == functionalCurrency -> ExchangeRate.parity(functionalCurrency)
+                        draft.exchangeRateMicros > 0L -> ExchangeRate(draft.currencyCode, functionalCurrency, draft.exchangeRateMicros)
+                        else -> exchangeRateResolver.resolve(draft.currencyCode, todayEpoch, RateZone.DEFAULT)
+                    }
                     writer.postPurchaseInvoice(
                         vendorPartyId = vendor.id,
                         fiscalYear = currentYear,

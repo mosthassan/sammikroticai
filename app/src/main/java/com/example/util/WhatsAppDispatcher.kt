@@ -358,6 +358,7 @@ object WhatsAppDispatcher {
                 }
             }
             is WhatsAppRouteDecision.ShowPicker -> {
+                val previous = _pendingRequest.value
                 _pendingRequest.value = PendingWhatsAppDispatchRequest(
                     phoneNumber = phoneNumber,
                     textMessage = message,
@@ -368,6 +369,7 @@ object WhatsAppDispatcher {
                     onDispatched = onDispatched,
                     onCancelled = onCancelled
                 )
+                previous?.let { runCatching { it.onCancelled() } }
             }
         }
     }
@@ -419,6 +421,7 @@ object WhatsAppDispatcher {
                 }
             }
             is WhatsAppRouteDecision.ShowPicker -> {
+                val previous = _pendingRequest.value
                 _pendingRequest.value = PendingWhatsAppDispatchRequest(
                     phoneNumber = phoneNumber,
                     documentFile = file,
@@ -431,6 +434,7 @@ object WhatsAppDispatcher {
                     onDispatched = onDispatched,
                     onCancelled = onCancelled
                 )
+                previous?.let { runCatching { it.onCancelled() } }
             }
         }
     }

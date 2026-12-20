@@ -57,7 +57,7 @@ object VlanTelemetryService {
         forceRefresh: Boolean = false
     ): Result<VlanTelemetrySnapshot> = withContext(Dispatchers.IO) {
         runCatching {
-            val target = profile?.takeIf { it.host.isNotBlank() }
+            val target = profile?.takeIf { it.isConnectable }
                 ?: throw IllegalStateException("لا يوجد ملف راوتر متصل حالياً. يرجى ضبط الراوتر من بوابة الراوترات.")
 
             if (!forceRefresh) {
@@ -74,10 +74,12 @@ object VlanTelemetryService {
                 )
 
                 val payload = fetchRawPayload(client)
-                val routerLabel = if (target.name.isNotBlank() && target.name != target.host) {
-                    "${target.name} (${target.host})"
-                } else {
-                    target.host
+                val targetHost = target.host.trim()
+                val routerLabel = when {
+                    target.name.isNotBlank() && targetHost.isNotBlank() && target.name != targetHost -> "${target.name} ($targetHost)"
+                    target.name.isNotBlank() -> target.name
+                    targetHost.isNotBlank() -> targetHost
+                    else -> target.cloudRouterId.trim().ifBlank { "Router" }
                 }
 
                 val built = buildVlanTelemetrySnapshot(
@@ -103,7 +105,7 @@ object VlanTelemetryService {
         profile: RouterConnectionProfile?,
         vlanInterfaceName: String
     ): Pair<Double, Double> = withContext(Dispatchers.IO) {
-        val target = profile?.takeIf { it.host.isNotBlank() } ?: return@withContext (0.0 to 0.0)
+        val target = profile?.takeIf { it.isConnectable } ?: return@withContext (0.0 to 0.0)
         val cleanName = vlanInterfaceName.trim()
         if (cleanName.isBlank()) return@withContext (0.0 to 0.0)
 

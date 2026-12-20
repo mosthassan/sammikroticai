@@ -679,19 +679,23 @@ class AuthManager(private val context: Context) {
     fun signInDirectly(
         email: String,
         displayName: String = "",
-        photoUrl: String? = null
+        photoUrl: String? = null,
+        authUidHint: String = ""
     ): UserSession {
         val cleanEmail = email.trim().lowercase()
         val name = if (displayName.isNotBlank()) displayName else cleanEmail.substringBefore("@")
-        val uid = cleanEmail.replace(".", "_").replace("@", "_at_")
+        val sanitizedKey = cleanEmail.replace(".", "_").replace("@", "_at_")
+        val resolvedUid = authUidHint.trim()
+            .takeIf { it.isNotBlank() && !it.startsWith("LOCAL_", ignoreCase = true) && !it.equals("OWNER_LOCAL", ignoreCase = true) }
+            ?: sanitizedKey
         val session = UserSession(
             email = cleanEmail,
             displayName = name,
             photoUrl = photoUrl,
-            uid = uid,
+            uid = resolvedUid,
             isSignedIn = true,
             role = AppUserRole.NETWORK_OWNER,
-            networkId = uid.ifBlank { "DEFAULT_ORG" },
+            networkId = resolvedUid.ifBlank { "DEFAULT_ORG" },
             agentPermissions = AgentPermissions.FULL_OWNER
         )
         saveOwnerBackupIdentity(session)
@@ -1314,12 +1318,34 @@ class AuthManager(private val context: Context) {
 
             val restoredPartyId = remoteCodeEntry?.partyId ?: existingBinding.partyId
             val restoredPartyName = remoteCodeEntry?.partyName?.takeIf { it.isNotBlank() } ?: existingBinding.partyName
-            val restoredNetworkId = existingBinding.networkId.ifBlank { networkIdHint.ifBlank { "DEFAULT_ORG" } }
-            val restoredNetworkName = existingBinding.networkName.ifBlank { networkNameHint }
-            val restoredUid = if (existingBinding.role == AppUserRole.POS_MERCHANT && authUidHint.isNotBlank()) {
-                authUidHint
+            val cleanAuthUid = authUidHint.trim()
+                .takeIf { it.isNotBlank() && !it.startsWith("LOCAL_", ignoreCase = true) && !it.equals("OWNER_LOCAL", ignoreCase = true) }
+                .orEmpty()
+            val restoredNetworkId = if (
+                existingBinding.role == AppUserRole.NETWORK_OWNER &&
+                cleanAuthUid.isNotBlank() &&
+                (existingBinding.networkId.isBlank() ||
+                    existingBinding.networkId == "DEFAULT_ORG" ||
+                    existingBinding.networkId.equals(sanitizedKey, ignoreCase = true))
+            ) {
+                cleanAuthUid
             } else {
-                existingBinding.uid.ifBlank { authUidHint.ifBlank { sanitizedKey } }
+                existingBinding.networkId.ifBlank {
+                    cleanAuthUid.ifBlank { networkIdHint.ifBlank { "DEFAULT_ORG" } }
+                }
+            }
+            val restoredNetworkName = existingBinding.networkName.ifBlank { networkNameHint }
+            val restoredUid = if (
+                cleanAuthUid.isNotBlank() && (
+                    existingBinding.role == AppUserRole.POS_MERCHANT ||
+                        existingBinding.role == AppUserRole.NETWORK_OWNER ||
+                        existingBinding.uid.isBlank() ||
+                        existingBinding.uid.equals(sanitizedKey, ignoreCase = true)
+                    )
+            ) {
+                cleanAuthUid
+            } else {
+                existingBinding.uid.ifBlank { cleanAuthUid.ifBlank { sanitizedKey } }
             }
 
             val restoredSession = UserSession(
@@ -1362,7 +1388,11 @@ class AuthManager(private val context: Context) {
             _activeRole.value = restoredSession.role
             _activeAgentPermissions.value = effectivePerms
             _authError.value = null
-            val refreshedBinding = existingBinding.copy(permissions = effectivePerms)
+            val refreshedBinding = existingBinding.copy(
+                uid = restoredUid,
+                networkId = restoredNetworkId,
+                permissions = effectivePerms
+            )
             saveEmailBindingToPrefs(refreshedBinding)
             return@withContext Result.success(
                 EmailIdentityResolution.RestoredFromCloud(restoredSession, refreshedBinding)
@@ -1371,7 +1401,11 @@ class AuthManager(private val context: Context) {
 
         val targetRole = selectedRole ?: AppUserRole.NETWORK_OWNER
         if (targetRole == AppUserRole.NETWORK_OWNER) {
-            val session = signInDirectly(cleanEmail, displayName)
+            val session = signInDirectly(
+                email = cleanEmail,
+                displayName = displayName,
+                authUidHint = authUidHint
+            )
             val binding = buildCloudBindingForSession(session) ?: CloudUserIdentityBinding(
                 email = cleanEmail,
                 role = AppUserRole.NETWORK_OWNER,
@@ -1414,13 +1448,22 @@ class AuthManager(private val context: Context) {
         email: String = "",
         displayName: String = "",
         networkId: String = resolveActiveNetworkId(),
-        networkName: String = ""
+        networkName: String = "",
+        authUidHint: String = ""
     ): UserSession {
         val cleanEmail = email.trim().lowercase()
         if (cleanEmail.isNotBlank() && cleanEmail.contains("@")) {
-            val baseSession = signInDirectly(cleanEmail, displayName)
+            val baseSession = signInDirectly(
+                email = cleanEmail,
+                displayName = displayName,
+                authUidHint = authUidHint
+            )
+            val resolvedNetId = authUidHint.trim()
+                .takeIf { it.isNotBlank() && !it.startsWith("LOCAL_", ignoreCase = true) && !it.equals("OWNER_LOCAL", ignoreCase = true) }
+                ?: networkId.takeIf { it.isNotBlank() && it != "DEFAULT_ORG" }
+                ?: baseSession.networkId
             val finalSession = baseSession.copy(
-                networkId = networkId.takeIf { it.isNotBlank() && it != "DEFAULT_ORG" } ?: baseSession.networkId,
+                networkId = resolvedNetId,
                 networkName = networkName.ifBlank { baseSession.networkName }
             )
             saveOwnerBackupIdentity(finalSession)

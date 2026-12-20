@@ -359,19 +359,20 @@ object DataJsonHelper {
                         else -> 100L
                     }.coerceAtLeast(1L)
 
-                    val isExplicitAsset = itObj.optBoolean("isAsset", false)
-                    val descUpper = desc.uppercase()
-                    val isProbableAsset = isExplicitAsset ||
-                        descUpper.contains("راوتر") || descUpper.contains("سيرفر") || descUpper.contains("سيكتور") ||
-                        descUpper.contains("أنتينا") || descUpper.contains("انتينة") || descUpper.contains("ROUTER") ||
-                        descUpper.contains("SWITCH") || descUpper.contains("سويتش") || descUpper.contains("CCR") ||
-                        descUpper.contains("AX1800") || descUpper.contains("BASEBOX") || descUpper.contains("MANTBOX") ||
-                        descUpper.contains("SXT") || descUpper.contains("NANOSTATION") || descUpper.contains("POWERBEAM") ||
-                        descUpper.contains("بطارية") || descUpper.contains("طاقة شمسية") || descUpper.contains("محول")
-
+                    val explicitAccountCode = itObj.optString("accountCode", "").trim()
+                    val hasExplicitAssetFlag = itObj.has("isAsset")
+                    val isExplicitAsset = if (hasExplicitAssetFlag || explicitAccountCode.isNotBlank()) {
+                        itObj.optBoolean("isAsset", false) || explicitAccountCode == "1501"
+                    } else {
+                        // Unannotated OCR invoice draft pre-fill hint (user reviews before posting)
+                        val descUpper = desc.uppercase()
+                        descUpper.contains("ROUTER") || descUpper.contains("SWITCH") || descUpper.contains("CCR") ||
+                            descUpper.contains("AX1800") || descUpper.contains("BASEBOX") || descUpper.contains("MANTBOX") ||
+                            descUpper.contains("SXT") || descUpper.contains("NANOSTATION") || descUpper.contains("POWERBEAM")
+                    }
                     val accCode = when {
-                        itObj.has("accountCode") -> itObj.optString("accountCode")
-                        isProbableAsset -> "1501"
+                        explicitAccountCode.isNotBlank() -> explicitAccountCode
+                        isExplicitAsset -> "1501"
                         else -> "5101"
                     }
 
@@ -381,8 +382,8 @@ object DataJsonHelper {
                             accountCode = accCode,
                             quantity = quantity,
                             unitPriceMinor = unitPriceMinor,
-                            isAsset = isProbableAsset,
-                            usefulLifeMonths = if (isProbableAsset) 36 else null
+                            isAsset = isExplicitAsset,
+                            usefulLifeMonths = if (isExplicitAsset) 36 else null
                         )
                     )
                 }
@@ -402,9 +403,13 @@ object DataJsonHelper {
                     .setScale(0, RoundingMode.HALF_UP)
                     .toLong()
                     .coerceAtLeast(100L)
-                val targetType = obj.optString("targetType", "SERVICE").uppercase()
-                val isFixedAsset = targetType.contains("ASSET") || targetType.contains("أصل")
-                val accCode = if (isFixedAsset) "1501" else "5101"
+                val explicitAccountCode = obj.optString("accountCode", "").trim()
+                val targetType = obj.optString("targetType", "SERVICE").trim().uppercase()
+                val isFixedAsset = obj.optBoolean("isAsset", false) ||
+                    explicitAccountCode == "1501" ||
+                    targetType == "ASSET" ||
+                    targetType == "FIXED_ASSET"
+                val accCode = explicitAccountCode.ifBlank { if (isFixedAsset) "1501" else "5101" }
                 val summary = obj.optString("itemsSummary", "مشتريات/اشتراك شبكة")
 
                 items.add(

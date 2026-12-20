@@ -507,25 +507,35 @@ class BackupRestoreUseCase(
             sdb.execSQL("DELETE FROM assets")
             sdb.execSQL("DELETE FROM stock_movements")
             sdb.execSQL("DELETE FROM card_packages")
-            sdb.execSQL("DELETE FROM parties WHERE id != 'WALK_IN_CASH'")
+            sdb.execSQL("DELETE FROM parties")
+            sdb.execSQL("DELETE FROM treasury_accounts")
+            sdb.execSQL("DELETE FROM fiscal_periods")
+            sdb.execSQL("DELETE FROM number_sequences")
+            sdb.execSQL("DELETE FROM idempotency_keys")
+            sdb.execSQL("DELETE FROM audit_log")
+            sdb.execSQL("DELETE FROM ai_training_examples")
             sdb.execSQL("DELETE FROM currency_rates")
 
             // 0. Restore Organization if present
+            var restoredFunctionalCurrency: String? = null
+            var restoredRateZone: String? = null
             if (root.has("organization")) {
                 val orgObj = root.getJSONObject("organization")
+                restoredFunctionalCurrency = orgObj.optString("functionalCurrency", "YER")
+                restoredRateZone = orgObj.optString("primaryRateZone", "SANAA")
                 sdb.execSQL("DELETE FROM organizations")
                 val orgStmt = sdb.compileStatement("""
-                    INSERT OR REPLACE INTO organizations 
+                    INSERT INTO organizations 
                     (id, name, taxNumber, functionalCurrency, fiscalYearStartMonth, isInitialized, primaryRateZone, equityShareMode, allowNegativeStock, timeZone, createdAt)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent())
                 orgStmt.bindString(1, orgObj.getString("id"))
                 orgStmt.bindString(2, orgObj.getString("name"))
                 orgStmt.bindString(3, orgObj.optString("taxNumber", ""))
-                orgStmt.bindString(4, orgObj.optString("functionalCurrency", "YER"))
+                orgStmt.bindString(4, restoredFunctionalCurrency)
                 orgStmt.bindLong(5, orgObj.optLong("fiscalYearStartMonth", 1L))
                 orgStmt.bindLong(6, if (orgObj.optBoolean("isInitialized", true)) 1L else 0L)
-                orgStmt.bindString(7, orgObj.optString("primaryRateZone", "SANAA"))
+                orgStmt.bindString(7, restoredRateZone)
                 orgStmt.bindString(8, orgObj.optString("equityShareMode", "DERIVED_FROM_CAPITAL"))
                 orgStmt.bindLong(9, if (orgObj.optBoolean("allowNegativeStock", false)) 1L else 0L)
                 orgStmt.bindString(10, orgObj.optString("timeZone", "Asia/Aden"))
@@ -536,15 +546,18 @@ class BackupRestoreUseCase(
 
             // 1. Restore Parties (using parameterized statement)
             val partiesArr = root.optJSONArray("parties") ?: JSONArray()
+            var restoredWalkInCash = false
             val partyStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO parties 
+                INSERT INTO parties 
                 (id, name, phone, isCustomer, isVendor, isPartner, equityPercentageBasisPoints, creditLimitMinor, isActive, createdAt, assignedAgentId)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent())
             for (i in 0 until partiesArr.length()) {
                 val p = partiesArr.getJSONObject(i)
+                val partyId = p.getString("id")
+                if (partyId == "WALK_IN_CASH") restoredWalkInCash = true
                 partyStmt.clearBindings()
-                partyStmt.bindString(1, p.getString("id"))
+                partyStmt.bindString(1, partyId)
                 partyStmt.bindString(2, p.optString("name", ""))
                 partyStmt.bindString(3, p.optString("phone", ""))
                 partyStmt.bindLong(4, if (p.optBoolean("isCustomer", false)) 1L else 0L)
@@ -563,6 +576,16 @@ class BackupRestoreUseCase(
                 partyStmt.executeInsert()
             }
             partyStmt.close()
+            if (!restoredWalkInCash) {
+                sdb.execSQL(
+                    """
+                    INSERT OR IGNORE INTO parties
+                    (id, name, phone, isCustomer, isVendor, isPartner, equityPercentageBasisPoints, creditLimitMinor, isActive, createdAt, assignedAgentId)
+                    VALUES ('WALK_IN_CASH', 'عميل نقدي', '', 1, 0, 0, 0, 0, 1, ?, NULL)
+                    """.trimIndent(),
+                    arrayOf<Any>(System.currentTimeMillis())
+                )
+            }
 
             // 2. Restore Packages
             val pkgsArr = root.optJSONArray("packages") ?: JSONArray()
@@ -587,7 +610,7 @@ class BackupRestoreUseCase(
             // 3. Restore Treasuries if present
             val treasuriesArr = root.optJSONArray("treasuries") ?: JSONArray()
             val trStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO treasury_accounts 
+                INSERT INTO treasury_accounts 
                 (id, name, glAccountCode, currency, isActive, allowNegative)
                 VALUES (?, ?, ?, ?, ?, ?)
             """.trimIndent())
@@ -603,6 +626,11 @@ class BackupRestoreUseCase(
                 trStmt.executeInsert()
             }
             trStmt.close()
+            if (treasuriesArr.length() == 0) {
+                sdb.execSQL("INSERT OR IGNORE INTO treasury_accounts (id, name, glAccountCode, currency, isActive, allowNegative) VALUES ('TR_CASH_YER', 'الصندوق الرئيسي (ريال يمني)', '1101', 'YER', 1, 0)")
+                sdb.execSQL("INSERT OR IGNORE INTO treasury_accounts (id, name, glAccountCode, currency, isActive, allowNegative) VALUES ('TR_CASH_SAR', 'صندوق الريال السعودي', '1102', 'SAR', 1, 0)")
+                sdb.execSQL("INSERT OR IGNORE INTO treasury_accounts (id, name, glAccountCode, currency, isActive, allowNegative) VALUES ('TR_CASH_USD', 'صندوق الدولار الأمريكي', '1103', 'USD', 1, 0)")
+            }
 
             // 4. Restore Documents
             val docsArr = root.optJSONArray("documents") ?: JSONArray()
@@ -775,7 +803,7 @@ class BackupRestoreUseCase(
             // 11. Restore Number Sequences (CRITICAL: prevents sequence collision on new documents)
             val seqArr = root.optJSONArray("number_sequences") ?: JSONArray()
             val seqStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO number_sequences (docType, fiscalYear, nextValue)
+                INSERT INTO number_sequences (docType, fiscalYear, nextValue)
                 VALUES (?, ?, ?)
             """.trimIndent())
             for (i in 0 until seqArr.length()) {
@@ -791,7 +819,7 @@ class BackupRestoreUseCase(
             // 12. Restore Fiscal Periods
             val periodsArr = root.optJSONArray("fiscal_periods") ?: JSONArray()
             val periodStmt = sdb.compileStatement("""
-                INSERT OR REPLACE INTO fiscal_periods (id, year, month, isClosed, closedAt)
+                INSERT INTO fiscal_periods (id, year, month, isClosed, closedAt)
                 VALUES (?, ?, ?, ?, ?)
             """.trimIndent())
             for (i in 0 until periodsArr.length()) {
@@ -854,6 +882,21 @@ class BackupRestoreUseCase(
 
             // Verify all mathematical and ledger invariants BEFORE committing SQLite or touching disk files
             invariants.verifyAll(failFast = true)
+        }
+
+        // Sync process-wide functional currency & primary rate zone with the restored organization
+        if (root.has("organization")) {
+            val orgObj = root.optJSONObject("organization")
+            orgObj?.optString("functionalCurrency", "")?.trim()?.takeIf { it.isNotBlank() }?.let { curr ->
+                runCatching {
+                    com.example.core.model.CurrencyCode.FUNCTIONAL = com.example.core.model.CurrencyCode.valueOf(curr)
+                }
+            }
+            orgObj?.optString("primaryRateZone", "")?.trim()?.takeIf { it.isNotBlank() }?.let { zone ->
+                runCatching {
+                    com.example.core.model.RateZone.DEFAULT = com.example.core.model.RateZone.valueOf(zone)
+                }
+            }
         }
 
         // Only restore non-SQLite files & preferences AFTER the SQLite transaction and IFRS invariants commit cleanly

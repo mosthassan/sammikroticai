@@ -14,6 +14,7 @@ import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -103,6 +104,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.net.URI
 import java.util.UUID
 
@@ -140,11 +142,11 @@ object RemoteDeviceBrowserLauncher {
         username: String = "",
         password: String = "",
         mainRouterProfile: RouterConnectionProfile? = null,
-        forceCloudWeb: Boolean = false
+        forceCloudWeb: Boolean = false,
+        useHttps: Boolean = (webPort == 443)
     ) {
         val cleanIp = ipAddress.trim()
         val safePort = PrivateIpGuard.requireValidPort(webPort, 80)
-        val useHttps = safePort == 443
         val scheme = if (useHttps) "https" else "http"
         val portSuffix = if ((!useHttps && safePort != 80) || (useHttps && safePort != 443)) ":$safePort" else ""
         val fallbackUrl = "$scheme://$cleanIp$portSuffix"
@@ -224,7 +226,8 @@ object RemoteDeviceBrowserLauncher {
                 context = context,
                 deviceName = deviceName.ifBlank { host },
                 ipAddress = host,
-                webPort = port
+                webPort = port,
+                useHttps = useHttps
             )
         } else {
             launchSystemBrowser(context, trimmed)
@@ -349,14 +352,17 @@ fun RemoteDeviceWebScreen(
                 runCatching { wv.clearFormData() }
                 runCatching { wv.destroy() }
             }
-            runCatching {
-                val cm = CookieManager.getInstance()
-                cm.removeAllCookies(null)
-                cm.flush()
-            }
             val proxy = proxyInstance
             proxyInstance = null
             if (proxy != null) {
+                runCatching {
+                    val cm = CookieManager.getInstance()
+                    cm.setCookie(
+                        "http://127.0.0.1:${proxy.localPort}",
+                        "${LocalLoopbackDeviceProxy.AUTH_COOKIE_NAME}=; Max-Age=0; Path=/"
+                    )
+                    cm.flush()
+                }
                 CoroutineScope(Dispatchers.IO).launch {
                     runCatching { proxy.close() }
                 }
@@ -595,6 +601,24 @@ fun RemoteDeviceWebScreen(
                                         return !allowed
                                     }
 
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        req: WebResourceRequest?
+                                    ): WebResourceResponse? {
+                                        val targetUri = req?.url ?: return blockedSubresourceResponse()
+                                        val isLoopbackProxy = targetUri.scheme.equals("http", ignoreCase = true) &&
+                                            targetUri.host == "127.0.0.1" &&
+                                            targetUri.port == expectedPort
+                                        val isInlineData = targetUri.scheme.equals("data", ignoreCase = true) ||
+                                            targetUri.scheme.equals("blob", ignoreCase = true) ||
+                                            targetUri.scheme.equals("about", ignoreCase = true)
+                                        return if (isLoopbackProxy || isInlineData) {
+                                            super.shouldInterceptRequest(view, req)
+                                        } else {
+                                            blockedSubresourceResponse()
+                                        }
+                                    }
+
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         canGoBack = view?.canGoBack() == true
                                         canGoForward = view?.canGoForward() == true
@@ -675,4 +699,15 @@ private fun copyRemoteCredentialToClipboard(
     }
     cm.setPrimaryClip(clip)
     Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
+}
+
+private fun blockedSubresourceResponse(): WebResourceResponse {
+    return WebResourceResponse(
+        "text/plain",
+        "utf-8",
+        403,
+        "Forbidden",
+        mapOf("Cache-Control" to "no-store"),
+        ByteArrayInputStream(ByteArray(0))
+    )
 }

@@ -164,6 +164,7 @@ class AIAssistantViewModel internal constructor(
     private var lastNetworkPrompt: String? = null
     private var lastErpPrompt: String? = null
     private var activeNetworkQueryJob: Job? = null
+    private var activeErpQueryJob: Job? = null
     private var activeNetworkPrompt: String? = null
 
     private fun resolveCurrentRouterProfile(): RouterConnectionProfile? {
@@ -212,10 +213,18 @@ class AIAssistantViewModel internal constructor(
             _networkMessages.value = getInitialWelcomeMessages(AssistantMode.NETWORK_COPILOT)
             lastNetworkPrompt = null
         } else {
+            activeErpQueryJob?.cancel()
+            activeErpQueryJob = null
             _erpMessages.value = getInitialWelcomeMessages(AssistantMode.ERP_ACCOUNTING)
             lastErpPrompt = null
         }
         _isLoading.value = false
+    }
+
+    override fun onCleared() {
+        activeNetworkQueryJob?.cancel()
+        activeErpQueryJob?.cancel()
+        super.onCleared()
     }
 
     fun sendMessage(promptText: String) {
@@ -454,7 +463,8 @@ $intro$liveSummary
         _isLoading.value = true
         _loadingStatusText.value = "جاري فحص الدفتر المحاسبي (قراءة فقط)..."
 
-        viewModelScope.launch {
+        activeErpQueryJob?.cancel()
+        activeErpQueryJob = viewModelScope.launch {
             try {
                 val recentTurns = _erpMessages.value.dropLast(1).takeLast(6).map { msg ->
                     if (msg.role == MessageRole.USER) AiChatTurn.User(msg.content) else AiChatTurn.Assistant(msg.content)
@@ -672,9 +682,11 @@ $intro$liveSummary
     }
 
     private fun isCurrentUserSuperAdmin(): Boolean {
-        val firebaseEmail = runCatching { FirebaseAuth.getInstance().currentUser?.email }.getOrNull()
-        val sessionEmail = authManager.currentUser.value?.email
-        return AdminAuthPolicy.isAdmin(firebaseEmail) || AdminAuthPolicy.isAdmin(sessionEmail)
+        val fbUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+        if (fbUser != null && fbUser.isEmailVerified && AdminAuthPolicy.isAdmin(fbUser.email)) {
+            return true
+        }
+        return com.example.BuildConfig.DEBUG && AdminAuthPolicy.isAdmin(authManager.currentUser.value?.email)
     }
 
     internal fun formatTechnicalCloudError(err: Throwable): String {

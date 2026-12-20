@@ -144,6 +144,7 @@ object TenantIsolationManager {
         routerProfilesRepository: RouterProfilesRepository? = null,
         cardStudioRepository: CardStudioRepository? = null,
         notificationRepository: NotificationRepository? = null,
+        licenseManager: com.example.util.LicenseManager? = null,
         blockOnPendingDeviceSync: Boolean = false
     ): Boolean = isolationMutex.withLock {
         val cleanUid = newUid.trim()
@@ -167,6 +168,7 @@ object TenantIsolationManager {
                 routerProfilesRepository = routerProfilesRepository,
                 cardStudioRepository = cardStudioRepository,
                 notificationRepository = notificationRepository,
+                licenseManager = licenseManager,
                 clearActiveBinding = false
             )
             setActiveTenantUid(context, cleanUid)
@@ -191,6 +193,7 @@ object TenantIsolationManager {
         routerProfilesRepository: RouterProfilesRepository? = null,
         cardStudioRepository: CardStudioRepository? = null,
         notificationRepository: NotificationRepository? = null,
+        licenseManager: com.example.util.LicenseManager? = null,
         clearActiveBinding: Boolean = true
     ) = isolationMutex.withLock {
         wipeLocalTenantWorkspaceLocked(
@@ -200,6 +203,7 @@ object TenantIsolationManager {
             routerProfilesRepository = routerProfilesRepository,
             cardStudioRepository = cardStudioRepository,
             notificationRepository = notificationRepository,
+            licenseManager = licenseManager,
             clearActiveBinding = clearActiveBinding
         )
     }
@@ -211,18 +215,25 @@ object TenantIsolationManager {
         routerProfilesRepository: RouterProfilesRepository?,
         cardStudioRepository: CardStudioRepository?,
         notificationRepository: NotificationRepository?,
+        licenseManager: com.example.util.LicenseManager?,
         clearActiveBinding: Boolean
     ) = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext ?: context
         com.example.data.sync.AutoCloudBackupCoordinator.runSuppressedSuspend {
             // 1. Stop realtime listeners & clear in-memory caches immediately
             runCatching { notificationRepository?.clearLocalCacheAndStop() }
+            runCatching { com.example.domain.network.VlanTelemetryService.invalidateCache() }
+            runCatching { com.example.domain.network.DeviceOutageWatchdog.resetForTenantSwitch(appCtx) }
             runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
             runCatching { com.example.util.DeviceCloudPasswordCrypto.clearKeyCache() }
             runCatching { com.example.ui.screens.RemoteDeviceBrowserLauncher.dismiss() }
             runCatching { com.example.data.network.remote.LocalLoopbackProxyRegistry.closeAll() }
             runCatching { com.example.data.network.remote.ActiveTunnelRegistry.closeAllActiveTunnels("tenant_wipe") }
             runCatching { com.example.data.network.remote.SmartAutoRouteResolver.clearDefaultCache() }
+            runCatching {
+                com.example.core.model.CurrencyCode.FUNCTIONAL = com.example.core.model.CurrencyCode.YER
+                com.example.core.model.RateZone.DEFAULT = com.example.core.model.RateZone.SANAA
+            }
 
             // 2. Atomically reset Room database to a pristine IFRS empty state
             db.withTransaction {
@@ -300,16 +311,20 @@ object TenantIsolationManager {
 
             // 5. Clear all tenant-scoped SharedPreferences & cached subscription state
             runCatching {
-                val lm = com.example.util.LicenseManager(appCtx)
-                lm.currentUserEmail = null
-                lm.deactivateLicense()
+                val activeLm = licenseManager ?: com.example.util.LicenseManager(appCtx)
+                activeLm.currentUserEmail = null
+                activeLm.deactivateLicense()
             }
             TENANT_PREFS_FILES.forEach { prefsName ->
                 runCatching {
-                    appCtx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-                        .edit()
-                        .clear()
-                        .commit()
+                    if (prefsName == "sam_ai_encrypted_prefs") {
+                        appCtx.deleteSharedPreferences(prefsName)
+                    } else {
+                        appCtx.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                            .edit()
+                            .clear()
+                            .commit()
+                    }
                 }
             }
 

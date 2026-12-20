@@ -343,6 +343,8 @@ class PartnerEquityUseCase(
         }
 
         val shares = calculateHareNiemeyerDistribution(totalProfitMinor, weights)
+            .filter { it.amountMinor > 0L }
+        require(shares.isNotEmpty()) { "لا توجد حصص موجبة صالحة لتوزيع الأرباح" }
         return writer.distributeDividends(
             totalDividendMinor = totalProfitMinor,
             partnerShares = shares,

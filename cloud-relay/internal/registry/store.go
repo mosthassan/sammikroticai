@@ -182,9 +182,11 @@ type Store struct {
 	serverIP     string
 	provisioner  PeerProvisioner
 
-	mu      sync.RWMutex
-	routers map[string]RouterRecord
-	usedIPs map[string]string // tunnelIP -> routerID
+	mu         sync.RWMutex
+	sstpSyncMu sync.Mutex
+	inFlight   map[string]bool
+	routers    map[string]RouterRecord
+	usedIPs    map[string]string // tunnelIP -> routerID
 }
 
 func NewStore(stateFile, subnetPrefix, serverIP string, provisioner PeerProvisioner) (*Store, error) {
@@ -196,6 +198,7 @@ func NewStore(stateFile, subnetPrefix, serverIP string, provisioner PeerProvisio
 		subnetPrefix: strings.Trim(strings.TrimSpace(subnetPrefix), "."),
 		serverIP:     strings.TrimSpace(serverIP),
 		provisioner:  provisioner,
+		inFlight:     make(map[string]bool),
 		routers:      make(map[string]RouterRecord),
 		usedIPs:      make(map[string]string),
 	}
@@ -311,11 +314,21 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 	nowMs := time.Now().UnixMilli()
 
 	s.mu.Lock()
+	if s.inFlight[routerID] {
+		s.mu.Unlock()
+		return RouterRecord{}, errors.New("router pairing already in progress")
+	}
 	existing, exists := s.routers[routerID]
 	if exists && existing.OwnerUID != owner {
 		s.mu.Unlock()
 		return RouterRecord{}, ErrForbidden
 	}
+	s.inFlight[routerID] = true
+	defer func() {
+		s.mu.Lock()
+		delete(s.inFlight, routerID)
+		s.mu.Unlock()
+	}()
 
 	tunnelIP := existing.TunnelIP
 	allocatedNewIP := false
@@ -395,27 +408,42 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 	}
 
 	s.mu.Lock()
+	if cur, already := s.routers[routerID]; already && cur.OwnerUID != owner {
+		if allocatedNewIP && s.usedIPs[tunnelIP] == routerID {
+			delete(s.usedIPs, tunnelIP)
+		}
+		s.mu.Unlock()
+		_ = s.provisioner.RemovePeer(provCtx, rec)
+		return RouterRecord{}, ErrForbidden
+	}
 	s.routers[routerID] = rec
 	s.usedIPs[tunnelIP] = routerID
 	saveErr := s.saveToDiskLocked()
-	var sstpSnapshot []RouterRecord
-	if saveErr == nil && proto == ProtocolSSTP {
-		sstpSnapshot = make([]RouterRecord, 0, len(s.routers))
-		for _, item := range s.routers {
-			sstpSnapshot = append(sstpSnapshot, item)
-		}
-	}
 	s.mu.Unlock()
 
 	if saveErr != nil {
 		return RouterRecord{}, saveErr
 	}
-	if len(sstpSnapshot) > 0 {
-		if err := s.provisioner.SyncAll(provCtx, sstpSnapshot); err != nil {
+	if proto == ProtocolSSTP {
+		if err := s.syncSSTPChapSecretsSerialized(provCtx); err != nil {
 			return RouterRecord{}, err
 		}
 	}
 	return rec, nil
+}
+
+func (s *Store) syncSSTPChapSecretsSerialized(ctx context.Context) error {
+	s.sstpSyncMu.Lock()
+	defer s.sstpSyncMu.Unlock()
+
+	s.mu.RLock()
+	snapshot := make([]RouterRecord, 0, len(s.routers))
+	for _, item := range s.routers {
+		snapshot = append(snapshot, item)
+	}
+	s.mu.RUnlock()
+
+	return s.provisioner.SyncAll(ctx, snapshot)
 }
 
 func (s *Store) UnpairRouter(ctx context.Context, routerID, ownerUID string) error {
@@ -455,20 +483,13 @@ func (s *Store) UnpairRouter(ctx context.Context, routerID, ownerUID string) err
 	delete(s.routers, cleanID)
 	delete(s.usedIPs, cur.TunnelIP)
 	saveErr := s.saveToDiskLocked()
-	var sstpSnapshot []RouterRecord
-	if saveErr == nil && cur.Protocol == ProtocolSSTP {
-		sstpSnapshot = make([]RouterRecord, 0, len(s.routers))
-		for _, item := range s.routers {
-			sstpSnapshot = append(sstpSnapshot, item)
-		}
-	}
 	s.mu.Unlock()
 
 	if saveErr != nil {
 		return saveErr
 	}
 	if cur.Protocol == ProtocolSSTP {
-		_ = s.provisioner.SyncAll(provCtx, sstpSnapshot)
+		_ = s.syncSSTPChapSecretsSerialized(provCtx)
 	}
 	return nil
 }

@@ -22,19 +22,20 @@ object RouterOSCopilotExecutor {
         plan: CopilotCommandPlan
     ): Result<CopilotExecutionReport> = withContext(Dispatchers.IO) {
         runCatching {
-            val host = profile.host.trim()
-            require(host.isNotBlank()) {
-                "عنوان الراوتر غير مضبوط في الملف النشط. يرجى ضبط اتصال الراوتر من بوابة الراوترات أولاً."
+            require(profile.isConnectable) {
+                "عنوان الراوتر أو الربط السحابي غير مضبوط في الملف النشط. يرجى ضبط اتصال الراوتر من بوابة الراوترات أولاً."
             }
+            val host = profile.host.trim()
 
             val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
                 profile = profile
             )
 
-            val routerLabel = if (profile.name.isNotBlank() && profile.name != host) {
-                "${profile.name} ($host)"
-            } else {
-                host
+            val routerLabel = when {
+                profile.name.isNotBlank() && host.isNotBlank() && profile.name != host -> "${profile.name} ($host)"
+                profile.name.isNotBlank() -> profile.name
+                host.isNotBlank() -> host
+                else -> profile.cloudRouterId.trim().ifBlank { "Router" }
             }
 
             when (plan.actionType) {

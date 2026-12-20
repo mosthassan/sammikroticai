@@ -294,13 +294,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             reportsViewModel.loadStatementOfAccount(pid, code, start, end)
         },
         onWipeLocalTenantWorkspace = {
+            posWalletViewModel.release()
             com.example.data.auth.TenantIsolationManager.wipeLocalTenantWorkspace(
                 context = application,
                 db = db,
                 networkRepository = networkRepository,
                 routerProfilesRepository = routerMonitoringViewModel.routerProfilesRepository,
                 cardStudioRepository = com.example.data.card.CardStudioRepository.getInstance(application),
-                notificationRepository = notificationRepository
+                notificationRepository = notificationRepository,
+                licenseManager = licenseManager
             )
             routerMonitoringViewModel.release()
         },
@@ -312,9 +314,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 networkRepository = networkRepository,
                 routerProfilesRepository = routerMonitoringViewModel.routerProfilesRepository,
                 cardStudioRepository = com.example.data.card.CardStudioRepository.getInstance(application),
-                notificationRepository = notificationRepository
+                notificationRepository = notificationRepository,
+                licenseManager = licenseManager
             )
             if (wiped) {
+                posWalletViewModel.release()
                 routerMonitoringViewModel.release()
             }
             wiped

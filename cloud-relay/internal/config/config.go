@@ -54,7 +54,7 @@ func LoadFromEnv() Config {
 		FirebaseProjectID:          envStr("FIREBASE_PROJECT_ID", ""),
 		FirebaseServiceAccountFile: envStr("FIREBASE_SERVICE_ACCOUNT_FILE", ""),
 		FirebaseServiceAccountJSON: envStr("FIREBASE_SERVICE_ACCOUNT_JSON", ""),
-		RequireAppCheck:            envBool("REQUIRE_APP_CHECK", false),
+		RequireAppCheck:            envBool("REQUIRE_APP_CHECK", true),
 		EntitlementCacheTTL:        time.Duration(envInt("ENTITLEMENT_CACHE_TTL_SEC", 300)) * time.Second,
 		MaxSessionsPerUser:         envInt("MAX_SESSIONS_PER_USER", 5),
 		SessionMaxKbps:             envInt("SESSION_MAX_KBPS", 2048),

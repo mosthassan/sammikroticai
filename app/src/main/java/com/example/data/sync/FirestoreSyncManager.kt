@@ -20,6 +20,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -266,9 +267,14 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
         return try {
             val baseCol = fs.collection("subscription_requests")
             val query = if (!statusFilter.isNullOrBlank() && !statusFilter.equals("ALL", ignoreCase = true)) {
-                baseCol.whereEqualTo("status", statusFilter.trim().uppercase()).limit(limit.coerceAtLeast(1L))
+                baseCol
+                    .whereEqualTo("status", statusFilter.trim().uppercase())
+                    .orderBy("createdAtEpochMs", Query.Direction.DESCENDING)
+                    .limit(limit.coerceAtLeast(1L))
             } else {
-                baseCol.limit(limit.coerceAtLeast(1L))
+                baseCol
+                    .orderBy("createdAtEpochMs", Query.Direction.DESCENDING)
+                    .limit(limit.coerceAtLeast(1L))
             }
             val snapshot = try {
                 query.get(com.google.firebase.firestore.Source.SERVER).await()
@@ -1039,7 +1045,7 @@ class FirestoreSyncManager(
         uid: String
     ): List<com.example.domain.subscription.ActivationVoucher> = withContext(Dispatchers.IO) {
         val adapter = effectiveAdapter
-        val effectiveUid = adapter.currentAuthUid()?.takeIf { it.isNotBlank() } ?: uid.trim()
+        val effectiveUid = uid.trim().ifBlank { adapter.currentAuthUid()?.trim().orEmpty() }
         if (!adapter.isAvailable() || effectiveUid.isBlank()) return@withContext emptyList()
         return@withContext adapter.queryCollectionWithIds("activation_vouchers", "usedByUid", effectiveUid)
             .getOrDefault(emptyList())
@@ -2386,16 +2392,31 @@ class FirestoreSyncManager(
         if (!adapter.isAvailable()) {
             return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة على هذا الجهاز"))
         }
-        val safeNetId = sanitizeNetworkId(networkId.ifBlank { entry.networkId })
+        val rawNetId = sanitizeNetworkId(networkId.ifBlank { entry.networkId })
         val cleanCode = sanitizeAccessCode(entry.code)
         if (cleanCode.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("كود الدخول غير صالح"))
         }
-        val ownerUid = resolveOwnerAuthUid(adapter, entry.ownerUid, safeNetId)
-        if (ownerUid.isBlank()) {
+        val callerAuthUid = resolveOwnerAuthUid(adapter, entry.ownerUid, rawNetId)
+        if (callerAuthUid.isBlank()) {
             return@withContext Result.failure(
                 IllegalStateException("سجّل دخولك بحساب Google أولاً لتفعيل الوكلاء سحابياً")
             )
+        }
+        val isAgentActingForOwner = entry.role == com.example.data.auth.AppUserRole.POS_MERCHANT &&
+            entry.ownerUid.isNotBlank() &&
+            entry.ownerUid != callerAuthUid &&
+            !entry.ownerUid.contains("_at_", ignoreCase = true)
+        val ownerUid = if (isAgentActingForOwner) entry.ownerUid.trim() else callerAuthUid
+        val safeNetId = if (
+            !isAgentActingForOwner &&
+            callerAuthUid.isNotBlank() &&
+            !callerAuthUid.startsWith("LOCAL_", ignoreCase = true) &&
+            rawNetId == "DEFAULT_ORG"
+        ) {
+            callerAuthUid
+        } else {
+            rawNetId
         }
 
         val resolvedEntry = entry.copy(
@@ -3094,15 +3115,41 @@ class FirestoreSyncManager(
             return@withContext Result.failure(IllegalArgumentException("البريد الإلكتروني غير صالح للربط السحابي"))
         }
 
+        val adapter = effectiveAdapter
+        val resolvedAuthUid = if (binding.role == com.example.data.auth.AppUserRole.NETWORK_OWNER) {
+            resolveOwnerAuthUid(adapter, binding.uid, "")
+                .takeIf { it.isNotBlank() && !it.startsWith("LOCAL_", ignoreCase = true) && !it.equals("OWNER_LOCAL", ignoreCase = true) }
+                .orEmpty()
+        } else ""
+        val sanitizedNetId = sanitizeNetworkId(binding.networkId)
+        val effectiveNetId = if (
+            binding.role == com.example.data.auth.AppUserRole.NETWORK_OWNER &&
+            resolvedAuthUid.isNotBlank() &&
+            (sanitizedNetId == "DEFAULT_ORG" || sanitizedNetId.equals(safeKey, ignoreCase = true))
+        ) {
+            resolvedAuthUid
+        } else {
+            sanitizedNetId
+        }
+        val effectiveUid = if (
+            binding.role == com.example.data.auth.AppUserRole.NETWORK_OWNER &&
+            resolvedAuthUid.isNotBlank() &&
+            (binding.uid.isBlank() || binding.uid.equals(safeKey, ignoreCase = true))
+        ) {
+            resolvedAuthUid
+        } else {
+            binding.uid
+        }
+
         val normalized = binding.copy(
             email = cleanEmail,
-            networkId = sanitizeNetworkId(binding.networkId),
+            uid = effectiveUid,
+            networkId = effectiveNetId,
             updatedAt = binding.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
         )
         saveLocalEmailIdentityFallback(normalized)
         lastCloudBindWarning = null
 
-        val adapter = effectiveAdapter
         if (!adapter.isAvailable()) {
             lastCloudBindWarning = "خدمة السحابة غير متاحة حالياً، تم الحفظ محلياً فقط"
             Log.w("FirestoreSyncManager", "bindUserEmailIdentityToCloud: adapter unavailable, kept local fallback only")
@@ -3118,7 +3165,11 @@ class FirestoreSyncManager(
                 )
                 adapter.set("global_role_directory/$cleanEmail", safeUpdate, true)
             } else if (normalized.role != com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT) {
-                val ownerUid = resolveOwnerAuthUid(adapter, normalized.uid, normalized.networkId)
+                val ownerUid = if (normalized.role == com.example.data.auth.AppUserRole.NETWORK_OWNER) {
+                    resolvedAuthUid.ifBlank { resolveOwnerAuthUid(adapter, normalized.uid, normalized.networkId) }
+                } else {
+                    resolveOwnerAuthUid(adapter, normalized.uid, normalized.networkId)
+                }
                 val globalPayload = mapOf(
                     "email" to cleanEmail,
                     "role" to normalized.role.name,
@@ -3453,8 +3504,9 @@ class FirestoreSyncManager(
                 }
 
             if (role == com.example.data.auth.AppUserRole.DISTRIBUTOR_AGENT && primaryAgentId.isNotBlank()) {
-                // Scoped Firestore queries for Agent: ONLY transfers TO this agent, FROM this agent, or ISSUED BY this agent UID
+                // Scoped Firestore queries for Agent: MUST include networkId to satisfy firestore.rules static planner
                 transfersListenerRegistration = fs.collection("voucher_transfers")
+                    .whereEqualTo("networkId", safeNetId)
                     .whereEqualTo("toHolderId", primaryAgentId)
                     .addSnapshotListener { snapshot, error ->
                         if (error != null) {
@@ -3470,6 +3522,7 @@ class FirestoreSyncManager(
                     }
 
                 transfersFromListenerRegistration = fs.collection("voucher_transfers")
+                    .whereEqualTo("networkId", safeNetId)
                     .whereEqualTo("fromHolderId", primaryAgentId)
                     .addSnapshotListener { snapshot, error ->
                         if (error != null) {
@@ -3486,6 +3539,7 @@ class FirestoreSyncManager(
 
                 if (cleanUid.isNotBlank()) {
                     transfersIssuedListenerRegistration = fs.collection("voucher_transfers")
+                        .whereEqualTo("networkId", safeNetId)
                         .whereEqualTo("issuedByUid", cleanUid)
                         .addSnapshotListener { snapshot, error ->
                             if (error != null) {
@@ -4164,45 +4218,48 @@ class FirestoreSyncManager(
                 IllegalStateException("خدمة Firebase السحابية غير متصلة. تأكد من الاتصال بالإنترنت.")
             )
 
-            val chunks = selectedVouchers.chunked(240)
-            chunks.forEachIndexed { idx, chunk ->
-                fs.runTransaction { tx ->
-                    val refs = chunk.map { v -> fs.collection("wallet_vouchers").document(v.id) }
-                    // Phase 1: All reads MUST precede writes in Firestore transactions
-                    refs.forEach { docRef ->
-                        val snap = tx.get(docRef)
-                        if (!snap.exists()) {
-                            throw IllegalStateException("أحد الكروت المختارة غير موجود في السحابة. يرجى تحديث المحفظة والمحاولة مجدداً.")
-                        }
-                        val currentStatus = snap.getString("status").orEmpty()
-                        val currentHolder = snap.getString("holderId").orEmpty()
-                        val currentNet = snap.getString("networkId").orEmpty()
-                        if (currentStatus != com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code ||
-                            currentHolder != cleanSenderId ||
-                            currentNet != safeNetId
-                        ) {
-                            throw IllegalStateException("تم تعديل أو تحويل أحد الكروت المختارة في عملية متزامنة أخرى. يرجى تحديث الرصيد والمحاولة مجدداً.")
-                        }
-                    }
-
-                    // Phase 2: Atomic writes
-                    refs.forEach { docRef ->
-                        val updateFields = mutableMapOf<String, Any>(
-                            "holderId" to cleanReceiverId,
-                            "holderName" to toHolderName,
-                            "holderRole" to toHolderRole.code,
-                            "partyId" to (effectivePartyId ?: com.google.firebase.firestore.FieldValue.delete())
-                        )
-                        tx.update(docRef, updateFields)
-                    }
-
-                    if (idx == chunks.lastIndex) {
-                        val transferRef = fs.collection("voucher_transfers").document(transferRecord.transferId)
-                        tx.set(transferRef, transferRecord.toMap())
-                    }
-                    null
-                }.await()
+            if (selectedVouchers.size > 240) {
+                return@withContext Result.failure(
+                    IllegalArgumentException(
+                        "الحد الأقصى للتحويل الذري الواحد هو 240 كرت لضمان عدم حدوث تحويل جزئي؛ يرجى تقسيم الكمية (${selectedVouchers.size}) على دفعات."
+                    )
+                )
             }
+
+            fs.runTransaction { tx ->
+                val refs = selectedVouchers.map { v -> fs.collection("wallet_vouchers").document(v.id) }
+                // Phase 1: All reads MUST precede writes in Firestore transactions
+                refs.forEach { docRef ->
+                    val snap = tx.get(docRef)
+                    if (!snap.exists()) {
+                        throw IllegalStateException("أحد الكروت المختارة غير موجود في السحابة. يرجى تحديث المحفظة والمحاولة مجدداً.")
+                    }
+                    val currentStatus = snap.getString("status").orEmpty()
+                    val currentHolder = snap.getString("holderId").orEmpty()
+                    val currentNet = snap.getString("networkId").orEmpty()
+                    if (currentStatus != com.example.data.wallet.WalletVoucherStatus.AVAILABLE.code ||
+                        currentHolder != cleanSenderId ||
+                        currentNet != safeNetId
+                    ) {
+                        throw IllegalStateException("تم تعديل أو تحويل أحد الكروت المختارة في عملية متزامنة أخرى. يرجى تحديث الرصيد والمحاولة مجدداً.")
+                    }
+                }
+
+                // Phase 2: Single atomic transaction writes (all vouchers + transfer record together)
+                refs.forEach { docRef ->
+                    val updateFields = mutableMapOf<String, Any>(
+                        "holderId" to cleanReceiverId,
+                        "holderName" to toHolderName,
+                        "holderRole" to toHolderRole.code,
+                        "partyId" to (effectivePartyId ?: com.google.firebase.firestore.FieldValue.delete())
+                    )
+                    tx.update(docRef, updateFields)
+                }
+
+                val transferRef = fs.collection("voucher_transfers").document(transferRecord.transferId)
+                tx.set(transferRef, transferRecord.toMap())
+                null
+            }.await()
 
             // Update in-memory flows immediately
             val selectedIds = selectedVouchers.map { it.id }.toSet()

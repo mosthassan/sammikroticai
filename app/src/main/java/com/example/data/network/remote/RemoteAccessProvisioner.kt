@@ -1027,8 +1027,12 @@ class RemoteAccessProvisioner(
         }
 
         fun sanitizeRouterId(raw: String): String {
-            val trimmed = raw.trim().replace(Regex("[^a-zA-Z0-9._:-]"), "_")
-            return trimmed.take(128).ifBlank { UUID.randomUUID().toString() }
+            val trimmed = raw.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
+            return when {
+                trimmed.isBlank() -> UUID.randomUUID().toString()
+                trimmed.length < 3 -> "rtr_$trimmed"
+                else -> trimmed
+            }
         }
 
         fun toHttpBaseUrl(

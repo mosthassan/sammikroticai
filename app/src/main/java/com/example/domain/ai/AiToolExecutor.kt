@@ -169,7 +169,7 @@ class AiToolExecutor(
             result.put("partyId", party.id)
             result.put("partyName", party.name)
             result.put("partyType", if (party.isCustomer) "عميل / وكيل" else if (party.isVendor) "مورد" else "شريك / جهة")
-            result.put("phone", party.phone)
+            result.put("phone", if (party.phone.isNotBlank()) "<PHONE_REDACTED>" else "")
             result.put("openingBalance", Money(statement.openingBalanceMinor, CurrencyCode.YER).format())
             result.put("totalDebit", Money(statement.totalDebitMinor, CurrencyCode.YER).format())
             result.put("totalCredit", Money(statement.totalCreditMinor, CurrencyCode.YER).format())
@@ -183,7 +183,7 @@ class AiToolExecutor(
                     put("date", LocalDate.ofEpochDay(item.entryDateEpochDay).toString())
                     put("docType", item.docType)
                     put("docNumber", item.docNumber)
-                    put("memo", item.memo)
+                    put("memo", AiPiiSanitizer.sanitize(item.memo))
                     put("debit", Money(item.baseDebitMinor, CurrencyCode.YER).format())
                     put("credit", Money(item.baseCreditMinor, CurrencyCode.YER).format())
                     put("balance", Money(item.runningBalanceMinor, CurrencyCode.YER).format())
@@ -289,12 +289,12 @@ class AiToolExecutor(
             devicesArray.put(JSONObject().apply {
                 put("id", device.id)
                 put("name", device.name)
-                put("ip", device.ipAddress)
+                put("ip", AiPiiSanitizer.sanitize(device.ipAddress))
                 put("type", device.deviceType.labelArabic)
                 put("status", device.status.labelArabic)
                 put("location", device.towerLocation)
                 put("model", device.model)
-                put("notes", device.notes)
+                put("notes", AiPiiSanitizer.sanitize(device.notes))
             })
         }
         result.put("devicesList", devicesArray)
@@ -304,7 +304,7 @@ class AiToolExecutor(
         devices.filter { it.status != DeviceStatus.ONLINE }.forEach { device ->
             attentionArray.put(JSONObject().apply {
                 put("name", device.name)
-                put("ip", device.ipAddress)
+                put("ip", AiPiiSanitizer.sanitize(device.ipAddress))
                 put("status", device.status.labelArabic)
                 put("location", device.towerLocation)
             })

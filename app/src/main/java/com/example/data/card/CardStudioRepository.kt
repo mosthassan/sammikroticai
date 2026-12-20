@@ -46,6 +46,7 @@ class CardStudioRepository(
     private val templatesFile = File(context.filesDir, "card_templates.json")
     private val batchesFile = File(context.filesDir, "card_batches.json")
     private val injectionJournalFile = File(context.filesDir, "card_batch_injection_state.log")
+    private val templateMutex = Mutex()
     private val batchMutex = Mutex()
     private val injectedIdsByBatch = mutableMapOf<String, MutableSet<String>>()
     private val database = AppDatabase.getInstance(context)
@@ -297,14 +298,33 @@ class CardStudioRepository(
         }
     }
 
+    private fun readAtomicOrBackupText(primaryFile: File): String? {
+        val bakFile = File(primaryFile.parentFile, "${primaryFile.name}.bak")
+        if (primaryFile.exists() || bakFile.exists()) {
+            val primaryText = runCatching {
+                AtomicFile(primaryFile).openRead().bufferedReader().use { it.readText() }
+            }.getOrNull()
+            if (!primaryText.isNullOrBlank()) return primaryText
+            if (bakFile.exists()) {
+                return runCatching { bakFile.readText(Charsets.UTF_8) }.getOrNull()
+            }
+        }
+        return null
+    }
+
     private fun loadData() {
+        // 1. Templates (isolated from batches/journal errors, with .bak recovery)
         try {
             val templatesBak = File(templatesFile.parentFile, "${templatesFile.name}.bak")
             if (templatesFile.exists() || templatesBak.exists()) {
-                val json = AtomicFile(templatesFile).openRead().bufferedReader().use { it.readText() }
                 val type = Types.newParameterizedType(List::class.java, CardTemplate::class.java)
                 val adapter = moshi.adapter<List<CardTemplate>>(type)
-                val loaded = adapter.fromJson(json) ?: getInitialTemplates()
+                val loaded = runCatching {
+                    val json = readAtomicOrBackupText(templatesFile)
+                    if (!json.isNullOrBlank()) adapter.fromJson(json) else null
+                }.getOrNull() ?: runCatching {
+                    if (templatesBak.exists()) adapter.fromJson(templatesBak.readText(Charsets.UTF_8)) else null
+                }.getOrNull() ?: getInitialTemplates()
                 val resolved = (if (loaded.isEmpty()) getInitialTemplates() else loaded)
                     .filterNot { it.isDeleted }
                     .map { materializeCustomBgFile(it) }
@@ -313,16 +333,32 @@ class CardStudioRepository(
                 _templates.value = getInitialTemplates()
                 saveTemplatesSync(_templates.value)
             }
+        } catch (_: Exception) {
+            _templates.value = getInitialTemplates()
+        }
 
-            if (batchesFile.exists()) {
-                val json = AtomicFile(batchesFile).openRead().bufferedReader().use { it.readText() }
+        // 2. Card Batches (isolated from template errors, with .bak recovery)
+        try {
+            val batchesBak = File(batchesFile.parentFile, "${batchesFile.name}.bak")
+            if (batchesFile.exists() || batchesBak.exists()) {
                 val type = Types.newParameterizedType(List::class.java, CardBatch::class.java)
                 val adapter = moshi.adapter<List<CardBatch>>(type)
-                val loadedBatches = adapter.fromJson(json) ?: emptyList()
+                val loadedBatches = runCatching {
+                    val json = readAtomicOrBackupText(batchesFile)
+                    if (!json.isNullOrBlank()) adapter.fromJson(json) else null
+                }.getOrNull() ?: runCatching {
+                    if (batchesBak.exists()) adapter.fromJson(batchesBak.readText(Charsets.UTF_8)) else null
+                }.getOrNull() ?: emptyList()
                 _batches.value = loadedBatches.map { batch ->
                     batch.copy(templateSnapshot = materializeCustomBgFile(batch.templateSnapshot))
                 }
             }
+        } catch (_: Exception) {
+            // Preserve existing in-memory batches rather than clobbering templates
+        }
+
+        // 3. Injection Journal replay (isolated)
+        try {
             if (injectionJournalFile.exists()) {
                 val injectedByBatch = injectionJournalFile.useLines { lines ->
                     lines.mapNotNull { line ->
@@ -347,7 +383,7 @@ class CardStudioRepository(
                 }
             }
         } catch (_: Exception) {
-            _templates.value = getInitialTemplates()
+            // Ignore malformed trailing journal line without discarding loaded batches
         }
     }
 
@@ -454,7 +490,9 @@ class CardStudioRepository(
     }
 
     suspend fun saveTemplate(template: CardTemplate, syncToCloud: Boolean = true) = withContext(ioDispatcher) {
-        persistTemplateInternal(template, syncToCloud)
+        templateMutex.withLock {
+            persistTemplateInternal(template, syncToCloud)
+        }
     }
 
     suspend fun duplicateTemplateIsolated(
@@ -462,47 +500,53 @@ class CardStudioRepository(
         customName: String? = null,
         syncToCloud: Boolean = true
     ): CardTemplate = withContext(ioDispatcher) {
-        val newId = UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
-        val cloned = cloneTemplateAssets(
-            source = source.copy(
-                id = newId,
-                name = customName?.trim()?.takeIf { it.isNotBlank() } ?: "${source.name} (نسخة)",
-                createdAt = now,
-                updatedAtMillis = now,
-                isDeleted = false
-            ),
-            newTemplateId = newId
-        )
-        persistTemplateInternal(cloned, syncToCloud)
+        templateMutex.withLock {
+            val newId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            val cloned = cloneTemplateAssets(
+                source = source.copy(
+                    id = newId,
+                    name = customName?.trim()?.takeIf { it.isNotBlank() } ?: "${source.name} (نسخة)",
+                    createdAt = now,
+                    updatedAtMillis = now,
+                    isDeleted = false
+                ),
+                newTemplateId = newId
+            )
+            persistTemplateInternal(cloned, syncToCloud)
+        }
     }
 
     suspend fun resetToDefaultTemplates() = withContext(ioDispatcher) {
-        val defaults = getInitialTemplates()
-        _templates.value = defaults
-        saveTemplatesSync(defaults)
-        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_templates")
+        templateMutex.withLock {
+            val defaults = getInitialTemplates()
+            _templates.value = defaults
+            saveTemplatesSync(defaults)
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_templates")
+        }
     }
 
     suspend fun deleteTemplate(templateId: String, syncToCloud: Boolean = true) = withContext(ioDispatcher) {
-        val existing = _templates.value.firstOrNull { it.id == templateId }
-        val current = _templates.value.filterNot { it.id == templateId }
-        _templates.value = current
-        saveTemplatesSync(current)
-        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_templates")
-        // Clean local asset files ONLY when no other remaining template references the exact same file path
-        existing?.customBackgroundImagePath?.takeIf { it.isNotBlank() }?.let { path ->
-            if (current.none { it.customBackgroundImagePath == path || it.logoImagePath == path }) {
-                runCatching { File(path).delete() }
+        templateMutex.withLock {
+            val existing = _templates.value.firstOrNull { it.id == templateId }
+            val current = _templates.value.filterNot { it.id == templateId }
+            _templates.value = current
+            saveTemplatesSync(current)
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(context, "card_templates")
+            // Clean local asset files ONLY when no other remaining template references the exact same file path
+            existing?.customBackgroundImagePath?.takeIf { it.isNotBlank() }?.let { path ->
+                if (current.none { it.customBackgroundImagePath == path || it.logoImagePath == path }) {
+                    runCatching { File(path).delete() }
+                }
             }
-        }
-        existing?.logoImagePath?.takeIf { it.isNotBlank() }?.let { path ->
-            if (current.none { it.logoImagePath == path || it.customBackgroundImagePath == path }) {
-                runCatching { File(path).delete() }
+            existing?.logoImagePath?.takeIf { it.isNotBlank() }?.let { path ->
+                if (current.none { it.logoImagePath == path || it.customBackgroundImagePath == path }) {
+                    runCatching { File(path).delete() }
+                }
             }
-        }
-        if (syncToCloud) {
-            cloudSyncManager.uploadSoftDelete(templateId)
+            if (syncToCloud) {
+                cloudSyncManager.uploadSoftDelete(templateId)
+            }
         }
     }
 
@@ -511,13 +555,15 @@ class CardStudioRepository(
      * and persists the merged template list atomically to local offline storage.
      */
     suspend fun syncTemplatesWithCloud(): List<CardTemplate> = withContext(ioDispatcher) {
-        val merged = cloudSyncManager.syncBidirectional(_templates.value)
-        val materialized = merged.map { materializeCustomBgFile(it) }
-        if (materialized.isNotEmpty()) {
-            _templates.value = materialized
-            saveTemplatesSync(materialized)
+        templateMutex.withLock {
+            val merged = cloudSyncManager.syncBidirectional(_templates.value)
+            val materialized = merged.map { materializeCustomBgFile(it) }
+            if (materialized.isNotEmpty()) {
+                _templates.value = materialized
+                saveTemplatesSync(materialized)
+            }
+            _templates.value
         }
-        _templates.value
     }
 
     suspend fun generateBatch(

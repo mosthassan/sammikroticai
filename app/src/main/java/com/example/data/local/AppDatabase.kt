@@ -168,7 +168,15 @@ abstract class AppDatabase : RoomDatabase() {
                     END;
                 """)
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_journal_entries_entryNumber ON journal_entries(entryNumber)")
-                db.execSQL("INSERT OR REPLACE INTO number_sequences (docType, fiscalYear, nextValue) VALUES ('JOURNAL_ENTRY', 0, (SELECT COALESCE(MAX(entryNumber), 0) + 1 FROM journal_entries))")
+                val seqValueCol = when {
+                    hasColumn(db, "number_sequences", "nextValue") -> "nextValue"
+                    hasColumn(db, "number_sequences", "nextVal") -> "nextVal"
+                    else -> null
+                }
+                if (seqValueCol != null) {
+                    db.execSQL("INSERT OR IGNORE INTO number_sequences (docType, fiscalYear, $seqValueCol) VALUES ('JOURNAL_ENTRY', 0, (SELECT COALESCE(MAX(entryNumber), 0) + 1 FROM journal_entries))")
+                    db.execSQL("UPDATE number_sequences SET $seqValueCol = (SELECT COALESCE(MAX(entryNumber), 0) + 1 FROM journal_entries) WHERE docType = 'JOURNAL_ENTRY' AND fiscalYear = 0")
+                }
             }
         }
 

@@ -98,13 +98,14 @@ class FirebaseErpAssistant internal constructor(
         if (trimmed.isBlank()) {
             return Result.failure(IllegalArgumentException("يرجى كتابة سؤالك المحاسبي أولاً."))
         }
+        val sanitizedPrompt = AiPiiSanitizer.sanitize(trimmed)
 
         return try {
             // Phase 1: Deterministic read-only tool selection with selective model fallback
             val recentHistory = history.takeLast(4).joinToString("\n") { turn ->
                 when (turn) {
-                    is AiChatTurn.User -> "المستخدم: ${turn.text}"
-                    is AiChatTurn.Assistant -> "المساعد: ${turn.text.take(240)}"
+                    is AiChatTurn.User -> "المستخدم: ${AiPiiSanitizer.sanitize(turn.text)}"
+                    is AiChatTurn.Assistant -> "المساعد: ${AiPiiSanitizer.sanitize(turn.text).take(240)}"
                 }
             }
             val plannerPrompt = content("user") {
@@ -125,7 +126,7 @@ class FirebaseErpAssistant internal constructor(
                 if (recentHistory.isNotBlank()) {
                     text("المحادثة السابقة:\n$recentHistory")
                 }
-                text("السؤال الحالي: $trimmed")
+                text("السؤال الحالي: $sanitizedPrompt")
             }
 
             val plannerText = withTimeout(45_000L) {
@@ -180,7 +181,7 @@ class FirebaseErpAssistant internal constructor(
                     ${AiToolDefinitions.SYSTEM_INSTRUCTION}
 
                     سؤال المستخدم:
-                    $trimmed
+                    $sanitizedPrompt
 
                     الأداة المنفذة (قراءة فقط): $selectedTool
                     النتائج الموثوقة من دفتر الأستاذ IFRS (استخدم هذه الأرقام حرفياً دون أي تخمين أو تعديل):

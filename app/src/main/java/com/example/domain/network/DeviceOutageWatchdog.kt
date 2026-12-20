@@ -97,6 +97,26 @@ object DeviceOutageWatchdog {
         }
     }
 
+    fun resetForTenantSwitch(context: Context) {
+        val app = context.applicationContext ?: context
+        synchronized(this) {
+            val defaultCfg = OutageWatchdogConfig()
+            _config.value = defaultCfg
+            _targetStates.value = emptyMap()
+            _summary.value = WatchdogRuntimeSummary()
+            loadedFromPrefs = false
+            runCatching {
+                app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .commit()
+            }
+            runCatching {
+                DeviceOutageScheduler.syncWorkManagerSchedule(app, defaultCfg.copy(enabled = false))
+            }
+        }
+    }
+
     /**
      * Pure consecutive-failure debounce + recovery transition evaluator.
      */
@@ -434,12 +454,17 @@ object DeviceOutageWatchdog {
         client: MikrotikApiClient,
         targets: List<WatchableInfraTarget>
     ): List<Pair<WatchableInfraTarget, Result<com.example.data.network.RouterPingResult>>> = coroutineScope {
-        val semaphore = Semaphore(permits = 5)
+        val permits = if (client.isCurrentlyUsingCloudTunnel) 2 else 4
+        val semaphore = Semaphore(permits = permits)
         targets.map { target ->
             async {
                 semaphore.acquire()
                 try {
-                    target to client.pingAddressFromRouter(target.ipAddress, count = 2)
+                    val res = client.pingAddressFromRouter(target.ipAddress, count = 2)
+                    res.exceptionOrNull()?.let { err ->
+                        if (err is CancellationException) throw err
+                    }
+                    target to res
                 } finally {
                     semaphore.release()
                 }

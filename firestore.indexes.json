@@ -70,6 +70,15 @@
       ]
     },
     {
+      "collectionGroup": "voucher_transfers",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "networkId", "order": "ASCENDING" },
+        { "fieldPath": "issuedByUid", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "activation_vouchers",
       "queryScope": "COLLECTION",
       "fields": [

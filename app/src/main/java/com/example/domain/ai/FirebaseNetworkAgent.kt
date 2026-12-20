@@ -157,12 +157,13 @@ open class FirebaseNetworkAgent internal constructor(
 
         val systemInstructionText = buildSystemPrompt(routerContext, curatedKnowledge)
         val sanitizedHistory = buildAlternatingHistory(history)
+        val sanitizedPromptForCloud = AiPiiSanitizer.sanitize(trimmed)
 
         return try {
             val rawJson = executeWithStagedLiteFallback(
                 systemInstructionText = systemInstructionText,
                 sanitizedHistory = sanitizedHistory,
-                trimmedPrompt = trimmed,
+                trimmedPrompt = sanitizedPromptForCloud,
                 onStatusUpdate = onStatusUpdate
             )?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("استجاب النموذج السحابي بنتيجة فارغة.")
