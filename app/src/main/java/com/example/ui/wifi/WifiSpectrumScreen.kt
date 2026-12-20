@@ -125,6 +125,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun WifiSpectrumScreen(
     viewModel: WifiSpectrumViewModel = viewModel(),
+    initialDeviceId: String? = null,
     onNavigateToSubscription: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -136,6 +137,10 @@ fun WifiSpectrumScreen(
 
     val uiState by viewModel.uiState.collectAsState()
     val allNetworkDevices by viewModel.networkDevices.collectAsState()
+    val cloudSyncState by viewModel.cloudSyncState.collectAsState()
+    val isRouterReachable by viewModel.isRouterReachable.collectAsState()
+    val activeRouterHost by viewModel.activeRouterHost.collectAsState()
+    val lastSyncTimeText by viewModel.lastSyncTimeText.collectAsState()
     val configuredSubnets by viewModel.configuredSubnets.collectAsState()
     val deepSnapshot by viewModel.deepDiscoverySnapshot.collectAsState()
     val scope = rememberCoroutineScope()
@@ -176,6 +181,12 @@ fun WifiSpectrumScreen(
         viewModel.refreshSectors()
     }
 
+    LaunchedEffect(initialDeviceId) {
+        if (!initialDeviceId.isNullOrBlank()) {
+            viewModel.selectRemoteTargetByDeviceId(initialDeviceId, switchToRemoteMode = true)
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize().background(CyberDarkCanvas)) {
         val contentModifier = if (isBlurLocked) {
             Modifier.fillMaxSize().blur(12.dp)
@@ -195,6 +206,29 @@ fun WifiSpectrumScreen(
                     canUseRemoteSpectrum = uiState.canUseRemoteSpectrum,
                     onSelectSource = { viewModel.setScanSource(it) }
                 )
+            }
+            if (isRemoteMode) {
+                item {
+                    com.example.ui.components.DeviceCloudSyncStatusBar(
+                        cloudSyncState = cloudSyncState,
+                        isRouterReachable = isRouterReachable,
+                        activeRouterHost = activeRouterHost,
+                        lastSyncTimeText = lastSyncTimeText,
+                        onRetrySync = {
+                            viewModel.triggerCloudSync { res ->
+                                res.onSuccess { msg ->
+                                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        err.localizedMessage ?: "تعذرت المزامنة السحابية",
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                    )
+                }
             }
         }
 

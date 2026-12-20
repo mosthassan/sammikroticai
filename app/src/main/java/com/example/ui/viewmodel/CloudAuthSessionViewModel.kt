@@ -690,6 +690,10 @@ class CloudAuthSessionViewModel(
                     if (notifyOnSuccess) {
                         sharedUserMessage.emit("تمت استعادة قائمة أجهزة الشبكة من السحابة بنجاح")
                     }
+                    runCatching {
+                        com.example.data.network.NetworkRepository.peekInstanceOrNull()
+                            ?.startPerDeviceRealtimeSync(cleanUid)
+                    }
                     true
                 } else {
                     val err = res.exceptionOrNull()
@@ -724,6 +728,10 @@ class CloudAuthSessionViewModel(
             if (firstRes.isSuccess) {
                 completed.set(true)
                 unregisterDevicePullConnectivityCallback()
+                runCatching {
+                    com.example.data.network.NetworkRepository.peekInstanceOrNull()
+                        ?.startPerDeviceRealtimeSync(cleanUid)
+                }
                 return@launch
             }
 

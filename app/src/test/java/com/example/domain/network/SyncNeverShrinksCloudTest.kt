@@ -230,7 +230,9 @@ class SyncNeverShrinksCloudTest {
         vm.triggerInitialCloudSyncOnLogin(sessionWithNonOwnerRole)
 
         withTimeout(5_000L) {
-            while (repository.getAllDevices().size < 4) {
+            while (repository.getAllDevices().size < 4 ||
+                messages.replayCache.none { it.contains("تمت استعادة قائمة أجهزة الشبكة") }
+            ) {
                 testDispatcher.scheduler.advanceTimeBy(50L)
                 testDispatcher.scheduler.runCurrent()
                 kotlinx.coroutines.delay(15L)

@@ -23,7 +23,10 @@ class NetworkDeviceViewModel(
     private val repository: NetworkRepository
 ) : ViewModel() {
 
-    val devices: StateFlow<List<NetworkDevice>> = repository.devices
+    val catalog = com.example.domain.network.NetworkDeviceCatalog(repository)
+    val devices: StateFlow<List<NetworkDevice>> = catalog.devices
+    val cloudSyncState = catalog.cloudSyncState
+    val neighborsAnnotated = catalog.neighborsAnnotated
 
     private val _sortOption = MutableStateFlow(DeviceSortOption.IP_ASC)
     val sortOption: StateFlow<DeviceSortOption> = _sortOption.asStateFlow()

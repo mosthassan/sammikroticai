@@ -55,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -127,10 +128,18 @@ fun MikrotikOperationsScreen(
     onNavigateToRouterLogs: () -> Unit = {},
     onNavigateToSubscription: () -> Unit = {},
     initialSubTab: Int = 0,
+    initialSpectrumDeviceId: String? = null,
     onSubTabChanged: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var activeSubTab by rememberSaveable { mutableIntStateOf(initialSubTab.coerceIn(0, 2)) }
+    var selectedSpectrumDeviceId by rememberSaveable { mutableStateOf(initialSpectrumDeviceId) }
+
+    LaunchedEffect(initialSpectrumDeviceId) {
+        if (!initialSpectrumDeviceId.isNullOrBlank()) {
+            selectedSpectrumDeviceId = initialSpectrumDeviceId
+        }
+    }
 
     LaunchedEffect(initialSubTab) {
         val coerced = initialSubTab.coerceIn(0, 2)
@@ -227,11 +236,17 @@ fun MikrotikOperationsScreen(
                 1 -> MikrotikNetworkAndDevicesTab(
                     networkRepository = networkRepository,
                     viewModel = viewModel,
-                    onNavigateToDeviceMonitor = onNavigateToDeviceMonitor
+                    onNavigateToDeviceMonitor = onNavigateToDeviceMonitor,
+                    onOpenSpectrumForDevice = { devId ->
+                        selectedSpectrumDeviceId = devId
+                        activeSubTab = 2
+                        onSubTabChanged(2)
+                    }
                 )
                 else -> MikrotikSpectrumAndSecurityTab(
                     networkRepository = networkRepository,
-                    onNavigateToSubscription = onNavigateToSubscription
+                    onNavigateToSubscription = onNavigateToSubscription,
+                    initialDeviceId = selectedSpectrumDeviceId
                 )
             }
         }

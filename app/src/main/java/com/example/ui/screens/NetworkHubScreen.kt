@@ -88,6 +88,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.example.data.network.DeviceCloudSyncState
 import com.example.data.network.DeviceSaveResult
 import com.example.data.network.DeviceStatus
 import com.example.data.network.DeviceType
@@ -98,6 +100,7 @@ import com.example.data.network.SubnetRange
 import com.example.domain.network.DeviceSortOption
 import com.example.domain.network.DeviceSortingAndSearch
 import com.example.ui.components.AddEditDeviceDialog
+import com.example.ui.components.DeviceCloudSyncStatusBar
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
 import com.example.ui.theme.AppThemeMode
@@ -156,8 +159,13 @@ fun NetworkHubScreen(
     val config by networkRepository.config.collectAsState()
     val devices by networkRepository.devices.collectAsState()
     val subnets by networkRepository.subnets.collectAsState()
+    val cloudSyncState by networkRepository.cloudSyncState.collectAsState()
+    val isRouterReachable by networkRepository.isRouterReachable.collectAsState()
+    val activeRouterHost by networkRepository.activeRouterHost.collectAsState()
+    val lastSyncTimeText by networkRepository.lastSyncTimeText.collectAsState()
 
     var activeTab by remember(initialTab) { mutableStateOf(initialTab) } // 0: Identity/Config, 1: Security, 2: Devices, 3: Subnets, 4: Rates Hub, 5: WiFi Spectrum
+    var selectedSpectrumDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
     var showDeviceBackupDialog by remember { mutableStateOf(false) }
     var deviceToEdit by remember { mutableStateOf<NetworkDevice?>(null) }
     var isCloningDevice by remember { mutableStateOf(false) }
@@ -335,6 +343,17 @@ fun NetworkHubScreen(
                             username = dev.credentials,
                             password = dev.password
                         )
+                    },
+                    cloudSyncState = cloudSyncState,
+                    isRouterReachable = isRouterReachable,
+                    activeRouterHost = activeRouterHost,
+                    lastSyncTimeText = lastSyncTimeText,
+                    onRetrySync = {
+                        scope.launch { networkRepository.syncDevicesToCloudNow() }
+                    },
+                    onOpenSpectrumDevice = { devId ->
+                        selectedSpectrumDeviceId = devId
+                        activeTab = 5
                     }
                 )
                 3 -> NetworkSubnetsTab(
@@ -349,7 +368,8 @@ fun NetworkHubScreen(
                     viewModel = viewModel
                 )
                 5 -> com.example.ui.wifi.WifiSpectrumScreen(
-                    onNavigateToSubscription = onNavigateToSubscription
+                    onNavigateToSubscription = onNavigateToSubscription,
+                    initialDeviceId = selectedSpectrumDeviceId
                 )
                 6 -> com.example.ui.cardstudio.CardStudioScreen(
                     onNavigateBack = { activeTab = 0 }
@@ -1073,7 +1093,13 @@ internal fun NetworkDevicesTab(
     onDeleteDevice: (String) -> Unit,
     onOpenBackup: () -> Unit,
     onPingDevice: (NetworkDevice) -> Unit = {},
-    onOpenDeviceInBrowser: (NetworkDevice) -> Unit = {}
+    onOpenDeviceInBrowser: (NetworkDevice) -> Unit = {},
+    cloudSyncState: DeviceCloudSyncState? = null,
+    isRouterReachable: Boolean? = null,
+    activeRouterHost: String = "",
+    lastSyncTimeText: String = "",
+    onRetrySync: (() -> Unit)? = null,
+    onOpenSpectrumDevice: ((String) -> Unit)? = null
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedStatusFilter by remember { mutableStateOf<DeviceStatus?>(null) }
@@ -1097,6 +1123,16 @@ internal fun NetworkDevicesTab(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        if (cloudSyncState != null && onRetrySync != null) {
+            DeviceCloudSyncStatusBar(
+                cloudSyncState = cloudSyncState,
+                isRouterReachable = isRouterReachable,
+                activeRouterHost = activeRouterHost,
+                lastSyncTimeText = lastSyncTimeText,
+                onRetrySync = onRetrySync,
+                modifier = Modifier.padding(bottom = 10.dp)
+            )
+        }
         if (!isPro) {
             val maxDevices = com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES
             val limitReached = devices.size >= maxDevices
@@ -1395,7 +1431,8 @@ internal fun NetworkDevicesTab(
                         onClone = { onCloneDevice(device) },
                         onDelete = { deviceToDelete = device },
                         onPing = { onPingDevice(device) },
-                        onOpenInBrowser = { onOpenDeviceInBrowser(device) }
+                        onOpenInBrowser = { onOpenDeviceInBrowser(device) },
+                        onOpenSpectrum = onOpenSpectrumDevice?.let { cb -> { cb(device.id) } }
                     )
                 }
             }

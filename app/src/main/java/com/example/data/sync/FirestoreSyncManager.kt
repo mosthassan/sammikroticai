@@ -83,6 +83,22 @@ interface FirestoreAdapter {
         return if (data != null) CloudResult.Found(data) else CloudResult.NotFound
     }
     suspend fun set(path: String, data: Map<String, Any?>, merge: Boolean = true)
+    suspend fun setIfNewerOrEqual(
+        path: String,
+        incomingMutationTs: Long,
+        data: Map<String, Any?>,
+        merge: Boolean = true
+    ): Boolean {
+        val existing = get(path)
+        val remoteUpdated = (existing?.get("updatedAtEpochMs") as? Number)?.toLong() ?: 0L
+        val remoteDeleted = (existing?.get("deletedAtEpochMs") as? Number)?.toLong() ?: 0L
+        val remoteMax = maxOf(remoteUpdated, remoteDeleted)
+        if (incomingMutationTs > 0L && remoteMax > incomingMutationTs) {
+            return false
+        }
+        set(path, data, merge)
+        return true
+    }
     suspend fun delete(path: String) {}
     suspend fun listCollection(collectionPath: String): List<Pair<String, Map<String, Any?>>> = emptyList()
     suspend fun queryCollectionGroup(collectionId: String, field: String, value: Any): List<Map<String, Any?>> = emptyList()
@@ -146,6 +162,33 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
         } else {
             getDocRef(fs, path).set(data).await()
         }
+    }
+
+    override suspend fun setIfNewerOrEqual(
+        path: String,
+        incomingMutationTs: Long,
+        data: Map<String, Any?>,
+        merge: Boolean
+    ): Boolean {
+        val fs = firestoreProvider() ?: throw IllegalStateException("خدمة Firebase غير مهيأة على هذا الجهاز")
+        val docRef = getDocRef(fs, path)
+        return fs.runTransaction { txn ->
+            val snap = txn.get(docRef)
+            if (snap.exists() && incomingMutationTs > 0L) {
+                val remoteUpdated = (snap.get("updatedAtEpochMs") as? Number)?.toLong() ?: 0L
+                val remoteDeleted = (snap.get("deletedAtEpochMs") as? Number)?.toLong() ?: 0L
+                val remoteMax = maxOf(remoteUpdated, remoteDeleted)
+                if (remoteMax > incomingMutationTs) {
+                    return@runTransaction false
+                }
+            }
+            if (merge) {
+                txn.set(docRef, data, SetOptions.merge())
+            } else {
+                txn.set(docRef, data)
+            }
+            true
+        }.await()
     }
 
     override suspend fun delete(path: String) {
@@ -1359,87 +1402,81 @@ class FirestoreSyncManager(
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) return@withContext Result.failure(IllegalStateException("Firebase غير مهيأ"))
         try {
-            val docPath = "users/$safeUid/network_devices/devices_data"
             val repo = effectiveNetworkRepository
+            if (repo != null) {
+                val syncRes = repo.syncDevicesToCloudWithAdapter(
+                    adapter = adapter,
+                    ownerUidOverride = safeUid
+                )
+                return@withContext if (syncRes.isSuccess) {
+                    Result.success(repo.getAllDevices().size)
+                } else {
+                    Result.failure(syncRes.exceptionOrNull() ?: IllegalStateException("تعذر رفع أجهزة الشبكة"))
+                }
+            }
+
+            val collectionPath = "users/$safeUid/network_devices"
+            val docPath = "$collectionPath/devices_data"
+            val collectionDocs = runCatching { adapter.listCollection(collectionPath) }.getOrDefault(emptyList())
+            val perDeviceRemote = mutableListOf<NetworkDevice>()
+            val perDeviceTombstones = LinkedHashMap<String, Long>()
+            for ((docId, data) in collectionDocs) {
+                if (docId == NetworkRepository.LEGACY_DEVICES_DOC_ID || docId == NetworkRepository.VAULT_META_DOC_ID) continue
+                val delTs = ((data["deletedAtEpochMs"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+                val parsed = NetworkRepository.parseCloudDeviceMap(data, safeUid)
+                if (delTs > 0L) {
+                    val keyId = parsed?.id?.trim()?.takeIf { it.isNotBlank() } ?: docId
+                    perDeviceTombstones[keyId] = maxOf(perDeviceTombstones[keyId] ?: 0L, delTs)
+                    perDeviceTombstones[docId] = maxOf(perDeviceTombstones[docId] ?: 0L, delTs)
+                }
+                if (parsed != null && (delTs <= 0L || parsed.updatedAtEpochMs > delTs)) {
+                    perDeviceRemote.add(parsed)
+                }
+            }
+
             val remoteDoc = runCatching { adapter.get(docPath) }.getOrNull()
             @Suppress("UNCHECKED_CAST")
             val remoteRawList = remoteDoc?.get("devices") as? List<Map<String, Any?>> ?: emptyList()
-            val remoteTombstones = NetworkRepository.parseTombstonesMap(remoteDoc?.get("deletedDeviceTombstones"))
-            val remoteDevices = remoteRawList.mapNotNull { NetworkRepository.parseCloudDeviceMap(it, safeUid) }
+            val remoteTombstones = LinkedHashMap(NetworkRepository.parseTombstonesMap(remoteDoc?.get("deletedDeviceTombstones"))).apply {
+                perDeviceTombstones.forEach { (k, ts) -> this[k] = maxOf(this[k] ?: 0L, ts) }
+            }
+            val legacyDevices = remoteRawList.mapNotNull { NetworkRepository.parseCloudDeviceMap(it, safeUid) }
+            val remoteDevices = com.example.domain.network.DeviceBackupMerger.smartMerge(
+                existing = perDeviceRemote,
+                incoming = legacyDevices,
+                replaceExisting = false,
+                deletedTombstones = remoteTombstones
+            ).mergedDevices
 
-            val devicesToUpload = if (repo != null) {
-                if (remoteDevices.isNotEmpty() || remoteTombstones.isNotEmpty()) {
-                    repo.mergeDevicesFromCloud(remoteDevices, remoteTombstones)
-                }
-                val localDevices = repo.getAllDevices()
-                val combinedTombstones = LinkedHashMap(remoteTombstones).apply {
-                    repo.getDeletedTombstones().forEach { (id, ts) ->
-                        val prev = this[id] ?: 0L
-                        if (ts > prev) this[id] = ts
-                    }
-                }
-                NetworkRepository.buildNonShrinkingCloudUploadList(
-                    remoteDevices = remoteDevices,
-                    localDevices = localDevices,
-                    combinedTombstones = combinedTombstones
-                )
-            } else {
-                val localDevices = effectiveDeviceDao?.getAllDevices() ?: emptyList()
-                NetworkRepository.buildNonShrinkingCloudUploadList(
-                    remoteDevices = remoteDevices,
-                    localDevices = localDevices,
-                    combinedTombstones = remoteTombstones
+            val localDevices = effectiveDeviceDao?.getAllDevices() ?: emptyList()
+            val devicesToUpload = NetworkRepository.buildNonShrinkingCloudUploadList(
+                remoteDevices = remoteDevices,
+                localDevices = localDevices,
+                combinedTombstones = remoteTombstones
+            )
+
+            devicesToUpload.forEach { d ->
+                val stableKey = com.example.domain.network.DeviceIdentityResolver.stableCloudKey(d)
+                val singleMap = NetworkRepository.serializeSingleDeviceForFirestore(d, safeUid)
+                adapter.setIfNewerOrEqual(
+                    path = "$collectionPath/$stableKey",
+                    incomingMutationTs = d.updatedAtEpochMs,
+                    data = singleMap,
+                    merge = true
                 )
             }
 
-            val payload = if (repo != null) {
-                HashMap(repo.serializeDevicesForFirestore(devicesList = devicesToUpload, ownerUid = safeUid))
-            } else {
-                val listMap = devicesToUpload.map { d ->
-                    val map = linkedMapOf<String, Any>(
-                        "id" to d.id,
-                        "name" to d.name,
-                        "ipAddress" to d.ipAddress,
-                        "deviceType" to d.deviceType.name,
-                        "vendor" to d.vendor.name,
-                        "macAddress" to d.macAddress,
-                        "towerLocation" to d.towerLocation,
-                        "interfaceName" to d.uplinkPort.ifBlank { d.interfaceName },
-                        "uplinkPort" to d.uplinkPort,
-                        "wirelessInterface" to d.wirelessInterface,
-                        "frequency" to d.frequency,
-                        "channelWidth" to d.channelWidth,
-                        "status" to d.status.name,
-                        "notes" to d.notes,
-                        "model" to d.model,
-                        "managementPort" to d.managementPort,
-                        "webManagementPort" to d.webManagementPort,
-                        "subnet" to d.subnet,
-                        "source" to d.source,
-                        "credentials" to d.credentials,
-                        "updatedAtEpochMs" to d.updatedAtEpochMs
-                    )
-                    if (d.password.isNotBlank()) {
-                        val encPass = com.example.util.DeviceCloudPasswordCrypto.encryptForAccount(
-                            plainPassword = d.password,
-                            ownerUid = safeUid,
-                            deviceId = d.id
-                        )
-                        if (encPass.isNotBlank()) {
-                            map["passwordEnc"] = encPass
-                        }
-                    }
-                    map
-                }
-                hashMapOf<String, Any>(
+            if (devicesToUpload.size <= NetworkRepository.MAX_LEGACY_MIRROR_DEVICES) {
+                val listMap = devicesToUpload.map { NetworkRepository.serializeSingleDeviceForFirestore(it, safeUid) }
+                val payload = hashMapOf<String, Any>(
                     "devices" to listMap,
+                    "deletedDeviceTombstones" to remoteTombstones,
                     "count" to devicesToUpload.size,
-                    "schemaVersion" to 4,
+                    "schemaVersion" to 5,
                     "updatedAt" to System.currentTimeMillis()
                 )
+                adapter.set(docPath, payload, true)
             }
-            adapter.set(docPath, payload, true)
-            repo?.markCloudSyncedFromExternalPush()
             Result.success(devicesToUpload.size)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1452,25 +1489,53 @@ class FirestoreSyncManager(
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) return@withContext Result.failure(IllegalStateException("Firebase غير مهيأ"))
         try {
-            val doc = adapter.get("users/$safeUid/network_devices/devices_data")
+            val repo = effectiveNetworkRepository
+            if (repo != null) {
+                return@withContext repo.pullDevicesFromCloudWithAdapter(
+                    adapter = adapter,
+                    ownerUidOverride = safeUid
+                )
+            }
+            val collectionPath = "users/$safeUid/network_devices"
+            val collectionDocs = runCatching { adapter.listCollection(collectionPath) }.getOrDefault(emptyList())
+            val perDeviceRemote = mutableListOf<NetworkDevice>()
+            val combinedTombstones = LinkedHashMap<String, Long>()
+            for ((docId, data) in collectionDocs) {
+                if (docId == NetworkRepository.LEGACY_DEVICES_DOC_ID || docId == NetworkRepository.VAULT_META_DOC_ID) continue
+                val delTs = ((data["deletedAtEpochMs"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+                val parsed = NetworkRepository.parseCloudDeviceMap(data, safeUid)
+                if (delTs > 0L) {
+                    val keyId = parsed?.id?.trim()?.takeIf { it.isNotBlank() } ?: docId
+                    combinedTombstones[keyId] = maxOf(combinedTombstones[keyId] ?: 0L, delTs)
+                    combinedTombstones[docId] = maxOf(combinedTombstones[docId] ?: 0L, delTs)
+                }
+                if (parsed != null && (delTs <= 0L || parsed.updatedAtEpochMs > delTs)) {
+                    perDeviceRemote.add(parsed)
+                }
+            }
+
+            val doc = adapter.get("$collectionPath/${NetworkRepository.LEGACY_DEVICES_DOC_ID}")
             @Suppress("UNCHECKED_CAST")
             val list = doc?.get("devices") as? List<Map<String, Any?>> ?: emptyList()
-            val remoteTombstones = NetworkRepository.parseTombstonesMap(doc?.get("deletedDeviceTombstones"))
-            val restored = list.mapNotNull { NetworkRepository.parseCloudDeviceMap(it, safeUid) }
-            if (restored.isNotEmpty() || remoteTombstones.isNotEmpty()) {
-                val repo = effectiveNetworkRepository
-                if (repo != null) {
-                    repo.mergeDevicesFromCloud(restored, remoteTombstones)
-                } else {
-                    val existing = effectiveDeviceDao?.getAllDevices() ?: emptyList()
-                    val merged = com.example.domain.network.DeviceBackupMerger.smartMerge(
-                        existing = existing,
-                        incoming = restored,
-                        replaceExisting = false,
-                        deletedTombstones = remoteTombstones
-                    )
-                    effectiveDeviceDao?.insertAll(merged.mergedDevices)
-                }
+            NetworkRepository.parseTombstonesMap(doc?.get("deletedDeviceTombstones")).forEach { (k, ts) ->
+                combinedTombstones[k] = maxOf(combinedTombstones[k] ?: 0L, ts)
+            }
+            val legacyRestored = list.mapNotNull { NetworkRepository.parseCloudDeviceMap(it, safeUid) }
+            val restored = com.example.domain.network.DeviceBackupMerger.smartMerge(
+                existing = perDeviceRemote,
+                incoming = legacyRestored,
+                replaceExisting = false,
+                deletedTombstones = combinedTombstones
+            ).mergedDevices
+            if (restored.isNotEmpty() || combinedTombstones.isNotEmpty()) {
+                val existing = effectiveDeviceDao?.getAllDevices() ?: emptyList()
+                val merged = com.example.domain.network.DeviceBackupMerger.smartMerge(
+                    existing = existing,
+                    incoming = restored,
+                    replaceExisting = false,
+                    deletedTombstones = combinedTombstones
+                )
+                effectiveDeviceDao?.insertAll(merged.mergedDevices)
             }
             Result.success(restored.size)
         } catch (e: Exception) {

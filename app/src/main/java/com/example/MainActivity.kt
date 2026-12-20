@@ -290,6 +290,7 @@ class MainActivity : FragmentActivity() {
                 var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
                 var vouchersInitialTab by rememberSaveable { mutableIntStateOf(0) }
                 var mikrotikSubTab by rememberSaveable { mutableIntStateOf(0) }
+                var selectedSpectrumDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
                 val invariantResult by appViewModel.invariantResult.collectAsState()
                 val syncState by appViewModel.syncState.collectAsState()
                 val currentUser by appViewModel.currentUser.collectAsState()
@@ -622,7 +623,13 @@ class MainActivity : FragmentActivity() {
                 } else if (showDeviceMonitorScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                     com.example.ui.screens.NetworkDevicesScreen(
                         networkRepository = appViewModel.networkRepository,
-                        onNavigateBack = { showDeviceMonitorScreen = false }
+                        onNavigateBack = { showDeviceMonitorScreen = false },
+                        onOpenSpectrumForDevice = { devId ->
+                            selectedSpectrumDeviceId = devId
+                            showDeviceMonitorScreen = false
+                            selectedTabIndex = 0
+                            mikrotikSubTab = 2
+                        }
                     )
                 } else if (showHotspotUsersScreen && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {
                     com.example.ui.screens.HotspotUsersScreen(
@@ -1008,6 +1015,7 @@ class MainActivity : FragmentActivity() {
                             networkRepository = appViewModel.networkRepository,
                             viewModel = appViewModel,
                             initialSubTab = if (selectedTabIndex == 7) 1 else mikrotikSubTab,
+                            initialSpectrumDeviceId = selectedSpectrumDeviceId,
                             onSubTabChanged = { mikrotikSubTab = it },
                             onNavigateToDeviceMonitor = { showDeviceMonitorScreen = true },
                             onNavigateToQuickCardGenerator = { showQuickCardGeneratorScreen = true },

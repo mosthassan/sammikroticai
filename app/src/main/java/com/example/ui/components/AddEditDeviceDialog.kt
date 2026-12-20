@@ -962,7 +962,7 @@ fun AddEditDeviceDialog(
                                 val cleanWireless = com.example.domain.wifi.WirelessInterfaceSanitizer
                                     .pick(wirelessInterface)
                                     .orEmpty()
-                                val savedDevice = NetworkDevice(
+                                val draftDevice = NetworkDevice(
                                     id = targetId,
                                     name = name.trim(),
                                     ipAddress = ip.trim(),
@@ -986,7 +986,14 @@ fun AddEditDeviceDialog(
                                     lastCheckedTime = if (isNewOrIpChanged) "لم يُفحص بعد" else (device?.lastCheckedTime ?: "لم يُفحص بعد"),
                                     source = device?.source ?: "يدوي",
                                     notes = notes.trim(),
-                                    updatedAtEpochMs = System.currentTimeMillis()
+                                    updatedAtEpochMs = System.currentTimeMillis(),
+                                    userEditedFields = device?.userEditedFields.orEmpty()
+                                )
+                                val savedDevice = draftDevice.copy(
+                                    userEditedFields = com.example.domain.network.DeviceIdentityResolver.computeUserEditedFields(
+                                        previous = if (isEditingExisting) device else null,
+                                        edited = draftDevice
+                                    )
                                 )
                                 onSave(savedDevice)
                             }

@@ -99,7 +99,9 @@ import com.example.data.network.VlanTelemetrySnapshot
 import com.example.domain.network.DeviceOutageWatchdog
 import com.example.domain.network.DeviceSortOption
 import com.example.domain.network.DeviceSortingAndSearch
+import com.example.domain.network.NetworkDeviceCatalog
 import com.example.ui.components.AddEditDeviceDialog
+import com.example.ui.components.DeviceCloudSyncStatusBar
 import com.example.ui.components.DeviceItemCard
 import com.example.ui.components.DeviceJsonBackupDialog
 import com.example.ui.theme.CyberBorder
@@ -122,6 +124,7 @@ import kotlinx.coroutines.launch
 fun NetworkDevicesScreen(
     networkRepository: NetworkRepository,
     onNavigateBack: (() -> Unit)? = null,
+    onOpenSpectrumForDevice: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -240,10 +243,6 @@ fun NetworkDevicesScreen(
         } else if (activeSubTab == 3) {
             triggerRefreshVlans(forceRefresh = false)
         }
-    }
-
-    val monitoredIps = remember(devices) {
-        devices.map { it.ipAddress.trim() }.filter { it.isNotBlank() }.toSet()
     }
 
     val totalCount = devices.size
@@ -428,6 +427,18 @@ fun NetworkDevicesScreen(
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        DeviceCloudSyncStatusBar(
+            cloudSyncState = cloudSyncState,
+            isRouterReachable = isRouterReachable,
+            activeRouterHost = activeRouterHost,
+            lastSyncTimeText = lastSyncTimeText,
+            onRetrySync = {
+                scope.launch { networkRepository.syncDevicesToCloudNow() }
+            }
+        )
 
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -765,7 +776,8 @@ fun NetworkDevicesScreen(
                                             username = dev.credentials,
                                             password = dev.password
                                         )
-                                    }
+                                    },
+                                    onOpenSpectrum = onOpenSpectrumForDevice?.let { cb -> { cb(dev.id) } }
                                 )
                             }
                         }
@@ -846,22 +858,33 @@ fun NetworkDevicesScreen(
                                 message = "لم يتم اكتشاف جيران عبر Neighbor Discovery حالياً. اضغط تحديث للفحص من الراوتر."
                             )
                         } else {
+                            val annotatedNeighbors = remember(filteredNeighbors, devices) {
+                                NetworkDeviceCatalog.annotateNeighbors(filteredNeighbors, devices)
+                            }
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                                 contentPadding = PaddingValues(bottom = 8.dp)
                             ) {
-                                items(filteredNeighbors, key = { it.id }) { neighbor ->
+                                items(annotatedNeighbors, key = { it.neighbor.id }) { annotated ->
+                                    val neighbor = annotated.neighbor
+                                    val registeredDevice = annotated.registeredDevice
                                     NeighborDiscoveredCard(
                                         neighbor = neighbor,
-                                        isAlreadyMonitored = neighbor.ipAddress.isNotBlank() && neighbor.ipAddress.trim() in monitoredIps,
+                                        isAlreadyMonitored = annotated.isRegistered,
+                                        registeredDevice = registeredDevice,
                                         onAddToMonitor = {
                                             scope.launch {
                                                 when (val result = networkRepository.importFromNeighbor(neighbor)) {
                                                     is DeviceSaveResult.Success -> {
+                                                        val toastText = if (registeredDevice != null) {
+                                                            "تم تحديث الحالة الحية للجهاز (${result.device.name}) دون فقدان بياناته"
+                                                        } else {
+                                                            "تمت إضافة (${neighbor.identity}) إلى الأجهزة المراقبة بنجاح"
+                                                        }
                                                         Toast.makeText(
                                                             context,
-                                                            "تمت إضافة (${neighbor.identity}) إلى الأجهزة المراقبة بنجاح",
+                                                            toastText,
                                                             Toast.LENGTH_SHORT
                                                         ).show()
                                                     }
@@ -1461,6 +1484,7 @@ fun ArpDiscoveredCard(
 fun NeighborDiscoveredCard(
     neighbor: RouterNeighborDevice,
     isAlreadyMonitored: Boolean,
+    registeredDevice: NetworkDevice? = null,
     onAddToMonitor: () -> Unit,
     onOpenInBrowser: () -> Unit,
     modifier: Modifier = Modifier
@@ -1473,11 +1497,14 @@ fun NeighborDiscoveredCard(
             .fillMaxWidth()
             .testTag("neighbor_card_${neighbor.id}"),
         colors = CardDefaults.cardColors(containerColor = CyberDarkCardElevated),
-        border = BorderStroke(1.dp, CyberBorder),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isAlreadyMonitored) StatusOnline.copy(alpha = 0.45f) else CyberBorder
+        ),
         shape = RoundedCornerShape(14.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            // Identity + Interface Badge
+            // Identity + Registered Badge + Interface Badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1499,14 +1526,46 @@ fun NeighborDiscoveredCard(
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
-                        Text(
-                            text = neighbor.identity,
-                            color = TextPrimaryDark,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = neighbor.identity,
+                                color = TextPrimaryDark,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (isAlreadyMonitored) {
+                                Surface(
+                                    color = StatusOnline.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(1.dp, StatusOnline.copy(alpha = 0.55f)),
+                                    modifier = Modifier.testTag("badge_neighbor_registered_${neighbor.id}")
+                                ) {
+                                    Text(
+                                        text = "مسجَّل",
+                                        color = StatusOnline,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (registeredDevice != null && registeredDevice.name.isNotBlank() && registeredDevice.name != neighbor.identity) {
+                            Text(
+                                text = "محفوظ باسم: ${registeredDevice.name}",
+                                color = StatusOnline,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         val modelText = listOf(neighbor.platform, neighbor.board)
                             .filter { it.isNotBlank() }
                             .joinToString(" · ")
@@ -1660,7 +1719,7 @@ fun NeighborDiscoveredCard(
                 Button(
                     onClick = onAddToMonitor,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isAlreadyMonitored) Color(0xFF334155) else Color(0xFF0284C7)
+                        containerColor = if (isAlreadyMonitored) Color(0xFF0F766E) else Color(0xFF0284C7)
                     ),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
@@ -1669,13 +1728,13 @@ fun NeighborDiscoveredCard(
                         .testTag("btn_neighbor_add_monitor_${neighbor.id}")
                 ) {
                     Icon(
-                        imageVector = if (isAlreadyMonitored) Icons.Default.CheckCircle else Icons.Default.Add,
+                        imageVector = if (isAlreadyMonitored) Icons.Default.Refresh else Icons.Default.Add,
                         contentDescription = null,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (isAlreadyMonitored) "مضاف مسبقاً" else "إضافة للمراقبة",
+                        text = if (isAlreadyMonitored) "تحديث الحالة الحية" else "إضافة للمراقبة",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
                     )

@@ -30,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -77,6 +78,7 @@ internal fun MikrotikNetworkAndDevicesTab(
     networkRepository: NetworkRepository,
     viewModel: AppViewModel,
     onNavigateToDeviceMonitor: () -> Unit,
+    onOpenSpectrumForDevice: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -84,6 +86,10 @@ internal fun MikrotikNetworkAndDevicesTab(
     val devices by networkRepository.devices.collectAsState()
     val subnets by networkRepository.subnets.collectAsState()
     val deepSnapshot by networkRepository.deepDiscoverySnapshot.collectAsState()
+    val cloudSyncState by networkRepository.cloudSyncState.collectAsState()
+    val isRouterReachable by networkRepository.isRouterReachable.collectAsState()
+    val activeRouterHost by networkRepository.activeRouterHost.collectAsState()
+    val lastSyncTimeText by networkRepository.lastSyncTimeText.collectAsState()
     val licenseManager = remember { viewModel.licenseManager }
 
     var activeSection by rememberSaveable { mutableIntStateOf(0) } // 0: Devices, 1: Subnets
@@ -219,7 +225,15 @@ internal fun MikrotikNetworkAndDevicesTab(
                             username = dev.credentials,
                             password = dev.password
                         )
-                    }
+                    },
+                    cloudSyncState = cloudSyncState,
+                    isRouterReachable = isRouterReachable,
+                    activeRouterHost = activeRouterHost,
+                    lastSyncTimeText = lastSyncTimeText,
+                    onRetrySync = {
+                        scope.launch { networkRepository.syncDevicesToCloudNow() }
+                    },
+                    onOpenSpectrumDevice = onOpenSpectrumForDevice
                 )
             } else {
                 NetworkSubnetsTab(
@@ -326,10 +340,17 @@ internal fun MikrotikNetworkAndDevicesTab(
 internal fun MikrotikSpectrumAndSecurityTab(
     networkRepository: NetworkRepository,
     onNavigateToSubscription: () -> Unit,
+    initialDeviceId: String? = null,
     modifier: Modifier = Modifier
 ) {
     val config by networkRepository.config.collectAsState()
     var activeSection by rememberSaveable { mutableIntStateOf(0) } // 0: WiFi Spectrum, 1: Network Security
+
+    LaunchedEffect(initialDeviceId) {
+        if (!initialDeviceId.isNullOrBlank()) {
+            activeSection = 0
+        }
+    }
 
     Column(
         modifier = modifier
@@ -366,7 +387,8 @@ internal fun MikrotikSpectrumAndSecurityTab(
         Box(modifier = Modifier.weight(1f)) {
             if (activeSection == 0) {
                 com.example.ui.wifi.WifiSpectrumScreen(
-                    onNavigateToSubscription = onNavigateToSubscription
+                    onNavigateToSubscription = onNavigateToSubscription,
+                    initialDeviceId = initialDeviceId
                 )
             } else {
                 NetworkSecurityTab(config = config)

@@ -191,7 +191,13 @@ object DeviceBackupMerger {
         deletedTombstones: Map<String, Long> = emptyMap()
     ): DeviceMergeResult {
         fun isSuppressedByTombstone(device: NetworkDevice): Boolean {
-            val delTs = deletedTombstones[device.id.trim()] ?: return false
+            val cleanId = device.id.trim()
+            val stableKey = DeviceIdentityResolver.stableCloudKey(device)
+            val delTs = maxOf(
+                deletedTombstones[cleanId] ?: 0L,
+                deletedTombstones[stableKey] ?: 0L,
+                device.deletedAtEpochMs
+            )
             if (delTs <= 0L) return false
             return device.updatedAtEpochMs <= delTs
         }
@@ -199,6 +205,7 @@ object DeviceBackupMerger {
         if (replaceExisting) {
             val resultList = mutableListOf<NetworkDevice>()
             val seenIds = HashSet<String>()
+            val seenMacs = HashSet<String>()
             val seenIps = HashSet<String>()
             var dupes = duplicateInFileCount
             val invalid = invalidCount
@@ -209,12 +216,15 @@ object DeviceBackupMerger {
                     continue
                 }
                 val cleanId = d.id.trim()
+                val macKey = DeviceIdentityResolver.normalizeMacCompact(d.macAddress)
                 val ip = d.ipAddress.trim()
-                if ((cleanId.isNotBlank() && !seenIds.add(cleanId)) ||
-                    (ip.isNotBlank() && !seenIps.add(ip))
+                if ((macKey.isNotBlank() && !seenMacs.add(macKey)) ||
+                    (cleanId.isNotBlank() && !seenIds.add(cleanId)) ||
+                    (ip.isNotBlank() && macKey.isBlank() && !seenIps.add(ip))
                 ) {
                     dupes++
                 } else {
+                    if (ip.isNotBlank()) seenIps.add(ip)
                     resultList.add(
                         d.copy(
                             id = cleanId.ifBlank { UUID.randomUUID().toString() },
@@ -245,12 +255,18 @@ object DeviceBackupMerger {
             }
         }
 
+        val macToIndex = LinkedHashMap<String, Int>()
         val idToIndex = LinkedHashMap<String, Int>()
         val ipToIndex = LinkedHashMap<String, Int>()
         fun rebuildIndexes() {
+            macToIndex.clear()
             idToIndex.clear()
             ipToIndex.clear()
             existingList.forEachIndexed { idx, d ->
+                val macKey = DeviceIdentityResolver.normalizeMacCompact(d.macAddress)
+                if (macKey.isNotBlank() && !macToIndex.containsKey(macKey)) {
+                    macToIndex[macKey] = idx
+                }
                 val cleanId = d.id.trim()
                 if (cleanId.isNotBlank() && !idToIndex.containsKey(cleanId)) {
                     idToIndex[cleanId] = idx
@@ -269,6 +285,7 @@ object DeviceBackupMerger {
         var skippedDuplicates = 0
         val invalid = invalidCount
 
+        val seenIncomingMacs = HashSet<String>()
         val seenIncomingIds = HashSet<String>()
         val seenIncomingIps = HashSet<String>()
         for (rawInc in incoming) {
@@ -277,12 +294,24 @@ object DeviceBackupMerger {
                 continue
             }
             val cleanIncId = rawInc.id.trim()
+            val incMacKey = DeviceIdentityResolver.normalizeMacCompact(rawInc.macAddress)
             val ip = rawInc.ipAddress.trim()
-            val idMatchIdx = if (cleanIncId.isNotBlank()) idToIndex[cleanIncId] else null
-            val ipMatchIdx = if (ip.isNotBlank()) ipToIndex[ip] else null
-            val matchedIdx = idMatchIdx ?: ipMatchIdx
+
+            // Strict Phase 1.3 precedence: (1) normalized MAC, (2) IP when MAC absent on either side, (3) ID
+            val macMatchIdx = if (incMacKey.isNotBlank()) macToIndex[incMacKey] else null
+            val ipMatchIdx = if (macMatchIdx == null && ip.isNotBlank()) {
+                ipToIndex[ip]?.takeIf { idx ->
+                    val existingMac = DeviceIdentityResolver.normalizeMacCompact(existingList[idx].macAddress)
+                    incMacKey.isBlank() || existingMac.isBlank()
+                }
+            } else null
+            val idMatchIdx = if (macMatchIdx == null && ipMatchIdx == null && cleanIncId.isNotBlank()) {
+                idToIndex[cleanIncId]
+            } else null
+            val matchedIdx = macMatchIdx ?: ipMatchIdx ?: idMatchIdx
 
             if (matchedIdx != null) {
+                if (incMacKey.isNotBlank()) seenIncomingMacs.add(incMacKey)
                 if (cleanIncId.isNotBlank()) seenIncomingIds.add(cleanIncId)
                 if (ip.isNotBlank()) seenIncomingIps.add(ip)
 
@@ -308,12 +337,13 @@ object DeviceBackupMerger {
                             if (other.updatedAtEpochMs < incTs) {
                                 existingList[matchedIdx] = updated.copy(
                                     password = updated.password.ifBlank { other.password },
-                                    credentials = updated.credentials.ifBlank { other.credentials }
+                                    credentials = updated.credentials.ifBlank { other.credentials },
+                                    userEditedFields = updated.userEditedFields + other.userEditedFields
                                 )
                                 existingList.removeAt(collidingOtherIdx)
                                 rebuildIndexes()
                             } else {
-                                // Other device owns this IP more recently; only merge non-IP fields or skip
+                                // Other device owns this IP more recently; skip colliding overwrite
                                 skippedDuplicates++
                                 continue
                             }
@@ -324,13 +354,25 @@ object DeviceBackupMerger {
                         enrichedCount++
                     }
                     curTs > 0L && curTs > incTs -> {
-                        // Local edit is strictly newer -> preserve local edit untouched
-                        skippedDuplicates++
+                        // Local edit is strictly newer -> preserve local edit untouched,
+                        // enriching only blank MAC if incoming provides it
+                        val existingMac = DeviceIdentityResolver.normalizeMacCompact(current.macAddress)
+                        if (existingMac.isBlank() && incMacKey.isNotBlank()) {
+                            existingList[matchedIdx] = current.copy(
+                                macAddress = DeviceIdentityResolver.normalizeFullMac(rawInc.macAddress),
+                                userEditedFields = current.userEditedFields + rawInc.userEditedFields
+                            )
+                            rebuildIndexes()
+                            enrichedCount++
+                        } else {
+                            skippedDuplicates++
+                        }
                     }
                     else -> {
                         val (enriched, changed) = enrichExistingDevice(current, inc)
                         if (changed) {
                             existingList[matchedIdx] = enriched
+                            rebuildIndexes()
                             enrichedCount++
                         } else {
                             skippedDuplicates++
@@ -338,12 +380,14 @@ object DeviceBackupMerger {
                     }
                 }
             } else {
-                if ((cleanIncId.isNotBlank() && !seenIncomingIds.add(cleanIncId)) ||
-                    (ip.isNotBlank() && !seenIncomingIps.add(ip))
+                if ((incMacKey.isNotBlank() && !seenIncomingMacs.add(incMacKey)) ||
+                    (cleanIncId.isNotBlank() && !seenIncomingIds.add(cleanIncId)) ||
+                    (ip.isNotBlank() && incMacKey.isBlank() && !seenIncomingIps.add(ip))
                 ) {
                     skippedDuplicates++
                     continue
                 }
+                if (ip.isNotBlank()) seenIncomingIps.add(ip)
                 val finalNew = if (cleanIncId.isBlank()) {
                     rawInc.copy(id = UUID.randomUUID().toString(), ipAddress = ip)
                 } else {
@@ -388,9 +432,12 @@ object DeviceBackupMerger {
     ): Pair<NetworkDevice, Boolean> {
         var changed = false
 
-        val existingNameIsGeneric = existing.name.isBlank() ||
-            (existing.ipAddress.isNotBlank() && existing.name.trim().equals(existing.ipAddress.trim(), ignoreCase = true)) ||
-            existing.name.startsWith("جهاز ")
+        val edited = existing.userEditedFields
+        val existingNameIsGeneric = DeviceIdentityResolver.FIELD_NAME !in edited && (
+            existing.name.isBlank() ||
+                (existing.ipAddress.isNotBlank() && existing.name.trim().equals(existing.ipAddress.trim(), ignoreCase = true)) ||
+                existing.name.startsWith("جهاز ")
+            )
         val incomingNameIsMeaningful = incoming.name.isNotBlank() &&
             !(incoming.ipAddress.isNotBlank() && incoming.name.trim().equals(incoming.ipAddress.trim(), ignoreCase = true)) &&
             !incoming.name.startsWith("جهاز ")
@@ -408,7 +455,8 @@ object DeviceBackupMerger {
             existing.macAddress
         }
 
-        val newLocation = if (isDefault(existing.towerLocation, DEFAULT_LOCATIONS) &&
+        val newLocation = if (DeviceIdentityResolver.FIELD_TOWER_LOCATION !in edited &&
+            isDefault(existing.towerLocation, DEFAULT_LOCATIONS) &&
             !isDefault(incoming.towerLocation, DEFAULT_LOCATIONS)
         ) {
             changed = true
@@ -525,7 +573,8 @@ object DeviceBackupMerger {
                 notes = newNotes,
                 vendor = newVendor,
                 password = newPassword,
-                credentials = newCredentials
+                credentials = newCredentials,
+                userEditedFields = existing.userEditedFields + incoming.userEditedFields
             )
         } else {
             existing
@@ -572,7 +621,8 @@ object DeviceBackupMerger {
             source = newer.source.ifBlank { older.source },
             credentials = newer.credentials.ifBlank { older.credentials },
             password = newer.password.ifBlank { older.password },
-            updatedAtEpochMs = maxOf(older.updatedAtEpochMs, newer.updatedAtEpochMs)
+            updatedAtEpochMs = maxOf(older.updatedAtEpochMs, newer.updatedAtEpochMs),
+            userEditedFields = older.userEditedFields + newer.userEditedFields
         )
     }
 

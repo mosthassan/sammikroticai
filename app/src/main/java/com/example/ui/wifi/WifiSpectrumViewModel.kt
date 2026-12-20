@@ -182,10 +182,18 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private val networkRepository = NetworkRepository.getInstance(application)
     private val routerProfilesRepository = RouterProfilesRepository.getInstance(application)
     private val historyStore = ChannelChangeHistoryStore.getInstance(application)
+    val deviceCatalog = com.example.domain.network.NetworkDeviceCatalog(networkRepository)
 
-    val networkDevices: StateFlow<List<NetworkDevice>> = networkRepository.devices
+    val networkDevices: StateFlow<List<NetworkDevice>> = deviceCatalog.devices
+    val cloudSyncState = deviceCatalog.cloudSyncState
+    val isRouterReachable = deviceCatalog.isRouterReachable
+    val activeRouterHost = deviceCatalog.activeRouterHost
+    val lastSyncTimeText = deviceCatalog.lastSyncTimeText
     val configuredSubnets: StateFlow<List<SubnetRange>> = networkRepository.subnets
     val deepDiscoverySnapshot: StateFlow<DeepDiscoverySnapshot?> = networkRepository.deepDiscoverySnapshot
+
+    private val _selectedTargetId = MutableStateFlow<String?>(null)
+    val selectedTargetId: StateFlow<String?> = _selectedTargetId.asStateFlow()
 
     private val rfAdvisorPrimaryModel by lazy {
         Firebase.ai(backend = GenerativeBackend.googleAI())
@@ -227,15 +235,25 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private var pendingLocalQuotaConsume: Boolean = false
 
     init {
+        _selectedTargetId.value = initialRemoteTargets.firstOrNull()?.id
         viewModelScope.launch {
             combine(
-                networkRepository.devices,
-                routerProfilesRepository.activeProfile,
-                routerProfilesRepository.profiles
-            ) { _, _, _ -> }
+                deviceCatalog.remoteScanTargets(
+                    activeProfileFlow = routerProfilesRepository.activeProfile,
+                    profilesFlow = routerProfilesRepository.profiles
+                ),
+                deviceCatalog.eligibleSectors,
+                _selectedTargetId
+            ) { targets, sectors, pinnedTargetId ->
+                Triple(targets, sectors, pinnedTargetId)
+            }
                 .drop(1)
-                .collect {
-                    refreshSectors()
+                .collect { (targets, sectors, pinnedTargetId) ->
+                    projectCatalogToUiState(
+                        targets = targets,
+                        sectors = sectors,
+                        pinnedTargetId = pinnedTargetId
+                    )
                 }
         }
         viewModelScope.launch {
@@ -255,6 +273,55 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    fun triggerCloudSync(onComplete: (Result<String>) -> Unit = {}) {
+        viewModelScope.launch {
+            val res = networkRepository.syncDevicesToCloudNow()
+            onComplete(res)
+        }
+    }
+
+    private fun projectCatalogToUiState(
+        targets: List<RemoteScanTarget>,
+        sectors: List<NetworkDevice>,
+        pinnedTargetId: String?
+    ) {
+        val canUseRemote = RoleAccessPolicy.canAccessRemoteSpectrum(resolveActiveRole())
+        _uiState.update { current ->
+            val effectiveTargetId = pinnedTargetId ?: current.selectedRemoteTarget?.id
+            val retainedTarget = targets.firstOrNull { it.id == effectiveTargetId }
+                ?: targets.firstOrNull()
+            val filteredTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
+                targets = targets,
+                query = current.remoteTargetSearchQuery,
+                vendorFilter = current.remoteTargetVendorFilter,
+                sortOption = current.remoteTargetSortOption
+            )
+            val updatedSupportedBands = if (retainedTarget != null && current.scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+                com.example.domain.wifi.SectorBandCompat.detectTargetSupportedBands(retainedTarget)
+            } else {
+                current.supportedBandsForSelectedTarget
+            }
+            val safePref = retainedTarget?.let {
+                com.example.domain.wifi.WirelessInterfaceSanitizer.pick(it.preferredInterface)
+            }.orEmpty()
+            val updatedInterface = when {
+                safePref.isNotBlank() && retainedTarget?.id == current.selectedRemoteTarget?.id &&
+                    current.availableRemoteInterfaces.isEmpty() -> safePref
+                else -> current.selectedRemoteInterface
+            }
+            current.copy(
+                availableSectors = sectors,
+                canUseRemoteSpectrum = canUseRemote,
+                remoteTargets = targets,
+                filteredRemoteTargets = filteredTargets,
+                selectedRemoteTarget = retainedTarget,
+                supportedBandsForSelectedTarget = updatedSupportedBands,
+                selectedRemoteInterface = updatedInterface,
+                scanSource = if (!canUseRemote) SpectrumScanSource.LOCAL_PHONE else current.scanSource
+            )
+        }
+    }
+
     private fun startLocalScanObserver() {
         scanObserverJob?.cancel()
         scanObserverJob = viewModelScope.launch {
@@ -267,11 +334,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun buildEligibleSectors(): List<NetworkDevice> {
-        val eligible = networkRepository.devices.value.filter {
-            it.deviceType in RemoteScanTarget.WIRELESS_ELIGIBLE_TYPES && it.ipAddress.isNotBlank()
-        }
-        val sorted = DeviceSortingAndSearch.sortNetworkDevices(eligible, DeviceSortOption.IP_ASC)
-        return sorted.sortedBy { if (it.deviceType == DeviceType.ACCESS_POINT) 0 else 1 }
+        return com.example.domain.network.NetworkDeviceCatalog.buildEligibleSectors(
+            networkRepository.devices.value
+        )
     }
 
     suspend fun saveEditedRemoteDevice(device: NetworkDevice): DeviceSaveResult {
@@ -298,49 +363,41 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             ?: routerProfilesRepository.profiles.value.firstOrNull()
 
     private fun buildRemoteTargets(): List<RemoteScanTarget> {
-        val list = mutableListOf<RemoteScanTarget>()
-        val seenIps = HashSet<String>()
-
-        val activeRouter = resolveActiveMainRouter()
-        if (activeRouter != null && activeRouter.host.isNotBlank()) {
-            val routerTarget = RemoteScanTarget.fromMainRouterProfile(activeRouter)
-            list.add(routerTarget)
-            seenIps.add(routerTarget.ipAddress.trim())
-        }
-
-        val wirelessDevices = networkRepository.devices.value
-            .filter { it.deviceType in RemoteScanTarget.WIRELESS_ELIGIBLE_TYPES && it.ipAddress.isNotBlank() }
-        for (device in wirelessDevices) {
-            val target = RemoteScanTarget.fromNetworkDevice(device)
-            if (seenIps.add(target.ipAddress.trim())) {
-                list.add(target)
-            }
-        }
-        return DeviceSortingAndSearch.sortRemoteTargets(list, DeviceSortOption.IP_ASC)
+        return com.example.domain.network.NetworkDeviceCatalog.buildRemoteScanTargets(
+            devices = networkRepository.devices.value,
+            activeProfile = resolveActiveMainRouter(),
+            allProfiles = routerProfilesRepository.profiles.value
+        )
     }
 
     fun refreshSectors() {
-        val sectors = buildEligibleSectors()
+        projectCatalogToUiState(
+            targets = buildRemoteTargets(),
+            sectors = buildEligibleSectors(),
+            pinnedTargetId = _selectedTargetId.value
+        )
+    }
+
+    /**
+     * ID-based shortcut navigation (Phase 4): opens/selects a specific registered device
+     * by its stable `deviceId` in Remote Spectrum mode without passing full device copies.
+     */
+    fun selectRemoteTargetByDeviceId(deviceId: String, switchToRemoteMode: Boolean = true): Boolean {
+        val cleanId = deviceId.trim()
+        if (cleanId.isBlank()) return false
         val targets = buildRemoteTargets()
-        val canUseRemote = RoleAccessPolicy.canAccessRemoteSpectrum(resolveActiveRole())
-        _uiState.update { current ->
-            val retainedTarget = targets.firstOrNull { it.id == current.selectedRemoteTarget?.id }
-                ?: targets.firstOrNull()
-            val filteredTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
-                targets = targets,
-                query = current.remoteTargetSearchQuery,
-                vendorFilter = current.remoteTargetVendorFilter,
-                sortOption = current.remoteTargetSortOption
-            )
-            current.copy(
-                availableSectors = sectors,
-                canUseRemoteSpectrum = canUseRemote,
-                remoteTargets = targets,
-                filteredRemoteTargets = filteredTargets,
-                selectedRemoteTarget = retainedTarget,
-                scanSource = if (!canUseRemote) SpectrumScanSource.LOCAL_PHONE else current.scanSource
-            )
+        val match = targets.firstOrNull { target ->
+            target.sourceDevice?.id == cleanId ||
+                target.id == cleanId ||
+                target.id == "device_$cleanId"
+        } ?: return false
+
+        _selectedTargetId.value = match.id
+        if (switchToRemoteMode && RoleAccessPolicy.canAccessRemoteSpectrum(resolveActiveRole())) {
+            setScanSource(SpectrumScanSource.REMOTE_DEVICE)
         }
+        selectRemoteTarget(match)
+        return true
     }
 
     fun updateRemoteTargetSearchQuery(query: String) {
@@ -482,6 +539,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun selectRemoteTarget(target: RemoteScanTarget) {
+        _selectedTargetId.value = target.id
         val currentBand = _uiState.value.selectedBand
         val cachedForCurrent = RemoteSpectrumSessionCache.get(target.id, currentBand)
         val cachedOtherBand = if (cachedForCurrent == null) {

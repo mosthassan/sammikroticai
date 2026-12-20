@@ -73,6 +73,7 @@ fun DeviceItemCard(
     onDelete: () -> Unit,
     onPing: () -> Unit = {},
     onOpenInBrowser: () -> Unit = {},
+    onOpenSpectrum: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val statusColor = when (device.status) {
@@ -343,7 +344,7 @@ fun DeviceItemCard(
                     IconButton(
                         onClick = onClone,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("btn_clone_device_${device.id}")
                     ) {
                         Icon(
@@ -352,6 +353,25 @@ fun DeviceItemCard(
                             tint = StatusOnline,
                             modifier = Modifier.size(18.dp)
                         )
+                    }
+
+                    if (onOpenSpectrum != null &&
+                        device.deviceType in com.example.data.wifi.remote.RemoteScanTarget.WIRELESS_ELIGIBLE_TYPES &&
+                        device.ipAddress.isNotBlank()
+                    ) {
+                        IconButton(
+                            onClick = onOpenSpectrum,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("btn_open_spectrum_${device.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Wifi,
+                                contentDescription = "فحص طيف الجهاز",
+                                tint = MikroTikCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
 
