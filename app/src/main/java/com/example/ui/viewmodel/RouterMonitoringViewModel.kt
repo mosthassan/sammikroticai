@@ -107,10 +107,14 @@ class RouterMonitoringViewModel(
         }
     }
 
-    private fun buildClient(profile: RouterConnectionProfile): MikrotikApiClient {
+    private fun buildClient(
+        profile: RouterConnectionProfile,
+        connectMode: com.example.data.network.RouterConnectMode = com.example.data.network.RouterConnectMode.AUTO
+    ): MikrotikApiClient {
         return com.example.data.network.remote.MikrotikClientFactory.createForProfile(
             profile = profile,
-            context = getApplication()
+            context = getApplication(),
+            connectMode = connectMode
         )
     }
 
@@ -188,10 +192,22 @@ class RouterMonitoringViewModel(
     }
 
     suspend fun verifyAndConnectRouter(
-        profile: RouterConnectionProfile
+        profile: RouterConnectionProfile,
+        connectMode: com.example.data.network.RouterConnectMode = com.example.data.network.RouterConnectMode.AUTO
     ): Result<MikrotikApiClient.QuickVerifyResult> = withContext(Dispatchers.IO) {
-        liveTrafficManager.setConnectingState("جاري الاتصال والتحقق من الراوتر ${profile.host}:${profile.apiPort}...")
-        val client = buildClient(profile)
+        val modeSuffix = when (connectMode) {
+            com.example.data.network.RouterConnectMode.LOCAL_ONLY -> " (محلي LAN)"
+            com.example.data.network.RouterConnectMode.CLOUD_ONLY -> " (عن بُعد • كلاود)"
+            com.example.data.network.RouterConnectMode.AUTO_PREFER_LAN -> " (تلقائي)"
+            com.example.data.network.RouterConnectMode.AUTO -> ""
+        }
+        val targetLabel = if (connectMode == com.example.data.network.RouterConnectMode.CLOUD_ONLY) {
+            profile.shortCloudId.ifBlank { profile.host }
+        } else {
+            profile.effectiveLanHost.ifBlank { profile.host }
+        }
+        liveTrafficManager.setConnectingState("جاري الاتصال والتحقق من الراوتر $targetLabel:${profile.apiPort}$modeSuffix...")
+        val client = buildClient(profile, connectMode = connectMode)
         // Keep the quick check bounded; bulk hotspot reads run only after authentication.
         val result = try {
             withTimeout(15_000L) {
@@ -225,10 +241,10 @@ class RouterMonitoringViewModel(
             // Persist active router & encrypted credentials immediately before returning success
             // so the home header and switcher reflect the connected router with zero race condition.
             runCatching {
-                routerProfilesRepository.saveProfile(updatedProfile)
-                routerProfilesRepository.setActiveProfile(updatedProfile.id)
+                val saved = routerProfilesRepository.saveAndMergeProfile(updatedProfile)
+                routerProfilesRepository.setActiveProfile(saved.id)
                 networkRepository.saveConfig(
-                    networkRepository.config.value.copy(adminPort = updatedProfile.apiPort)
+                    networkRepository.config.value.copy(adminPort = saved.apiPort)
                 )
             }
             val activeLabel = resolvedName.ifBlank { profile.host }

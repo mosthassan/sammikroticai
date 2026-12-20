@@ -72,14 +72,40 @@ object MikrotikClientFactory {
         profile: RouterConnectionProfile,
         context: Context? = null,
         resolverOverride: SmartAutoRouteResolver? = null,
-        authProviderOverride: CloudTunnelAuthProvider? = null
+        authProviderOverride: CloudTunnelAuthProvider? = null,
+        connectMode: com.example.data.network.RouterConnectMode = com.example.data.network.RouterConnectMode.AUTO
     ): MikrotikApiClient {
         val cleanHost = profile.host.trim()
         val apiPort = profile.apiPort.takeIf { it in 1..65535 } ?: 8728
         val httpPort = profile.webPort.takeIf { it in 1..65535 } ?: 80
         val username = profile.username.ifBlank { "admin" }
 
+        if (connectMode == com.example.data.network.RouterConnectMode.LOCAL_ONLY) {
+            val directLanHost = profile.effectiveLanHost.ifBlank { cleanHost }
+            return MikrotikApiClient(
+                host = directLanHost,
+                apiPort = apiPort,
+                httpPort = httpPort,
+                username = username,
+                password = profile.password,
+                isCloudTunneled = false
+            )
+        }
+
         if (!profile.hasCloudRelayConfig) {
+            if (connectMode == com.example.data.network.RouterConnectMode.CLOUD_ONLY) {
+                return MikrotikApiClient(
+                    host = cleanHost,
+                    apiPort = apiPort,
+                    httpPort = httpPort,
+                    username = username,
+                    password = profile.password,
+                    isCloudTunneled = true,
+                    customSocketOpener = { _, _ ->
+                        throw IllegalStateException("هذا الراوتر غير مرتبط ببوابة كلاود SamMikrotik.")
+                    }
+                )
+            }
             return MikrotikApiClient(
                 host = cleanHost,
                 apiPort = apiPort,
@@ -92,7 +118,9 @@ object MikrotikClientFactory {
         val appCtx = safeAppContext(context)
         val resolver = resolverOverride ?: defaultResolver(appCtx)
         val authProvider = authProviderOverride ?: defaultAuthProvider(appCtx)
-        val explicitCloudOnly = profile.connectionType == RouterConnectionType.CLOUD
+        val explicitCloudOnly = connectMode == com.example.data.network.RouterConnectMode.CLOUD_ONLY ||
+            (connectMode == com.example.data.network.RouterConnectMode.AUTO && profile.connectionType == RouterConnectionType.CLOUD) ||
+            profile.linkMode == com.example.data.network.RouterLinkMode.CLOUD_ONLY
 
         return MikrotikApiClient(
             host = cleanHost.ifBlank { profile.cloudRouterId.trim() },
@@ -102,7 +130,11 @@ object MikrotikClientFactory {
             password = profile.password,
             isCloudTunneled = explicitCloudOnly,
             customSocketOpener = { connectMs, readMs ->
-                val route = resolver.resolveForRouter(profile, targetPortOverride = apiPort)
+                val route = resolver.resolveForRouter(
+                    profile = profile,
+                    targetPortOverride = apiPort,
+                    connectMode = connectMode
+                )
                 if (route.kind == ResolvedRouteKind.CLOUD_RELAY && route.cloudTarget != null) {
                     WebSocketTunnelSocket(
                         target = route.cloudTarget,

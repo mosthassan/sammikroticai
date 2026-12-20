@@ -557,7 +557,7 @@ class RemoteAccessProvisioner(
             routerTlsCertSha256 = "",
             isActive = wasActive
         )
-        profilesRepository.saveProfile(clearedProfile)
+        profilesRepository.saveAndMergeProfile(clearedProfile, allowClearCloudConfig = true)
         resolver?.clearCache()
         ActiveTunnelRegistry.closeAllActiveTunnels("cloud_unpaired")
 

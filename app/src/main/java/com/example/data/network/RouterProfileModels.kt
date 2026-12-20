@@ -25,6 +25,38 @@ enum class RouterConnectionType(val labelArabic: String) {
 }
 
 @Keep
+enum class RouterLinkMode(val labelArabic: String) {
+    LOCAL_ONLY("محلي (LAN)"),
+    CLOUD_ONLY("سحابي (عن بُعد)"),
+    DUAL("تلقائي (محلي + عن بُعد)")
+}
+
+@Keep
+enum class RouterLinkFilter(val labelArabic: String) {
+    ALL("الكل"),
+    LOCAL("محلي (LAN)"),
+    CLOUD("عن بُعد (Cloud)");
+
+    fun matches(profile: RouterConnectionProfile): Boolean = when (this) {
+        ALL -> true
+        LOCAL -> profile.hasLanEndpoint
+        CLOUD -> profile.hasCloudRelayConfig
+    }
+}
+
+@Keep
+enum class RouterConnectMode(val labelArabic: String) {
+    /** Existing resolver behavior (explicit CLOUD skips LAN probe). */
+    AUTO("تلقائي"),
+    /** Quick-connect smart path: tries LAN first on dual routers and falls back to Cloud Relay. */
+    AUTO_PREFER_LAN("تلقائي (محلي ثم سحابي)"),
+    /** Forces direct LAN connection to effectiveLanHost without using Cloud Relay. */
+    LOCAL_ONLY("دخول محلي"),
+    /** Forces Cloud Relay tunnel even when a LAN host is available. */
+    CLOUD_ONLY("دخول عن بُعد")
+}
+
+@Keep
 data class RouterConnectionProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "",
@@ -63,6 +95,365 @@ data class RouterConnectionProfile(
             connectionType != RouterConnectionType.CLOUD ||
                 com.example.data.wifi.remote.PrivateIpGuard.isPrivateRfc1918Ipv4(it)
         }.orEmpty()
+
+    val hasLanEndpoint: Boolean
+        get() = effectiveLanHost.isNotBlank()
+
+    val linkMode: RouterLinkMode
+        get() = when {
+            hasLanEndpoint && hasCloudRelayConfig -> RouterLinkMode.DUAL
+            !hasLanEndpoint && hasCloudRelayConfig -> RouterLinkMode.CLOUD_ONLY
+            else -> RouterLinkMode.LOCAL_ONLY
+        }
+
+    val shortCloudId: String
+        get() {
+            val clean = cloudRouterId.trim()
+            if (clean.isEmpty()) return ""
+            return if (clean.length <= 12) clean else "${clean.take(4)}…${clean.takeLast(6)}"
+        }
+
+    fun connectionPathLabelAr(): String = when (linkMode) {
+        RouterLinkMode.LOCAL_ONLY -> {
+            val addr = effectiveLanHost.ifBlank { host.trim().ifBlank { "غير محدد" } }
+            "مسار الاتصال: محلي • $addr:$apiPort"
+        }
+        RouterLinkMode.CLOUD_ONLY -> {
+            val shortId = shortCloudId
+            if (shortId.isNotBlank()) {
+                "مسار الاتصال: عن بُعد • عبر كلاود SamMikrotik ($shortId)"
+            } else {
+                "مسار الاتصال: عن بُعد • عبر كلاود SamMikrotik"
+            }
+        }
+        RouterLinkMode.DUAL -> {
+            val shortSuffix = if (shortCloudId.isNotBlank()) " • $shortCloudId" else ""
+            "متاح: محلي ($effectiveLanHost:$apiPort) + عن بُعد (كلاود$shortSuffix)"
+        }
+    }
+
+    fun credentialsBindingStatusAr(): String = when (linkMode) {
+        RouterLinkMode.DUAL -> "حالة الربط: محفوظ تلقائياً (محلي + سحابي)"
+        RouterLinkMode.CLOUD_ONLY -> "حالة الربط: سحابي فقط"
+        RouterLinkMode.LOCAL_ONLY -> "حالة الربط: محلي فقط"
+    }
+}
+
+/**
+ * Pure, deterministic deduplication & merging engine for [RouterConnectionProfile].
+ * Prevents duplicate cards for the same router (e.g. LAN + Cloud entries sharing the same
+ * Cloud Router ID or the same LAN host:port + compatible username), while strictly keeping
+ * distinct cloud routers (different non-blank cloudRouterIds) separate.
+ */
+object RouterProfileDeduplicator {
+
+    private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+    fun areSameRouter(a: RouterConnectionProfile, b: RouterConnectionProfile): Boolean {
+        if (a.id.isNotBlank() && b.id.isNotBlank() && a.id == b.id) return true
+
+        val aCloud = a.cloudRouterId.trim()
+        val bCloud = b.cloudRouterId.trim()
+        if (aCloud.isNotEmpty() && bCloud.isNotEmpty()) {
+            // Two explicit Cloud Router IDs identify the router authoritatively.
+            return aCloud.equals(bCloud, ignoreCase = true)
+        }
+
+        // Legacy cloud record where cloudRouterId may only have been stored inside host.
+        if (aCloud.isNotEmpty() &&
+            b.connectionType == RouterConnectionType.CLOUD &&
+            b.host.trim().equals(aCloud, ignoreCase = true)
+        ) {
+            return true
+        }
+        if (bCloud.isNotEmpty() &&
+            a.connectionType == RouterConnectionType.CLOUD &&
+            a.host.trim().equals(bCloud, ignoreCase = true)
+        ) {
+            return true
+        }
+
+        val aLan = a.effectiveLanHost.trim()
+        val bLan = b.effectiveLanHost.trim()
+        if (aLan.isNotEmpty() && bLan.isNotEmpty() &&
+            aLan.equals(bLan, ignoreCase = true) &&
+            a.apiPort == b.apiPort
+        ) {
+            val aUser = a.username.trim()
+            val bUser = b.username.trim()
+            val userMatches = aUser.isEmpty() || bUser.isEmpty() || aUser.equals(bUser, ignoreCase = true)
+            if (userMatches) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isGenericName(name: String, profile: RouterConnectionProfile): Boolean {
+        val clean = name.trim()
+        if (clean.isEmpty()) return true
+        if (UUID_REGEX.matches(clean)) return true
+        val genericCandidates = listOf(
+            profile.host.trim(),
+            profile.effectiveLanHost.trim(),
+            profile.cloudRouterId.trim(),
+            "${profile.host.trim()}:${profile.apiPort}",
+            "${profile.effectiveLanHost.trim()}:${profile.apiPort}"
+        )
+        return genericCandidates.any { it.isNotEmpty() && clean.equals(it, ignoreCase = true) }
+    }
+
+    fun mergeProfiles(
+        existing: RouterConnectionProfile,
+        incoming: RouterConnectionProfile,
+        preferIncomingFields: Boolean = true,
+        allowClearCloudConfig: Boolean = false
+    ): RouterConnectionProfile {
+        val preferred = if (preferIncomingFields) incoming else existing
+        val fallback = if (preferIncomingFields) existing else incoming
+
+        val mergedName = when {
+            !isGenericName(preferred.name, preferred) -> preferred.name.trim()
+            !isGenericName(fallback.name, fallback) -> fallback.name.trim()
+            else -> preferred.name.trim().ifBlank { fallback.name.trim() }
+        }
+
+        val mergedLanHost = preferred.effectiveLanHost.trim()
+            .ifBlank { fallback.effectiveLanHost.trim() }
+
+        val mergedCloudRouterId = if (allowClearCloudConfig && !incoming.hasCloudRelayConfig && !incoming.cloudTunnelEnabled) {
+            ""
+        } else {
+            preferred.cloudRouterId.trim()
+                .ifBlank { fallback.cloudRouterId.trim() }
+                .ifBlank {
+                    listOf(preferred, fallback).firstOrNull {
+                        it.connectionType == RouterConnectionType.CLOUD && it.effectiveLanHost.isBlank() && it.host.isNotBlank()
+                    }?.host?.trim().orEmpty()
+                }
+        }
+
+        val mergedCloudRelay = if (allowClearCloudConfig && !incoming.hasCloudRelayConfig && !incoming.cloudTunnelEnabled) {
+            incoming.cloudRelayEndpoint.trim()
+        } else {
+            preferred.cloudRelayEndpoint.trim()
+                .ifBlank { fallback.cloudRelayEndpoint.trim() }
+        }
+
+        val hasCloudEvidence = if (allowClearCloudConfig && !incoming.hasCloudRelayConfig && !incoming.cloudTunnelEnabled) {
+            false
+        } else {
+            incoming.hasCloudRelayConfig || existing.hasCloudRelayConfig ||
+                incoming.cloudTunnelEnabled || existing.cloudTunnelEnabled ||
+                incoming.connectionType == RouterConnectionType.CLOUD || existing.connectionType == RouterConnectionType.CLOUD
+        }
+        val mergedCloudEnabled = hasCloudEvidence && mergedCloudRouterId.isNotBlank() && mergedCloudRelay.isNotBlank()
+
+        val mergedHost = when {
+            mergedLanHost.isNotBlank() -> mergedLanHost
+            mergedCloudRouterId.isNotBlank() -> mergedCloudRouterId
+            else -> preferred.host.trim().ifBlank { fallback.host.trim() }
+        }
+
+        val mergedConnectionType = when {
+            mergedLanHost.isBlank() && mergedCloudEnabled -> RouterConnectionType.CLOUD
+            mergedLanHost.isNotBlank() && !mergedCloudEnabled -> {
+                if (preferred.connectionType == RouterConnectionType.DOMAIN ||
+                    fallback.connectionType == RouterConnectionType.DOMAIN
+                ) {
+                    RouterConnectionType.DOMAIN
+                } else {
+                    RouterConnectionType.IP
+                }
+            }
+            else -> {
+                // Dual router: preserve explicit DOMAIN if present, otherwise keep preferred non-destructive type.
+                if (preferred.connectionType == RouterConnectionType.DOMAIN) {
+                    RouterConnectionType.DOMAIN
+                } else if (preferred.connectionType == RouterConnectionType.CLOUD && fallback.connectionType == RouterConnectionType.IP && !preferIncomingFields) {
+                    RouterConnectionType.IP
+                } else {
+                    preferred.connectionType
+                }
+            }
+        }
+
+        val mergedPassword = preferred.password.ifBlank { fallback.password }
+        val mergedUsername = preferred.username.trim().ifBlank { fallback.username.trim() }
+        val mergedMac = preferred.routerMac.trim().ifBlank { fallback.routerMac.trim() }
+        val mergedRadius = preferred.radiusHost.trim().ifBlank { fallback.radiusHost.trim() }
+        val mergedProtocol = if (allowClearCloudConfig && !mergedCloudEnabled) {
+            ""
+        } else {
+            preferred.cloudTunnelProtocol.trim().ifBlank { fallback.cloudTunnelProtocol.trim() }
+        }
+        val mergedCert = if (allowClearCloudConfig && !mergedCloudEnabled) {
+            ""
+        } else {
+            preferred.routerTlsCertSha256.trim().ifBlank { fallback.routerTlsCertSha256.trim() }
+        }
+        val mergedApiPort = preferred.apiPort.takeIf { it in 1..65535 }
+            ?: fallback.apiPort.takeIf { it in 1..65535 }
+            ?: 8728
+        val mergedWebPort = preferred.webPort.takeIf { it in 1..65535 }
+            ?: fallback.webPort.takeIf { it in 1..65535 }
+            ?: 80
+
+        val useIncomingStatus = preferIncomingFields &&
+            (incoming.status != DeviceStatus.UNCHECKED || incoming.lastLatencyMs != null)
+        val mergedStatus: DeviceStatus
+        val mergedLatency: Long?
+        val mergedLastConnectedAt: Long?
+
+        if (useIncomingStatus) {
+            mergedStatus = incoming.status
+            mergedLatency = incoming.lastLatencyMs
+            mergedLastConnectedAt = maxNullableLong(existing.lastConnectedAt, incoming.lastConnectedAt)
+        } else {
+            val pick = selectRicherHealthProfile(existing, incoming)
+            mergedStatus = pick.status
+            mergedLatency = pick.lastLatencyMs
+            mergedLastConnectedAt = maxNullableLong(existing.lastConnectedAt, incoming.lastConnectedAt)
+        }
+
+        val mergedRememberPassword = if (mergedPassword.isNotBlank()) {
+            preferred.isRememberPassword || fallback.isRememberPassword
+        } else {
+            preferred.isRememberPassword
+        }
+
+        return RouterConnectionProfile(
+            id = existing.id.ifBlank { incoming.id.ifBlank { UUID.randomUUID().toString() } },
+            name = mergedName,
+            connectionType = mergedConnectionType,
+            host = mergedHost,
+            routerMac = mergedMac,
+            apiPort = mergedApiPort,
+            webPort = mergedWebPort,
+            username = mergedUsername,
+            password = mergedPassword,
+            isRememberPassword = mergedRememberPassword,
+            syncDatabaseOnLogin = preferred.syncDatabaseOnLogin,
+            ignoreSessionsOnSync = preferred.ignoreSessionsOnSync,
+            radiusHost = mergedRadius,
+            isDefault = existing.isDefault || incoming.isDefault,
+            isActive = existing.isActive || incoming.isActive,
+            lastLatencyMs = mergedLatency,
+            status = mergedStatus,
+            lastConnectedAt = mergedLastConnectedAt,
+            cloudRouterId = mergedCloudRouterId,
+            cloudRelayEndpoint = mergedCloudRelay,
+            cloudTunnelEnabled = mergedCloudEnabled,
+            cloudTunnelProtocol = mergedProtocol,
+            routerTlsCertSha256 = mergedCert
+        )
+    }
+
+    private fun selectRicherHealthProfile(
+        a: RouterConnectionProfile,
+        b: RouterConnectionProfile
+    ): RouterConnectionProfile {
+        val aOnline = a.status == DeviceStatus.ONLINE
+        val bOnline = b.status == DeviceStatus.ONLINE
+        if (aOnline != bOnline) return if (aOnline) a else b
+
+        val aTime = a.lastConnectedAt ?: 0L
+        val bTime = b.lastConnectedAt ?: 0L
+        if (aTime != bTime) return if (aTime > bTime) a else b
+
+        val aChecked = a.status != DeviceStatus.UNCHECKED
+        val bChecked = b.status != DeviceStatus.UNCHECKED
+        if (aChecked != bChecked) return if (aChecked) a else b
+
+        if (a.lastLatencyMs != null && b.lastLatencyMs == null) return a
+        if (b.lastLatencyMs != null && a.lastLatencyMs == null) return b
+        return a
+    }
+
+    private fun maxNullableLong(a: Long?, b: Long?): Long? = when {
+        a == null -> b
+        b == null -> a
+        else -> maxOf(a, b)
+    }
+
+    /**
+     * Collapses all duplicate entries in [profiles] while preserving first-seen order.
+     * Ensures at most one profile remains marked `isActive = true`.
+     */
+    fun deduplicateProfiles(profiles: List<RouterConnectionProfile>): List<RouterConnectionProfile> {
+        if (profiles.size <= 1) return profiles
+        val result = mutableListOf<RouterConnectionProfile>()
+        for (candidate in profiles) {
+            val matchIndex = result.indexOfFirst { areSameRouter(it, candidate) }
+            if (matchIndex >= 0) {
+                val merged = mergeProfiles(
+                    existing = result[matchIndex],
+                    incoming = candidate,
+                    preferIncomingFields = false
+                )
+                result[matchIndex] = merged
+            } else {
+                result.add(candidate)
+            }
+        }
+        return normalizeActiveFlag(result)
+    }
+
+    /**
+     * Upserts [incoming] into [existingList] merging any matching entries (including bridging
+     * two legacy entries that now match the same cloudRouterId or LAN host).
+     * Returns the updated list and the final merged profile.
+     */
+    fun upsertAndMerge(
+        existingList: List<RouterConnectionProfile>,
+        incoming: RouterConnectionProfile,
+        allowClearCloudConfig: Boolean = false
+    ): Pair<List<RouterConnectionProfile>, RouterConnectionProfile> {
+        val result = existingList.toMutableList()
+        val matchingIndices = result.indices.filter { areSameRouter(result[it], incoming) }
+        val merged: RouterConnectionProfile = if (matchingIndices.isEmpty()) {
+            result.add(incoming)
+            incoming
+        } else {
+            val primaryIdx = matchingIndices.first()
+            var acc = mergeProfiles(
+                existing = result[primaryIdx],
+                incoming = incoming,
+                preferIncomingFields = true,
+                allowClearCloudConfig = allowClearCloudConfig
+            )
+            // Merge any additional legacy duplicates matched by the incoming record.
+            for (extraIdx in matchingIndices.drop(1).asReversed()) {
+                acc = mergeProfiles(
+                    existing = acc,
+                    incoming = result[extraIdx],
+                    preferIncomingFields = false,
+                    allowClearCloudConfig = allowClearCloudConfig
+                )
+                result.removeAt(extraIdx)
+            }
+            // If incoming explicitly set isActive = true, it becomes the sole active router.
+            val finalMerged = if (incoming.isActive) acc.copy(isActive = true) else acc
+            result[primaryIdx] = finalMerged
+            finalMerged
+        }
+        val normalized = if (incoming.isActive) {
+            result.map { it.copy(isActive = it.id == merged.id) }
+        } else {
+            normalizeActiveFlag(result)
+        }
+        val finalProfile = normalized.firstOrNull { it.id == merged.id } ?: merged
+        return normalized to finalProfile
+    }
+
+    private fun normalizeActiveFlag(list: List<RouterConnectionProfile>): List<RouterConnectionProfile> {
+        val activeIndices = list.indices.filter { list[it].isActive }
+        if (activeIndices.size <= 1) return list
+        val winnerIdx = activeIndices.maxByOrNull { list[it].lastConnectedAt ?: 0L } ?: activeIndices.first()
+        return list.mapIndexed { idx, p ->
+            if (p.isActive && idx != winnerIdx) p.copy(isActive = false) else p
+        }
+    }
 }
 
 @Keep
@@ -157,10 +548,17 @@ class RouterProfilesRepository(context: Context) {
                     )
                 }
                 if (list.isNotEmpty()) {
-                    if (needsMigration) {
-                        runCatching { saveProfilesInternal(list) }
+                    val deduplicated = RouterProfileDeduplicator.deduplicateProfiles(list)
+                    val hadDuplicates = deduplicated.size != list.size
+                    if (needsMigration || hadDuplicates) {
+                        runCatching { saveProfilesInternal(deduplicated) }
                     }
-                    list
+                    if (hadDuplicates) {
+                        runCatching {
+                            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
+                        }
+                    }
+                    deduplicated
                 } else emptyList()
             } else {
                 emptyList()
@@ -180,20 +578,32 @@ class RouterProfilesRepository(context: Context) {
         _activeProfile.value = null
     }
 
-    suspend fun saveProfile(profile: RouterConnectionProfile) = withContext(Dispatchers.IO) {
-        val current = _profiles.value.toMutableList()
-        val index = current.indexOfFirst { it.id == profile.id }
-        if (index >= 0) {
-            current[index] = profile
-        } else {
-            current.add(profile)
+    suspend fun saveProfile(profile: RouterConnectionProfile) {
+        saveAndMergeProfile(profile, allowClearCloudConfig = false)
+    }
+
+    suspend fun saveAndMergeProfile(
+        profile: RouterConnectionProfile,
+        allowClearCloudConfig: Boolean = false
+    ): RouterConnectionProfile = withContext(Dispatchers.IO) {
+        val (updatedList, merged) = RouterProfileDeduplicator.upsertAndMerge(
+            existingList = _profiles.value,
+            incoming = profile,
+            allowClearCloudConfig = allowClearCloudConfig
+        )
+        saveProfilesInternal(updatedList)
+        _profiles.value = updatedList
+        val currentActive = _activeProfile.value
+        when {
+            merged.isActive -> _activeProfile.value = merged
+            currentActive != null && (currentActive.id == merged.id || RouterProfileDeduplicator.areSameRouter(currentActive, merged)) -> {
+                _activeProfile.value = updatedList.find { it.id == merged.id } ?: merged
+            }
         }
-        saveProfilesInternal(current)
-        _profiles.value = current
-        if (profile.isActive) {
-            _activeProfile.value = profile
+        runCatching {
+            com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
         }
-        com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
+        merged
     }
 
     suspend fun deleteProfile(profileId: String) = withContext(Dispatchers.IO) {
@@ -320,9 +730,13 @@ class RouterProfilesRepository(context: Context) {
                 )
             }
             if (list.isNotEmpty()) {
-                saveProfilesInternal(list)
-                _profiles.value = list
-                _activeProfile.value = list.first()
+                val deduplicated = RouterProfileDeduplicator.deduplicateProfiles(list)
+                saveProfilesInternal(deduplicated)
+                _profiles.value = deduplicated
+                _activeProfile.value = deduplicated.find { it.isActive } ?: deduplicated.first()
+                runCatching {
+                    com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
+                }
                 true
             } else false
         } catch (_: Exception) {

@@ -183,13 +183,43 @@ class SmartAutoRouteResolver(
 
     fun resolveForRouter(
         profile: RouterConnectionProfile,
-        targetPortOverride: Int? = null
+        targetPortOverride: Int? = null,
+        connectMode: com.example.data.network.RouterConnectMode = com.example.data.network.RouterConnectMode.AUTO
     ): ResolvedRouterRoute {
         val port = (targetPortOverride ?: profile.apiPort).takeIf { it in 1..65535 } ?: 8728
         val lanHost = profile.effectiveLanHost
 
-        // 1. Explicit CLOUD connection mode always routes through Cloud Relay without LAN probing
-        if (profile.connectionType == RouterConnectionType.CLOUD && profile.hasCloudRelayConfig) {
+        // 0. Manual explicit path overrides (bypass cache so user choice always takes effect immediately)
+        when (connectMode) {
+            com.example.data.network.RouterConnectMode.LOCAL_ONLY -> {
+                val targetHost = lanHost.ifBlank { profile.host.trim() }
+                return ResolvedRouterRoute(
+                    kind = ResolvedRouteKind.DIRECT_LAN,
+                    host = targetHost,
+                    port = port,
+                    cloudTarget = null,
+                    reasonArabic = "اتصال يدوي مباشر عبر الشبكة المحلية (LAN)"
+                )
+            }
+            com.example.data.network.RouterConnectMode.CLOUD_ONLY -> {
+                return buildCloudRoute(
+                    profile = profile,
+                    targetHost = CloudTunnelTarget.ROUTER_SELF_HOST,
+                    targetPort = port,
+                    tlsUnwrapLan = false,
+                    reasonArabic = "اتصال يدوي عبر كلاود SamMikrotik"
+                )
+            }
+            com.example.data.network.RouterConnectMode.AUTO,
+            com.example.data.network.RouterConnectMode.AUTO_PREFER_LAN -> Unit
+        }
+
+        // 1. Explicit CLOUD connection mode skips LAN probing in standard AUTO mode,
+        //    whereas AUTO_PREFER_LAN probes LAN first on dual routers before falling back to Cloud Relay.
+        val skipLanForExplicitCloud = connectMode == com.example.data.network.RouterConnectMode.AUTO &&
+            profile.connectionType == RouterConnectionType.CLOUD &&
+            profile.hasCloudRelayConfig
+        if (skipLanForExplicitCloud) {
             return buildCloudRoute(
                 profile = profile,
                 targetHost = CloudTunnelTarget.ROUTER_SELF_HOST,

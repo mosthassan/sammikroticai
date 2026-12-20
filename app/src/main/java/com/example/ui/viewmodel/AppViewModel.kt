@@ -515,8 +515,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         routerMonitoringViewModel.selectActiveRouter(profileId, onConnected)
     fun selectTrafficInterface(interfaceId: String) = routerMonitoringViewModel.selectTrafficInterface(interfaceId)
     fun setRouterTrafficMonitoringActive(active: Boolean) = routerMonitoringViewModel.setRouterTrafficMonitoringActive(active)
-    suspend fun verifyAndConnectRouter(profile: RouterConnectionProfile): Result<MikrotikApiClient.QuickVerifyResult> =
-        routerMonitoringViewModel.verifyAndConnectRouter(profile)
+    suspend fun verifyAndConnectRouter(
+        profile: RouterConnectionProfile,
+        connectMode: com.example.data.network.RouterConnectMode = com.example.data.network.RouterConnectMode.AUTO
+    ): Result<MikrotikApiClient.QuickVerifyResult> =
+        routerMonitoringViewModel.verifyAndConnectRouter(profile, connectMode = connectMode)
     fun refreshRealRouterData() = routerMonitoringViewModel.refreshRealRouterData()
     fun runSmartEngineerHealthAudit() = routerMonitoringViewModel.runSmartEngineerHealthAudit()
     fun executeSelectedSmartEngineerFixes(selectedActions: Set<SafeFixActionType>) =
