@@ -1,6 +1,7 @@
 package com.example.data.network
 
 import android.content.Context
+import android.util.Log
 import androidx.annotation.Keep
 import androidx.core.util.AtomicFile
 import com.example.core.model.RateZone
@@ -194,6 +195,8 @@ data class NetworkDevice(
     val webManagementPort: Int = 80,
     val isArpDiscovered: Boolean = false,
     val interfaceName: String = "",
+    val uplinkPort: String = "",
+    val wirelessInterface: String = "",
     val source: String = "يدوي",
     val arpStatusText: String = "",
     val updatedAtEpochMs: Long = 0L
@@ -444,75 +447,145 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         saveConfig(newConfig)
     }
 
-    private fun loadDevices(): List<NetworkDevice> {
-        return try {
-            val atomic = AtomicFile(devicesFile)
-            val backupFile = File(devicesFile.parentFile, "${devicesFile.name}.bak")
-            if (devicesFile.exists() || backupFile.exists()) {
-                val rawText = String(atomic.readFully(), StandardCharsets.UTF_8)
-                val array = JSONArray(rawText)
-                val list = mutableListOf<NetworkDevice>()
-                var needsMigration = false
-                for (i in 0 until array.length()) {
-                    val obj = array.getJSONObject(i)
-                    val rawCreds = obj.optString("credentials", "")
-                    if (rawCreds.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawCreds)) {
-                        needsMigration = true
-                    }
-                    val decryptedCreds = if (rawCreds.isNotBlank()) {
-                        com.example.util.RouterCredentialsCryptoHelper.decrypt(rawCreds)
-                    } else ""
-                    val rawPassword = obj.optString("password", "")
-                    if (rawPassword.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawPassword)) {
-                        needsMigration = true
-                    }
-                    val decryptedPassword = if (rawPassword.isNotBlank()) {
-                        com.example.util.RouterCredentialsCryptoHelper.decrypt(rawPassword)
-                    } else ""
-                    val parsedVendor = runCatching {
-                        DeviceVendorProtocol.valueOf(
-                            obj.optString("vendor", DeviceVendorProtocol.MIKROTIK_ROUTEROS.name)
-                        )
-                    }.getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
-                    list.add(
-                        NetworkDevice(
-                            id = obj.optString("id", UUID.randomUUID().toString()),
-                            name = obj.getString("name"),
-                            ipAddress = obj.getString("ipAddress"),
-                            deviceType = runCatching { DeviceType.valueOf(obj.getString("deviceType")) }.getOrDefault(DeviceType.ACCESS_POINT),
-                            vendor = parsedVendor,
-                            macAddress = obj.optString("macAddress", ""),
-                            towerLocation = obj.optString("towerLocation", ""),
-                            frequency = obj.optString("frequency", ""),
-                            channelWidth = obj.optString("channelWidth", ""),
-                            status = runCatching { DeviceStatus.valueOf(obj.getString("status")) }.getOrDefault(DeviceStatus.UNCHECKED),
-                            notes = obj.optString("notes", ""),
-                            model = obj.optString("model", ""),
-                            managementPort = obj.optInt("managementPort", parsedVendor.defaultPort),
-                            subnet = obj.optString("subnet", ""),
-                            credentials = decryptedCreds,
-                            password = decryptedPassword,
-                            pingLatencyMs = if (obj.has("pingLatencyMs") && !obj.isNull("pingLatencyMs")) obj.getDouble("pingLatencyMs") else null,
-                            lastCheckedTime = obj.optString("lastCheckedTime", "لم يُفحص بعد"),
-                            webManagementPort = obj.optInt("webManagementPort", 80),
-                            isArpDiscovered = obj.optBoolean("isArpDiscovered", false),
-                            interfaceName = obj.optString("interfaceName", ""),
-                            source = obj.optString("source", "يدوي"),
-                            arpStatusText = obj.optString("arpStatusText", ""),
-                            updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L)
-                        )
-                    )
-                }
-                if (list.isNotEmpty() && needsMigration) {
-                    runCatching { saveDevicesInternal(list) }
-                }
-                list
-            } else {
-                emptyList()
-            }
-        } catch (_: Exception) {
-            emptyList()
+    private fun JSONObject.safeOptString(key: String, default: String = ""): String {
+        return if (isNull(key)) default else optString(key, default)
+    }
+
+    private fun backupCorruptDevicesFile(reason: String): File? {
+        return runCatching {
+            val backupSource = when {
+                devicesFile.exists() -> devicesFile
+                else -> File(devicesFile.parentFile, "${devicesFile.name}.bak").takeIf { it.exists() }
+            } ?: return@runCatching null
+            val corruptCopy = File(
+                devicesFile.parentFile,
+                "${devicesFile.name}.corrupt-${System.currentTimeMillis()}"
+            )
+            backupSource.copyTo(corruptCopy, overwrite = true)
+            Log.w(TAG, "Backed up corrupt devices file ($reason) to ${corruptCopy.name}")
+            corruptCopy
+        }.getOrNull()
+    }
+
+    internal fun reloadDevicesFromDiskForTest(): List<NetworkDevice> {
+        val loaded = loadDevices()
+        synchronized(deviceWriteLock) {
+            _devices.value = loaded
         }
+        return loaded
+    }
+
+    private fun loadDevices(): List<NetworkDevice> {
+        val atomic = AtomicFile(devicesFile)
+        val backupFile = File(devicesFile.parentFile, "${devicesFile.name}.bak")
+        if (!devicesFile.exists() && !backupFile.exists()) {
+            return emptyList()
+        }
+        val array = try {
+            val rawText = String(atomic.readFully(), StandardCharsets.UTF_8)
+            JSONArray(rawText)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse devices JSON root array: ${e.message}")
+            backupCorruptDevicesFile("root_parse_error")
+            return emptyList()
+        }
+
+        val list = mutableListOf<NetworkDevice>()
+        var needsMigration = false
+        var corruptEntryCount = 0
+        for (i in 0 until array.length()) {
+            runCatching {
+                val obj = array.getJSONObject(i)
+                val rawName = obj.safeOptString("name", "").trim()
+                val rawIp = obj.safeOptString("ipAddress", "").trim()
+                val rawMac = obj.safeOptString("macAddress", "").trim()
+                if (rawName.isBlank() && rawIp.isBlank() && rawMac.isBlank()) {
+                    throw IllegalArgumentException("Missing required device identifiers at index=$i")
+                }
+                val rawCreds = obj.safeOptString("credentials", "")
+                if (rawCreds.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawCreds)) {
+                    needsMigration = true
+                }
+                val decryptedCreds = if (rawCreds.isNotBlank()) {
+                    com.example.util.RouterCredentialsCryptoHelper.decrypt(rawCreds)
+                } else ""
+                val rawPassword = obj.safeOptString("password", "")
+                if (rawPassword.isNotBlank() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawPassword)) {
+                    needsMigration = true
+                }
+                val decryptedPassword = if (rawPassword.isNotBlank()) {
+                    com.example.util.RouterCredentialsCryptoHelper.decrypt(rawPassword)
+                } else ""
+                val parsedVendor = runCatching {
+                    DeviceVendorProtocol.valueOf(
+                        obj.safeOptString("vendor", DeviceVendorProtocol.MIKROTIK_ROUTEROS.name)
+                    )
+                }.getOrDefault(DeviceVendorProtocol.MIKROTIK_ROUTEROS)
+                val parsedId = obj.safeOptString("id", "").trim().ifBlank { UUID.randomUUID().toString() }
+                val resolvedName = rawName.ifBlank { rawIp.ifBlank { rawMac.ifBlank { parsedId } } }
+                val parsedLatency = if (obj.has("pingLatencyMs") && !obj.isNull("pingLatencyMs")) {
+                    obj.optDouble("pingLatencyMs").takeIf { !it.isNaN() && !it.isInfinite() }
+                } else {
+                    null
+                }
+                val rawInterfaceName = obj.safeOptString("interfaceName", "")
+                val rawUplinkPort = obj.safeOptString("uplinkPort", "")
+                val rawWirelessInterface = obj.safeOptString("wirelessInterface", "")
+                val (migratedUplink, migratedWireless) = com.example.domain.wifi.WirelessInterfaceSanitizer
+                    .migrateLegacyInterfaceName(
+                        interfaceName = rawInterfaceName,
+                        uplinkPort = rawUplinkPort,
+                        wirelessInterface = rawWirelessInterface
+                    )
+                if (rawInterfaceName.isNotBlank() && rawUplinkPort.isBlank() && rawWirelessInterface.isBlank()) {
+                    needsMigration = true
+                }
+                NetworkDevice(
+                    id = parsedId,
+                    name = resolvedName,
+                    ipAddress = rawIp,
+                    deviceType = runCatching {
+                        DeviceType.valueOf(obj.safeOptString("deviceType", DeviceType.ACCESS_POINT.name))
+                    }.getOrDefault(DeviceType.ACCESS_POINT),
+                    vendor = parsedVendor,
+                    macAddress = rawMac,
+                    towerLocation = obj.safeOptString("towerLocation", ""),
+                    frequency = obj.safeOptString("frequency", ""),
+                    channelWidth = obj.safeOptString("channelWidth", ""),
+                    status = runCatching {
+                        DeviceStatus.valueOf(obj.safeOptString("status", DeviceStatus.UNCHECKED.name))
+                    }.getOrDefault(DeviceStatus.UNCHECKED),
+                    notes = obj.safeOptString("notes", ""),
+                    model = obj.safeOptString("model", ""),
+                    managementPort = obj.optInt("managementPort", parsedVendor.defaultPort),
+                    subnet = obj.safeOptString("subnet", ""),
+                    credentials = decryptedCreds,
+                    password = decryptedPassword,
+                    pingLatencyMs = parsedLatency,
+                    lastCheckedTime = obj.safeOptString("lastCheckedTime", "لم يُفحص بعد"),
+                    webManagementPort = obj.optInt("webManagementPort", 80),
+                    isArpDiscovered = obj.optBoolean("isArpDiscovered", false),
+                    interfaceName = migratedUplink.ifBlank { migratedWireless },
+                    uplinkPort = migratedUplink,
+                    wirelessInterface = migratedWireless,
+                    source = obj.safeOptString("source", "يدوي"),
+                    arpStatusText = obj.safeOptString("arpStatusText", ""),
+                    updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L)
+                )
+            }.onSuccess { device ->
+                list.add(device)
+            }.onFailure { err ->
+                corruptEntryCount++
+                Log.w(TAG, "Skipping corrupt device entry at index=$i: ${err.message}")
+            }
+        }
+        if (corruptEntryCount > 0) {
+            backupCorruptDevicesFile("skipped_${corruptEntryCount}_entries")
+        }
+        if (list.isNotEmpty() && needsMigration) {
+            runCatching { saveDevicesInternal(list) }
+        }
+        return list
     }
 
     override suspend fun findDeviceByIp(ip: String, currentDeviceId: Long): NetworkDevice? {
@@ -615,25 +688,32 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
 
     override suspend fun insertAll(devices: List<NetworkDevice>) = withContext(Dispatchers.IO) {
         synchronized(deviceWriteLock) {
+            val previous = _devices.value
             val tombstones = loadDeletedTombstonesLocked()
-            if (_devices.value.isEmpty()) {
-                val filtered = devices.filterNot { d ->
+            val updatedList = if (previous.isEmpty()) {
+                devices.filterNot { d ->
                     val ts = tombstones[d.id.trim()] ?: 0L
                     ts > 0L && d.updatedAtEpochMs <= ts
                 }
-                saveDevicesInternal(filtered)
-                _devices.value = filtered
             } else {
-                val merged = DeviceBackupMerger.smartMerge(
-                    existing = _devices.value,
+                DeviceBackupMerger.smartMerge(
+                    existing = previous,
                     incoming = devices,
                     replaceExisting = false,
                     deletedTombstones = tombstones
-                )
-                saveDevicesInternal(merged.mergedDevices)
-                _devices.value = merged.mergedDevices
+                ).mergedDevices
             }
-            refreshDiscoveryRegistrationFlags(_devices.value)
+            saveDevicesInternal(updatedList)
+            _devices.value = updatedList
+            refreshDiscoveryRegistrationFlags(updatedList)
+            if (updatedList != previous) {
+                setPendingCloudSyncLocked(true)
+                _cloudSyncState.value = DeviceCloudSyncState(
+                    statusLabel = "بانتظار المزامنة...",
+                    isSyncing = false,
+                    isCloudSynced = false
+                )
+            }
         }
     }
 
@@ -654,6 +734,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         stampMissingTimestamp: Boolean = false
     ) = withContext(Dispatchers.IO) {
         synchronized(deviceWriteLock) {
+            val previous = _devices.value
             saveDeletedTombstonesLocked(emptyMap())
             val now = System.currentTimeMillis()
             val prepared = if (stampMissingTimestamp) {
@@ -664,6 +745,14 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             saveDevicesInternal(prepared)
             _devices.value = prepared
             refreshDiscoveryRegistrationFlags(prepared)
+            if (prepared != previous) {
+                setPendingCloudSyncLocked(true)
+                _cloudSyncState.value = DeviceCloudSyncState(
+                    statusLabel = "بانتظار المزامنة...",
+                    isSyncing = false,
+                    isCloudSynced = false
+                )
+            }
         }
     }
 
@@ -679,12 +768,9 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 replaceExisting = false,
                 deletedTombstones = combinedTombstones
             )
-            val lm = runCatching { com.example.util.LicenseManager.getInstance(appContext) }.getOrNull()
-            val finalDevices = if (lm != null && !lm.isPro() && mergeResult.mergedDevices.size > com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES) {
-                mergeResult.mergedDevices.take(com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES)
-            } else {
-                mergeResult.mergedDevices
-            }
+            // Restore paths NEVER truncate existing cloud/backup devices by subscription tier;
+            // Free-tier limits apply strictly when creating new devices in addOrUpdateDevice().
+            val finalDevices = mergeResult.mergedDevices
             saveDevicesInternal(finalDevices)
             _devices.value = finalDevices
             refreshDiscoveryRegistrationFlags(finalDevices)
@@ -713,14 +799,9 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 deletedTombstones = if (replaceExisting) emptyMap() else loadDeletedTombstonesLocked()
             )
             val now = System.currentTimeMillis()
-            val stampedList = result.mergedDevices.map { d ->
+            // Restore/import paths NEVER truncate devices by Free-tier limit.
+            val finalDevices = result.mergedDevices.map { d ->
                 if (d.updatedAtEpochMs > 0L) d else d.copy(updatedAtEpochMs = now)
-            }
-            val lm = runCatching { com.example.util.LicenseManager.getInstance(appContext) }.getOrNull()
-            val finalDevices = if (lm != null && !lm.isPro() && stampedList.size > com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES) {
-                stampedList.take(com.example.domain.subscription.SubscriptionLimits.FREE_MAX_DEVICES)
-            } else {
-                stampedList
             }
             finalDevices.forEach { clearDeletedTombstoneLocked(it.id) }
             saveDevicesInternal(finalDevices)
@@ -786,7 +867,9 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 put("lastCheckedTime", d.lastCheckedTime)
                 put("webManagementPort", d.webManagementPort)
                 put("isArpDiscovered", d.isArpDiscovered)
-                put("interfaceName", d.interfaceName)
+                put("interfaceName", d.uplinkPort.ifBlank { d.interfaceName })
+                put("uplinkPort", d.uplinkPort)
+                put("wirelessInterface", d.wirelessInterface)
                 put("source", d.source)
                 if (d.arpStatusText.isNotBlank()) put("arpStatusText", d.arpStatusText)
                 if (d.updatedAtEpochMs > 0L) put("updatedAtEpochMs", d.updatedAtEpochMs)
@@ -928,7 +1011,9 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 "vendor" to d.vendor.name,
                 "macAddress" to d.macAddress,
                 "towerLocation" to d.towerLocation,
-                "interfaceName" to d.interfaceName,
+                "interfaceName" to d.uplinkPort.ifBlank { d.interfaceName },
+                "uplinkPort" to d.uplinkPort,
+                "wirelessInterface" to d.wirelessInterface,
                 "frequency" to d.frequency,
                 "channelWidth" to d.channelWidth,
                 "status" to d.status.name,
@@ -1019,9 +1104,51 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
      * 1) Pulls remote snapshot + deletion tombstones from `users/{uid}/network_devices/devices_data`
      *    preferring SERVER read (with UNAVAILABLE fallback) and merges safely by ID & `updatedAtEpochMs`,
      *    decrypting account-bound `passwordEnc` fields automatically.
-     * 2) Pushes unified device registry + encrypted passwords + tombstones back to Firestore.
+     * 2) Computes the non-shrinking union (`remote ∪ local` minus explicit tombstones) so a cloud
+     *    upload NEVER deletes or truncates remote devices unexpectedly.
+     * 3) Pushes unified device registry + encrypted passwords + tombstones back to Firestore.
      */
     suspend fun syncDevicesToCloudNow(
+        ownerUidOverride: String? = null
+    ): Result<String> {
+        val firestoreAdapter = object : com.example.data.sync.FirestoreAdapter {
+            override suspend fun get(path: String): Map<String, Any?>? {
+                val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                val docRef = db.document(path)
+                val snap = try {
+                    docRef.get(com.google.firebase.firestore.Source.SERVER).await()
+                } catch (serverEx: com.google.firebase.firestore.FirebaseFirestoreException) {
+                    if (serverEx.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE) {
+                        docRef.get(com.google.firebase.firestore.Source.DEFAULT).await()
+                    } else {
+                        throw serverEx
+                    }
+                }
+                return if (snap.exists()) snap.data else null
+            }
+
+            override suspend fun set(path: String, data: Map<String, Any?>, merge: Boolean) {
+                val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                val docRef = db.document(path)
+                if (merge) {
+                    docRef.set(data, com.google.firebase.firestore.SetOptions.merge()).await()
+                } else {
+                    docRef.set(data).await()
+                }
+            }
+
+            override suspend fun delete(path: String) {
+                com.google.firebase.firestore.FirebaseFirestore.getInstance().document(path).delete().await()
+            }
+        }
+        return syncDevicesToCloudWithAdapter(
+            adapter = firestoreAdapter,
+            ownerUidOverride = ownerUidOverride
+        )
+    }
+
+    internal suspend fun syncDevicesToCloudWithAdapter(
+        adapter: com.example.data.sync.FirestoreAdapter,
         ownerUidOverride: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         val uid = ownerUidOverride?.trim()?.takeIf { it.isNotBlank() }
@@ -1036,20 +1163,11 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 isCloudSynced = false
             )
             runCatching {
-                val db = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                val docRef = db.document("users/$uid/network_devices/devices_data")
-                val remoteSnap = try {
-                    docRef.get(com.google.firebase.firestore.Source.SERVER).await()
-                } catch (serverEx: com.google.firebase.firestore.FirebaseFirestoreException) {
-                    if (serverEx.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE) {
-                        docRef.get(com.google.firebase.firestore.Source.DEFAULT).await()
-                    } else {
-                        throw serverEx
-                    }
-                }
+                val docPath = "users/$uid/network_devices/devices_data"
+                val remoteSnap = adapter.get(docPath)
                 @Suppress("UNCHECKED_CAST")
-                val remoteList = remoteSnap.get("devices") as? List<Map<String, Any?>> ?: emptyList()
-                val remoteTombstones = parseTombstonesMap(remoteSnap.get("deletedDeviceTombstones"))
+                val remoteList = remoteSnap?.get("devices") as? List<Map<String, Any?>> ?: emptyList()
+                val remoteTombstones = parseTombstonesMap(remoteSnap?.get("deletedDeviceTombstones"))
                 val remoteDevices = remoteList.mapNotNull { parseCloudDeviceMap(it, uid) }
 
                 val mergeReport = if (remoteDevices.isNotEmpty() || remoteTombstones.isNotEmpty()) {
@@ -1059,13 +1177,24 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                 }
 
                 val payload = synchronized(deviceWriteLock) {
+                    val combinedTombstones = loadDeletedTombstonesLocked()
+                    val unionDevices = buildNonShrinkingCloudUploadList(
+                        remoteDevices = remoteDevices,
+                        localDevices = _devices.value,
+                        combinedTombstones = combinedTombstones
+                    )
+                    if (unionDevices != _devices.value) {
+                        saveDevicesInternal(unionDevices)
+                        _devices.value = unionDevices
+                        refreshDiscoveryRegistrationFlags(unionDevices)
+                    }
                     serializeDevicesForFirestore(
-                        devicesList = _devices.value,
-                        tombstones = loadDeletedTombstonesLocked(),
+                        devicesList = unionDevices,
+                        tombstones = combinedTombstones,
                         ownerUid = uid
                     )
                 }
-                docRef.set(payload, com.google.firebase.firestore.SetOptions.merge()).await()
+                adapter.set(docPath, payload, true)
 
                 synchronized(deviceWriteLock) {
                     setPendingCloudSyncLocked(false)
@@ -1517,6 +1646,8 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             board = neighbor.board
         )
 
+        val displayUplink = com.example.domain.wifi.WirelessInterfaceSanitizer
+            .extractDisplayUplinkPort(neighbor.interfaceName)
         val toAdd = NetworkDevice(
             id = UUID.randomUUID().toString(),
             name = neighbor.identity.ifBlank { neighbor.board.ifBlank { cleanIp } },
@@ -1526,7 +1657,9 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             vendor = detectedVendor,
             managementPort = detectedVendor.defaultPort,
             model = combinedModel,
-            interfaceName = neighbor.interfaceName.ifBlank { "bridge-LAN" },
+            interfaceName = displayUplink,
+            uplinkPort = displayUplink,
+            wirelessInterface = "",
             status = DeviceStatus.UNCHECKED,
             pingLatencyMs = null,
             lastCheckedTime = "لم يُفحص بعد",
@@ -1653,6 +1786,7 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
     }
 
     companion object {
+        private const val TAG = "NetworkRepository"
         private const val KEY_DELETED_TOMBSTONES = "deleted_device_tombstones_json"
         private const val KEY_PENDING_CLOUD_SYNC = "pending_devices_cloud_sync"
         private const val KEY_LAST_CLOUD_SYNC_OK = "devices_last_cloud_sync_ok"
@@ -1669,6 +1803,42 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
         }
 
         internal fun peekInstanceOrNull(): NetworkRepository? = INSTANCE
+
+        /**
+         * Computes the non-shrinking union (`remote ∪ local` by device ID, respecting explicit
+         * deletion tombstones) so cloud uploads can never silently drop remote devices.
+         */
+        internal fun buildNonShrinkingCloudUploadList(
+            remoteDevices: List<NetworkDevice>,
+            localDevices: List<NetworkDevice>,
+            combinedTombstones: Map<String, Long> = emptyMap()
+        ): List<NetworkDevice> {
+            fun isSuppressed(device: NetworkDevice): Boolean {
+                val delTs = combinedTombstones[device.id.trim()] ?: return false
+                return delTs > 0L && device.updatedAtEpochMs <= delTs
+            }
+            val merged = DeviceBackupMerger.smartMerge(
+                existing = localDevices,
+                incoming = remoteDevices,
+                replaceExisting = false,
+                deletedTombstones = combinedTombstones
+            ).mergedDevices
+            val byId = LinkedHashMap<String, NetworkDevice>()
+            merged.forEach { device ->
+                val cleanId = device.id.trim().ifBlank { UUID.randomUUID().toString() }
+                if (!byId.containsKey(cleanId)) {
+                    byId[cleanId] = device.copy(id = cleanId)
+                }
+            }
+            remoteDevices.forEach { remote ->
+                if (isSuppressed(remote)) return@forEach
+                val cleanId = remote.id.trim()
+                if (cleanId.isNotBlank() && !byId.containsKey(cleanId)) {
+                    byId[cleanId] = remote
+                }
+            }
+            return byId.values.toList()
+        }
 
         internal fun parseTombstonesMap(rawValue: Any?): Map<String, Long> {
             val rawMap = rawValue as? Map<*, *> ?: return emptyMap()
@@ -1688,8 +1858,14 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
             ownerUid: String = ""
         ): NetworkDevice? {
             val ip = m["ipAddress"]?.toString()?.trim().orEmpty()
-            if (!IpConflictGuard.isValidIpv4(ip)) return null
             val rawId = m["id"]?.toString()?.trim().orEmpty()
+            val rawName = m["name"]?.toString()?.trim().orEmpty()
+            val rawMac = m["macAddress"]?.toString()?.trim().orEmpty()
+            // Preserve devices even when IP is blank or non-IPv4 so they are never silently dropped
+            // from cloud sync; skip only completely empty/unidentifiable maps.
+            if (rawId.isBlank() && rawName.isBlank() && ip.isBlank() && rawMac.isBlank()) {
+                return null
+            }
             val resolvedId = rawId.ifBlank { UUID.randomUUID().toString() }
             val typeStr = m["deviceType"]?.toString() ?: DeviceType.ACCESS_POINT.name
             val statusStr = m["status"]?.toString() ?: DeviceStatus.UNCHECKED.name
@@ -1704,15 +1880,27 @@ class NetworkRepository(context: Context) : com.example.data.local.dao.DeviceDao
                     deviceId = rawId.ifBlank { resolvedId }
                 )
             } else ""
+            val rawInterfaceName = m["interfaceName"]?.toString()?.trim().orEmpty()
+            val rawUplinkPort = m["uplinkPort"]?.toString()?.trim().orEmpty()
+            val rawWirelessInterface = m["wirelessInterface"]?.toString()?.trim().orEmpty()
+            val (migratedUplink, migratedWireless) = com.example.domain.wifi.WirelessInterfaceSanitizer
+                .migrateLegacyInterfaceName(
+                    interfaceName = rawInterfaceName,
+                    uplinkPort = rawUplinkPort,
+                    wirelessInterface = rawWirelessInterface
+                )
+            val resolvedName = rawName.ifBlank { ip.ifBlank { rawMac.ifBlank { resolvedId } } }
             return NetworkDevice(
                 id = resolvedId,
-                name = m["name"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: ip,
+                name = resolvedName,
                 ipAddress = ip,
                 deviceType = runCatching { DeviceType.valueOf(typeStr) }.getOrDefault(DeviceType.ACCESS_POINT),
                 vendor = parsedVendor,
-                macAddress = m["macAddress"]?.toString()?.trim().orEmpty(),
+                macAddress = rawMac,
                 towerLocation = m["towerLocation"]?.toString()?.trim().orEmpty(),
-                interfaceName = m["interfaceName"]?.toString()?.trim().orEmpty(),
+                interfaceName = migratedUplink.ifBlank { migratedWireless },
+                uplinkPort = migratedUplink,
+                wirelessInterface = migratedWireless,
                 frequency = m["frequency"]?.toString()?.trim().orEmpty(),
                 channelWidth = m["channelWidth"]?.toString()?.trim().orEmpty(),
                 status = runCatching { DeviceStatus.valueOf(statusStr) }.getOrDefault(DeviceStatus.UNCHECKED),

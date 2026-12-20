@@ -85,8 +85,10 @@ object DeviceBackupMerger {
                 put("macAddress", d.macAddress)
                 put("locationArea", d.towerLocation)
                 put("towerLocation", d.towerLocation)
-                put("interfaceName", d.interfaceName)
-                put("portOrInterface", d.interfaceName)
+                put("interfaceName", d.uplinkPort.ifBlank { d.interfaceName })
+                put("portOrInterface", d.uplinkPort.ifBlank { d.interfaceName })
+                put("uplinkPort", d.uplinkPort)
+                put("wirelessInterface", d.wirelessInterface)
                 put("managementPort", d.managementPort)
                 put("webManagementPort", d.webManagementPort)
                 put("subnet", d.subnet)
@@ -195,30 +197,35 @@ object DeviceBackupMerger {
         }
 
         if (replaceExisting) {
-            val deduped = LinkedHashMap<String, NetworkDevice>()
+            val resultList = mutableListOf<NetworkDevice>()
+            val seenIds = HashSet<String>()
+            val seenIps = HashSet<String>()
             var dupes = duplicateInFileCount
-            var invalid = invalidCount
+            val invalid = invalidCount
             var deleted = 0
             for (d in incoming) {
                 if (isSuppressedByTombstone(d)) {
                     deleted++
                     continue
                 }
+                val cleanId = d.id.trim()
                 val ip = d.ipAddress.trim()
-                if (!IpConflictGuard.isValidIpv4(ip)) {
-                    invalid++
-                    continue
-                }
-                if (deduped.containsKey(ip)) {
+                if ((cleanId.isNotBlank() && !seenIds.add(cleanId)) ||
+                    (ip.isNotBlank() && !seenIps.add(ip))
+                ) {
                     dupes++
                 } else {
-                    deduped[ip] = d.copy(ipAddress = ip)
+                    resultList.add(
+                        d.copy(
+                            id = cleanId.ifBlank { UUID.randomUUID().toString() },
+                            ipAddress = ip
+                        )
+                    )
                 }
             }
-            val list = deduped.values.toList()
             return DeviceMergeResult(
-                mergedDevices = list,
-                addedCount = list.size,
+                mergedDevices = resultList,
+                addedCount = resultList.size,
                 enrichedCount = 0,
                 skippedDuplicateCount = dupes,
                 invalidCount = invalid,
@@ -260,7 +267,7 @@ object DeviceBackupMerger {
         var addedCount = 0
         var enrichedCount = 0
         var skippedDuplicates = 0
-        var invalid = invalidCount
+        val invalid = invalidCount
 
         val seenIncomingIds = HashSet<String>()
         val seenIncomingIps = HashSet<String>()
@@ -271,17 +278,13 @@ object DeviceBackupMerger {
             }
             val cleanIncId = rawInc.id.trim()
             val ip = rawInc.ipAddress.trim()
-            if (!IpConflictGuard.isValidIpv4(ip)) {
-                invalid++
-                continue
-            }
             val idMatchIdx = if (cleanIncId.isNotBlank()) idToIndex[cleanIncId] else null
-            val ipMatchIdx = ipToIndex[ip]
+            val ipMatchIdx = if (ip.isNotBlank()) ipToIndex[ip] else null
             val matchedIdx = idMatchIdx ?: ipMatchIdx
 
             if (matchedIdx != null) {
                 if (cleanIncId.isNotBlank()) seenIncomingIds.add(cleanIncId)
-                seenIncomingIps.add(ip)
+                if (ip.isNotBlank()) seenIncomingIps.add(ip)
 
                 val current = existingList[matchedIdx]
                 val curTs = current.updatedAtEpochMs
@@ -294,8 +297,12 @@ object DeviceBackupMerger {
                             older = current,
                             newer = inc
                         )
-                        // Guard against another older entry occupying the newly assigned IP
-                        val collidingOtherIdx = ipToIndex[ip]?.takeIf { it != matchedIdx }
+                        // Guard against another older entry occupying the newly assigned non-blank IP
+                        val collidingOtherIdx = if (ip.isNotBlank()) {
+                            ipToIndex[ip]?.takeIf { it != matchedIdx }
+                        } else {
+                            null
+                        }
                         if (collidingOtherIdx != null) {
                             val other = existingList[collidingOtherIdx]
                             if (other.updatedAtEpochMs < incTs) {
@@ -331,7 +338,9 @@ object DeviceBackupMerger {
                     }
                 }
             } else {
-                if ((cleanIncId.isNotBlank() && !seenIncomingIds.add(cleanIncId)) || !seenIncomingIps.add(ip)) {
+                if ((cleanIncId.isNotBlank() && !seenIncomingIds.add(cleanIncId)) ||
+                    (ip.isNotBlank() && !seenIncomingIps.add(ip))
+                ) {
                     skippedDuplicates++
                     continue
                 }
@@ -380,10 +389,10 @@ object DeviceBackupMerger {
         var changed = false
 
         val existingNameIsGeneric = existing.name.isBlank() ||
-            existing.name.trim().equals(existing.ipAddress.trim(), ignoreCase = true) ||
+            (existing.ipAddress.isNotBlank() && existing.name.trim().equals(existing.ipAddress.trim(), ignoreCase = true)) ||
             existing.name.startsWith("جهاز ")
         val incomingNameIsMeaningful = incoming.name.isNotBlank() &&
-            !incoming.name.trim().equals(incoming.ipAddress.trim(), ignoreCase = true) &&
+            !(incoming.ipAddress.isNotBlank() && incoming.name.trim().equals(incoming.ipAddress.trim(), ignoreCase = true)) &&
             !incoming.name.startsWith("جهاز ")
         val newName = if (existingNameIsGeneric && incomingNameIsMeaningful) {
             changed = true
@@ -406,6 +415,24 @@ object DeviceBackupMerger {
             incoming.towerLocation.trim()
         } else {
             existing.towerLocation
+        }
+
+        val newUplinkPort = if (isDefault(existing.uplinkPort, DEFAULT_INTERFACES) &&
+            !isDefault(incoming.uplinkPort, DEFAULT_INTERFACES)
+        ) {
+            changed = true
+            incoming.uplinkPort.trim()
+        } else {
+            existing.uplinkPort
+        }
+
+        val newWirelessInterface = if (existing.wirelessInterface.isBlank() &&
+            incoming.wirelessInterface.isNotBlank()
+        ) {
+            changed = true
+            incoming.wirelessInterface.trim()
+        } else {
+            existing.wirelessInterface
         }
 
         val newInterface = if (isDefault(existing.interfaceName, DEFAULT_INTERFACES) &&
@@ -488,7 +515,9 @@ object DeviceBackupMerger {
                 name = newName,
                 macAddress = newMac,
                 towerLocation = newLocation,
-                interfaceName = newInterface,
+                interfaceName = newUplinkPort.ifBlank { newInterface },
+                uplinkPort = newUplinkPort,
+                wirelessInterface = newWirelessInterface,
                 model = newModel,
                 frequency = newFrequency,
                 channelWidth = newChannelWidth,
@@ -523,7 +552,9 @@ object DeviceBackupMerger {
             vendor = newer.vendor,
             macAddress = newer.macAddress.ifBlank { older.macAddress },
             towerLocation = newer.towerLocation,
-            interfaceName = newer.interfaceName,
+            interfaceName = newer.uplinkPort.ifBlank { newer.interfaceName },
+            uplinkPort = newer.uplinkPort,
+            wirelessInterface = newer.wirelessInterface,
             frequency = newer.frequency,
             channelWidth = newer.channelWidth,
             status = when {
@@ -582,10 +613,18 @@ object DeviceBackupMerger {
 
         val model = firstNonBlank(obj, "model", "board", "hardware", "الموديل") ?: "MikroTik RouterBOARD"
 
-        val iface = firstNonBlank(
+        val rawIface = firstNonBlank(
             obj,
             "interfaceName", "portOrInterface", "interface", "port", "ethPort", "etherPort", "vlan", "المنفذ"
-        ) ?: "bridge-LAN"
+        ).orEmpty()
+        val rawUplinkPort = firstNonBlank(obj, "uplinkPort", "uplink_port", "منفذ_الراوتر").orEmpty()
+        val rawWirelessInterface = firstNonBlank(obj, "wirelessInterface", "wireless_interface", "الواجهة_اللاسلكية").orEmpty()
+        val (migratedUplink, migratedWireless) = com.example.domain.wifi.WirelessInterfaceSanitizer
+            .migrateLegacyInterfaceName(
+                interfaceName = rawIface,
+                uplinkPort = rawUplinkPort,
+                wirelessInterface = rawWirelessInterface
+            )
 
         val freq = firstNonBlank(obj, "frequencyOrSsid", "frequency", "ssid", "channel", "التردد") ?: "5500 MHz"
         val channelWidth = firstNonBlank(obj, "channelWidth", "width") ?: "20/40 MHz"
@@ -614,7 +653,9 @@ object DeviceBackupMerger {
             towerLocation = location,
             frequency = freq,
             channelWidth = channelWidth,
-            interfaceName = iface,
+            interfaceName = migratedUplink.ifBlank { migratedWireless },
+            uplinkPort = migratedUplink,
+            wirelessInterface = migratedWireless,
             status = mappedStatus,
             source = source,
             notes = rawNotes,

@@ -54,14 +54,12 @@ object RemoteSpectrumProvider {
         return mutex.withLock {
             try {
                 PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
-                val safeOverride = preferredInterfaceOverride?.trim()?.takeIf { it.isNotBlank() }?.let {
+                val pickedInterface = com.example.domain.wifi.WirelessInterfaceSanitizer.pick(preferredInterfaceOverride)
+                    ?: com.example.domain.wifi.WirelessInterfaceSanitizer.pick(target.preferredInterface)
+                val safeInterface = pickedInterface?.let {
                     PrivateIpGuard.requireSafeInterfaceName(it)
-                }
-                val effectiveTarget = if (safeOverride != null) {
-                    target.copy(preferredInterface = safeOverride)
-                } else {
-                    target
-                }
+                }.orEmpty()
+                val effectiveTarget = target.copy(preferredInterface = safeInterface)
 
                 val isCloudRelay = mainRouterProfile?.hasCloudRelayConfig == true
                 val effectiveTransport = if (httpTransport === PrivateLanHttpClient && isCloudRelay) {

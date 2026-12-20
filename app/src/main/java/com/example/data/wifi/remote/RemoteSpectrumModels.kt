@@ -128,7 +128,9 @@ data class RemoteScanTarget(
                 deviceType = device.deviceType,
                 managementPort = device.managementPort,
                 webManagementPort = device.webManagementPort.takeIf { it in 1..65535 } ?: 80,
-                preferredInterface = device.interfaceName.trim(),
+                preferredInterface = com.example.domain.wifi.WirelessInterfaceSanitizer
+                    .pick(device.wirelessInterface)
+                    .orEmpty(),
                 username = device.credentials.trim(),
                 isMainRouterProfile = false,
                 hasStoredPassword = device.password.isNotBlank(),

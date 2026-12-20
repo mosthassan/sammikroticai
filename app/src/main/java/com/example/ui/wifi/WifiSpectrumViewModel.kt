@@ -89,6 +89,16 @@ sealed interface AiRfAdvisorUiState {
     data class Error(val messageArabic: String) : AiRfAdvisorUiState
 }
 
+@androidx.annotation.Keep
+data class PendingChannelApplyConfirm(
+    val device: NetworkDevice,
+    val channel: Int,
+    val frequencyMhz: Int,
+    val currentFrequencyMhz: Int? = null,
+    val wirelessInterface: String = "",
+    val isMainRouter: Boolean = false
+)
+
 data class WifiSpectrumUiState(
     val scanState: ScanState = ScanState.Empty,
     val isScanning: Boolean = false,
@@ -151,7 +161,11 @@ data class WifiSpectrumUiState(
     val neighborSort: NeighborApSort = NeighborApSort.SIGNAL_DESC,
     val inspectedChannel: Int? = null,
     val channelChangeHistory: List<ChannelChangeRecord> = emptyList(),
-    val latestRollbackCandidate: ChannelChangeRecord? = null
+    val latestRollbackCandidate: ChannelChangeRecord? = null,
+    // Phase 2 & 3: Supported bands for active remote target & direct apply confirmation state
+    val supportedBandsForSelectedTarget: Set<WifiBand> = emptySet(),
+    val pendingApplyConfirm: PendingChannelApplyConfirm? = null,
+    val showSectorPickerForApply: Pair<Int, Int>? = null
 )
 
 enum class WifiSpectrumViewTab(val titleAr: String, val titleEn: String) {
@@ -407,8 +421,14 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 refreshedTargets.firstOrNull { it.id == prev.id }
             } ?: refreshedTargets.firstOrNull()
 
-            val cached = chosen?.let { RemoteSpectrumSessionCache.get(it.id, _uiState.value.selectedBand) }
-            if (cached != null) {
+            val derivedBand = chosen?.let {
+                com.example.domain.wifi.SectorBandCompat.derivePreferredBand(it)
+            } ?: _uiState.value.selectedBand
+            val cached = chosen?.let {
+                RemoteSpectrumSessionCache.get(it.id, derivedBand)
+                    ?: RemoteSpectrumSessionCache.get(it.id, _uiState.value.selectedBand)
+            }
+            if (cached != null && chosen != null) {
                 applyRemoteResultToState(
                     result = cached,
                     targets = refreshedTargets,
@@ -416,6 +436,12 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                     source = SpectrumScanSource.REMOTE_DEVICE
                 )
             } else {
+                val supportedBands = chosen?.let {
+                    com.example.domain.wifi.SectorBandCompat.detectTargetSupportedBands(it)
+                }.orEmpty()
+                val safePref = chosen?.let {
+                    com.example.domain.wifi.WirelessInterfaceSanitizer.pick(it.preferredInterface)
+                }.orEmpty()
                 _uiState.update { current ->
                     val filteredTargets = DeviceSortingAndSearch.filterAndSortRemoteTargets(
                         targets = refreshedTargets,
@@ -429,6 +455,11 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                         remoteTargets = refreshedTargets,
                         filteredRemoteTargets = filteredTargets,
                         selectedRemoteTarget = chosen,
+                        selectedBand = derivedBand,
+                        selectedChannelWidthMhz = clampWidthForBand(derivedBand, current.selectedChannelWidthMhz),
+                        supportedBandsForSelectedTarget = supportedBands,
+                        availableRemoteInterfaces = emptyList(),
+                        selectedRemoteInterface = safePref,
                         remoteErrorMessage = null
                     )
                 }
@@ -438,6 +469,8 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update {
                 it.copy(
                     scanSource = SpectrumScanSource.LOCAL_PHONE,
+                    supportedBandsForSelectedTarget = emptySet(),
+                    pendingApplyConfirm = null,
                     remoteErrorMessage = null
                 )
             }
@@ -449,7 +482,19 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun selectRemoteTarget(target: RemoteScanTarget) {
-        val cached = RemoteSpectrumSessionCache.get(target.id, _uiState.value.selectedBand)
+        val currentBand = _uiState.value.selectedBand
+        val cachedForCurrent = RemoteSpectrumSessionCache.get(target.id, currentBand)
+        val cachedOtherBand = if (cachedForCurrent == null) {
+            val altBand = if (currentBand == WifiBand.BAND_5_GHZ) WifiBand.BAND_2_4_GHZ else WifiBand.BAND_5_GHZ
+            RemoteSpectrumSessionCache.get(target.id, altBand)
+        } else {
+            null
+        }
+        val derivedBand = com.example.domain.wifi.SectorBandCompat.derivePreferredBand(
+            target = target,
+            cachedResult = cachedForCurrent ?: cachedOtherBand
+        ) ?: currentBand
+        val cached = RemoteSpectrumSessionCache.get(target.id, derivedBand) ?: cachedForCurrent ?: cachedOtherBand
         if (cached != null) {
             applyRemoteResultToState(
                 result = cached,
@@ -458,11 +503,23 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 source = SpectrumScanSource.REMOTE_DEVICE
             )
         } else {
-            _uiState.update {
-                it.copy(
+            val supportedBands = com.example.domain.wifi.SectorBandCompat.detectTargetSupportedBands(target)
+            val safePreferred = com.example.domain.wifi.WirelessInterfaceSanitizer
+                .pick(target.preferredInterface)
+                .orEmpty()
+            _uiState.update { current ->
+                val effectiveWidth = clampWidthForBand(derivedBand, current.selectedChannelWidthMhz)
+                val targetChanged = current.selectedRemoteTarget?.id != target.id
+                current.copy(
                     selectedRemoteTarget = target,
-                    availableRemoteInterfaces = listOfNotNull(target.preferredInterface.takeIf { iface -> iface.isNotBlank() }),
-                    selectedRemoteInterface = target.preferredInterface,
+                    selectedBand = derivedBand,
+                    selectedChannelWidthMhz = effectiveWidth,
+                    supportedBandsForSelectedTarget = supportedBands,
+                    // Never inject unverified preferredInterface into availableRemoteInterfaces
+                    availableRemoteInterfaces = emptyList(),
+                    selectedRemoteInterface = safePreferred,
+                    remoteNoiseFloor = if (targetChanged) null else current.remoteNoiseFloor,
+                    pendingApplyConfirm = if (targetChanged) null else current.pendingApplyConfirm,
                     remoteErrorMessage = null
                 )
             }
@@ -470,8 +527,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun selectRemoteInterface(interfaceName: String) {
-        val clean = interfaceName.trim()
-        if (clean.isBlank()) return
+        val clean = com.example.domain.wifi.WirelessInterfaceSanitizer.pick(interfaceName) ?: return
         _uiState.update {
             it.copy(
                 selectedRemoteInterface = clean,
@@ -563,6 +619,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         val requestedBand = _uiState.value.selectedBand
         val requestedInterface = _uiState.value.selectedRemoteInterface
             .takeIf { it.isNotBlank() && it in _uiState.value.availableRemoteInterfaces }
+            ?.let { com.example.domain.wifi.WirelessInterfaceSanitizer.pick(it) }
         remoteScanJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -666,7 +723,12 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             ?.let { listOf(SignalHistoryPoint(now, it.rssiDbm)) } ?: emptyList()
         val detectedList = result.detectedInterfaces
             .ifEmpty { listOfNotNull(result.noiseFloor.interfaceName.takeIf { it.isNotBlank() }) }
+            .mapNotNull { com.example.domain.wifi.WirelessInterfaceSanitizer.pick(it) }
             .distinct()
+        val supportedBands = com.example.domain.wifi.SectorBandCompat.detectTargetSupportedBands(
+            target = selectedTarget,
+            cachedNoiseFloor = result.noiseFloor
+        )
         val ageSec = (result.ageMs() / 1000L).coerceAtLeast(0L)
         val isExpired = result.isExpired()
 
@@ -692,6 +754,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 },
                 selectedBand = effectiveBand,
                 selectedChannelWidthMhz = effectiveWidth,
+                supportedBandsForSelectedTarget = supportedBands,
                 allAccessPoints = rawAps,
                 filteredAccessPoints = filtered,
                 recommendation = recommendation,
@@ -703,9 +766,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 lastScanTime = now,
                 remoteNoiseFloor = result.noiseFloor,
                 availableRemoteInterfaces = detectedList,
-                selectedRemoteInterface = result.noiseFloor.interfaceName.ifBlank {
-                    detectedList.firstOrNull().orEmpty()
-                },
+                selectedRemoteInterface = com.example.domain.wifi.WirelessInterfaceSanitizer
+                    .pick(result.noiseFloor.interfaceName)
+                    ?: detectedList.firstOrNull().orEmpty(),
                 occupancySamples = result.occupancySamples,
                 spectralSamples = result.spectralSamples,
                 evaluationReadiness = result.readiness,
@@ -807,6 +870,11 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     fun setSelectedBand(band: WifiBand) {
         val current = _uiState.value
         if (current.scanSource == SpectrumScanSource.REMOTE_DEVICE) {
+            val supported = current.supportedBandsForSelectedTarget
+            val normalizedBand = com.example.domain.wifi.SectorBandCompat.normalizeBand(band)
+            if (supported.isNotEmpty() && normalizedBand !in supported) {
+                return
+            }
             val target = current.selectedRemoteTarget
             val cached = target?.let { RemoteSpectrumSessionCache.get(it.id, band) }
             if (cached != null) {
@@ -1133,12 +1201,165 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         return null to null
     }
 
+    private fun resolveTargetDeviceForRemoteApply(target: RemoteScanTarget, selectedInterface: String): NetworkDevice? {
+        target.sourceDevice?.let { return it }
+        if (target.isMainRouterProfile) {
+            val profile = target.sourceRouterProfile ?: return null
+            val safeWireless = com.example.domain.wifi.WirelessInterfaceSanitizer.pick(selectedInterface).orEmpty()
+            return NetworkDevice(
+                id = "router_${profile.id}",
+                name = profile.name.ifBlank { "الراوتر الرئيسي" },
+                ipAddress = target.ipAddress.ifBlank { profile.host.trim() },
+                deviceType = DeviceType.ROUTER,
+                vendor = DeviceVendorProtocol.MIKROTIK_ROUTEROS,
+                model = target.model,
+                managementPort = profile.apiPort.takeIf { it in 1..65535 } ?: 8728,
+                webManagementPort = profile.webPort.takeIf { it in 1..65535 } ?: 80,
+                credentials = profile.username.trim(),
+                password = profile.password,
+                wirelessInterface = safeWireless
+            )
+        }
+        return null
+    }
+
+    /**
+     * Phase 3 unified apply entry point:
+     * - In [SpectrumScanSource.REMOTE_DEVICE] mode with an active target (saved device OR main
+     *   router profile), routes directly to the short confirmation dialog for THAT target without
+     *   showing the sector picker list, after validating band compatibility.
+     * - In [SpectrumScanSource.LOCAL_PHONE] mode, opens the filtered sector picker dialog.
+     */
+    fun requestApplyChannel(channel: Int, frequencyMhz: Int) {
+        val current = _uiState.value
+        val activeTarget = current.selectedRemoteTarget
+        if (current.scanSource == SpectrumScanSource.REMOTE_DEVICE && activeTarget != null) {
+            val effectiveInterface = com.example.domain.wifi.WirelessInterfaceSanitizer
+                .pick(current.selectedRemoteInterface)
+                ?: com.example.domain.wifi.WirelessInterfaceSanitizer.pick(activeTarget.preferredInterface)
+            val targetDevice = resolveTargetDeviceForRemoteApply(activeTarget, effectiveInterface.orEmpty())
+            if (targetDevice != null) {
+                val matchingNoiseFloor = current.remoteNoiseFloor
+                val bandError = com.example.domain.wifi.SectorBandCompat.validateApplyBand(
+                    device = targetDevice,
+                    targetFrequencyMhz = frequencyMhz,
+                    detectedBand = matchingNoiseFloor?.band,
+                    detectedInterfaceName = effectiveInterface,
+                    cachedNoiseFloor = matchingNoiseFloor,
+                    requireKnownBand = false
+                )
+                if (bandError != null) {
+                    _uiState.update {
+                        it.copy(
+                            pendingApplyConfirm = null,
+                            showSectorPickerForApply = null,
+                            channelApplyState = ChannelApplyUiState.Error(
+                                messageArabic = bandError,
+                                webUrl = ChannelApplierService.buildDeviceWebUrl(targetDevice),
+                                frequencyCopyText = "$frequencyMhz"
+                            )
+                        )
+                    }
+                    return
+                }
+                val currentFreq = matchingNoiseFloor?.currentFrequencyMhz
+                    ?: WifiFrequencyHelper.parseChannelAndFrequency(targetDevice.frequency).second
+                _uiState.update {
+                    it.copy(
+                        showSectorPickerForApply = null,
+                        pendingApplyConfirm = PendingChannelApplyConfirm(
+                            device = targetDevice,
+                            channel = channel,
+                            frequencyMhz = frequencyMhz,
+                            currentFrequencyMhz = currentFreq,
+                            wirelessInterface = effectiveInterface.orEmpty(),
+                            isMainRouter = activeTarget.isMainRouterProfile
+                        )
+                    )
+                }
+                return
+            }
+        }
+
+        // Local Phone mode (or no selected remote target): open sector picker dialog
+        refreshSectors()
+        _uiState.update {
+            it.copy(
+                pendingApplyConfirm = null,
+                showSectorPickerForApply = channel to frequencyMhz
+            )
+        }
+    }
+
+    fun selectSectorFromPicker(device: NetworkDevice) {
+        val current = _uiState.value
+        val pending = current.showSectorPickerForApply ?: return
+        val (targetCh, targetFreq) = pending
+        val matchingNoiseFloor = current.remoteNoiseFloor?.takeIf {
+            current.selectedRemoteTarget?.sourceDevice?.id == device.id ||
+                current.selectedRemoteTarget?.ipAddress?.trim() == device.ipAddress.trim()
+        }
+        val effectiveInterface = if (matchingNoiseFloor != null) {
+            com.example.domain.wifi.WirelessInterfaceSanitizer.pick(current.selectedRemoteInterface)
+        } else {
+            null
+        } ?: com.example.domain.wifi.WirelessInterfaceSanitizer.pick(device.wirelessInterface)
+
+        val bandError = com.example.domain.wifi.SectorBandCompat.validateApplyBand(
+            device = device,
+            targetFrequencyMhz = targetFreq,
+            detectedBand = matchingNoiseFloor?.band,
+            detectedInterfaceName = effectiveInterface,
+            cachedNoiseFloor = matchingNoiseFloor,
+            requireKnownBand = false
+        )
+        if (bandError != null) {
+            _uiState.update {
+                it.copy(
+                    showSectorPickerForApply = null,
+                    pendingApplyConfirm = null,
+                    channelApplyState = ChannelApplyUiState.Error(
+                        messageArabic = bandError,
+                        webUrl = ChannelApplierService.buildDeviceWebUrl(device),
+                        frequencyCopyText = "$targetFreq"
+                    )
+                )
+            }
+            return
+        }
+
+        val currentFreq = matchingNoiseFloor?.currentFrequencyMhz
+            ?: WifiFrequencyHelper.parseChannelAndFrequency(device.frequency).second
+        _uiState.update {
+            it.copy(
+                showSectorPickerForApply = null,
+                pendingApplyConfirm = PendingChannelApplyConfirm(
+                    device = device,
+                    channel = targetCh,
+                    frequencyMhz = targetFreq,
+                    currentFrequencyMhz = currentFreq,
+                    wirelessInterface = effectiveInterface.orEmpty(),
+                    isMainRouter = false
+                )
+            )
+        }
+    }
+
+    fun dismissApplyConfirm() {
+        _uiState.update { it.copy(pendingApplyConfirm = null) }
+    }
+
+    fun dismissSectorPicker() {
+        _uiState.update { it.copy(showSectorPickerForApply = null) }
+    }
+
     fun applyChannelToSector(device: NetworkDevice, channel: Int, frequencyMhz: Int) {
         viewModelScope.launch {
             val activeRole = resolveActiveRole()
             if (!RoleAccessPolicy.canAccessRemoteSpectrum(activeRole)) {
                 _uiState.update {
                     it.copy(
+                        pendingApplyConfirm = null,
                         channelApplyState = ChannelApplyUiState.Error(
                             messageArabic = "تعديل ترددات الأجهزة حصري لمالك الشبكة (NETWORK_OWNER) فقط.",
                             webUrl = "",
@@ -1149,8 +1370,44 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 return@launch
             }
 
+            val currentState = _uiState.value
+            val targetMatchesScanned = currentState.remoteNoiseFloor != null && (
+                currentState.selectedRemoteTarget?.sourceDevice?.id == device.id ||
+                    currentState.selectedRemoteTarget?.ipAddress?.trim() == device.ipAddress.trim()
+                )
+            val matchingNoiseFloor = if (targetMatchesScanned) currentState.remoteNoiseFloor else null
+            val effectiveInterface = if (targetMatchesScanned) {
+                com.example.domain.wifi.WirelessInterfaceSanitizer.pick(currentState.selectedRemoteInterface)
+            } else {
+                null
+            } ?: com.example.domain.wifi.WirelessInterfaceSanitizer.pick(device.wirelessInterface)
+
+            // Phase 3 Logic Layer Guard: Reject band mismatch (or unknown unscanned device) BEFORE any connection
+            val bandError = com.example.domain.wifi.SectorBandCompat.validateApplyBand(
+                device = device,
+                targetFrequencyMhz = frequencyMhz,
+                detectedBand = matchingNoiseFloor?.band,
+                detectedInterfaceName = effectiveInterface,
+                cachedNoiseFloor = matchingNoiseFloor,
+                requireKnownBand = matchingNoiseFloor == null
+            )
+            if (bandError != null) {
+                _uiState.update {
+                    it.copy(
+                        pendingApplyConfirm = null,
+                        channelApplyState = ChannelApplyUiState.Error(
+                            messageArabic = bandError,
+                            webUrl = ChannelApplierService.buildDeviceWebUrl(device),
+                            frequencyCopyText = "$frequencyMhz"
+                        )
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update {
                 it.copy(
+                    pendingApplyConfirm = null,
                     channelApplyState = ChannelApplyUiState.Applying(
                         deviceName = device.name,
                         channel = channel,
@@ -1159,19 +1416,11 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 )
             }
 
-            val currentState = _uiState.value
             val (prevCh, prevFreq) = resolvePreviousChannelAndFreq(device)
-            val prevWidth = currentState.remoteNoiseFloor?.channelWidthMhz
-            val prevLayout = currentState.remoteNoiseFloor?.extensionLayout
+            val prevWidth = matchingNoiseFloor?.channelWidthMhz
+            val prevLayout = matchingNoiseFloor?.extensionLayout
             val targetBand = RfMath.frequencyToBand(frequencyMhz)
             val targetWidth = clampWidthForBand(targetBand, currentState.selectedChannelWidthMhz)
-            val effectiveInterface = if (currentState.selectedRemoteTarget?.sourceDevice?.id == device.id &&
-                currentState.selectedRemoteInterface.isNotBlank()
-            ) {
-                currentState.selectedRemoteInterface
-            } else {
-                device.interfaceName.ifBlank { null }
-            }
             val mainProfile = resolveActiveMainRouter()
 
             val result = ChannelApplierService.applyChannel(
@@ -1182,7 +1431,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 preferredInterfaceOverride = effectiveInterface,
                 band = targetBand,
                 widthMhz = targetWidth,
-                extensionLayout = null
+                extensionLayout = null,
+                detectedDeviceBand = matchingNoiseFloor?.band,
+                requireKnownBand = matchingNoiseFloor == null
             )
 
             when (result) {
@@ -1318,7 +1569,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                 channel = prevChannel,
                 frequencyMhz = prevFreq,
                 mainRouterProfile = resolveActiveMainRouter(),
-                preferredInterfaceOverride = record.interfaceName.ifBlank { null },
+                preferredInterfaceOverride = com.example.domain.wifi.WirelessInterfaceSanitizer.pick(record.interfaceName),
                 band = record.band,
                 widthMhz = record.previousChannelWidthMhz,
                 extensionLayout = record.previousExtensionLayout

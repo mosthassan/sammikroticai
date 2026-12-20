@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.SettingsInputAntenna
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
@@ -135,7 +136,19 @@ fun AddEditDeviceDialog(
     var userManuallyPickedVendor by remember { mutableStateOf(isEditingExisting) }
     var managementPortText by remember { mutableStateOf(device?.managementPort?.toString() ?: vendor.defaultPort.toString()) }
     var webManagementPortText by remember { mutableStateOf((device?.webManagementPort ?: 80).toString()) }
-    var interfaceName by remember { mutableStateOf(device?.interfaceName ?: "bridge-LAN") }
+    val (initialUplinkPort, initialWirelessInterface) = remember(device) {
+        if (device == null) {
+            "" to ""
+        } else {
+            com.example.domain.wifi.WirelessInterfaceSanitizer.migrateLegacyInterfaceName(
+                interfaceName = device.interfaceName,
+                uplinkPort = device.uplinkPort,
+                wirelessInterface = device.wirelessInterface
+            )
+        }
+    }
+    var uplinkPort by remember { mutableStateOf(initialUplinkPort) }
+    var wirelessInterface by remember { mutableStateOf(initialWirelessInterface) }
     var subnet by remember { mutableStateOf(defaultSubnet) }
     var credentials by remember { mutableStateOf(device?.credentials ?: "admin") }
     var password by remember { mutableStateOf(device?.password.orEmpty()) }
@@ -209,7 +222,10 @@ fun AddEditDeviceDialog(
 
     val hasConflict = conflictingDevice != null
     val isRouterSelfConflict = liveOccupancyWarning?.isRouterSelfIp == true
-    val isFormValid = name.isNotBlank() && ip.isNotBlank() && isIpFormatValid && !hasConflict && !isRouterSelfConflict
+    val isWirelessInterfaceValid = wirelessInterface.isBlank() ||
+        com.example.domain.wifi.WirelessInterfaceSanitizer.isValidWirelessInterfaceName(wirelessInterface)
+    val isFormValid = name.isNotBlank() && ip.isNotBlank() && isIpFormatValid &&
+        !hasConflict && !isRouterSelfConflict && isWirelessInterfaceValid
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -834,20 +850,51 @@ fun AddEditDeviceDialog(
                         )
                     }
 
-                    // 6.5. Physical Port / Interface (preserved on save!)
+                    // 6.5. Physical Router Uplink Port (display only) & Optional Wireless Interface (validated)
                     OutlinedTextField(
-                        value = interfaceName,
-                        onValueChange = { interfaceName = it },
-                        label = { Text("المنفذ / الواجهة (Port / Interface)") },
-                        placeholder = { Text("مثال: ether3 أو vlan10 أو bridge-LAN", color = TextMutedDark, fontSize = 11.sp) },
+                        value = uplinkPort,
+                        onValueChange = { uplinkPort = it },
+                        label = { Text("منفذ الراوتر (للعرض فقط)") },
+                        placeholder = { Text("مثال: ether9 أو sfp1 أو vlan10", color = TextMutedDark, fontSize = 11.sp) },
                         leadingIcon = { Icon(Icons.Default.Lan, contentDescription = null, tint = MikroTikCyan, modifier = Modifier.size(18.dp)) },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("input_device_interface"),
+                            .testTag("input_device_uplink_port"),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = MikroTikCyan,
                             unfocusedBorderColor = CyberBorder,
+                            focusedTextColor = TextPrimaryDark,
+                            unfocusedTextColor = TextPrimaryDark,
+                            focusedContainerColor = CyberDarkCardElevated,
+                            unfocusedContainerColor = CyberDarkCardElevated
+                        ),
+                        singleLine = true
+                    )
+
+                    OutlinedTextField(
+                        value = wirelessInterface,
+                        onValueChange = { wirelessInterface = it },
+                        label = { Text("الواجهة اللاسلكية داخل الجهاز (اختياري)") },
+                        placeholder = { Text("مثال: ath0 أو wlan1 أو wifi1 أو radio0 (اتركه فارغاً للاكتشاف التلقائي)", color = TextMutedDark, fontSize = 11.sp) },
+                        leadingIcon = { Icon(Icons.Default.SettingsInputAntenna, contentDescription = null, tint = if (isWirelessInterfaceValid) MikroTikCyan else SemanticExpenseRed, modifier = Modifier.size(18.dp)) },
+                        isError = !isWirelessInterfaceValid,
+                        supportingText = if (!isWirelessInterfaceValid) {
+                            {
+                                Text(
+                                    text = "اسم الواجهة اللاسلكية غير صالح (يُمنع الفواصل أو المسافات أو منافذ السلك مثل ether/bridge).",
+                                    color = SemanticExpenseRed,
+                                    fontSize = 10.sp
+                                )
+                            }
+                        } else null,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_device_wireless_interface"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = if (isWirelessInterfaceValid) MikroTikCyan else SemanticExpenseRed,
+                            unfocusedBorderColor = if (isWirelessInterfaceValid) CyberBorder else SemanticExpenseRed,
                             focusedTextColor = TextPrimaryDark,
                             unfocusedTextColor = TextPrimaryDark,
                             focusedContainerColor = CyberDarkCardElevated,
@@ -910,6 +957,11 @@ fun AddEditDeviceDialog(
                                 val existingDevice = if (isEditingExisting) device else null
                                 val targetId = existingDevice?.id ?: UUID.randomUUID().toString()
                                 val isNewOrIpChanged = existingDevice == null || !existingDevice.ipAddress.trim().equals(ip.trim(), ignoreCase = true)
+                                val cleanUplink = com.example.domain.wifi.WirelessInterfaceSanitizer
+                                    .extractDisplayUplinkPort(uplinkPort)
+                                val cleanWireless = com.example.domain.wifi.WirelessInterfaceSanitizer
+                                    .pick(wirelessInterface)
+                                    .orEmpty()
                                 val savedDevice = NetworkDevice(
                                     id = targetId,
                                     name = name.trim(),
@@ -923,7 +975,9 @@ fun AddEditDeviceDialog(
                                     password = password,
                                     macAddress = macAddress.trim(),
                                     towerLocation = towerLocation.trim(),
-                                    interfaceName = interfaceName.trim(),
+                                    interfaceName = cleanUplink.ifBlank { cleanWireless },
+                                    uplinkPort = cleanUplink,
+                                    wirelessInterface = cleanWireless,
                                     frequency = frequency.trim(),
                                     channelWidth = device?.channelWidth ?: "20/40 MHz",
                                     webManagementPort = webManagementPortText.toIntOrNull()?.takeIf { it in 1..65535 } ?: (device?.webManagementPort ?: 80),

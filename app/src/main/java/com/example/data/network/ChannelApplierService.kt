@@ -96,7 +96,9 @@ object ChannelApplierService {
         preferredInterfaceOverride: String? = null,
         band: WifiBand? = null,
         widthMhz: Int? = null,
-        extensionLayout: String? = null
+        extensionLayout: String? = null,
+        detectedDeviceBand: WifiBand? = null,
+        requireKnownBand: Boolean = false
     ): ChannelApplyResult = withContext(Dispatchers.IO) {
         val webUrl = buildDeviceWebUrl(device)
         val freqLabel = formatFrequencyLabel(channel, frequencyMhz)
@@ -121,15 +123,26 @@ object ChannelApplierService {
             )
         }
 
-        val rawCandidateInterface = preferredInterfaceOverride?.trim().orEmpty()
-            .ifBlank {
-                device.interfaceName.trim().takeIf {
-                    it.isNotBlank() && !it.startsWith("bridge", ignoreCase = true)
-                }.orEmpty()
-            }
-        val safeInterfaceName = if (rawCandidateInterface.isNotBlank()) {
+        val explicitOverride = preferredInterfaceOverride?.trim().orEmpty()
+        if (explicitOverride.isNotBlank() &&
+            com.example.domain.wifi.WirelessInterfaceSanitizer.containsShellInjection(explicitOverride)
+        ) {
             try {
-                PrivateIpGuard.requireSafeInterfaceName(rawCandidateInterface)
+                PrivateIpGuard.requireSafeInterfaceName(explicitOverride)
+            } catch (sec: SecurityException) {
+                return@withContext ChannelApplyResult.Error(
+                    messageArabic = sec.message ?: "اسم الواجهة اللاسلكية غير صالح أمنياً.",
+                    webUrl = webUrl,
+                    frequencyCopyText = copyText
+                )
+            }
+        }
+
+        val sanitizedCandidate = com.example.domain.wifi.WirelessInterfaceSanitizer.pick(explicitOverride)
+            ?: com.example.domain.wifi.WirelessInterfaceSanitizer.pick(device.wirelessInterface)
+        val safeInterfaceName = if (sanitizedCandidate != null) {
+            try {
+                PrivateIpGuard.requireSafeInterfaceName(sanitizedCandidate)
             } catch (sec: SecurityException) {
                 return@withContext ChannelApplyResult.Error(
                     messageArabic = sec.message ?: "اسم الواجهة اللاسلكية غير صالح أمنياً.",
@@ -139,6 +152,22 @@ object ChannelApplierService {
             }
         } else {
             null
+        }
+
+        // Phase 3 Logic Layer Guard: Reject band mismatch early for ALL vendors before any network call
+        val bandError = com.example.domain.wifi.SectorBandCompat.validateApplyBand(
+            device = device,
+            targetFrequencyMhz = frequencyMhz,
+            detectedBand = detectedDeviceBand,
+            detectedInterfaceName = safeInterfaceName,
+            requireKnownBand = requireKnownBand
+        )
+        if (bandError != null) {
+            return@withContext ChannelApplyResult.Error(
+                messageArabic = bandError,
+                webUrl = webUrl,
+                frequencyCopyText = copyText
+            )
         }
 
         when (device.vendor) {

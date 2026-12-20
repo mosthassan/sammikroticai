@@ -14,6 +14,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
+class PendingUnsyncedChangesOnSwitchException(
+    val previousUid: String,
+    val targetUid: String,
+    message: String = "توجد تعديلات محلية على أجهزة الشبكة لم تُرفع للسحابة بعد قبل تبديل الحساب."
+) : IllegalStateException(message)
+
 /**
  * Enforces strict local multi-tenant workspace isolation across:
  * 1. Room SQLite accounting database (wipes all tenant ledger/document/party/package records while
@@ -31,6 +37,8 @@ object TenantIsolationManager {
     private const val TAG = "TenantIsolationManager"
     private const val PREFS_NAME = "sammikrotik_tenant_isolation_prefs"
     private const val KEY_ACTIVE_TENANT_UID = "active_tenant_uid"
+    private const val NETWORK_PREFS_NAME = "sammikrotik_network_prefs"
+    private const val KEY_PENDING_DEVICES_CLOUD_SYNC = "pending_devices_cloud_sync"
 
     private val isolationMutex = Mutex()
 
@@ -78,6 +86,24 @@ object TenantIsolationManager {
         return prefs.getString(KEY_ACTIVE_TENANT_UID, null)?.trim()?.takeIf { it.isNotBlank() }
     }
 
+    fun isCrossTenantSwitch(context: Context, targetUid: String): Boolean {
+        val cleanUid = targetUid.trim()
+        if (cleanUid.isBlank() || cleanUid.startsWith("LOCAL_", ignoreCase = true)) return false
+        val storedUid = getActiveTenantUid(context)
+        return !storedUid.isNullOrBlank() && storedUid != cleanUid
+    }
+
+    fun hasPendingDeviceSync(
+        context: Context,
+        networkRepository: NetworkRepository? = null
+    ): Boolean {
+        if (networkRepository?.hasPendingCloudSync() == true) return true
+        if (NetworkRepository.peekInstanceOrNull()?.hasPendingCloudSync() == true) return true
+        val appCtx = context.applicationContext ?: context
+        val prefs = appCtx.getSharedPreferences(NETWORK_PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_PENDING_DEVICES_CLOUD_SYNC, false)
+    }
+
     fun setActiveTenantUid(context: Context, uid: String) {
         val clean = uid.trim()
         if (clean.isBlank()) return
@@ -98,8 +124,11 @@ object TenantIsolationManager {
 
     /**
      * Checks if the local workspace currently belongs to a different tenant UID.
-     * - If `storedUid` exists and differs from `newUid`, atomically wipes the previous tenant's
-     *   local workspace before binding `newUid` and returns `true`.
+     * - If `storedUid` exists and differs from `newUid`:
+     *   - When `blockOnPendingDeviceSync == true` and unsynced local device changes exist, throws
+     *     [PendingUnsyncedChangesOnSwitchException] WITHOUT wiping or changing the active tenant UID.
+     *   - Otherwise atomically wipes the previous tenant's local workspace before binding `newUid`
+     *     and returns `true`.
      * - If no tenant UID was recorded yet (first launch or upgrade from legacy single-user install),
      *   binds `newUid` without wiping local data and returns `false`.
      * - If `storedUid == newUid`, keeps the workspace intact and returns `false`.
@@ -111,7 +140,8 @@ object TenantIsolationManager {
         networkRepository: NetworkRepository? = null,
         routerProfilesRepository: RouterProfilesRepository? = null,
         cardStudioRepository: CardStudioRepository? = null,
-        notificationRepository: NotificationRepository? = null
+        notificationRepository: NotificationRepository? = null,
+        blockOnPendingDeviceSync: Boolean = false
     ): Boolean = isolationMutex.withLock {
         val cleanUid = newUid.trim()
         if (cleanUid.isBlank() || cleanUid.startsWith("LOCAL_", ignoreCase = true)) {
@@ -119,6 +149,13 @@ object TenantIsolationManager {
         }
         val storedUid = getActiveTenantUid(context)
         if (!storedUid.isNullOrBlank() && storedUid != cleanUid) {
+            if (blockOnPendingDeviceSync && hasPendingDeviceSync(context, networkRepository)) {
+                Log.w(TAG, "Blocked cross-tenant workspace wipe due to pending unsynced device edits.")
+                throw PendingUnsyncedChangesOnSwitchException(
+                    previousUid = storedUid,
+                    targetUid = cleanUid
+                )
+            }
             Log.i(TAG, "Cross-tenant login detected; wiping local workspace before switching tenant.")
             wipeLocalTenantWorkspaceLocked(
                 context = context,

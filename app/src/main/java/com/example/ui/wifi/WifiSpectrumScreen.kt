@@ -140,9 +140,6 @@ fun WifiSpectrumScreen(
     val deepSnapshot by viewModel.deepDiscoverySnapshot.collectAsState()
     val scope = rememberCoroutineScope()
     var showIntervalMenu by remember { mutableStateOf(false) }
-    var pendingApplyChannel by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var showSectorPickerDialog by remember { mutableStateOf(false) }
-    var selectedSectorForConfirm by remember { mutableStateOf<NetworkDevice?>(null) }
     var deviceToQuickEdit by remember { mutableStateOf<NetworkDevice?>(null) }
     var showChannelHistorySheet by remember { mutableStateOf(false) }
     var pendingRollbackRecord by remember { mutableStateOf<ChannelChangeRecord?>(null) }
@@ -218,9 +215,7 @@ fun WifiSpectrumScreen(
                 historyCount = uiState.channelChangeHistory.size,
                 onSelectInterface = { viewModel.selectRemoteInterface(it) },
                 onQuickApplyRecommended = { ch, freqMhz ->
-                    pendingApplyChannel = ch to freqMhz
-                    viewModel.refreshSectors()
-                    showSectorPickerDialog = true
+                    viewModel.requestApplyChannel(ch, freqMhz)
                 },
                 onOpenHistory = { showChannelHistorySheet = true },
                 onRequestQuickRollback = { record -> pendingRollbackRecord = record }
@@ -564,10 +559,14 @@ fun WifiSpectrumScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // 2.4 GHz vs 5.0 GHz Toggle Chips
+                        // 2.4 GHz vs 5.0 GHz Toggle Chips (disable unsupported band for selected remote device)
+                        val remoteSupportedBands = if (isRemoteMode) uiState.supportedBandsForSelectedTarget else emptySet()
+                        val is24Enabled = remoteSupportedBands.isEmpty() || WifiBand.BAND_2_4_GHZ in remoteSupportedBands
+                        val is5Enabled = remoteSupportedBands.isEmpty() || WifiBand.BAND_5_GHZ in remoteSupportedBands
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = uiState.selectedBand == WifiBand.BAND_2_4_GHZ,
+                                enabled = is24Enabled,
                                 onClick = { viewModel.setSelectedBand(WifiBand.BAND_2_4_GHZ) },
                                 label = { Text("نطاق 2.4 GHz", fontWeight = FontWeight.Bold, fontSize = 12.sp) },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -579,6 +578,7 @@ fun WifiSpectrumScreen(
 
                             FilterChip(
                                 selected = uiState.selectedBand == WifiBand.BAND_5_GHZ,
+                                enabled = is5Enabled,
                                 onClick = { viewModel.setSelectedBand(WifiBand.BAND_5_GHZ) },
                                 label = { Text("نطاق 5.0 GHz", fontWeight = FontWeight.Bold, fontSize = 12.sp) },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -727,9 +727,7 @@ fun WifiSpectrumScreen(
                     isScanThrottlingEnabled = uiState.isScanThrottlingEnabled,
                     selectedBand = uiState.selectedBand,
                     onApplyChannelClick = { ch, freqMhz ->
-                        pendingApplyChannel = ch to freqMhz
-                        viewModel.refreshSectors()
-                        showSectorPickerDialog = true
+                        viewModel.requestApplyChannel(ch, freqMhz)
                     },
                     onAiAdvisorClick = {
                         viewModel.analyzeSpectrumWithAi()
@@ -1271,12 +1269,19 @@ fun WifiSpectrumScreen(
         }
     }
 
-    // 1. Sector Picker Dialog (lists registered AP/Sector devices)
-    val applyTarget = pendingApplyChannel
-    if (showSectorPickerDialog && applyTarget != null) {
-        val (targetCh, targetFreq) = applyTarget
+    // 1. Sector Picker Dialog (LOCAL_PHONE mode only — filtered strictly by SectorBandCompat)
+    val pickerTarget = uiState.showSectorPickerForApply
+    if (pickerTarget != null) {
+        val (targetCh, targetFreq) = pickerTarget
+        val targetBand = com.example.data.wifi.RfMath.frequencyToBand(targetFreq)
+        val compatibleSectors = remember(uiState.availableSectors, targetBand) {
+            uiState.availableSectors.filter { sector ->
+                com.example.domain.wifi.SectorBandCompat.supports(sector, targetBand)
+            }
+        }
+        val filteredOutCount = (uiState.availableSectors.size - compatibleSectors.size).coerceAtLeast(0)
         AlertDialog(
-            onDismissRequest = { showSectorPickerDialog = false },
+            onDismissRequest = { viewModel.dismissSectorPicker() },
             containerColor = CyberDarkSurface,
             title = {
                 Column {
@@ -1287,16 +1292,21 @@ fun WifiSpectrumScreen(
                         fontSize = 15.sp
                     )
                     Text(
-                        text = "التردد الجديد: $targetFreq MHz • الأجهزة المسجلة بدور (سيكتور بث AP)",
+                        text = "التردد الجديد: $targetFreq MHz (${targetBand.title}) • الأجهزة المتوافقة مع النطاق",
                         color = BrandCyanPrimary,
                         fontSize = 11.sp
                     )
                 }
             },
             text = {
-                if (uiState.availableSectors.isEmpty()) {
+                if (compatibleSectors.isEmpty()) {
+                    val emptyMsg = if (filteredOutCount > 0) {
+                        "لا توجد أجهزة متوافقة مع نطاق ${targetBand.title} (تم استبعاد $filteredOutCount جهاز على نطاق مختلف لحماية الروابط)."
+                    } else {
+                        "لا توجد أجهزة مسجلة بدور (سيكتور بث AP) حالياً. أضف سيكتورك من شاشة إدارة الأجهزة أولاً."
+                    }
                     Text(
-                        text = "لا توجد أجهزة مسجلة بدور (سيكتور بث AP) حالياً. أضف سيكتورك من شاشة إدارة الأجهزة أولاً.",
+                        text = emptyMsg,
                         color = Color.LightGray,
                         fontSize = 13.sp
                     )
@@ -1308,7 +1318,16 @@ fun WifiSpectrumScreen(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        uiState.availableSectors.forEach { sector ->
+                        compatibleSectors.forEach { sector ->
+                            val isScannedTarget = uiState.remoteNoiseFloor != null && (
+                                uiState.selectedRemoteTarget?.sourceDevice?.id == sector.id ||
+                                    uiState.selectedRemoteTarget?.ipAddress?.trim() == sector.ipAddress.trim()
+                                )
+                            val currentFreqDisplay = if (isScannedTarget && uiState.remoteNoiseFloor?.currentFrequencyMhz != null) {
+                                "${uiState.remoteNoiseFloor!!.currentFrequencyMhz} MHz (مقاس حياً)"
+                            } else {
+                                sector.frequency.ifBlank { "غير محدد" }
+                            }
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = CyberDarkCardElevated,
@@ -1316,8 +1335,7 @@ fun WifiSpectrumScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        selectedSectorForConfirm = sector
-                                        showSectorPickerDialog = false
+                                        viewModel.selectSectorFromPicker(sector)
                                     }
                                     .testTag("sector_option_${sector.id}")
                             ) {
@@ -1355,7 +1373,7 @@ fun WifiSpectrumScreen(
                                                 fontFamily = FontFamily.Monospace
                                             )
                                             Text(
-                                                text = "التردد الحالي: ${sector.frequency}",
+                                                text = "التردد الحالي: $currentFreqDisplay",
                                                 color = BrandCyanPrimary,
                                                 fontSize = 10.sp
                                             )
@@ -1370,26 +1388,40 @@ fun WifiSpectrumScreen(
                                 }
                             }
                         }
+                        if (filteredOutCount > 0) {
+                            Text(
+                                text = "تم إخفاء $filteredOutCount جهاز يعمل على نطاق تردد مختلف غير متوافق مع ${targetBand.title}.",
+                                color = Color(0xFFFFB300),
+                                fontSize = 10.sp
+                            )
+                        }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showSectorPickerDialog = false }) {
+                TextButton(onClick = { viewModel.dismissSectorPicker() }) {
                     Text("إغلاق", color = Color.LightGray)
                 }
             }
         )
     }
 
-    // 2. Confirmation Warning Dialog ("سيتم إعادة تشغيل الوايرلس لـ 5 ثوانٍ" + DFS CAC notice)
-    val confirmSector = selectedSectorForConfirm
-    if (confirmSector != null && applyTarget != null) {
-        val (targetCh, targetFreq) = applyTarget
-        val isTargetDfs = WifiFrequencyHelper.getBandForChannel(targetCh) == WifiBand.BAND_5_GHZ &&
-            WifiFrequencyHelper.isDfsChannel(targetCh)
+    // 2. Short Direct Confirmation Dialog (used directly in REMOTE_DEVICE mode or after picking a sector in LOCAL_PHONE)
+    val confirmPayload = uiState.pendingApplyConfirm
+    if (confirmPayload != null) {
+        val confirmSector = confirmPayload.device
+        val targetCh = confirmPayload.channel
+        val targetFreq = confirmPayload.frequencyMhz
+        val freqTransitionLine = if (confirmPayload.currentFrequencyMhz != null) {
+            "التردد: من ${confirmPayload.currentFrequencyMhz} MHz ⟵ إلى $targetFreq MHz (CH $targetCh)"
+        } else {
+            "القناة الجديدة: CH $targetCh ($targetFreq MHz)"
+        }
+        val ifaceLabel = confirmPayload.wirelessInterface.ifBlank { "اكتشاف تلقائي" }
         AlertDialog(
-            onDismissRequest = { selectedSectorForConfirm = null },
+            onDismissRequest = { viewModel.dismissApplyConfirm() },
             containerColor = CyberDarkSurface,
+            modifier = Modifier.testTag("dialog_confirm_apply_channel"),
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -1410,19 +1442,22 @@ fun WifiSpectrumScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "سيتم إعادة تشغيل الوايرلس لـ 5 ثوانٍ عند تطبيق التردد الجديد على (${confirmSector.name}).",
+                        text = "سيُعاد تشغيل الراديو ~5 ثوانٍ وقد ينقطع المشتركون مؤقتاً عند تطبيق التردد الجديد على (${confirmSector.name}).",
                         color = Color(0xFFFFB300),
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp
                     )
                     Text(
-                        text = "الجهاز: ${confirmSector.ipAddress}\nالنظام: ${confirmSector.vendor.labelArabic}\nالقناة الجديدة: CH $targetCh ($targetFreq MHz)",
+                        text = "الجهاز: ${confirmSector.name} (${confirmSector.ipAddress})\n" +
+                            "النظام: ${confirmSector.vendor.labelArabic}\n" +
+                            "الواجهة اللاسلكية: $ifaceLabel\n" +
+                            freqTransitionLine,
                         color = Color.LightGray,
                         fontSize = 12.sp
                     )
                     val applyWarning = RegulatoryDomainPolicy.buildApplyWarningArabic(
                         primaryFreqMhz = targetFreq,
-                        band = WifiFrequencyHelper.getBandForChannel(targetCh),
+                        band = com.example.data.wifi.RfMath.frequencyToBand(targetFreq),
                         widthMhz = uiState.selectedChannelWidthMhz,
                         resolution = uiState.regulatoryResolution
                     )
@@ -1459,18 +1494,21 @@ fun WifiSpectrumScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        val sectorToApply = confirmSector
-                        selectedSectorForConfirm = null
-                        viewModel.applyChannelToSector(sectorToApply, targetCh, targetFreq)
+                        viewModel.applyChannelToSector(confirmSector, targetCh, targetFreq)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
-                    modifier = Modifier.testTag("btn_confirm_apply_channel")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_confirm_apply_channel")
                 ) {
                     Text("تأكيد التطبيق الآن", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { selectedSectorForConfirm = null }) {
+                TextButton(
+                    onClick = { viewModel.dismissApplyConfirm() },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text("إلغاء", color = Color.LightGray)
                 }
             }

@@ -195,7 +195,7 @@ object DeepDeviceDiscoveryEngine {
             acc.sources.add(DiscoverySourceType.NEIGHBOR)
             val mac = OuiVendorLookup.normalizeMac(row["mac-address"])
             if (mac !in ZERO_OR_BROADCAST_MACS) acc.mac = mac
-            val iface = row["interface"]?.trim().orEmpty()
+            val iface = com.example.domain.wifi.WirelessInterfaceSanitizer.extractDisplayUplinkPort(row["interface"])
             if (iface.isNotBlank()) acc.interfaceName = iface
             val identity = row["identity"]?.trim().orEmpty()
             if (identity.isNotBlank()) acc.hostName = identity
@@ -223,7 +223,8 @@ object DeepDeviceDiscoveryEngine {
             val acc = accFor(ip)
             acc.sources.add(DiscoverySourceType.ARP)
             if (mac !in ZERO_OR_BROADCAST_MACS && acc.mac.isBlank()) acc.mac = mac
-            if (iface.isNotBlank() && acc.interfaceName.isBlank()) acc.interfaceName = iface
+            val cleanIface = com.example.domain.wifi.WirelessInterfaceSanitizer.extractDisplayUplinkPort(iface)
+            if (cleanIface.isNotBlank() && acc.interfaceName.isBlank()) acc.interfaceName = cleanIface
             if (comment.isNotBlank() && acc.comment.isBlank()) acc.comment = comment
             if (row.containsKey("dynamic") && !isDynamic) acc.isStaticArp = true
             acc.arpStatusLabel = buildShortArpLabel(statusLower, isComplete, isDynamic)
@@ -253,7 +254,8 @@ object DeepDeviceDiscoveryEngine {
             if (mac !in ZERO_OR_BROADCAST_MACS && acc.mac.isBlank()) acc.mac = mac
             if (hostName.isNotBlank() && acc.hostName.isBlank()) acc.hostName = hostName
             if (comment.isNotBlank() && acc.comment.isBlank()) acc.comment = comment
-            if (server.isNotBlank() && acc.interfaceName.isBlank()) acc.interfaceName = server
+            val cleanServer = com.example.domain.wifi.WirelessInterfaceSanitizer.extractDisplayUplinkPort(server)
+            if (cleanServer.isNotBlank() && acc.interfaceName.isBlank()) acc.interfaceName = cleanServer
             if (row.containsKey("dynamic") && !isDynamic) acc.isStaticDhcp = true
         }
 
@@ -278,7 +280,8 @@ object DeepDeviceDiscoveryEngine {
             }
             if (mac !in ZERO_OR_BROADCAST_MACS && acc.mac.isBlank()) acc.mac = mac
             if (comment.isNotBlank() && acc.comment.isBlank()) acc.comment = comment
-            if (server.isNotBlank() && server != "all" && acc.interfaceName.isBlank()) acc.interfaceName = server
+            val cleanServer = com.example.domain.wifi.WirelessInterfaceSanitizer.extractDisplayUplinkPort(server)
+            if (cleanServer.isNotBlank() && cleanServer != "all" && acc.interfaceName.isBlank()) acc.interfaceName = cleanServer
         }
 
         // 7. Ingest Ping-Responsive Management Sweep IPs
@@ -378,7 +381,7 @@ object DeepDeviceDiscoveryEngine {
                     inferredProtocol = inferredProtocol,
                     inferredDeviceType = inferredType,
                     suggestedName = suggestedName,
-                    interfaceName = acc.interfaceName.ifBlank { "bridge-LAN" },
+                    interfaceName = acc.interfaceName,
                     boardOrModel = acc.boardOrModel.ifBlank { if (isKnownNetworkVendor) vendorName else "" },
                     comment = acc.comment,
                     arpStatusLabel = acc.arpStatusLabel,

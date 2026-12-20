@@ -1359,12 +1359,43 @@ class FirestoreSyncManager(
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) return@withContext Result.failure(IllegalStateException("Firebase غير مهيأ"))
         try {
-            val devices = effectiveDeviceDao?.getAllDevices() ?: emptyList()
+            val docPath = "users/$safeUid/network_devices/devices_data"
             val repo = effectiveNetworkRepository
-            val payload = if (repo != null) {
-                HashMap(repo.serializeDevicesForFirestore(devicesList = devices, ownerUid = safeUid))
+            val remoteDoc = runCatching { adapter.get(docPath) }.getOrNull()
+            @Suppress("UNCHECKED_CAST")
+            val remoteRawList = remoteDoc?.get("devices") as? List<Map<String, Any?>> ?: emptyList()
+            val remoteTombstones = NetworkRepository.parseTombstonesMap(remoteDoc?.get("deletedDeviceTombstones"))
+            val remoteDevices = remoteRawList.mapNotNull { NetworkRepository.parseCloudDeviceMap(it, safeUid) }
+
+            val devicesToUpload = if (repo != null) {
+                if (remoteDevices.isNotEmpty() || remoteTombstones.isNotEmpty()) {
+                    repo.mergeDevicesFromCloud(remoteDevices, remoteTombstones)
+                }
+                val localDevices = repo.getAllDevices()
+                val combinedTombstones = LinkedHashMap(remoteTombstones).apply {
+                    repo.getDeletedTombstones().forEach { (id, ts) ->
+                        val prev = this[id] ?: 0L
+                        if (ts > prev) this[id] = ts
+                    }
+                }
+                NetworkRepository.buildNonShrinkingCloudUploadList(
+                    remoteDevices = remoteDevices,
+                    localDevices = localDevices,
+                    combinedTombstones = combinedTombstones
+                )
             } else {
-                val listMap = devices.map { d ->
+                val localDevices = effectiveDeviceDao?.getAllDevices() ?: emptyList()
+                NetworkRepository.buildNonShrinkingCloudUploadList(
+                    remoteDevices = remoteDevices,
+                    localDevices = localDevices,
+                    combinedTombstones = remoteTombstones
+                )
+            }
+
+            val payload = if (repo != null) {
+                HashMap(repo.serializeDevicesForFirestore(devicesList = devicesToUpload, ownerUid = safeUid))
+            } else {
+                val listMap = devicesToUpload.map { d ->
                     val map = linkedMapOf<String, Any>(
                         "id" to d.id,
                         "name" to d.name,
@@ -1373,7 +1404,9 @@ class FirestoreSyncManager(
                         "vendor" to d.vendor.name,
                         "macAddress" to d.macAddress,
                         "towerLocation" to d.towerLocation,
-                        "interfaceName" to d.interfaceName,
+                        "interfaceName" to d.uplinkPort.ifBlank { d.interfaceName },
+                        "uplinkPort" to d.uplinkPort,
+                        "wirelessInterface" to d.wirelessInterface,
                         "frequency" to d.frequency,
                         "channelWidth" to d.channelWidth,
                         "status" to d.status.name,
@@ -1400,14 +1433,14 @@ class FirestoreSyncManager(
                 }
                 hashMapOf<String, Any>(
                     "devices" to listMap,
-                    "count" to devices.size,
+                    "count" to devicesToUpload.size,
                     "schemaVersion" to 4,
                     "updatedAt" to System.currentTimeMillis()
                 )
             }
-            adapter.set("users/$safeUid/network_devices/devices_data", payload, true)
+            adapter.set(docPath, payload, true)
             repo?.markCloudSyncedFromExternalPush()
-            Result.success(devices.size)
+            Result.success(devicesToUpload.size)
         } catch (e: Exception) {
             Result.failure(e)
         }

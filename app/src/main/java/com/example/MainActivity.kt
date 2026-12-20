@@ -1450,9 +1450,10 @@ class MainActivity : FragmentActivity() {
                     )
                 }
 
-                // Alert when sign-out is paused because pending device edits could not be uploaded to cloud
+                // Alert when sign-out or account switch is paused because pending device edits could not be uploaded to cloud
                 val pendingLogoutWarning by appViewModel.pendingLogoutUnsyncedPrompt.collectAsState()
                 pendingLogoutWarning?.let { warning ->
+                    val isAccountSwitch = warning.pendingAction == com.example.ui.viewmodel.LogoutActionType.SWITCH_ACCOUNT
                     androidx.compose.material3.AlertDialog(
                         onDismissRequest = {
                             if (!warning.isRetrying) {
@@ -1473,7 +1474,11 @@ class MainActivity : FragmentActivity() {
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
-                                    text = "توجد تعديلات محلية على أجهزة الشبكة لم تصل للسحابة بعد، وتعذّر رفعها قبل تسجيل الخروج. في حال الخروج الآن سيتم مسح البيانات المحلية وقد تفقد هذه التعديلات.",
+                                    text = if (isAccountSwitch) {
+                                        "توجد تعديلات محلية على أجهزة الشبكة في الحساب الحالي لم تصل للسحابة بعد، وتعذّر رفعها قبل تبديل الحساب. في حال المتابعة الآن سيتم مسح البيانات المحلية وقد تفقد هذه التعديلات."
+                                    } else {
+                                        "توجد تعديلات محلية على أجهزة الشبكة لم تصل للسحابة بعد، وتعذّر رفعها قبل تسجيل الخروج. في حال الخروج الآن سيتم مسح البيانات المحلية وقد تفقد هذه التعديلات."
+                                    },
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 if (warning.errorMessage.isNotBlank()) {
@@ -1507,7 +1512,10 @@ class MainActivity : FragmentActivity() {
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text("جاري الرفع...", fontWeight = FontWeight.Bold)
                                     } else {
-                                        Text("إعادة محاولة الرفع ثم الخروج", fontWeight = FontWeight.Bold)
+                                        Text(
+                                            if (isAccountSwitch) "إعادة محاولة الرفع ثم تبديل الحساب" else "إعادة محاولة الرفع ثم الخروج",
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
                                 androidx.compose.material3.Button(
@@ -1518,7 +1526,11 @@ class MainActivity : FragmentActivity() {
                                         .defaultMinSize(minHeight = 48.dp)
                                         .testTag("btn_logout_unsynced_force")
                                 ) {
-                                    Text("خروج وتجاهل التعديلات المعلقة", color = Color.White, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        if (isAccountSwitch) "تبديل الحساب وتجاهل التعديلات المعلقة" else "خروج وتجاهل التعديلات المعلقة",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
                             }
                         },
