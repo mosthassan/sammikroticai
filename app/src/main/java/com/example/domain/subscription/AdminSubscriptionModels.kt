@@ -142,7 +142,9 @@ data class SubscriptionDeviceBinding(
     val boundDeviceIds: List<String> = emptyList(),
     val boundDeviceModels: Map<String, String> = emptyMap(),
     val maxDevices: Int = 1,
+    val boundAtEpochMs: Long = 0L,
     val lastTransferAtEpochMs: Long = 0L,
+    val transferCount: Int = 0,
     val updatedAtEpochMs: Long = 0L
 )
 
@@ -164,12 +166,13 @@ sealed interface DeviceBindingDecision {
     data object Allowed : DeviceBindingDecision
     data object NeedsInitialOrSlotBind : DeviceBindingDecision
     data class Blocked(val conflict: DeviceLockConflictState) : DeviceBindingDecision
+    data class VerificationError(val messageArabic: String) : DeviceBindingDecision
 }
 
 /**
  * Pure policy helper for Subscription Device-Bound Lock evaluation.
  * - Default maxDevices = 1 for both Pro and Pro Max.
- * - Self-transfer cooldown = 30 days (2,592,000,000 ms).
+ * - Self-transfer cooldown = 30 days (2,592,000,000 ms) from max(boundAt, lastTransferAt).
  * - Super Admin accounts are exempt.
  */
 object DeviceBindingPolicy {
@@ -195,9 +198,11 @@ object DeviceBindingPolicy {
         if (ids.contains(cleanId)) return DeviceBindingDecision.Allowed
         if (ids.size < maxAllowed) return DeviceBindingDecision.NeedsInitialOrSlotBind
 
+        val boundAt = binding?.boundAtEpochMs ?: 0L
         val lastTransfer = binding?.lastTransferAtEpochMs ?: 0L
-        val elapsed = nowEpochMs - lastTransfer
-        val canTransfer = lastTransfer <= 0L || elapsed >= TRANSFER_COOLDOWN_MS
+        val cooldownAnchor = maxOf(boundAt, lastTransfer)
+        val elapsed = nowEpochMs - cooldownAnchor
+        val canTransfer = cooldownAnchor <= 0L || elapsed >= TRANSFER_COOLDOWN_MS
         val remainingDays = if (canTransfer) {
             0
         } else {

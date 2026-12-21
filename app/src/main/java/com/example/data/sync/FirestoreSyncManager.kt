@@ -1393,6 +1393,51 @@ class FirestoreSyncManager(
 
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
+    private fun saveVerifiedDeviceBindingCache(uid: String, deviceId: String) {
+        val cleanUid = uid.trim()
+        val cleanDeviceId = deviceId.trim().uppercase(java.util.Locale.US)
+        if (cleanUid.isBlank() || cleanDeviceId.isBlank()) return
+        prefs.edit()
+            .putString("verified_device_binding_uid", cleanUid)
+            .putString("verified_device_binding_id", cleanDeviceId)
+            .putLong("verified_device_binding_at_ms", System.currentTimeMillis())
+            .apply()
+    }
+
+    fun clearVerifiedDeviceBindingCache() {
+        prefs.edit()
+            .remove("verified_device_binding_uid")
+            .remove("verified_device_binding_id")
+            .remove("verified_device_binding_at_ms")
+            .apply()
+    }
+
+    internal fun hasVerifiedDeviceBindingOfflineGrace(
+        uid: String,
+        deviceId: String,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val cleanUid = uid.trim()
+        val cleanDeviceId = deviceId.trim().uppercase(java.util.Locale.US)
+        val cachedUid = prefs.getString("verified_device_binding_uid", null)?.trim().orEmpty()
+        val cachedDevice = prefs.getString("verified_device_binding_id", null)?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+        val cachedAt = prefs.getLong("verified_device_binding_at_ms", 0L)
+        if (cleanUid.isBlank() || cleanDeviceId.isBlank() || cachedUid != cleanUid || cachedDevice != cleanDeviceId) {
+            return false
+        }
+        val offlineGraceMs = 7L * 24L * 60L * 60L * 1000L
+        return cachedAt > 0L && (nowEpochMs - cachedAt) in 0L..offlineGraceMs
+    }
+
+    private fun isTransientNetworkBindingError(e: Exception): Boolean {
+        val fsEx = e as? FirebaseFirestoreException ?: (e.cause as? FirebaseFirestoreException)
+        if (fsEx != null) {
+            return fsEx.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                fsEx.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+        }
+        return e is java.io.IOException || e is kotlinx.coroutines.TimeoutCancellationException
+    }
+
     internal fun parseSubscriptionDeviceBinding(
         data: Map<String, Any?>?
     ): com.example.domain.subscription.SubscriptionDeviceBinding? {
@@ -1411,18 +1456,27 @@ class FirestoreSyncManager(
             }
         }
         val maxDevices = ((data["maxDevices"] as? Number)?.toInt() ?: 1).coerceAtLeast(1)
+        val boundAtObj = data["boundAt"]
+        val boundAtMs = when (boundAtObj) {
+            is com.google.firebase.Timestamp -> boundAtObj.toDate().time
+            is Number -> boundAtObj.toLong()
+            else -> 0L
+        }
         val tsObj = data["lastTransferAt"]
         val lastTransferMs = when (tsObj) {
             is com.google.firebase.Timestamp -> tsObj.toDate().time
             is Number -> tsObj.toLong()
             else -> (data["lastTransferAtEpochMs"] as? Number)?.toLong() ?: 0L
         }
+        val transferCount = ((data["transferCount"] as? Number)?.toInt() ?: 0).coerceAtLeast(0)
         val updatedAtMs = (data["updatedAtEpochMs"] as? Number)?.toLong() ?: 0L
         return com.example.domain.subscription.SubscriptionDeviceBinding(
             boundDeviceIds = ids,
             boundDeviceModels = models,
             maxDevices = maxDevices,
+            boundAtEpochMs = boundAtMs,
             lastTransferAtEpochMs = lastTransferMs,
+            transferCount = transferCount,
             updatedAtEpochMs = updatedAtMs
         )
     }
@@ -1440,7 +1494,9 @@ class FirestoreSyncManager(
 
     /**
      * Atomically verifies or binds the current device inside `users/{uid}/subscription/device_binding`.
-     * Never exceeds `maxDevices` (default 1 for both Pro and Pro Max).
+     * Never exceeds `maxDevices` (default 1 for both Pro and Pro Max), relies exclusively on
+     * Firestore server time (`FieldValue.serverTimestamp()`), and fails closed on errors unless
+     * this exact `(uid, deviceId)` was previously verified within the local offline grace window.
      */
     suspend fun registerOrVerifyDeviceBinding(
         uid: String,
@@ -1455,25 +1511,34 @@ class FirestoreSyncManager(
         val cleanDeviceId = deviceId.trim().uppercase(java.util.Locale.US)
         val cleanModel = deviceModel.trim().ifBlank { cleanDeviceId.take(8) }
         if (cleanUid.isBlank() || cleanDeviceId.isBlank()) {
-            return@withContext com.example.domain.subscription.DeviceBindingDecision.Allowed
+            return@withContext com.example.domain.subscription.DeviceBindingDecision.VerificationError(
+                "تعذر تحديد هوية الحساب أو الجهاز للتحقق من ربط الاشتراك."
+            )
         }
 
         val fs = firestore
         if (fs == null) {
-            return@withContext com.example.domain.subscription.DeviceBindingDecision.Allowed
+            return@withContext if (hasVerifiedDeviceBindingOfflineGrace(cleanUid, cleanDeviceId)) {
+                com.example.domain.subscription.DeviceBindingDecision.Allowed
+            } else {
+                com.example.domain.subscription.DeviceBindingDecision.VerificationError(
+                    "تعذر الاتصال بالسحابة للتحقق من ربط الجهاز. يرجى الاتصال بالإنترنت والمحاولة مجدداً."
+                )
+            }
         }
 
         val ref = fs.collection("users").document(cleanUid)
             .collection("subscription").document("device_binding")
         return@withContext try {
-            fs.runTransaction { tx ->
+            val result = fs.runTransaction { tx ->
                 val snap = tx.get(ref)
                 if (!snap.exists()) {
                     val payload = mapOf(
                         "boundDeviceIds" to listOf(cleanDeviceId),
                         "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
                         "maxDevices" to 1,
-                        "lastTransferAtEpochMs" to 0L,
+                        "boundAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                        "transferCount" to 0,
                         "updatedAtEpochMs" to System.currentTimeMillis()
                     )
                     tx.set(ref, payload)
@@ -1494,29 +1559,47 @@ class FirestoreSyncManager(
                         val updateMap = hashMapOf<String, Any>(
                             "boundDeviceIds" to updatedIds,
                             "boundDeviceModels" to updatedModels,
-                            "maxDevices" to (current?.maxDevices ?: 1),
-                            "lastTransferAtEpochMs" to (current?.lastTransferAtEpochMs ?: 0L),
                             "updatedAtEpochMs" to System.currentTimeMillis()
                         )
-                        val existingTs = snap.get("lastTransferAt")
-                        if (existingTs != null) {
-                            updateMap["lastTransferAt"] = existingTs
+                        if (snap.get("boundAt") == null) {
+                            updateMap["boundAt"] = com.google.firebase.firestore.FieldValue.serverTimestamp()
                         }
-                        tx.set(ref, updateMap)
+                        tx.update(ref, updateMap)
                         com.example.domain.subscription.DeviceBindingDecision.Allowed
                     }
                     is com.example.domain.subscription.DeviceBindingDecision.Blocked -> decision
+                    is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> decision
                 }
             }.await()
+            when (result) {
+                com.example.domain.subscription.DeviceBindingDecision.Allowed -> {
+                    saveVerifiedDeviceBindingCache(cleanUid, cleanDeviceId)
+                }
+                is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                    clearVerifiedDeviceBindingCache()
+                }
+                else -> Unit
+            }
+            result
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "registerOrVerifyDeviceBinding failed: ${e.message}")
-            com.example.domain.subscription.DeviceBindingDecision.Allowed
+            if (isTransientNetworkBindingError(e) && hasVerifiedDeviceBindingOfflineGrace(cleanUid, cleanDeviceId)) {
+                com.example.domain.subscription.DeviceBindingDecision.Allowed
+            } else {
+                val msg = if (e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true) {
+                    "تعذر التحقق من ربط الجهاز في السحابة (رفض الصلاحية). يرجى إعادة تسجيل الدخول أو التواصل مع الدعم."
+                } else {
+                    "تعذر التحقق من ربط الجهاز عبر السحابة حالياً. تأكد من الاتصال بالإنترنت ثم أعد المحاولة."
+                }
+                com.example.domain.subscription.DeviceBindingDecision.VerificationError(msg)
+            }
         }
     }
 
     /**
      * Self-transfers the user's subscription binding to the current device.
-     * Enforced strictly once per 30 days by Firestore server time (`FieldValue.serverTimestamp()`).
+     * Enforced strictly once per 30 days by Firestore server time (`FieldValue.serverTimestamp()`)
+     * from both initial `boundAt` and previous `lastTransferAt`.
      */
     suspend fun transferSubscriptionToThisDevice(
         uid: String,
@@ -1535,24 +1618,38 @@ class FirestoreSyncManager(
         return@withContext try {
             fs.runTransaction { tx ->
                 val snap = tx.get(ref)
-                val maxDevices = if (snap.exists()) {
-                    ((snap.getLong("maxDevices") ?: 1L).toInt()).coerceAtLeast(1)
-                } else 1
-                val payload = mapOf(
-                    "boundDeviceIds" to listOf(cleanDeviceId),
-                    "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
-                    "maxDevices" to maxDevices,
-                    "lastTransferAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
-                    "lastTransferAtEpochMs" to System.currentTimeMillis(),
-                    "updatedAtEpochMs" to System.currentTimeMillis()
-                )
-                tx.set(ref, payload)
+                if (!snap.exists()) {
+                    tx.set(
+                        ref,
+                        mapOf(
+                            "boundDeviceIds" to listOf(cleanDeviceId),
+                            "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
+                            "maxDevices" to 1,
+                            "boundAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                            "transferCount" to 0,
+                            "updatedAtEpochMs" to System.currentTimeMillis()
+                        )
+                    )
+                } else {
+                    val currentTransferCount = ((snap.getLong("transferCount") ?: 0L).toInt()).coerceAtLeast(0)
+                    tx.update(
+                        ref,
+                        mapOf(
+                            "boundDeviceIds" to listOf(cleanDeviceId),
+                            "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
+                            "lastTransferAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                            "transferCount" to (currentTransferCount + 1),
+                            "updatedAtEpochMs" to System.currentTimeMillis()
+                        )
+                    )
+                }
                 null
             }.await()
+            saveVerifiedDeviceBindingCache(cleanUid, cleanDeviceId)
             Result.success(Unit)
         } catch (e: Exception) {
             val msg = if (e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true) {
-                "لا يمكن نقل الاشتراك الآن: يُسمح بالنقل مرة واحدة فقط كل 30 يوماً، أو تواصل مع الدعم الفني لفك الارتباط."
+                "لا يمكن نقل الاشتراك الآن: يُسمح بالنقل مرة واحدة فقط كل 30 يوماً بعد أول ربط أو آخر نقل، أو تواصل مع الدعم الفني لفك الارتباط."
             } else {
                 e.message ?: "تعذر نقل الاشتراك إلى هذا الجهاز."
             }
@@ -1561,8 +1658,8 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Super Admin: clears bound device IDs for a user while preserving `maxDevices`,
-     * and notifies the user.
+     * Super Admin: clears bound device IDs and resets `boundAt`/`lastTransferAt` for a user
+     * while preserving `maxDevices`, and notifies the user.
      */
     suspend fun adminResetDeviceBinding(
         targetUid: String,
@@ -1583,8 +1680,9 @@ class FirestoreSyncManager(
                         "boundDeviceIds" to emptyList<String>(),
                         "boundDeviceModels" to emptyMap<String, String>(),
                         "maxDevices" to currentMax,
+                        "boundAt" to null,
                         "lastTransferAt" to null,
-                        "lastTransferAtEpochMs" to 0L,
+                        "transferCount" to 0,
                         "updatedAtEpochMs" to System.currentTimeMillis(),
                         "resetByAdmin" to adminEmail
                     )
@@ -1610,7 +1708,7 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Super Admin: sets `maxDevices` (1 or 2) for a subscriber.
+     * Super Admin: sets `maxDevices` (1 or 2) for a subscriber while preserving server timestamps.
      */
     suspend fun adminSetMaxDevicesForUser(
         targetUid: String,
@@ -1646,14 +1744,21 @@ class FirestoreSyncManager(
                 } else emptyMap()
                 val keptIds = existingIds.take(safeMax)
                 val keptModels = existingModels.filterKeys { it in keptIds }
+                val existingTransferCount = if (snap.exists()) {
+                    ((snap.getLong("transferCount") ?: 0L).toInt()).coerceAtLeast(0)
+                } else 0
                 val payload = hashMapOf<String, Any>(
                     "boundDeviceIds" to keptIds,
                     "boundDeviceModels" to keptModels,
                     "maxDevices" to safeMax,
-                    "lastTransferAtEpochMs" to (if (snap.exists()) snap.getLong("lastTransferAtEpochMs") ?: 0L else 0L),
+                    "transferCount" to existingTransferCount,
                     "updatedAtEpochMs" to System.currentTimeMillis(),
                     "updatedByAdmin" to adminEmail
                 )
+                val existingBoundAt = if (snap.exists()) snap.get("boundAt") else null
+                if (existingBoundAt != null) {
+                    payload["boundAt"] = existingBoundAt
+                }
                 val existingTs = if (snap.exists()) snap.get("lastTransferAt") else null
                 if (existingTs != null) {
                     payload["lastTransferAt"] = existingTs

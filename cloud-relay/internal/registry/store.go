@@ -356,20 +356,30 @@ func (s *Store) SetAuthorizedEngineers(routerID, ownerUID string, rawEmails []st
 }
 
 func (s *Store) SetSupportPass(routerID, ownerUID string, ttlHours int) (string, SupportPass, error) {
+	if ttlHours != 1 && ttlHours != 6 && ttlHours != 24 {
+		return "", SupportPass{}, errors.New("ttlHours must be 1, 6, or 24")
+	}
+	return s.SetSupportPassWithTTL(routerID, ownerUID, time.Duration(ttlHours)*time.Hour)
+}
+
+func (s *Store) SetSupportPassWithTTL(routerID, ownerUID string, ttl time.Duration) (string, SupportPass, error) {
 	cleanID := strings.TrimSpace(routerID)
 	cleanOwner := strings.TrimSpace(ownerUID)
 	if err := ValidateRouterID(cleanID); err != nil {
 		return "", SupportPass{}, err
 	}
-	if ttlHours != 1 && ttlHours != 6 && ttlHours != 24 {
-		return "", SupportPass{}, errors.New("ttlHours must be 1, 6, or 24")
+	if ttl <= 0 {
+		return "", SupportPass{}, errors.New("ttl must be positive")
 	}
 
-	code := GenerateSupportPassCode()
+	code, err := GenerateSupportPassCode()
+	if err != nil {
+		return "", SupportPass{}, err
+	}
 	nowMs := time.Now().UnixMilli()
 	pass := SupportPass{
 		HashSHA256:       hashSupportPass(code),
-		ExpiresAtEpochMs: nowMs + int64(ttlHours)*int64(time.Hour/time.Millisecond),
+		ExpiresAtEpochMs: nowMs + ttl.Milliseconds(),
 		CreatedAtEpochMs: nowMs,
 		CreatedByUID:     cleanOwner,
 	}
@@ -445,18 +455,17 @@ func IsAuthorizedEngineer(rec RouterRecord, email string, emailVerified bool) bo
 	return false
 }
 
-func GenerateSupportPassCode() string {
+func GenerateSupportPassCode() (string, error) {
 	alphaLen := big.NewInt(int64(len(supportPassAlphabet)))
 	chars := make([]byte, 8)
 	for i := range chars {
 		n, err := rand.Int(rand.Reader, alphaLen)
 		if err != nil {
-			chars[i] = supportPassAlphabet[i%len(supportPassAlphabet)]
-		} else {
-			chars[i] = supportPassAlphabet[n.Int64()]
+			return "", fmt.Errorf("generate cryptographic support pass: %w", err)
 		}
+		chars[i] = supportPassAlphabet[n.Int64()]
 	}
-	return fmt.Sprintf("ENG-%s-%s", string(chars[:4]), string(chars[4:]))
+	return fmt.Sprintf("ENG-%s-%s", string(chars[:4]), string(chars[4:])), nil
 }
 
 func normalizeSupportPass(raw string) string {
@@ -592,13 +601,19 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 	}
 
 	s.mu.Lock()
-	if cur, already := s.routers[routerID]; already && cur.OwnerUID != owner {
-		if allocatedNewIP && s.usedIPs[tunnelIP] == routerID {
-			delete(s.usedIPs, tunnelIP)
+	if cur, already := s.routers[routerID]; already {
+		if cur.OwnerUID != owner {
+			if allocatedNewIP && s.usedIPs[tunnelIP] == routerID {
+				delete(s.usedIPs, tunnelIP)
+			}
+			s.mu.Unlock()
+			_ = s.provisioner.RemovePeer(provCtx, rec)
+			return RouterRecord{}, ErrForbidden
 		}
-		s.mu.Unlock()
-		_ = s.provisioner.RemovePeer(provCtx, rec)
-		return RouterRecord{}, ErrForbidden
+		// Re-read latest engineer allowlist and active support pass under lock
+		// so concurrent revocations/updates are never overwritten by re-pairing.
+		rec.AuthorizedEngineerEmails = append([]string(nil), cur.AuthorizedEngineerEmails...)
+		rec.ActiveSupportPass = cur.ActiveSupportPass
 	}
 	s.routers[routerID] = rec
 	s.usedIPs[tunnelIP] = routerID

@@ -2,6 +2,8 @@ package winbox
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -79,5 +81,130 @@ func TestManager_PortAllocationSingleSessionAndTarget8291(t *testing.T) {
 	}
 	if _, ok := mgr.GetSession("r1"); ok {
 		t.Fatalf("expected session removed after CloseSession")
+	}
+}
+
+func TestManager_FirstIPLockConcurrentLimitTTLExpiryAndRaceSafety(t *testing.T) {
+	mgr := NewManager("winbox.test.local", 45200, 45240, func(_ context.Context, _ string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		// Echo loop so each bridged TCP client can verify active bidirectional traffic.
+		go func() {
+			defer c2.Close()
+			_, _ = io.Copy(c2, c2)
+		}()
+		return c1, nil
+	})
+	defer mgr.CloseAll()
+
+	// 1. Verify 3 concurrent TCP clients are allowed from the same IP and the 4th is rejected.
+	sessInfo, err := mgr.OpenSession("r-limit", "u1", "100.96.0.15", 30)
+	if err != nil {
+		t.Fatalf("OpenSession r-limit: %v", err)
+	}
+	bridgeAddr := fmt.Sprintf("127.0.0.1:%d", sessInfo.Port)
+
+	var activeConns []net.Conn
+	for i := 0; i < MaxConcurrentTCP; i++ {
+		c, err := net.DialTimeout("tcp", bridgeAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial client %d: %v", i+1, err)
+		}
+		activeConns = append(activeConns, c)
+		msg := fmt.Sprintf("ping-%d", i)
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write([]byte(msg)); err != nil {
+			t.Fatalf("write client %d: %v", i+1, err)
+		}
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, buf); err != nil {
+			t.Fatalf("echo client %d failed (expected 3 concurrent clients allowed): %v", i+1, err)
+		}
+		if string(buf) != msg {
+			t.Fatalf("echo client %d mismatch: got %q want %q", i+1, string(buf), msg)
+		}
+	}
+
+	// 4th concurrent connection from the same IP must be rejected immediately.
+	c4, err := net.DialTimeout("tcp", bridgeAddr, 2*time.Second)
+	if err == nil {
+		_ = c4.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = c4.Write([]byte("ping-4"))
+		buf := make([]byte, 6)
+		if _, rErr := io.ReadFull(c4, buf); rErr == nil {
+			_ = c4.Close()
+			t.Fatalf("expected 4th concurrent TCP connection to be rejected, but echo succeeded")
+		}
+		_ = c4.Close()
+	}
+	for _, c := range activeConns {
+		_ = c.Close()
+	}
+	mgr.CloseSession("r-limit")
+
+	// 2. Verify First-IP Lock rejects connections from a second IP.
+	lockInfo, err := mgr.OpenSession("r-lock", "u1", "100.96.0.16", 30)
+	if err != nil {
+		t.Fatalf("OpenSession r-lock: %v", err)
+	}
+	mgr.mu.Lock()
+	lockedSess := mgr.sessions["r-lock"]
+	mgr.mu.Unlock()
+	lockedSess.mu.Lock()
+	lockedSess.info.LockedClientIP = "198.51.100.10"
+	lockedSess.mu.Unlock()
+
+	cWrongIP, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", lockInfo.Port), 2*time.Second)
+	if err == nil {
+		_ = cWrongIP.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _ = cWrongIP.Write([]byte("blocked"))
+		buf := make([]byte, 7)
+		if _, rErr := io.ReadFull(cWrongIP, buf); rErr == nil {
+			_ = cWrongIP.Close()
+			t.Fatalf("expected second IP connection to be rejected by First-IP Lock")
+		}
+		_ = cWrongIP.Close()
+	}
+	mgr.CloseSession("r-lock")
+
+	// 3. Verify TTL expiry closes the listener and removes session.
+	ttlInfo, err := mgr.openSessionWithDuration("r-ttl", "u1", "100.96.0.17", 120*time.Millisecond)
+	if err != nil {
+		t.Fatalf("openSessionWithDuration r-ttl: %v", err)
+	}
+	time.Sleep(260 * time.Millisecond)
+	if _, ok := mgr.GetSession("r-ttl"); ok {
+		t.Fatalf("expected r-ttl session to be closed after TTL expiry")
+	}
+	if connAfterTTL, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", ttlInfo.Port), 300*time.Millisecond); dialErr == nil {
+		_ = connAfterTTL.Close()
+		t.Fatalf("expected listener on port %d to be closed after TTL expiry", ttlInfo.Port)
+	}
+
+	// 4. Concurrent OpenSession stress test: zero port leaks and zero data races under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = mgr.OpenSession("r-race", "u1", "100.96.0.18", 30)
+		}()
+	}
+	wg.Wait()
+
+	mgr.mu.Lock()
+	sessCount := len(mgr.sessions)
+	portCount := len(mgr.usedPort)
+	mgr.mu.Unlock()
+	if sessCount != 1 || portCount != 1 {
+		t.Fatalf("expected exactly 1 session and 1 usedPort after concurrent OpenSession, got sessions=%d ports=%d", sessCount, portCount)
+	}
+
+	mgr.CloseAll()
+	mgr.mu.Lock()
+	afterSess := len(mgr.sessions)
+	afterPorts := len(mgr.usedPort)
+	mgr.mu.Unlock()
+	if afterSess != 0 || afterPorts != 0 {
+		t.Fatalf("expected 0 sessions and 0 usedPorts after CloseAll, got sessions=%d ports=%d", afterSess, afterPorts)
 	}
 }

@@ -251,8 +251,12 @@ class CloudAuthSessionViewModel(
         )
     }
 
+    private fun isVerifiedAdminSession(session: UserSession? = currentUser.value): Boolean {
+        return isVerifiedCloudSession(session) && AdminAuthPolicy.isAdmin(session?.email)
+    }
+
     val isAdmin: StateFlow<Boolean> = currentUser.map { user ->
-        isVerifiedCloudSession(user) && AdminAuthPolicy.isAdmin(user?.email)
+        isVerifiedAdminSession(user)
     }.stateIn(workScope, SharingStarted.WhileSubscribed(5000), false)
 
     private val _platformUserStats = MutableStateFlow(PlatformUserStats())
@@ -404,23 +408,32 @@ class CloudAuthSessionViewModel(
                     workScope.launch {
                         val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
                             .getOrDefault(SubscriptionTier.FREE)
+                        val sessionUser = currentUser.value
+                        val verifiedAdmin = isVerifiedAdminSession(sessionUser)
                         val shouldEnforceBinding = parsedTier.isPaidTier &&
                             (isActive ?: true) &&
-                            !AdminAuthPolicy.isAdmin(currentUser.value?.email)
+                            !verifiedAdmin
                         if (shouldEnforceBinding) {
                             val decision = syncManager.registerOrVerifyDeviceBinding(
                                 uid = cleanUid,
                                 deviceId = licenseManager.hardwareDeviceId,
                                 deviceModel = AnalyticsTracker.resolveDeviceModel(),
-                                userEmail = currentUser.value?.email
+                                userEmail = if (verifiedAdmin) sessionUser?.email else null
                             )
-                            if (decision is com.example.domain.subscription.DeviceBindingDecision.Blocked) {
-                                _deviceLockConflict.value = decision.conflict
-                                if (licenseManager.subscriptionStatus.value.isPro) {
-                                    licenseManager.deactivateLicense()
+                            when (decision) {
+                                is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                                    _deviceLockConflict.value = decision.conflict
+                                    if (licenseManager.subscriptionStatus.value.isPro) {
+                                        licenseManager.deactivateLicense()
+                                    }
+                                    sharedUserMessage.emit(decision.conflict.messageArabic)
+                                    return@launch
                                 }
-                                sharedUserMessage.emit(decision.conflict.messageArabic)
-                                return@launch
+                                is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                                    sharedUserMessage.emit(decision.messageArabic)
+                                    return@launch
+                                }
+                                else -> Unit
                             }
                         }
                         _deviceLockConflict.value = null
@@ -448,28 +461,47 @@ class CloudAuthSessionViewModel(
                 .collection("subscription")
                 .document("device_binding")
                 .addSnapshotListener { snapshot, error ->
-                    if (error != null || snapshot == null || !snapshot.exists()) return@addSnapshotListener
-                    val email = currentUser.value?.email
-                    if (AdminAuthPolicy.isAdmin(email)) {
+                    if (error != null || snapshot == null) return@addSnapshotListener
+                    val sessionUser = currentUser.value
+                    val verifiedAdmin = isVerifiedAdminSession(sessionUser)
+                    if (verifiedAdmin) {
                         _deviceLockConflict.value = null
+                        return@addSnapshotListener
+                    }
+                    if (!snapshot.exists()) {
+                        // Document deleted by Admin Reset -> unlock and re-sync immediately.
+                        val wasBlocked = _deviceLockConflict.value != null
+                        _deviceLockConflict.value = null
+                        if (wasBlocked || !licenseManager.subscriptionStatus.value.isPro) {
+                            syncSubscriptionFromCloud(silentIfFree = true)
+                        }
                         return@addSnapshotListener
                     }
                     val binding = syncManager.parseSubscriptionDeviceBinding(snapshot.data)
                     val decision = com.example.domain.subscription.DeviceBindingPolicy.evaluate(
                         binding = binding,
                         currentDeviceId = licenseManager.hardwareDeviceId,
-                        userEmail = email
+                        userEmail = null
                     )
-                    if (decision is com.example.domain.subscription.DeviceBindingDecision.Blocked) {
-                        _deviceLockConflict.value = decision.conflict
-                        if (licenseManager.subscriptionStatus.value.isPro) {
-                            licenseManager.deactivateLicense()
-                            workScope.launch {
-                                sharedUserMessage.emit(decision.conflict.messageArabic)
+                    when (decision) {
+                        is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                            _deviceLockConflict.value = decision.conflict
+                            if (licenseManager.subscriptionStatus.value.isPro) {
+                                licenseManager.deactivateLicense()
+                                workScope.launch {
+                                    sharedUserMessage.emit(decision.conflict.messageArabic)
+                                }
                             }
                         }
-                    } else if (decision == com.example.domain.subscription.DeviceBindingDecision.Allowed) {
-                        _deviceLockConflict.value = null
+                        com.example.domain.subscription.DeviceBindingDecision.NeedsInitialOrSlotBind -> {
+                            // Admin cleared boundDeviceIds or raised maxDevices -> re-sync to bind slot immediately.
+                            _deviceLockConflict.value = null
+                            syncSubscriptionFromCloud(silentIfFree = true)
+                        }
+                        com.example.domain.subscription.DeviceBindingDecision.Allowed -> {
+                            _deviceLockConflict.value = null
+                        }
+                        is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> Unit
                     }
                 }
         }.onFailure {
@@ -826,13 +858,40 @@ class CloudAuthSessionViewModel(
         rawCode: String,
         onResult: (Result<SubscriptionStatus>) -> Unit
     ) {
-        val uid = currentUser.value?.uid?.trim().orEmpty()
+        val sessionUser = currentUser.value
+        val uid = sessionUser?.uid?.trim().orEmpty()
         if (uid.isBlank()) {
             onResult(Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب Google أولاً لتفعيل كود الوكيل.")))
             return
         }
         workScope.launch {
             val deviceId = licenseManager.hardwareDeviceId
+            val verifiedAdmin = isVerifiedAdminSession(sessionUser)
+            if (!verifiedAdmin) {
+                val bindingDecision = syncManager.registerOrVerifyDeviceBinding(
+                    uid = uid,
+                    deviceId = deviceId,
+                    deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                    userEmail = null
+                )
+                when (bindingDecision) {
+                    is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                        _deviceLockConflict.value = bindingDecision.conflict
+                        if (licenseManager.subscriptionStatus.value.isPro) {
+                            licenseManager.deactivateLicense()
+                        }
+                        sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                        onResult(Result.failure(IllegalStateException(bindingDecision.conflict.messageArabic)))
+                        return@launch
+                    }
+                    is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                        sharedUserMessage.emit(bindingDecision.messageArabic)
+                        onResult(Result.failure(IllegalStateException(bindingDecision.messageArabic)))
+                        return@launch
+                    }
+                    else -> _deviceLockConflict.value = null
+                }
+            }
             val redeemRes = appResellerRepository.redeemActivationVoucher(
                 rawCode = rawCode,
                 userUid = uid,
@@ -1343,6 +1402,11 @@ class CloudAuthSessionViewModel(
         _adminTrainingSubmissions.value = emptyList()
         _adminKnowledgeRules.value = emptyList()
         _deviceLockConflict.value = null
+        syncManager.clearVerifiedDeviceBindingCache()
+        runCatching {
+            com.example.data.network.RouterProfilesRepository.getInstance(getApplication())
+                .clearEphemeralSessionCreds()
+        }
     }
 
     /**
@@ -1831,23 +1895,34 @@ class CloudAuthSessionViewModel(
                     val isActive = data["isActive"] as? Boolean
                     val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
                         .getOrDefault(SubscriptionTier.FREE)
-                    if (parsedTier.isPaidTier && (isActive ?: true) && !AdminAuthPolicy.isAdmin(user.email)) {
+                    val verifiedAdmin = isVerifiedAdminSession(user)
+                    if (parsedTier.isPaidTier && (isActive ?: true) && !verifiedAdmin) {
                         val bindingDecision = syncManager.registerOrVerifyDeviceBinding(
                             uid = user.uid,
                             deviceId = licenseManager.hardwareDeviceId,
                             deviceModel = AnalyticsTracker.resolveDeviceModel(),
-                            userEmail = user.email
+                            userEmail = null
                         )
-                        if (bindingDecision is com.example.domain.subscription.DeviceBindingDecision.Blocked) {
-                            _deviceLockConflict.value = bindingDecision.conflict
-                            if (licenseManager.subscriptionStatus.value.isPro) {
-                                licenseManager.deactivateLicense()
+                        when (bindingDecision) {
+                            is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                                _deviceLockConflict.value = bindingDecision.conflict
+                                if (licenseManager.subscriptionStatus.value.isPro) {
+                                    licenseManager.deactivateLicense()
+                                }
+                                if (!silentIfFree) {
+                                    sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                                }
+                                onComplete(false, bindingDecision.conflict.messageArabic)
+                                return@launch
                             }
-                            if (!silentIfFree) {
-                                sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                            is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                                if (!silentIfFree) {
+                                    sharedUserMessage.emit(bindingDecision.messageArabic)
+                                }
+                                onComplete(false, bindingDecision.messageArabic)
+                                return@launch
                             }
-                            onComplete(false, bindingDecision.conflict.messageArabic)
-                            return@launch
+                            else -> Unit
                         }
                     }
                     _deviceLockConflict.value = null
@@ -1880,6 +1955,36 @@ class CloudAuthSessionViewModel(
                     expiryMs > now
                 }
                 if (validVoucher != null) {
+                    val verifiedAdmin = isVerifiedAdminSession(user)
+                    if (!verifiedAdmin) {
+                        val bindingDecision = syncManager.registerOrVerifyDeviceBinding(
+                            uid = user.uid,
+                            deviceId = licenseManager.hardwareDeviceId,
+                            deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                            userEmail = null
+                        )
+                        when (bindingDecision) {
+                            is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                                _deviceLockConflict.value = bindingDecision.conflict
+                                if (licenseManager.subscriptionStatus.value.isPro) {
+                                    licenseManager.deactivateLicense()
+                                }
+                                if (!silentIfFree) {
+                                    sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                                }
+                                onComplete(false, bindingDecision.conflict.messageArabic)
+                                return@launch
+                            }
+                            is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                                if (!silentIfFree) {
+                                    sharedUserMessage.emit(bindingDecision.messageArabic)
+                                }
+                                onComplete(false, bindingDecision.messageArabic)
+                                return@launch
+                            }
+                            else -> _deviceLockConflict.value = null
+                        }
+                    }
                     val recovered = licenseManager.activateFromResellerVoucher(validVoucher)
                     if (recovered.isSuccess) {
                         val updated = recovered.getOrThrow()

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,4 +269,53 @@ func TestChecker_DeviceBindingAndOwnerOnlyBypass(t *testing.T) {
 		t.Fatalf("expected ErrNotFound device_binding to allow legacy subscriber, got %+v", d)
 	}
 }
+
+func TestChecker_OwnerOnlyCacheKeyCannotBeSpoofedAndTransientErrorFailsClosed(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	store := &fakeFirestoreStore{
+		sub: &firestore.SubscriptionDoc{
+			Tier:              "ENTERPRISE",
+			ExpirationEpochMs: now.Add(24 * time.Hour).UnixMilli(),
+			IsActive:          true,
+		},
+		binding: &firestore.DeviceBindingDoc{
+			BoundDeviceIDs: []string{"DEV-A"},
+			MaxDevices:     1,
+		},
+	}
+	checker, err := NewChecker(store, "", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	checker.now = func() time.Time { return now }
+
+	// Populate owner-only cache entry (as used for authorized engineer / support pass)
+	if dOwner := checker.CheckOwnerSubscriptionOnly(context.Background(), "uid-spoof"); !dOwner.Allowed {
+		t.Fatalf("expected CheckOwnerSubscriptionOnly to allow owner, got %+v", dOwner)
+	}
+
+	// Spoofing X-Sam-Device-Id: __OWNER_SUB_ONLY__ MUST NOT bypass device binding lock
+	dSpoof := checker.CheckAccess(context.Background(), "uid-spoof", "owner@isp.com", true, "", "__OWNER_SUB_ONLY__")
+	if dSpoof.Allowed || dSpoof.Source != "DEVICE_MISMATCH" {
+		t.Fatalf("expected __OWNER_SUB_ONLY__ deviceId spoof to be denied with DEVICE_MISMATCH, got %+v", dSpoof)
+	}
+
+	// Transient Firestore error MUST fail closed (Allowed == false) with short 10s negative cache
+	checker.Invalidate("uid-spoof")
+	store.bindErr = errors.New("firestore 503 unavailable")
+	dErr := checker.CheckAccess(context.Background(), "uid-spoof", "owner@isp.com", true, "", "DEV-A")
+	if dErr.Allowed || dErr.Source != "DEVICE_BINDING_ERROR" {
+		t.Fatalf("expected transient Firestore error to fail closed with DEVICE_BINDING_ERROR, got %+v", dErr)
+	}
+
+	// After 11s (> 10s transient negative cache TTL), ErrNotFound allows legacy user gracefully
+	now = now.Add(11 * time.Second)
+	store.bindErr = firestore.ErrNotFound
+	store.binding = nil
+	dRecovered := checker.CheckAccess(context.Background(), "uid-spoof", "owner@isp.com", true, "", "DEV-A")
+	if !dRecovered.Allowed {
+		t.Fatalf("expected ErrNotFound after transient error expiry to allow gracefully, got %+v", dRecovered)
+	}
+}
+
 

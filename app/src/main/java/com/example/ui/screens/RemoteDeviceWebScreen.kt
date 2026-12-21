@@ -320,7 +320,8 @@ fun RemoteDeviceWebScreen(
                             targetHost = request.targetIp,
                             targetPort = request.targetPort,
                             tlsUnwrapLan = request.useHttpsOnLan,
-                            routerTlsCertSha256 = request.mainRouterProfile.routerTlsCertSha256.trim()
+                            routerTlsCertSha256 = request.mainRouterProfile.routerTlsCertSha256.trim(),
+                            supportPass = request.mainRouterProfile.cloudSupportPass.trim()
                         ),
                         authProvider = authProvider,
                         connectTimeoutMs = connectTimeoutMs,

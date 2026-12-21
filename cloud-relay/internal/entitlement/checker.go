@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	dayMs            = int64(24 * time.Hour / time.Millisecond)
-	offlineGraceDays = int64(7)
-	negativeCacheTTL = 30 * time.Second
+	dayMs                  = int64(24 * time.Hour / time.Millisecond)
+	offlineGraceDays       = int64(7)
+	negativeCacheTTL       = 30 * time.Second
+	transientErrorCacheTTL = 10 * time.Second
+	maxCacheEntries        = 4096
 )
 
 // adminEmailSHA256 matches AdminAuthPolicy.ADMIN_EMAIL_SHA256 in the Android app.
@@ -90,15 +92,21 @@ func NewChecker(store firestore.Store, rsaPublicKeyBase64 string, cacheTTL time.
 	}, nil
 }
 
-func cacheKeyFor(uid, deviceID string) string {
-	return strings.TrimSpace(uid) + "|" + strings.ToUpper(strings.TrimSpace(deviceID))
+func boundCacheKey(uid, deviceID string) string {
+	return "bound|" + strings.TrimSpace(uid) + "|" + strings.ToUpper(strings.TrimSpace(deviceID))
+}
+
+func ownerOnlyCacheKey(uid string) string {
+	return "owner_only|" + strings.TrimSpace(uid)
 }
 
 func (c *Checker) Invalidate(uid string) {
-	prefix := strings.TrimSpace(uid) + "|"
+	clean := strings.TrimSpace(uid)
+	boundPrefix := "bound|" + clean + "|"
+	ownerKey := ownerOnlyCacheKey(clean)
 	c.mu.Lock()
 	for k := range c.cache {
-		if strings.HasPrefix(k, prefix) || k == strings.TrimSpace(uid) {
+		if strings.HasPrefix(k, boundPrefix) || k == ownerKey {
 			delete(c.cache, k)
 		}
 	}
@@ -157,13 +165,14 @@ func (c *Checker) checkInternal(
 		}
 	}
 
-	// 3. Check 5-minute positive / 30s negative in-memory cache (keyed by uid|UPPER(deviceID))
+	// 3. Check 5-minute positive / 30s negative in-memory cache with disjoint prefixes
+	// so X-Sam-Device-Id can never collide with CheckOwnerSubscriptionOnly entries.
 	cKey := ""
 	if cleanUID != "" {
 		if enforceDeviceBinding {
-			cKey = cacheKeyFor(cleanUID, cleanDeviceID)
+			cKey = boundCacheKey(cleanUID, cleanDeviceID)
 		} else {
-			cKey = cacheKeyFor(cleanUID, "__OWNER_SUB_ONLY__")
+			cKey = ownerOnlyCacheKey(cleanUID)
 		}
 		c.mu.RLock()
 		entry, ok := c.cache[cKey]
@@ -192,8 +201,8 @@ func (c *Checker) checkInternal(
 		}
 		if sub.ExpirationEpochMs <= 0 || nowMs <= graceLimitMs {
 			if enforceDeviceBinding {
-				if devDec, blocked := c.checkDeviceBinding(ctx, cleanUID, cleanDeviceID, nowTime); blocked {
-					c.putCache(cKey, devDec, negativeCacheTTL, nowTime)
+				if devDec, ttl, blocked := c.checkDeviceBinding(ctx, cleanUID, cleanDeviceID, nowTime); blocked {
+					c.putCache(cKey, devDec, ttl, nowTime)
 					return devDec
 				}
 			}
@@ -222,8 +231,8 @@ func (c *Checker) checkInternal(
 			expiryMs := v.UsedAtEpochMs + (months * 30 * dayMs) + (offlineGraceDays * dayMs)
 			if nowMs <= expiryMs {
 				if enforceDeviceBinding {
-					if devDec, blocked := c.checkDeviceBinding(ctx, cleanUID, cleanDeviceID, nowTime); blocked {
-						c.putCache(cKey, devDec, negativeCacheTTL, nowTime)
+					if devDec, ttl, blocked := c.checkDeviceBinding(ctx, cleanUID, cleanDeviceID, nowTime); blocked {
+						c.putCache(cKey, devDec, ttl, nowTime)
 						return devDec
 					}
 				}
@@ -256,17 +265,27 @@ func (c *Checker) checkInternal(
 	return denied
 }
 
-func (c *Checker) checkDeviceBinding(ctx context.Context, cleanUID, cleanUpperDeviceID string, nowTime time.Time) (Decision, bool) {
+func (c *Checker) checkDeviceBinding(ctx context.Context, cleanUID, cleanUpperDeviceID string, nowTime time.Time) (Decision, time.Duration, bool) {
 	if c.store == nil {
-		return Decision{}, false
+		return Decision{}, 0, false
 	}
 	binding, err := c.store.GetDeviceBinding(ctx, cleanUID)
-	if err != nil || binding == nil {
-		// Backward-compatible grace: users without a device_binding doc yet remain allowed
-		return Decision{}, false
+	if err != nil {
+		if errors.Is(err, firestore.ErrNotFound) {
+			// Backward-compatible grace: users without a device_binding doc yet remain allowed.
+			return Decision{}, 0, false
+		}
+		// Fail closed on transient/infrastructure Firestore errors with a short negative cache.
+		return Decision{
+			Allowed:   false,
+			Tier:      "FREE",
+			Source:    "DEVICE_BINDING_ERROR",
+			Reason:    "تعذر التحقق من قفل الجهاز حالياً؛ حاول مرة أخرى بعد لحظات.",
+			CheckedAt: nowTime,
+		}, transientErrorCacheTTL, true
 	}
-	if len(binding.BoundDeviceIDs) == 0 {
-		return Decision{}, false
+	if binding == nil || len(binding.BoundDeviceIDs) == 0 {
+		return Decision{}, 0, false
 	}
 	if cleanUpperDeviceID == "" {
 		return Decision{
@@ -275,11 +294,11 @@ func (c *Checker) checkDeviceBinding(ctx context.Context, cleanUID, cleanUpperDe
 			Source:    "DEVICE_MISMATCH",
 			Reason:    "معرّف الجهاز مفقود؛ هذا الاشتراك مرتبط بجهاز آخر.",
 			CheckedAt: nowTime,
-		}, true
+		}, negativeCacheTTL, true
 	}
 	for _, bound := range binding.BoundDeviceIDs {
 		if strings.EqualFold(strings.TrimSpace(bound), cleanUpperDeviceID) {
-			return Decision{}, false
+			return Decision{}, 0, false
 		}
 	}
 	return Decision{
@@ -288,7 +307,7 @@ func (c *Checker) checkDeviceBinding(ctx context.Context, cleanUID, cleanUpperDe
 		Source:    "DEVICE_MISMATCH",
 		Reason:    "هذا الاشتراك مرتبط بجهاز آخر. افتح شاشة الاشتراك لنقل الاشتراك إلى هذا الجهاز.",
 		CheckedAt: nowTime,
-	}, true
+	}, negativeCacheTTL, true
 }
 
 func (c *Checker) putCache(key string, dec Decision, ttl time.Duration, now time.Time) {
@@ -296,6 +315,23 @@ func (c *Checker) putCache(key string, dec Decision, ttl time.Duration, now time
 		return
 	}
 	c.mu.Lock()
+	if len(c.cache) >= maxCacheEntries {
+		for k, entry := range c.cache {
+			if !now.Before(entry.expiresAt) {
+				delete(c.cache, k)
+			}
+		}
+		if len(c.cache) >= maxCacheEntries {
+			toDelete := len(c.cache) - (maxCacheEntries / 2)
+			for k := range c.cache {
+				delete(c.cache, k)
+				toDelete--
+				if toDelete <= 0 {
+					break
+				}
+			}
+		}
+	}
 	c.cache[key] = cacheEntry{
 		decision:  dec,
 		expiresAt: now.Add(ttl),

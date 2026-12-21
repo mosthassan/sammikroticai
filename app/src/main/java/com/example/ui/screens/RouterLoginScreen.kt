@@ -582,12 +582,6 @@ fun RouterLoginScreen(
                         selectedProfileId = selectedProfileId,
                         onSelectProfile = { selectedProfileId = it },
                         onQuickConnect = { profile, connectMode ->
-                            if (connectMode == RouterConnectMode.CLOUD_ONLY &&
-                                !com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()
-                            ) {
-                                cloudUpgradeDialogMessage = com.example.domain.subscription.SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
-                                return@SavedRoutersTabContent
-                            }
                             authJob?.cancel()
                             authJob = scope.launch {
                                 try {
@@ -633,34 +627,31 @@ fun RouterLoginScreen(
                                 isRefreshingAll = true
                                 try {
                                     val provisioner = RemoteAccessProvisioner.createDefault(context)
-                                    val hasRemoteLicense = com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()
                                     for (p in profiles) {
                                         val res = when (p.linkMode) {
                                             RouterLinkMode.CLOUD_ONLY -> {
-                                                if (!hasRemoteLicense) {
-                                                    ConnectionTestResult(false, 0L, "")
-                                                } else {
-                                                    val status = provisioner.verifyCloudStatus(
-                                                        routerId = p.cloudRouterId,
-                                                        relayEndpoint = p.cloudRelayEndpoint,
-                                                        probePort = p.apiPort
-                                                    )
-                                                    ConnectionTestResult(
-                                                        success = status.isOnline,
-                                                        latencyMs = status.latencyMs ?: 0L,
-                                                        message = status.errorMessage ?: ""
-                                                    )
-                                                }
+                                                val status = provisioner.verifyCloudStatus(
+                                                    routerId = p.cloudRouterId,
+                                                    relayEndpoint = p.cloudRelayEndpoint,
+                                                    probePort = p.apiPort,
+                                                    supportPass = p.cloudSupportPass.trim()
+                                                )
+                                                ConnectionTestResult(
+                                                    success = status.isOnline,
+                                                    latencyMs = status.latencyMs ?: 0L,
+                                                    message = status.errorMessage ?: ""
+                                                )
                                             }
                                             RouterLinkMode.DUAL -> {
                                                 val lanRes = repository.testConnection(p.effectiveLanHost, p.apiPort)
-                                                if (lanRes.success || !hasRemoteLicense) {
+                                                if (lanRes.success) {
                                                     lanRes
                                                 } else {
                                                     val status = provisioner.verifyCloudStatus(
                                                         routerId = p.cloudRouterId,
                                                         relayEndpoint = p.cloudRelayEndpoint,
-                                                        probePort = p.apiPort
+                                                        probePort = p.apiPort,
+                                                        supportPass = p.cloudSupportPass.trim()
                                                     )
                                                     ConnectionTestResult(
                                                         success = status.isOnline,
@@ -837,20 +828,6 @@ fun RouterLoginScreen(
                                 val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
                                 if (connectionType == RouterConnectionType.CLOUD) {
                                     val cleanSupportPass = cloudSupportPassInput.trim()
-                                    if (cleanSupportPass.isBlank() &&
-                                        !com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()
-                                    ) {
-                                        val msg = com.example.domain.subscription.SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
-                                        cloudUpgradeDialogMessage = msg
-                                        connectionTestResult = ConnectionTestResult(
-                                            success = false,
-                                            latencyMs = 0L,
-                                            message = msg,
-                                            errorCode = "402"
-                                        )
-                                        isTestingConnection = false
-                                        return@launch
-                                    }
                                     val provisioner = RemoteAccessProvisioner.createDefault(context)
                                     val status = provisioner.verifyCloudStatus(
                                         routerId = hostInput.trim(),

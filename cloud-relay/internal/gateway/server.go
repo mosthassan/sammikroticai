@@ -91,8 +91,22 @@ func (s *Server) CloseAllTunnels() {
 	}
 	s.sessMu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, c := range conns {
-		_ = c.WriteClose(1001, "server_shutdown")
+		wg.Add(1)
+		go func(conn *ws.Conn) {
+			defer wg.Done()
+			_ = conn.WriteCloseWithTimeout(1001, "server_shutdown", 2*time.Second)
+		}(c)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2500 * time.Millisecond):
 	}
 	if s.deps.Winbox != nil {
 		s.deps.Winbox.CloseAll()
@@ -109,7 +123,9 @@ func (s *Server) closeWsSessionsMatching(pred func(wsSessionMeta) bool, reason s
 	}
 	s.sessMu.Unlock()
 	for _, c := range targets {
-		_ = c.WriteClose(1008, reason)
+		go func(conn *ws.Conn) {
+			_ = conn.WriteCloseWithTimeout(1008, reason, 2*time.Second)
+		}(c)
 	}
 }
 
@@ -170,6 +186,8 @@ func (s *Server) authenticateAndCheckSubscription(w http.ResponseWriter, r *http
 		statusCode := http.StatusPaymentRequired
 		if dec.Source == "DEVICE_MISMATCH" {
 			statusCode = http.StatusForbidden
+		} else if dec.Source == "DEVICE_BINDING_ERROR" {
+			statusCode = http.StatusServiceUnavailable
 		}
 		writeJSONError(w, statusCode, dec.Reason)
 		return user, dec, false
@@ -198,6 +216,8 @@ func (s *Server) authorizeRouterAccess(
 			statusCode := http.StatusPaymentRequired
 			if dec.Source == "DEVICE_MISMATCH" {
 				statusCode = http.StatusForbidden
+			} else if dec.Source == "DEVICE_BINDING_ERROR" {
+				statusCode = http.StatusServiceUnavailable
 			}
 			writeJSONError(w, statusCode, dec.Reason)
 			return registry.RouterRecord{}, "", false
@@ -205,11 +225,8 @@ func (s *Server) authorizeRouterAccess(
 		return rec, "OWNER", true
 	}
 
-	// 2. Temporary Support Pass (checks owner's Pro Max without owner's device binding)
+	// 2. Temporary Support Pass (strictly via X-Sam-Support-Pass header; never query string)
 	supportPass := strings.TrimSpace(r.Header.Get("X-Sam-Support-Pass"))
-	if supportPass == "" {
-		supportPass = strings.TrimSpace(r.URL.Query().Get("supportPass"))
-	}
 	if supportPass != "" {
 		if !registry.VerifySupportPass(rec, supportPass, time.Now().UnixMilli()) {
 			writeJSONError(w, http.StatusForbidden, "كود تصريح الدعم الفني غير صالح أو منتهي الصلاحية.")
@@ -260,6 +277,10 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Protocol = strings.ToUpper(strings.TrimSpace(req.Protocol))
+	if req.Protocol == "" {
+		req.Protocol = registry.ProtocolWireGuard
+	}
 	if req.Protocol == registry.ProtocolWireGuard {
 		pubKey := strings.TrimSpace(s.deps.Config.WGServerPublicKey)
 		if pubKey == "" || pubKey == "REPLACE_WITH_WG_PUBLIC_KEY" {
@@ -439,6 +460,10 @@ func (s *Server) handleCreateSupportPass(w http.ResponseWriter, r *http.Request,
 		}
 		return
 	}
+	// Close any active sessions opened with a previous support pass immediately on rotation.
+	s.closeWsSessionsMatching(func(m wsSessionMeta) bool {
+		return m.routerID == routerID && m.accessRole == "SUPPORT_PASS"
+	}, "support_pass_rotated")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"routerId":         routerID,
 		"code":             code,
@@ -673,6 +698,8 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.releaseSessionSlot(user.UID)
 
+	supportPass := strings.TrimSpace(r.Header.Get("X-Sam-Support-Pass"))
+
 	dialCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	targetConn, dialErr := s.deps.DialTarget(dialCtx, rec, targetHost, targetPort, tlsUnwrapLan, certSha256)
 	cancel()
@@ -682,6 +709,14 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 			statusCode = http.StatusGatewayTimeout
 		}
 		writeJSONError(w, statusCode, fmt.Sprintf("tunnel target unreachable: %v", dialErr))
+		return
+	}
+
+	// Re-verify router/pass/engineer authorization after DialTarget to close the TOCTOU window.
+	expiresAtMs, stillAuthorized := s.reverifyTunnelAuthorization(routerID, accessRole, user, supportPass)
+	if !stillAuthorized {
+		_ = targetConn.Close()
+		writeJSONError(w, http.StatusForbidden, "انتهت صلاحية الوصول إلى الراوتر أو تم إلغاؤها.")
 		return
 	}
 
@@ -704,13 +739,57 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		s.trackWsConn(wsConn, meta, false)
 	}()
 
+	// Re-check once after registering the WS session so concurrent revocations cannot slip through.
+	if latestExp, okAfterTrack := s.reverifyTunnelAuthorization(routerID, accessRole, user, supportPass); !okAfterTrack {
+		_ = wsConn.WriteCloseWithTimeout(1008, "access_revoked", 2*time.Second)
+		_ = targetConn.Close()
+		return
+	} else if accessRole == "SUPPORT_PASS" && latestExp > 0 {
+		expiresAtMs = latestExp
+	}
+
+	pipeCtx := r.Context()
+	var pipeCancel context.CancelFunc
+	if accessRole == "SUPPORT_PASS" && expiresAtMs > 0 {
+		pipeCtx, pipeCancel = context.WithDeadline(r.Context(), time.UnixMilli(expiresAtMs))
+		defer pipeCancel()
+	}
+
 	_ = tunnel.PipeBidirectional(
-		r.Context(),
+		pipeCtx,
 		wsConn,
 		targetConn,
 		s.deps.Config.IdleTimeout,
 		s.deps.Config.SessionMaxKbps,
 	)
+}
+
+func (s *Server) reverifyTunnelAuthorization(
+	routerID string,
+	accessRole string,
+	user auth.VerifiedUser,
+	supportPass string,
+) (int64, bool) {
+	latestRec, err := s.deps.Registry.GetByID(routerID)
+	if err != nil {
+		return 0, false
+	}
+	switch accessRole {
+	case "OWNER":
+		return 0, latestRec.OwnerUID == user.UID
+	case "SUPPORT_PASS":
+		if !registry.VerifySupportPass(latestRec, supportPass, time.Now().UnixMilli()) {
+			return 0, false
+		}
+		if latestRec.ActiveSupportPass == nil {
+			return 0, false
+		}
+		return latestRec.ActiveSupportPass.ExpiresAtEpochMs, true
+	case "ENGINEER_EMAIL":
+		return 0, registry.IsAuthorizedEngineer(latestRec, user.Email, user.EmailVerified)
+	default:
+		return 0, false
+	}
 }
 
 func (s *Server) acquireSessionSlot(uid string) bool {

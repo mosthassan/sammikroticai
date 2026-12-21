@@ -503,7 +503,13 @@ class RouterProfilesRepository(context: Context) {
     private val appContext: Context = context.applicationContext ?: context
     private val profilesFile = File(appContext.filesDir, "router_connection_profiles.json")
     private val prefs = appContext.getSharedPreferences("sammikrotik_router_profiles_prefs", Context.MODE_PRIVATE)
+    private data class EphemeralSessionCreds(
+        val password: String? = null,
+        val cloudSupportPass: String = ""
+    )
+
     private val preservedEncryptedPasswords = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val ephemeralSessionCreds = java.util.concurrent.ConcurrentHashMap<String, EphemeralSessionCreds>()
 
     private val _profiles = MutableStateFlow<List<RouterConnectionProfile>>(loadProfiles())
     val profiles: StateFlow<List<RouterConnectionProfile>> = _profiles.asStateFlow()
@@ -513,6 +519,71 @@ class RouterProfilesRepository(context: Context) {
     )
     val activeProfile: StateFlow<RouterConnectionProfile?> = _activeProfile.asStateFlow()
 
+    private fun applyEphemeralCreds(profile: RouterConnectionProfile?): RouterConnectionProfile? {
+        if (profile == null) return null
+        val creds = ephemeralSessionCreds[profile.id] ?: return profile
+        val effectivePassword = if (!profile.isRememberPassword && !creds.password.isNullOrEmpty()) {
+            creds.password
+        } else {
+            profile.password
+        }
+        val effectiveSupportPass = creds.cloudSupportPass.ifBlank { profile.cloudSupportPass }
+        return profile.copy(
+            password = effectivePassword,
+            cloudSupportPass = effectiveSupportPass
+        )
+    }
+
+    /**
+     * Stores transient session-only credentials (temporary support pass and/or non-remembered password)
+     * strictly in memory for the active router session. Never persisted to disk or backups.
+     */
+    fun setEphemeralSessionCreds(
+        profileId: String,
+        sessionPassword: String?,
+        cloudSupportPass: String?,
+        clearOthers: Boolean = true
+    ) {
+        val cleanId = profileId.trim()
+        if (cleanId.isBlank()) return
+        if (clearOthers) {
+            ephemeralSessionCreds.keys.removeAll { it != cleanId }
+        }
+        val cleanSupport = cloudSupportPass.orEmpty().trim()
+        val cleanPass = sessionPassword?.takeIf { it.isNotEmpty() }
+        if (cleanPass == null && cleanSupport.isEmpty()) {
+            ephemeralSessionCreds.remove(cleanId)
+        } else {
+            ephemeralSessionCreds[cleanId] = EphemeralSessionCreds(
+                password = cleanPass,
+                cloudSupportPass = cleanSupport
+            )
+        }
+        val current = _activeProfile.value
+        if (current != null && current.id == cleanId) {
+            _activeProfile.value = applyEphemeralCreds(current)
+        }
+    }
+
+    /**
+     * Clears transient in-memory session credentials (on logout, disconnect, or router switch).
+     */
+    fun clearEphemeralSessionCreds(profileId: String? = null) {
+        if (profileId.isNullOrBlank()) {
+            ephemeralSessionCreds.clear()
+        } else {
+            ephemeralSessionCreds.remove(profileId.trim())
+        }
+        val current = _activeProfile.value
+        if (current != null && (profileId.isNullOrBlank() || current.id == profileId.trim())) {
+            val stored = _profiles.value.find { it.id == current.id } ?: current
+            _activeProfile.value = stored.copy(
+                password = if (stored.isRememberPassword) stored.password else "",
+                cloudSupportPass = ""
+            )
+        }
+    }
+
     /**
      * Reloads router profiles from disk and decrypts passwords via [RouterCredentialsCryptoHelper].
      * Ensures any external restore or profile update is immediately reflected in memory.
@@ -520,7 +591,9 @@ class RouterProfilesRepository(context: Context) {
     fun reloadFromDisk(): RouterConnectionProfile? {
         val loaded = loadProfiles()
         _profiles.value = loaded
-        val active = loaded.find { it.isActive } ?: loaded.find { it.isDefault } ?: loaded.firstOrNull()
+        val active = applyEphemeralCreds(
+            loaded.find { it.isActive } ?: loaded.find { it.isDefault } ?: loaded.firstOrNull()
+        )
         _activeProfile.value = active
         return active
     }
@@ -530,8 +603,8 @@ class RouterProfilesRepository(context: Context) {
      * password, refreshes from disk once to ensure credentials saved by another screen are loaded.
      */
     fun resolveActiveProfile(): RouterConnectionProfile? {
-        val current = _activeProfile.value
-        if (current != null && current.password.isNotBlank()) {
+        val current = applyEphemeralCreds(_activeProfile.value)
+        if (current != null && (current.password.isNotBlank() || current.cloudSupportPass.isNotBlank())) {
             return current
         }
         val reloaded = reloadFromDisk()
@@ -619,6 +692,7 @@ class RouterProfilesRepository(context: Context) {
         runCatching { if (profilesFile.exists()) profilesFile.delete() }
         runCatching { prefs.edit().clear().commit() }
         preservedEncryptedPasswords.clear()
+        ephemeralSessionCreds.clear()
         _profiles.value = emptyList()
         _activeProfile.value = null
     }
@@ -631,9 +705,13 @@ class RouterProfilesRepository(context: Context) {
         profile: RouterConnectionProfile,
         allowClearCloudConfig: Boolean = false
     ): RouterConnectionProfile = withContext(Dispatchers.IO) {
+        val sanitizedIncoming = profile.copy(
+            password = if (profile.isRememberPassword) profile.password else "",
+            cloudSupportPass = ""
+        )
         val (updatedList, merged) = RouterProfileDeduplicator.upsertAndMerge(
             existingList = _profiles.value,
-            incoming = profile,
+            incoming = sanitizedIncoming,
             allowClearCloudConfig = allowClearCloudConfig
         )
         if (!profile.isRememberPassword || profile.password.isNotBlank()) {
@@ -644,9 +722,9 @@ class RouterProfilesRepository(context: Context) {
         _profiles.value = updatedList
         val currentActive = _activeProfile.value
         when {
-            merged.isActive -> _activeProfile.value = merged
+            merged.isActive -> _activeProfile.value = applyEphemeralCreds(merged)
             currentActive != null && (currentActive.id == merged.id || RouterProfileDeduplicator.areSameRouter(currentActive, merged)) -> {
-                _activeProfile.value = updatedList.find { it.id == merged.id } ?: merged
+                _activeProfile.value = applyEphemeralCreds(updatedList.find { it.id == merged.id } ?: merged)
             }
         }
         runCatching {
@@ -656,16 +734,18 @@ class RouterProfilesRepository(context: Context) {
     }
 
     suspend fun deleteProfile(profileId: String) = withContext(Dispatchers.IO) {
+        ephemeralSessionCreds.remove(profileId)
         val current = _profiles.value.filter { it.id != profileId }
         saveProfilesInternal(current)
         _profiles.value = current
         if (_activeProfile.value?.id == profileId) {
-            _activeProfile.value = current.firstOrNull()
+            _activeProfile.value = applyEphemeralCreds(current.firstOrNull())
         }
         com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
     }
 
     suspend fun setActiveProfile(profileId: String): RouterConnectionProfile? = withContext(Dispatchers.IO) {
+        ephemeralSessionCreds.keys.removeAll { it != profileId }
         val updated = _profiles.value.map { profile ->
             if (profile.id == profileId) {
                 profile.copy(isActive = true, lastConnectedAt = System.currentTimeMillis(), status = DeviceStatus.ONLINE)
@@ -675,7 +755,7 @@ class RouterProfilesRepository(context: Context) {
         }
         saveProfilesInternal(updated)
         _profiles.value = updated
-        val active = updated.find { it.id == profileId }
+        val active = applyEphemeralCreds(updated.find { it.id == profileId })
         _activeProfile.value = active
         com.example.data.sync.AutoCloudBackupCoordinator.markDirty(appContext, "router_profiles")
         active

@@ -1,13 +1,16 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -395,4 +398,200 @@ func TestGateway_SupportPassEngineersDeviceMismatchAndWinbox(t *testing.T) {
 		t.Fatalf("expected 200 winbox close, got %d", wWbClose.Code)
 	}
 }
+
+func dialTestWebSocket(t *testing.T, tsURL, path string, headers map[string]string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	addr := strings.TrimPrefix(tsURL, "http://")
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial ws server %s: %v", addr, err)
+	}
+	var req strings.Builder
+	req.WriteString("GET " + path + " HTTP/1.1\r\n")
+	req.WriteString("Host: " + addr + "\r\n")
+	req.WriteString("Upgrade: websocket\r\n")
+	req.WriteString("Connection: Upgrade\r\n")
+	req.WriteString("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+	req.WriteString("Sec-WebSocket-Version: 13\r\n")
+	for k, v := range headers {
+		req.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
+	}
+	req.WriteString("\r\n")
+	if _, err := conn.Write([]byte(req.String())); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write ws upgrade: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		_ = conn.Close()
+		t.Fatalf("expected 101 Switching Protocols, got %q (err=%v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("read ws headers: %v", err)
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	return conn, br
+}
+
+func waitForWsClosed(t *testing.T, conn net.Conn, br *bufio.Reader, timeout time.Duration) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 256)
+	for {
+		n, err := br.Read(buf)
+		if err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				t.Fatalf("expected WebSocket session to be closed within %v, but timed out", timeout)
+			}
+			return
+		}
+		// Close control frame opcode (0x88) signals server-initiated close.
+		if n >= 2 && (buf[0]&0x0F) == 0x08 {
+			return
+		}
+	}
+}
+
+func TestGateway_SupportPassRotationAutoExpiryAndProtocolNormalization(t *testing.T) {
+	fs := &memoryFirestore{
+		subs: map[string]*firestore.SubscriptionDoc{
+			"owner-ent": {Tier: "ENTERPRISE", ExpirationEpochMs: time.Now().Add(24 * time.Hour).UnixMilli(), IsActive: true},
+		},
+	}
+	verifier := &stubVerifier{
+		users: map[string]auth.VerifiedUser{
+			"tok-owner": {UID: "owner-ent", Email: "owner@isp.com", EmailVerified: true},
+			"tok-tech":  {UID: "tech-1", Email: "tech@isp.com", EmailVerified: true},
+		},
+	}
+	entChecker, err := entitlement.NewChecker(fs, "", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	store, err := registry.NewStore("", "100.96", "100.96.0.1", registry.NoopProvisioner{})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. handlePair must reject empty WGServerPublicKey for "" and lowercase "wireguard"
+	srvNoWG := NewServer(Dependencies{
+		Config: config.Config{
+			PublicRelayEndpoint: "wss://relay.example.com",
+			PublicVPNHost:       "vpn.example.com",
+			WGListenPort:        51820,
+			WGServerPublicKey:   "",
+			TunnelServerIP:      "100.96.0.1",
+			DefaultSocksPort:    1080,
+		},
+		Verifier:    verifier,
+		Entitlement: entChecker,
+		Registry:    store,
+		Firestore:   fs,
+	})
+	for _, payload := range []string{
+		`{"routerId":"rtr_emptyproto","protocol":"","wgPublicKey":"PUB1","routerName":"R1"}`,
+		`{"routerId":"rtr_lowerproto","protocol":"wireguard","wgPublicKey":"PUB1","routerName":"R2"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/pair", bytes.NewBufferString(payload))
+		req.Header.Set("Authorization", "Bearer tok-owner")
+		w := httptest.NewRecorder()
+		srvNoWG.ServeHTTP(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 missing WGServerPublicKey for payload %s, got %d (%s)", payload, w.Code, w.Body.String())
+		}
+	}
+
+	// 2. Live WebSocket server for support pass rotation & automatic TTL expiry tests
+	srv := NewServer(Dependencies{
+		Config: config.Config{
+			PublicRelayEndpoint: "wss://relay.example.com",
+			PublicVPNHost:       "vpn.example.com",
+			WGListenPort:        51820,
+			WGServerPublicKey:   "SRV_PUB_KEY",
+			TunnelServerIP:      "100.96.0.1",
+			DefaultSocksPort:    1080,
+			MaxSessionsPerUser:  5,
+			SessionMaxKbps:      2048,
+			IdleTimeout:         time.Minute,
+		},
+		Verifier:    verifier,
+		Entitlement: entChecker,
+		Registry:    store,
+		Firestore:   fs,
+		DialTarget: func(_ context.Context, _ registry.RouterRecord, _ string, _ int, _ bool, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			t.Cleanup(func() { _ = c2.Close() })
+			return c1, nil
+		},
+	})
+	ts := httptest.NewServer(srv)
+	defer func() {
+		srv.CloseAllTunnels()
+		ts.Close()
+	}()
+
+	// Pair router
+	if _, err := store.PairRouter(context.Background(), registry.PairInput{
+		RouterID:    "rtr_ws_test1",
+		OwnerUID:    "owner-ent",
+		RouterName:  "WS-Main",
+		Protocol:    registry.ProtocolWireGuard,
+		WGPublicKey: "CLIENT_PUB_1",
+	}); err != nil {
+		t.Fatalf("PairRouter: %v", err)
+	}
+
+	// Create support pass P1
+	pass1, _, err := store.SetSupportPass("rtr_ws_test1", "owner-ent", 1)
+	if err != nil {
+		t.Fatalf("SetSupportPass: %v", err)
+	}
+
+	// Query-string ?supportPass= MUST be rejected (header-only enforcement)
+	reqQuery := httptest.NewRequest(http.MethodGet, "/v1/routers/rtr_ws_test1/status?supportPass="+pass1, nil)
+	reqQuery.Header.Set("Authorization", "Bearer tok-tech")
+	wQuery := httptest.NewRecorder()
+	srv.ServeHTTP(wQuery, reqQuery)
+	if wQuery.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when supportPass is supplied via query param, got %d", wQuery.Code)
+	}
+
+	// Open active WS tunnel using P1 in X-Sam-Support-Pass header
+	ws1, br1 := dialTestWebSocket(t, ts.URL, "/v1/tunnel/rtr_ws_test1?targetHost=ROUTER_SELF&targetPort=8728", map[string]string{
+		"Authorization":      "Bearer tok-tech",
+		"X-Sam-Support-Pass": pass1,
+	})
+	defer ws1.Close()
+
+	// Rotate support pass via POST /support-pass -> active WS session MUST close immediately
+	reqRotate := httptest.NewRequest(http.MethodPost, "/v1/routers/rtr_ws_test1/support-pass", bytes.NewBufferString(`{"ttlHours":1}`))
+	reqRotate.Header.Set("Authorization", "Bearer tok-owner")
+	wRotate := httptest.NewRecorder()
+	srv.ServeHTTP(wRotate, reqRotate)
+	if wRotate.Code != http.StatusOK {
+		t.Fatalf("expected 200 pass rotation, got %d (%s)", wRotate.Code, wRotate.Body.String())
+	}
+	waitForWsClosed(t, ws1, br1, 2*time.Second)
+
+	// 3. Short-TTL support pass WS session MUST auto-close when ExpiresAtEpochMs is reached
+	shortPass, _, err := store.SetSupportPassWithTTL("rtr_ws_test1", "owner-ent", 250*time.Millisecond)
+	if err != nil {
+		t.Fatalf("SetSupportPassWithTTL: %v", err)
+	}
+	ws2, br2 := dialTestWebSocket(t, ts.URL, "/v1/tunnel/rtr_ws_test1?targetHost=ROUTER_SELF&targetPort=8728", map[string]string{
+		"Authorization":      "Bearer tok-tech",
+		"X-Sam-Support-Pass": shortPass,
+	})
+	defer ws2.Close()
+
+	waitForWsClosed(t, ws2, br2, 2*time.Second)
+}
+
 

@@ -219,8 +219,15 @@ func (c *Conn) WritePing(data []byte) error {
 }
 
 func (c *Conn) WriteClose(code uint16, reason string) error {
+	return c.WriteCloseWithTimeout(code, reason, 15*time.Second)
+}
+
+func (c *Conn) WriteCloseWithTimeout(code uint16, reason string, timeout time.Duration) error {
 	if c.closed.Swap(true) {
 		return nil
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
 	}
 	reasonBytes := []byte(reason)
 	if len(reasonBytes) > 120 {
@@ -229,7 +236,7 @@ func (c *Conn) WriteClose(code uint16, reason string) error {
 	buf := make([]byte, 2+len(reasonBytes))
 	binary.BigEndian.PutUint16(buf[:2], code)
 	copy(buf[2:], reasonBytes)
-	err := c.writeFrameRaw(OpClose, buf)
+	err := c.writeFrameRawWithTimeout(OpClose, buf, timeout)
 	_ = c.raw.Close()
 	return err
 }
@@ -246,10 +253,17 @@ func (c *Conn) writeFrame(opcode byte, data []byte) error {
 }
 
 func (c *Conn) writeFrameRaw(opcode byte, data []byte) error {
+	return c.writeFrameRawWithTimeout(opcode, data, 15*time.Second)
+}
+
+func (c *Conn) writeFrameRawWithTimeout(opcode byte, data []byte, timeout time.Duration) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	_ = c.raw.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	_ = c.raw.SetWriteDeadline(time.Now().Add(timeout))
 
 	n := len(data)
 	var header [10]byte

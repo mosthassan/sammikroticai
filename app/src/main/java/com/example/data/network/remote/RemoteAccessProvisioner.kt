@@ -231,9 +231,7 @@ class RemoteAccessProvisioner(
             )
         }
 
-        val routerId = sanitizeRouterId(
-            profile.cloudRouterId.trim().ifBlank { generateFreshCloudRouterId() }
-        )
+        val routerId = resolveProvisioningRouterId(profile.cloudRouterId)
         val safeSocksPort = socksPort.takeIf { it in 1024..65535 } ?: DEFAULT_SOCKS_PORT
 
         // Step 1 & 2: Inspect RouterOS version, identity, WireGuard pubkey (v7) & api-ssl SHA-256
@@ -1298,12 +1296,23 @@ class RemoteAccessProvisioner(
             return parsed?.takeIf { it.isNotBlank() } ?: rawBody.trim().take(220)
         }
 
+        fun resolveProvisioningRouterId(existingCloudRouterId: String?): String {
+            val candidate = existingCloudRouterId.orEmpty().trim()
+            val usable = candidate.takeIf {
+                it.isNotBlank() && !it.equals("default-router-1", ignoreCase = true)
+            } ?: generateFreshCloudRouterId()
+            return sanitizeRouterId(usable)
+        }
+
         fun formatCloudTunnelErrorArabic(
             rawError: String?,
             httpCode: Int? = null,
             targetPort: Int = DEFAULT_CLOUD_API_PORT
         ): String {
-            val cleanRaw = rawError.orEmpty().trim()
+            val cleanRaw = rawError.orEmpty()
+                .replace(Regex("[\\r\\n\\t]+"), " ")
+                .trim()
+                .take(260)
             val lower = cleanRaw.lowercase(Locale.ROOT)
             return when {
                 lower.contains("no route to host") ||
@@ -1323,8 +1332,9 @@ class RemoteAccessProvisioner(
                 httpCode == 402 -> cleanRaw.ifBlank {
                     "ميزة ربط الراوتر والدخول عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط (402)."
                 }
-                httpCode == 401 || httpCode == 403 ->
+                httpCode == 401 || httpCode == 403 -> cleanRaw.ifBlank {
                     "رفضت البوابة السحابية المصادقة ($httpCode): تحقق من تسجيل الدخول وصلاحية الحساب."
+                }
                 httpCode == 404 ->
                     "الراوتر غير مسجل أو غير متصل حالياً بالنفق السحابي (404)."
                 httpCode in listOf(502, 503, 504) -> {

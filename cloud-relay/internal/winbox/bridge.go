@@ -2,9 +2,11 @@ package winbox
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"strings"
 	"sync"
@@ -44,7 +46,8 @@ type activeSession struct {
 	listener     net.Listener
 	timer        *time.Timer
 	cancel       context.CancelFunc
-	conns        map[net.Conn]struct{}
+	clientConns  map[net.Conn]struct{}
+	targetConns  map[net.Conn]struct{}
 	closed       bool
 	lastActivity time.Time
 }
@@ -90,23 +93,37 @@ func NewManager(publicHost string, portMin, portMax int, dial DialFunc) *Manager
 }
 
 func (m *Manager) OpenSession(routerID, ownerUID, tunnelIP string, ttlMinutes int) (Session, error) {
+	if ttlMinutes < 15 || ttlMinutes > 180 {
+		return Session{}, ErrInvalidTTL
+	}
+	return m.openSessionWithDuration(routerID, ownerUID, tunnelIP, time.Duration(ttlMinutes)*time.Minute)
+}
+
+func (m *Manager) openSessionWithDuration(routerID, ownerUID, tunnelIP string, ttl time.Duration) (Session, error) {
 	cleanRouter := strings.TrimSpace(routerID)
 	cleanOwner := strings.TrimSpace(ownerUID)
 	cleanIP := strings.TrimSpace(tunnelIP)
 	if cleanRouter == "" || net.ParseIP(cleanIP) == nil {
 		return Session{}, ErrInvalidTarget
 	}
-	if ttlMinutes < 15 || ttlMinutes > 180 {
+	if ttl <= 0 {
 		return Session{}, ErrInvalidTTL
 	}
 
-	// Only one active WinBox session per router at a time.
-	m.CloseSession(cleanRouter)
-
 	m.mu.Lock()
+	prev := m.sessions[cleanRouter]
+
 	var ln net.Listener
 	chosenPort := 0
-	for p := m.portMin; p <= m.portMax; p++ {
+	portRange := m.portMax - m.portMin + 1
+	startOffset := 0
+	if portRange > 1 {
+		if n, err := rand.Int(rand.Reader, big.NewInt(int64(portRange))); err == nil {
+			startOffset = int(n.Int64())
+		}
+	}
+	for i := 0; i < portRange; i++ {
+		p := m.portMin + ((startOffset + i) % portRange)
 		if _, taken := m.usedPort[p]; taken {
 			continue
 		}
@@ -125,7 +142,7 @@ func (m *Manager) OpenSession(routerID, ownerUID, tunnelIP string, ttlMinutes in
 	}
 
 	now := m.now()
-	expiresAt := now.Add(time.Duration(ttlMinutes) * time.Minute)
+	expiresAt := now.Add(ttl)
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &activeSession{
 		info: Session{
@@ -139,19 +156,29 @@ func (m *Manager) OpenSession(routerID, ownerUID, tunnelIP string, ttlMinutes in
 		},
 		listener:     ln,
 		cancel:       cancel,
-		conns:        make(map[net.Conn]struct{}),
+		clientConns:  make(map[net.Conn]struct{}),
+		targetConns:  make(map[net.Conn]struct{}),
 		lastActivity: now,
 	}
-	sess.timer = time.AfterFunc(time.Duration(ttlMinutes)*time.Minute, func() {
-		m.CloseSession(cleanRouter)
+	sess.timer = time.AfterFunc(ttl, func() {
+		m.closeSessionIfMatch(cleanRouter, sess)
 	})
+	if prev != nil {
+		delete(m.usedPort, prev.info.Port)
+	}
 	m.sessions[cleanRouter] = sess
+	// Copy info before starting acceptLoop so LockedClientIP mutation cannot race with return.
+	retInfo := sess.info
 	m.mu.Unlock()
+
+	if prev != nil {
+		prev.closeAll()
+	}
 
 	go m.acceptLoop(ctx, sess)
 	go m.idleWatchLoop(ctx, sess, cleanRouter)
 
-	return sess.info, nil
+	return retInfo, nil
 }
 
 func (m *Manager) GetSession(routerID string) (Session, bool) {
@@ -185,6 +212,21 @@ func (m *Manager) CloseSession(routerID string) bool {
 	return true
 }
 
+func (m *Manager) closeSessionIfMatch(routerID string, target *activeSession) bool {
+	clean := strings.TrimSpace(routerID)
+	m.mu.Lock()
+	sess, ok := m.sessions[clean]
+	if !ok || sess != target {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.sessions, clean)
+	delete(m.usedPort, sess.info.Port)
+	m.mu.Unlock()
+	sess.closeAll()
+	return true
+}
+
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	list := make([]*activeSession, 0, len(m.sessions))
@@ -212,11 +254,15 @@ func (s *activeSession) closeAll() {
 	}
 	s.cancel()
 	ln := s.listener
-	conns := make([]net.Conn, 0, len(s.conns))
-	for c := range s.conns {
+	conns := make([]net.Conn, 0, len(s.clientConns)+len(s.targetConns))
+	for c := range s.clientConns {
 		conns = append(conns, c)
 	}
-	s.conns = make(map[net.Conn]struct{})
+	for c := range s.targetConns {
+		conns = append(conns, c)
+	}
+	s.clientConns = make(map[net.Conn]struct{})
+	s.targetConns = make(map[net.Conn]struct{})
 	s.mu.Unlock()
 
 	if ln != nil {
@@ -244,13 +290,13 @@ func (m *Manager) idleWatchLoop(ctx context.Context, sess *activeSession, router
 		case <-ticker.C:
 			sess.mu.Lock()
 			closed := sess.closed
-			idle := len(sess.conns) == 0 && m.now().Sub(sess.lastActivity) >= m.idleTimeout
+			idle := len(sess.clientConns) == 0 && m.now().Sub(sess.lastActivity) >= m.idleTimeout
 			sess.mu.Unlock()
 			if closed {
 				return
 			}
 			if idle {
-				m.CloseSession(routerID)
+				m.closeSessionIfMatch(routerID, sess)
 				return
 			}
 		}
@@ -288,12 +334,12 @@ func (m *Manager) acceptLoop(ctx context.Context, sess *activeSession) {
 			_ = clientConn.Close()
 			continue
 		}
-		if len(sess.conns) >= MaxConcurrentTCP {
+		if len(sess.clientConns) >= MaxConcurrentTCP {
 			sess.mu.Unlock()
 			_ = clientConn.Close()
 			continue
 		}
-		sess.conns[clientConn] = struct{}{}
+		sess.clientConns[clientConn] = struct{}{}
 		sess.lastActivity = m.now()
 		sess.mu.Unlock()
 
@@ -308,7 +354,7 @@ func (m *Manager) handleClientConn(ctx context.Context, sess *activeSession, cli
 	cancel()
 	if err != nil {
 		sess.mu.Lock()
-		delete(sess.conns, clientConn)
+		delete(sess.clientConns, clientConn)
 		sess.lastActivity = m.now()
 		sess.mu.Unlock()
 		_ = clientConn.Close()
@@ -317,20 +363,20 @@ func (m *Manager) handleClientConn(ctx context.Context, sess *activeSession, cli
 
 	sess.mu.Lock()
 	if sess.closed {
-		delete(sess.conns, clientConn)
+		delete(sess.clientConns, clientConn)
 		sess.mu.Unlock()
 		_ = clientConn.Close()
 		_ = targetConn.Close()
 		return
 	}
-	sess.conns[targetConn] = struct{}{}
+	sess.targetConns[targetConn] = struct{}{}
 	sess.lastActivity = m.now()
 	sess.mu.Unlock()
 
 	defer func() {
 		sess.mu.Lock()
-		delete(sess.conns, clientConn)
-		delete(sess.conns, targetConn)
+		delete(sess.clientConns, clientConn)
+		delete(sess.targetConns, targetConn)
 		sess.lastActivity = m.now()
 		sess.mu.Unlock()
 		_ = clientConn.Close()
@@ -339,17 +385,44 @@ func (m *Manager) handleClientConn(ctx context.Context, sess *activeSession, cli
 
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(targetConn, clientConn)
+		m.copyWithIdleDeadline(targetConn, clientConn, sess)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(clientConn, targetConn)
+		m.copyWithIdleDeadline(clientConn, targetConn, sess)
 		done <- struct{}{}
 	}()
 
 	select {
 	case <-done:
 	case <-ctx.Done():
+	}
+}
+
+func (m *Manager) copyWithIdleDeadline(dst, src net.Conn, sess *activeSession) {
+	buf := make([]byte, 32*1024)
+	for {
+		if m.idleTimeout > 0 {
+			_ = src.SetReadDeadline(m.now().Add(m.idleTimeout))
+		}
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			if m.idleTimeout > 0 {
+				_ = dst.SetWriteDeadline(m.now().Add(m.idleTimeout))
+			}
+			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
+				return
+			}
+			sess.mu.Lock()
+			sess.lastActivity = m.now()
+			sess.mu.Unlock()
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return
+			}
+			return
+		}
 	}
 }
 

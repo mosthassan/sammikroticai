@@ -242,6 +242,12 @@ class RouterMonitoringViewModel(
             // so the home header and switcher reflect the connected router with zero race condition.
             runCatching {
                 val saved = routerProfilesRepository.saveAndMergeProfile(updatedProfile)
+                routerProfilesRepository.setEphemeralSessionCreds(
+                    profileId = saved.id,
+                    sessionPassword = if (!profile.isRememberPassword) profile.password else null,
+                    cloudSupportPass = profile.cloudSupportPass,
+                    clearOthers = true
+                )
                 routerProfilesRepository.setActiveProfile(saved.id)
                 com.example.data.network.remote.MikrotikClientFactory.clearActiveSessionConnectModes(exceptRouterId = saved.id)
                 com.example.data.network.remote.MikrotikClientFactory.setActiveSessionConnectMode(saved.id, connectMode)
@@ -665,6 +671,7 @@ class RouterMonitoringViewModel(
     fun release() {
         stopDiagnosticsAutoRefreshLoop()
         liveTrafficManager.setMonitoringActive(false)
+        routerProfilesRepository.clearEphemeralSessionCreds()
         runCatching {
             ProcessLifecycleOwner.get().lifecycle.removeObserver(trafficLifecycleObserver)
         }

@@ -74,7 +74,8 @@ class TunneledLanHttpTransport(
                         targetHost = targetHost,
                         targetPort = targetPort,
                         tlsUnwrapLan = tlsUnwrapLan,
-                        routerTlsCertSha256 = profile.routerTlsCertSha256.trim()
+                        routerTlsCertSha256 = profile.routerTlsCertSha256.trim(),
+                        supportPass = profile.cloudSupportPass.trim()
                     ),
                     authProvider = authProvider,
                     connectTimeoutMs = connectTimeoutMs,

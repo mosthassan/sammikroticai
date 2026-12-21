@@ -104,39 +104,72 @@ service cloud.firestore {
 
     // - device_binding: Default maxDevices = 1 for both Pro and Pro Max.
     //   Owner can bind initial device and self-transfer once every 30 days (2592000000 ms)
-    //   using authoritative server time (`request.time`). Super Admin has full control.
+    //   from both `boundAt` and `lastTransferAt` using authoritative server time (`request.time`).
+    //   Super Admin has full control.
     match /users/{userId}/subscription/device_binding {
       allow read: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
+      allow delete: if isSystemAdmin();
+
       allow create: if isSystemAdmin() || (
         signedIn()
         && request.auth.uid == userId
-        && request.resource.data.get('maxDevices', 1) == 1
-        && request.resource.data.get('boundDeviceIds', []) is list
-        && request.resource.data.get('boundDeviceIds', []).size() >= 1
-        && request.resource.data.get('boundDeviceIds', []).size() <= 1
-        && !('lastTransferAt' in request.resource.data)
-        && request.resource.data.get('lastTransferAtEpochMs', 0) == 0
+        && request.resource.data.keys().hasOnly([
+          'boundDeviceIds', 'boundDeviceModels', 'maxDevices',
+          'boundAt', 'transferCount', 'updatedAtEpochMs'
+        ])
+        && request.resource.data.maxDevices == 1
+        && request.resource.data.boundDeviceIds is list
+        && request.resource.data.boundDeviceIds.size() == 1
+        && request.resource.data.boundDeviceIds[0] is string
+        && request.resource.data.boundDeviceIds[0].size() >= 6
+        && request.resource.data.boundDeviceIds[0].size() <= 40
+        && request.resource.data.boundDeviceModels is map
+        && request.resource.data.boundAt == request.time
+        && request.resource.data.transferCount == 0
       );
+
       allow update: if isSystemAdmin() || (
         signedIn()
         && request.auth.uid == userId
-        && request.resource.data.get('maxDevices', 1) == resource.data.get('maxDevices', 1)
-        && request.resource.data.get('boundDeviceIds', []) is list
-        && request.resource.data.get('boundDeviceIds', []).size() >= 1
-        && request.resource.data.get('boundDeviceIds', []).size() <= resource.data.get('maxDevices', 1)
+        && request.resource.data.maxDevices == resource.data.maxDevices
+        && request.resource.data.boundDeviceIds is list
+        && request.resource.data.boundDeviceIds.size() >= 1
+        && request.resource.data.boundDeviceIds.size() <= resource.data.maxDevices
+        && request.resource.data.boundDeviceModels is map
         && (
-          // Filling an available slot (e.g., when Admin raised maxDevices to 2)
-          (request.resource.data.get('boundDeviceIds', []).hasAll(resource.data.get('boundDeviceIds', []))
-            && request.resource.data.get('lastTransferAt', null) == resource.data.get('lastTransferAt', null)
-            && request.resource.data.get('lastTransferAtEpochMs', 0) == resource.data.get('lastTransferAtEpochMs', 0))
-          // Self-transfer strictly once per 30 days by server clock (FieldValue.serverTimestamp())
-          || ((!('lastTransferAt' in resource.data)
-                || resource.data.lastTransferAt == null
-                || resource.data.lastTransferAt.toMillis() + 2592000000 <= request.time.toMillis())
-            && request.resource.data.get('lastTransferAt', null) == request.time)
+          // Case A: Filling an empty slot (after Admin Reset or when maxDevices = 2)
+          (
+            resource.data.boundDeviceIds.size() < resource.data.maxDevices
+            && request.resource.data.boundDeviceIds.hasAll(resource.data.boundDeviceIds)
+            && (
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'boundDeviceIds', 'boundDeviceModels', 'updatedAtEpochMs'
+              ])
+              || (
+                resource.data.get('boundAt', null) == null
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                  'boundDeviceIds', 'boundDeviceModels', 'boundAt', 'updatedAtEpochMs'
+                ])
+                && request.resource.data.boundAt == request.time
+              )
+            )
+          )
+          // Case B: Self-transfer strictly after 30 days by server clock from boundAt AND lastTransferAt
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'boundDeviceIds', 'boundDeviceModels', 'lastTransferAt', 'transferCount', 'updatedAtEpochMs'
+            ])
+            && resource.data.get('boundAt', null) != null
+            && resource.data.boundAt.toMillis() + 2592000000 <= request.time.toMillis()
+            && (
+              resource.data.get('lastTransferAt', null) == null
+              || resource.data.lastTransferAt.toMillis() + 2592000000 <= request.time.toMillis()
+            )
+            && request.resource.data.lastTransferAt == request.time
+            && request.resource.data.transferCount == resource.data.get('transferCount', 0) + 1
+          )
         )
       );
-      allow delete: if isSystemAdmin();
     }
 
     // CollectionGroup/Admin read fallback for subscription documents
