@@ -24,8 +24,8 @@ android {
     applicationId = "com.samtecai.sammikrotic"
     minSdk = 26
     targetSdk = 36
-    versionCode = 18
-    versionName = "8.0"
+    versionCode = 20
+    versionName = "9.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

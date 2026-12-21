@@ -260,6 +260,10 @@ fun NetworkHubScreen(
                         onSave = { updated ->
                         scope.launch {
                             networkRepository.saveConfig(updated)
+                            viewModel?.recordActiveUserHeartbeat(
+                                networkNameOverride = updated.networkName,
+                                ownerDisplayNameOverride = updated.ownerName
+                            )
                             val today = com.example.core.time.AppClock.todayEpochDay()
                             viewModel?.addExchangeRate(
                                 currency = CurrencyCode.USD,

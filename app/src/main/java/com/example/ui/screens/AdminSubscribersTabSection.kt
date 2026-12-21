@@ -96,6 +96,8 @@ fun AdminSubscribersTabSection(
     var directorySearchQuery by remember { mutableStateOf("") }
     var isActionBusy by remember { mutableStateOf(false) }
     var pendingSuspendTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingResetDeviceTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingMaxDevicesTarget by remember { mutableStateOf<Triple<String, String, Int>?>(null) }
 
     val proMaxCount = remember(activeSubscribers) {
         activeSubscribers.count { AdminSubscriberPlanFilter.PRO_MAX.matches(it) }
@@ -212,6 +214,16 @@ fun AdminSubscribersTabSection(
                         },
                         onRequestSuspend = {
                             pendingSuspendTarget = inspected.resolvedUid to (inspected.resolvedEmail.ifBlank { inspected.resolvedUid })
+                        },
+                        onRequestResetDevice = {
+                            pendingResetDeviceTarget = inspected.resolvedUid to (inspected.resolvedEmail.ifBlank { inspected.resolvedUid })
+                        },
+                        onRequestSetMaxDevices = { nextMax ->
+                            pendingMaxDevicesTarget = Triple(
+                                inspected.resolvedUid,
+                                inspected.resolvedEmail.ifBlank { inspected.resolvedUid },
+                                nextMax
+                            )
                         }
                     )
                 }
@@ -240,12 +252,21 @@ fun AdminSubscribersTabSection(
             }
             OutlinedButton(
                 onClick = { viewModel.loadAdminActiveSubscribers() },
+                enabled = !isLoadingSubscribers,
                 border = BorderStroke(1.dp, BrandCyanPrimary),
                 modifier = Modifier
                     .height(48.dp)
                     .testTag("btn_refresh_active_subscribers")
             ) {
-                Icon(Icons.Default.Refresh, contentDescription = "تحديث المشتركين", tint = BrandCyanPrimary, modifier = Modifier.size(16.dp))
+                if (isLoadingSubscribers) {
+                    CircularProgressIndicator(
+                        color = BrandCyanPrimary,
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(Icons.Default.Refresh, contentDescription = "تحديث المشتركين", tint = BrandCyanPrimary, modifier = Modifier.size(16.dp))
+                }
                 Spacer(modifier = Modifier.width(4.dp))
                 Text("تحديث", color = BrandCyanPrimary, fontSize = 12.sp)
             }
@@ -339,7 +360,7 @@ fun AdminSubscribersTabSection(
                     }
                 }
             }
-        } else if (isLoadingSubscribers) {
+        } else if (isLoadingSubscribers && activeSubscribers.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -418,6 +439,16 @@ fun AdminSubscribersTabSection(
                     },
                     onSuspend = {
                         pendingSuspendTarget = sub.uid to (sub.email.ifBlank { sub.uid })
+                    },
+                    onResetDevice = {
+                        pendingResetDeviceTarget = sub.uid to (sub.email.ifBlank { sub.uid })
+                    },
+                    onToggleMaxDevices = { nextMax ->
+                        pendingMaxDevicesTarget = Triple(
+                            sub.uid,
+                            sub.email.ifBlank { sub.uid },
+                            nextMax
+                        )
                     }
                 )
             }
@@ -460,6 +491,79 @@ fun AdminSubscribersTabSection(
             }
         )
     }
+    pendingResetDeviceTarget?.let { (uid, label) ->
+        AlertDialog(
+            onDismissRequest = { if (!isActionBusy) pendingResetDeviceTarget = null },
+            title = { Text("فك ارتباط الجهاز", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("سيتم مسح الجهاز المرتبط بالحساب ($label) وتصفير مؤقت النقل حتى يتمكن العميل من ربط جهازه الجديد فوراً. هل تريد المتابعة؟")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isActionBusy = true
+                        viewModel.adminResetDeviceBinding(uid) { _, msg ->
+                            isActionBusy = false
+                            pendingResetDeviceTarget = null
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (inspectedCustomer?.resolvedUid == uid) {
+                                viewModel.inspectCustomerSubscription(uid)
+                            }
+                        }
+                    },
+                    enabled = !isActionBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticWarningAmber)
+                ) {
+                    Text("تأكيد فك الارتباط", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingResetDeviceTarget = null }, enabled = !isActionBusy) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
+    pendingMaxDevicesTarget?.let { (uid, label, nextMax) ->
+        AlertDialog(
+            onDismissRequest = { if (!isActionBusy) pendingMaxDevicesTarget = null },
+            title = { Text("تعديل حد الأجهزة المسموح بها", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    if (nextMax == 2) {
+                        "هل تريد السماح للحساب ($label) باستخدام جهازين (2) في نفس الوقت؟"
+                    } else {
+                        "هل تريد إرجاع الحد الأقصى للحساب ($label) إلى جهاز واحد (1) فقط؟"
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isActionBusy = true
+                        viewModel.adminSetMaxDevicesForUser(uid, nextMax) { _, msg ->
+                            isActionBusy = false
+                            pendingMaxDevicesTarget = null
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (inspectedCustomer?.resolvedUid == uid) {
+                                viewModel.inspectCustomerSubscription(uid)
+                            }
+                        }
+                    },
+                    enabled = !isActionBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary)
+                ) {
+                    Text("تأكيد التحديث", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMaxDevicesTarget = null }, enabled = !isActionBusy) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -467,7 +571,9 @@ private fun InspectedCustomerDetailCard(
     result: AdminCustomerInspectionResult,
     isActionBusy: Boolean,
     onQuickActivate: (SubscriptionTier, Int) -> Unit,
-    onRequestSuspend: () -> Unit
+    onRequestSuspend: () -> Unit,
+    onRequestResetDevice: () -> Unit,
+    onRequestSetMaxDevices: (Int) -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -490,9 +596,9 @@ private fun InspectedCustomerDetailCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    val hasNetwork = result.networkName.isNotBlank()
+                    val cleanNet = result.networkName.trim()
                     val primaryTitle = when {
-                        hasNetwork -> "شبكة ${result.networkName}"
+                        cleanNet.isNotBlank() -> if (cleanNet.startsWith("شبكة")) cleanNet else "شبكة $cleanNet"
                         result.ownerDisplayName.isNotBlank() -> result.ownerDisplayName
                         result.cloudCustomerName.isNotBlank() -> result.cloudCustomerName
                         result.resolvedEmail.isNotBlank() -> result.resolvedEmail
@@ -619,6 +725,18 @@ private fun InspectedCustomerDetailCard(
                 )
             }
 
+            // Device binding status summary
+            val inspectedDeviceLabels = result.boundDeviceIds.map { id ->
+                result.boundDeviceModels[id]?.takeIf { it.isNotBlank() } ?: id.take(8)
+            }
+            Text(
+                text = "الأجهزة المرتبطة: ${result.boundDeviceIds.size}/${result.maxDevices}" +
+                    if (inspectedDeviceLabels.isNotEmpty()) " (${inspectedDeviceLabels.joinToString("، ")})" else " (غير مقفل على جهاز بعد)",
+                color = if (result.boundDeviceIds.isNotEmpty()) BrandCyanPrimary else Color.LightGray,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+
             // Quick Admin Actions
             Row(
                 modifier = Modifier
@@ -657,6 +775,34 @@ private fun InspectedCustomerDetailCard(
                     Text("تمديد +3 شهور", color = SemanticIncomeGreen, fontWeight = FontWeight.Bold, fontSize = 11.sp)
                 }
                 OutlinedButton(
+                    onClick = onRequestResetDevice,
+                    enabled = !isActionBusy,
+                    border = BorderStroke(1.dp, SemanticWarningAmber),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("btn_admin_reset_device_inspected")
+                ) {
+                    Text("فك ارتباط الجهاز", color = SemanticWarningAmber, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                }
+                val nextMax = if (result.maxDevices >= 2) 1 else 2
+                OutlinedButton(
+                    onClick = { onRequestSetMaxDevices(nextMax) },
+                    enabled = !isActionBusy,
+                    border = BorderStroke(1.dp, BrandCyanPrimary),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("btn_admin_toggle_max_devices_inspected")
+                ) {
+                    Text(
+                        text = if (nextMax == 2) "السماح بجهازين (2)" else "إرجاع لجهاز واحد (1)",
+                        color = BrandCyanPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    )
+                }
+                OutlinedButton(
                     onClick = onRequestSuspend,
                     enabled = !isActionBusy,
                     border = BorderStroke(1.dp, SemanticExpenseRed),
@@ -676,7 +822,9 @@ private fun AdminSubscriberListCard(
     isBusy: Boolean,
     onInspect: () -> Unit,
     onExtend3Months: () -> Unit,
-    onSuspend: () -> Unit
+    onSuspend: () -> Unit,
+    onResetDevice: () -> Unit,
+    onToggleMaxDevices: (Int) -> Unit
 ) {
     val accent = when {
         !subscriber.isCurrentlyValid -> Color.Gray
@@ -759,17 +907,27 @@ private fun AdminSubscriberListCard(
                 fontSize = 11.sp
             )
 
+            val listDeviceLabels = subscriber.boundDeviceIds.map { id ->
+                subscriber.boundDeviceModels[id]?.takeIf { it.isNotBlank() } ?: id.take(8)
+            }
+            Text(
+                text = "الأجهزة: ${subscriber.boundDeviceIds.size}/${subscriber.maxDevices}" +
+                    if (listDeviceLabels.isNotEmpty()) " • ${listDeviceLabels.joinToString("، ")}" else " • لم يُربط بعد",
+                color = BrandCyanPrimary,
+                fontSize = 11.sp
+            )
+
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 OutlinedButton(
                     onClick = onInspect,
                     enabled = !isBusy,
                     border = BorderStroke(1.dp, BrandCyanPrimary),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
+                    modifier = Modifier.height(48.dp)
                 ) {
                     Text("فحص", color = BrandCyanPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
@@ -777,20 +935,38 @@ private fun AdminSubscriberListCard(
                     onClick = onExtend3Months,
                     enabled = !isBusy,
                     border = BorderStroke(1.dp, SemanticIncomeGreen),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
+                    modifier = Modifier.height(48.dp)
                 ) {
                     Text("تمديد +3م", color = SemanticIncomeGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onResetDevice,
+                    enabled = !isBusy,
+                    border = BorderStroke(1.dp, SemanticWarningAmber),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("فك الجهاز", color = SemanticWarningAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+                val nextMax = if (subscriber.maxDevices >= 2) 1 else 2
+                OutlinedButton(
+                    onClick = { onToggleMaxDevices(nextMax) },
+                    enabled = !isBusy,
+                    border = BorderStroke(1.dp, BrandCyanPrimary),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text(
+                        text = if (nextMax == 2) "السماح بـ2" else "إرجاع لـ1",
+                        color = BrandCyanPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 if (subscriber.isCurrentlyValid) {
                     OutlinedButton(
                         onClick = onSuspend,
                         enabled = !isBusy,
                         border = BorderStroke(1.dp, SemanticExpenseRed),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
+                        modifier = Modifier.height(48.dp)
                     ) {
                         Text("إيقاف", color = SemanticExpenseRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }

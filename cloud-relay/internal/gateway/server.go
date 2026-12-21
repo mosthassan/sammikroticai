@@ -21,6 +21,7 @@ import (
 	"sammikrotik/cloud-relay/internal/firestore"
 	"sammikrotik/cloud-relay/internal/registry"
 	"sammikrotik/cloud-relay/internal/tunnel"
+	"sammikrotik/cloud-relay/internal/winbox"
 	"sammikrotik/cloud-relay/internal/ws"
 )
 
@@ -39,8 +40,16 @@ type Dependencies struct {
 	Entitlement *entitlement.Checker
 	Registry    *registry.Store
 	Firestore   firestore.Store
+	Winbox      *winbox.Manager
 	DialTarget  DialTargetFunc
 	Logger      *log.Logger
+}
+
+type wsSessionMeta struct {
+	routerID   string
+	actorUID   string
+	accessRole string // OWNER, ENGINEER_EMAIL, SUPPORT_PASS
+	email      string
 }
 
 type Server struct {
@@ -48,9 +57,9 @@ type Server struct {
 	mux           *http.ServeMux
 	activeTunnels atomic.Int64
 
-	sessMu         sync.Mutex
-	userSessions   map[string]int
-	activeWsConns  map[*ws.Conn]struct{}
+	sessMu        sync.Mutex
+	userSessions  map[string]int
+	activeWsConns map[*ws.Conn]wsSessionMeta
 }
 
 func NewServer(deps Dependencies) *Server {
@@ -64,7 +73,7 @@ func NewServer(deps Dependencies) *Server {
 		deps:          deps,
 		mux:           http.NewServeMux(),
 		userSessions:  make(map[string]int),
-		activeWsConns: make(map[*ws.Conn]struct{}),
+		activeWsConns: make(map[*ws.Conn]wsSessionMeta),
 	}
 	s.routes()
 	return s
@@ -85,13 +94,30 @@ func (s *Server) CloseAllTunnels() {
 	for _, c := range conns {
 		_ = c.WriteClose(1001, "server_shutdown")
 	}
+	if s.deps.Winbox != nil {
+		s.deps.Winbox.CloseAll()
+	}
+}
+
+func (s *Server) closeWsSessionsMatching(pred func(wsSessionMeta) bool, reason string) {
+	s.sessMu.Lock()
+	targets := make([]*ws.Conn, 0)
+	for c, meta := range s.activeWsConns {
+		if pred(meta) {
+			targets = append(targets, c)
+		}
+	}
+	s.sessMu.Unlock()
+	for _, c := range targets {
+		_ = c.WriteClose(1008, reason)
+	}
 }
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/v1/pair", s.handlePair)
 	s.mux.HandleFunc("/v1/pair/", s.handleUnpair)
-	s.mux.HandleFunc("/v1/routers/", s.handleRouterStatus)
+	s.mux.HandleFunc("/v1/routers/", s.handleRouterRoutes)
 	s.mux.HandleFunc("/v1/tunnel/", s.handleTunnel)
 }
 
@@ -107,36 +133,108 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) authenticateAndCheckSubscription(w http.ResponseWriter, r *http.Request) (auth.VerifiedUser, entitlement.Decision, bool) {
+func (s *Server) authenticateUser(w http.ResponseWriter, r *http.Request) (auth.VerifiedUser, bool) {
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
 		writeJSONError(w, http.StatusUnauthorized, "Missing Authorization Bearer token")
-		return auth.VerifiedUser{}, entitlement.Decision{}, false
+		return auth.VerifiedUser{}, false
 	}
 	idToken := strings.TrimSpace(authHeader[len("bearer "):])
 	user, err := s.deps.Verifier.VerifyIDToken(r.Context(), idToken)
 	if err != nil {
 		writeJSONError(w, http.StatusUnauthorized, "Invalid or expired Firebase ID token")
-		return auth.VerifiedUser{}, entitlement.Decision{}, false
+		return auth.VerifiedUser{}, false
 	}
 
 	if s.deps.Config.RequireAppCheck {
 		appCheckToken := strings.TrimSpace(r.Header.Get("X-Firebase-AppCheck"))
 		if err := s.deps.Verifier.VerifyAppCheck(r.Context(), appCheckToken); err != nil {
 			writeJSONError(w, http.StatusForbidden, "App Check verification failed")
-			return auth.VerifiedUser{}, entitlement.Decision{}, false
+			return auth.VerifiedUser{}, false
 		}
 		user.AppCheckValid = true
+	}
+	return user, true
+}
+
+func (s *Server) authenticateAndCheckSubscription(w http.ResponseWriter, r *http.Request) (auth.VerifiedUser, entitlement.Decision, bool) {
+	user, ok := s.authenticateUser(w, r)
+	if !ok {
+		return auth.VerifiedUser{}, entitlement.Decision{}, false
 	}
 
 	rsaLicense := strings.TrimSpace(r.Header.Get("X-Sam-License-Token"))
 	deviceID := strings.TrimSpace(r.Header.Get("X-Sam-Device-Id"))
 	dec := s.deps.Entitlement.CheckAccess(r.Context(), user.UID, user.Email, user.EmailVerified, rsaLicense, deviceID)
 	if !dec.Allowed {
-		writeJSONError(w, http.StatusPaymentRequired, dec.Reason)
+		statusCode := http.StatusPaymentRequired
+		if dec.Source == "DEVICE_MISMATCH" {
+			statusCode = http.StatusForbidden
+		}
+		writeJSONError(w, statusCode, dec.Reason)
 		return user, dec, false
 	}
 	return user, dec, true
+}
+
+func (s *Server) authorizeRouterAccess(
+	w http.ResponseWriter,
+	r *http.Request,
+	routerID string,
+	user auth.VerifiedUser,
+) (registry.RouterRecord, string, bool) {
+	rec, err := s.deps.Registry.GetByID(routerID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "router not found")
+		return registry.RouterRecord{}, "", false
+	}
+
+	// 1. Owner access (full entitlement + device binding lock check)
+	if rec.OwnerUID == user.UID {
+		rsaLicense := strings.TrimSpace(r.Header.Get("X-Sam-License-Token"))
+		deviceID := strings.TrimSpace(r.Header.Get("X-Sam-Device-Id"))
+		dec := s.deps.Entitlement.CheckAccess(r.Context(), user.UID, user.Email, user.EmailVerified, rsaLicense, deviceID)
+		if !dec.Allowed {
+			statusCode := http.StatusPaymentRequired
+			if dec.Source == "DEVICE_MISMATCH" {
+				statusCode = http.StatusForbidden
+			}
+			writeJSONError(w, statusCode, dec.Reason)
+			return registry.RouterRecord{}, "", false
+		}
+		return rec, "OWNER", true
+	}
+
+	// 2. Temporary Support Pass (checks owner's Pro Max without owner's device binding)
+	supportPass := strings.TrimSpace(r.Header.Get("X-Sam-Support-Pass"))
+	if supportPass == "" {
+		supportPass = strings.TrimSpace(r.URL.Query().Get("supportPass"))
+	}
+	if supportPass != "" {
+		if !registry.VerifySupportPass(rec, supportPass, time.Now().UnixMilli()) {
+			writeJSONError(w, http.StatusForbidden, "كود تصريح الدعم الفني غير صالح أو منتهي الصلاحية.")
+			return registry.RouterRecord{}, "", false
+		}
+		ownerDec := s.deps.Entitlement.CheckOwnerSubscriptionOnly(r.Context(), rec.OwnerUID)
+		if !ownerDec.Allowed {
+			writeJSONError(w, http.StatusPaymentRequired, ownerDec.Reason)
+			return registry.RouterRecord{}, "", false
+		}
+		return rec, "SUPPORT_PASS", true
+	}
+
+	// 3. Permanent Authorized Engineer Email (requires email_verified == true; skips owner's device binding)
+	if registry.IsAuthorizedEngineer(rec, user.Email, user.EmailVerified) {
+		ownerDec := s.deps.Entitlement.CheckOwnerSubscriptionOnly(r.Context(), rec.OwnerUID)
+		if !ownerDec.Allowed {
+			writeJSONError(w, http.StatusPaymentRequired, ownerDec.Reason)
+			return registry.RouterRecord{}, "", false
+		}
+		return rec, "ENGINEER_EMAIL", true
+	}
+
+	writeJSONError(w, http.StatusForbidden, "router access denied")
+	return registry.RouterRecord{}, "", false
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -256,39 +354,229 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if s.deps.Winbox != nil {
+		s.deps.Winbox.CloseSession(routerID)
+	}
+	s.closeWsSessionsMatching(func(m wsSessionMeta) bool {
+		return m.routerID == routerID
+	}, "router_unpaired")
 	if s.deps.Firestore != nil {
 		_ = s.deps.Firestore.DeleteCloudRouter(r.Context(), user.UID, routerID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "routerId": routerID})
 }
 
-func (s *Server) handleRouterStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+func (s *Server) handleRouterRoutes(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/v1/routers/")
+	parts := strings.SplitN(trimmed, "/", 2)
+	if len(parts) != 2 {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	routerID := strings.TrimSpace(parts[0])
+	subPath := strings.TrimSpace(parts[1])
+	if err := registry.ValidateRouterID(routerID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	switch subPath {
+	case "status":
+		s.handleRouterStatus(w, r, routerID)
+	case "support-pass":
+		switch r.Method {
+		case http.MethodPost:
+			s.handleCreateSupportPass(w, r, routerID)
+		case http.MethodDelete:
+			s.handleRevokeSupportPass(w, r, routerID)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	case "engineers":
+		if r.Method != http.MethodPut {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleUpdateEngineers(w, r, routerID)
+	case "winbox-session":
+		switch r.Method {
+		case http.MethodPost:
+			s.handleCreateWinboxSession(w, r, routerID)
+		case http.MethodDelete:
+			s.handleCloseWinboxSession(w, r, routerID)
+		default:
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	default:
+		writeJSONError(w, http.StatusNotFound, "not found")
+	}
+}
+
+func (s *Server) handleCreateSupportPass(w http.ResponseWriter, r *http.Request, routerID string) {
+	user, _, ok := s.authenticateAndCheckSubscription(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		TTLHours int `json:"ttlHours"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if req.TTLHours == 0 {
+		req.TTLHours = 1
+	}
+	code, pass, err := s.deps.Registry.SetSupportPass(routerID, user.UID, req.TTLHours)
+	if err != nil {
+		switch {
+		case errors.Is(err, registry.ErrRouterNotFound):
+			writeJSONError(w, http.StatusNotFound, "router not found")
+		case errors.Is(err, registry.ErrForbidden):
+			writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
+		default:
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"routerId":         routerID,
+		"code":             code,
+		"ttlHours":         req.TTLHours,
+		"expiresAtEpochMs": pass.ExpiresAtEpochMs,
+	})
+}
+
+func (s *Server) handleRevokeSupportPass(w http.ResponseWriter, r *http.Request, routerID string) {
+	user, _, ok := s.authenticateAndCheckSubscription(w, r)
+	if !ok {
+		return
+	}
+	if err := s.deps.Registry.RevokeSupportPass(routerID, user.UID); err != nil {
+		switch {
+		case errors.Is(err, registry.ErrRouterNotFound):
+			writeJSONError(w, http.StatusNotFound, "router not found")
+		case errors.Is(err, registry.ErrForbidden):
+			writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
+		default:
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	s.closeWsSessionsMatching(func(m wsSessionMeta) bool {
+		return m.routerID == routerID && m.accessRole == "SUPPORT_PASS"
+	}, "support_pass_revoked")
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "routerId": routerID})
+}
+
+func (s *Server) handleUpdateEngineers(w http.ResponseWriter, r *http.Request, routerID string) {
+	user, _, ok := s.authenticateAndCheckSubscription(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Emails []string `json:"emails"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	updated, err := s.deps.Registry.SetAuthorizedEngineers(routerID, user.UID, req.Emails)
+	if err != nil {
+		switch {
+		case errors.Is(err, registry.ErrRouterNotFound):
+			writeJSONError(w, http.StatusNotFound, "router not found")
+		case errors.Is(err, registry.ErrForbidden):
+			writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
+		default:
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	allowedSet := make(map[string]struct{}, len(updated))
+	for _, e := range updated {
+		allowedSet[strings.ToLower(strings.TrimSpace(e))] = struct{}{}
+	}
+	s.closeWsSessionsMatching(func(m wsSessionMeta) bool {
+		if m.routerID != routerID || m.accessRole != "ENGINEER_EMAIL" {
+			return false
+		}
+		_, stillAllowed := allowedSet[strings.ToLower(strings.TrimSpace(m.email))]
+		return !stillAllowed
+	}, "engineer_removed")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"routerId": routerID,
+		"emails":   updated,
+	})
+}
+
+func (s *Server) handleCreateWinboxSession(w http.ResponseWriter, r *http.Request, routerID string) {
+	if s.deps.Winbox == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "WinBox bridge is not enabled on this relay server")
 		return
 	}
 	user, _, ok := s.authenticateAndCheckSubscription(w, r)
 	if !ok {
 		return
 	}
-	trimmed := strings.TrimPrefix(r.URL.Path, "/v1/routers/")
-	if !strings.HasSuffix(trimmed, "/status") {
-		writeJSONError(w, http.StatusNotFound, "not found")
-		return
-	}
-	routerID := strings.TrimSpace(strings.TrimSuffix(trimmed, "/status"))
-	if err := registry.ValidateRouterID(routerID); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
 	rec, err := s.deps.Registry.GetAuthorized(routerID, user.UID)
 	if err != nil {
 		if errors.Is(err, registry.ErrRouterNotFound) {
 			writeJSONError(w, http.StatusNotFound, "router not found")
 		} else {
-			writeJSONError(w, http.StatusForbidden, "forbidden")
+			writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
 		}
+		return
+	}
+	var req struct {
+		TTLMinutes int `json:"ttlMinutes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if req.TTLMinutes == 0 {
+		req.TTLMinutes = 60
+	}
+	sess, err := s.deps.Winbox.OpenSession(rec.RouterID, user.UID, rec.TunnelIP, req.TTLMinutes)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleCloseWinboxSession(w http.ResponseWriter, r *http.Request, routerID string) {
+	user, _, ok := s.authenticateAndCheckSubscription(w, r)
+	if !ok {
+		return
+	}
+	if _, err := s.deps.Registry.GetAuthorized(routerID, user.UID); err != nil {
+		if errors.Is(err, registry.ErrRouterNotFound) {
+			writeJSONError(w, http.StatusNotFound, "router not found")
+		} else {
+			writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
+		}
+		return
+	}
+	closed := false
+	if s.deps.Winbox != nil {
+		closed = s.deps.Winbox.CloseSession(routerID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"closed": closed, "routerId": routerID})
+}
+
+func (s *Server) handleRouterStatus(w http.ResponseWriter, r *http.Request, routerID string) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, ok := s.authenticateUser(w, r)
+	if !ok {
+		return
+	}
+	rec, accessRole, ok := s.authorizeRouterAccess(w, r, routerID, user)
+	if !ok {
 		return
 	}
 
@@ -303,11 +591,12 @@ func (s *Server) handleRouterStatus(w http.ResponseWriter, r *http.Request) {
 	conn, dialErr := s.deps.DialTarget(dialCtx, rec, tunnel.RouterSelfHost, probePort, false, "")
 	if dialErr != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"routerId": rec.RouterID,
-			"tunnelIp": rec.TunnelIP,
-			"protocol": rec.Protocol,
-			"isOnline": false,
-			"error":    dialErr.Error(),
+			"routerId":   rec.RouterID,
+			"tunnelIp":   rec.TunnelIP,
+			"protocol":   rec.Protocol,
+			"isOnline":   false,
+			"accessRole": accessRole,
+			"error":      dialErr.Error(),
 		})
 		return
 	}
@@ -316,13 +605,26 @@ func (s *Server) handleRouterStatus(w http.ResponseWriter, r *http.Request) {
 	if latencyMs < 1 {
 		latencyMs = 1
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"routerId":  rec.RouterID,
-		"tunnelIp":  rec.TunnelIP,
-		"protocol":  rec.Protocol,
-		"isOnline":  true,
-		"latencyMs": latencyMs,
-	})
+	resp := map[string]any{
+		"routerId":   rec.RouterID,
+		"tunnelIp":   rec.TunnelIP,
+		"protocol":   rec.Protocol,
+		"isOnline":   true,
+		"latencyMs":  latencyMs,
+		"accessRole": accessRole,
+	}
+	if accessRole == "OWNER" {
+		resp["authorizedEngineerEmails"] = rec.AuthorizedEngineerEmails
+		if rec.ActiveSupportPass != nil && rec.ActiveSupportPass.ExpiresAtEpochMs > time.Now().UnixMilli() {
+			resp["supportPassExpiresAtEpochMs"] = rec.ActiveSupportPass.ExpiresAtEpochMs
+		}
+		if s.deps.Winbox != nil {
+			if wb, active := s.deps.Winbox.GetSession(rec.RouterID); active {
+				resp["activeWinboxSession"] = wb
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
@@ -330,7 +632,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := s.authenticateAndCheckSubscription(w, r)
+	user, ok := s.authenticateUser(w, r)
 	if !ok {
 		return
 	}
@@ -341,13 +643,8 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := s.deps.Registry.GetAuthorized(routerID, user.UID)
-	if err != nil {
-		if errors.Is(err, registry.ErrRouterNotFound) {
-			writeJSONError(w, http.StatusNotFound, "router not registered on relay")
-		} else {
-			writeJSONError(w, http.StatusForbidden, "router access denied")
-		}
+	rec, accessRole, ok := s.authorizeRouterAccess(w, r, routerID, user)
+	if !ok {
 		return
 	}
 
@@ -394,11 +691,17 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.trackWsConn(wsConn, true)
+	meta := wsSessionMeta{
+		routerID:   rec.RouterID,
+		actorUID:   user.UID,
+		accessRole: accessRole,
+		email:      user.Email,
+	}
+	s.trackWsConn(wsConn, meta, true)
 	s.activeTunnels.Add(1)
 	defer func() {
 		s.activeTunnels.Add(-1)
-		s.trackWsConn(wsConn, false)
+		s.trackWsConn(wsConn, meta, false)
 	}()
 
 	_ = tunnel.PipeBidirectional(
@@ -436,10 +739,10 @@ func (s *Server) releaseSessionSlot(uid string) {
 	}
 }
 
-func (s *Server) trackWsConn(conn *ws.Conn, add bool) {
+func (s *Server) trackWsConn(conn *ws.Conn, meta wsSessionMeta, add bool) {
 	s.sessMu.Lock()
 	if add {
-		s.activeWsConns[conn] = struct{}{}
+		s.activeWsConns[conn] = meta
 	} else {
 		delete(s.activeWsConns, conn)
 	}
@@ -459,10 +762,11 @@ func (s *Server) buildProvisioningScript(rec registry.RouterRecord) string {
 		b.WriteString(fmt.Sprintf("/interface sstp-client add name=sam_cloud connect-to=%s:443 user=\"%s\" password=\"%s\" tls-version=only-1.2 verify-server-certificate=no verify-server-address-from-certificate=no disabled=no comment=\"SamMikrotik Cloud\"\n",
 			s.deps.Config.PublicVPNHost, rec.SSTPUsername, rec.SSTPSecret))
 	}
-	b.WriteString(fmt.Sprintf("/ip firewall filter add chain=input in-interface=sam_cloud src-address=%s/32 protocol=tcp dst-port=8728,8729,%d action=accept place-before=0 comment=\"SamMikrotik Cloud Relay\"\n",
+	b.WriteString(fmt.Sprintf("/ip firewall filter add chain=input in-interface=sam_cloud src-address=%s/32 protocol=tcp dst-port=8728,8729,8291,%d action=accept place-before=0 comment=\"SamMikrotik Cloud Relay\"\n",
 		srvIP, rec.SocksPort))
 	b.WriteString("/ip firewall filter add chain=input in-interface=sam_cloud action=drop comment=\"SamMikrotik Cloud Block Unsolicited\"\n")
 	b.WriteString("/ip service set api disabled=no port=8728\n")
+	b.WriteString("/ip service set winbox disabled=no\n")
 	b.WriteString(fmt.Sprintf("/ip socks set enabled=yes port=%d version=5 auth-method=password\n", rec.SocksPort))
 	b.WriteString(fmt.Sprintf("/ip socks users add name=\"%s\" password=\"%s\"\n", rec.SocksUsername, rec.SocksPassword))
 	b.WriteString(fmt.Sprintf("/ip firewall nat add chain=srcnat src-address=%s/32 action=masquerade comment=\"SamMikrotik Cloud AP Masquerade\"\n", srvIP))

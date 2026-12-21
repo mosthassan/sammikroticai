@@ -3,10 +3,13 @@ package registry
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -38,21 +41,35 @@ func ValidateRouterID(routerID string) error {
 	return nil
 }
 
+const (
+	MaxAuthorizedEngineers = 3
+	supportPassAlphabet    = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+)
+
+type SupportPass struct {
+	HashSHA256       string `json:"hashSha256"`
+	ExpiresAtEpochMs int64  `json:"expiresAtEpochMs"`
+	CreatedAtEpochMs int64  `json:"createdAtEpochMs"`
+	CreatedByUID     string `json:"createdByUid"`
+}
+
 type RouterRecord struct {
-	RouterID            string `json:"routerId"`
-	OwnerUID            string `json:"ownerUid"`
-	RouterName          string `json:"routerName"`
-	Protocol            string `json:"protocol"`
-	TunnelIP            string `json:"tunnelIp"`
-	WGPublicKey         string `json:"wgPublicKey,omitempty"`
-	SSTPUsername        string `json:"sstpUsername,omitempty"`
-	SSTPSecret          string `json:"sstpSecret,omitempty"`
-	SocksPort           int    `json:"socksPort"`
-	SocksUsername       string `json:"socksUsername,omitempty"`
-	SocksPassword       string `json:"socksPassword,omitempty"`
-	RouterTLSCertSHA256 string `json:"routerTlsCertSha256,omitempty"`
-	CreatedAtEpochMs    int64  `json:"createdAtEpochMs"`
-	UpdatedAtEpochMs    int64  `json:"updatedAtEpochMs"`
+	RouterID                 string       `json:"routerId"`
+	OwnerUID                 string       `json:"ownerUid"`
+	RouterName               string       `json:"routerName"`
+	Protocol                 string       `json:"protocol"`
+	TunnelIP                 string       `json:"tunnelIp"`
+	WGPublicKey              string       `json:"wgPublicKey,omitempty"`
+	SSTPUsername             string       `json:"sstpUsername,omitempty"`
+	SSTPSecret               string       `json:"sstpSecret,omitempty"`
+	SocksPort                int          `json:"socksPort"`
+	SocksUsername            string       `json:"socksUsername,omitempty"`
+	SocksPassword            string       `json:"socksPassword,omitempty"`
+	RouterTLSCertSHA256      string       `json:"routerTlsCertSha256,omitempty"`
+	AuthorizedEngineerEmails []string     `json:"authorizedEngineerEmails,omitempty"`
+	ActiveSupportPass        *SupportPass `json:"activeSupportPass,omitempty"`
+	CreatedAtEpochMs         int64        `json:"createdAtEpochMs"`
+	UpdatedAtEpochMs         int64        `json:"updatedAtEpochMs"`
 }
 
 type PairInput struct {
@@ -272,20 +289,183 @@ func (s *Store) SyncProvisioner(ctx context.Context) error {
 	return s.provisioner.SyncAll(ctx, list)
 }
 
-func (s *Store) GetAuthorized(routerID, ownerUID string) (RouterRecord, error) {
+func (s *Store) GetByID(routerID string) (RouterRecord, error) {
 	s.mu.RLock()
 	rec, ok := s.routers[strings.TrimSpace(routerID)]
 	s.mu.RUnlock()
 	if !ok {
 		return RouterRecord{}, ErrRouterNotFound
 	}
-	if !strings.EqualFold(rec.OwnerUID, strings.TrimSpace(ownerUID)) && rec.OwnerUID != strings.TrimSpace(ownerUID) {
-		return RouterRecord{}, ErrForbidden
+	return rec, nil
+}
+
+func (s *Store) GetAuthorized(routerID, ownerUID string) (RouterRecord, error) {
+	rec, err := s.GetByID(routerID)
+	if err != nil {
+		return RouterRecord{}, err
 	}
 	if rec.OwnerUID != strings.TrimSpace(ownerUID) {
 		return RouterRecord{}, ErrForbidden
 	}
 	return rec, nil
+}
+
+func (s *Store) SetAuthorizedEngineers(routerID, ownerUID string, rawEmails []string) ([]string, error) {
+	cleanID := strings.TrimSpace(routerID)
+	cleanOwner := strings.TrimSpace(ownerUID)
+	if err := ValidateRouterID(cleanID); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{}, MaxAuthorizedEngineers)
+	cleaned := make([]string, 0, len(rawEmails))
+	for _, raw := range rawEmails {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "" {
+			continue
+		}
+		if !strings.Contains(e, "@") || strings.ContainsAny(e, " \t\r\n") || len(e) > 120 {
+			return nil, fmt.Errorf("invalid engineer email: %q", raw)
+		}
+		if _, dup := seen[e]; dup {
+			continue
+		}
+		seen[e] = struct{}{}
+		cleaned = append(cleaned, e)
+	}
+	if len(cleaned) > MaxAuthorizedEngineers {
+		return nil, fmt.Errorf("maximum %d authorized engineers allowed per router", MaxAuthorizedEngineers)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.routers[cleanID]
+	if !ok {
+		return nil, ErrRouterNotFound
+	}
+	if rec.OwnerUID != cleanOwner {
+		return nil, ErrForbidden
+	}
+	rec.AuthorizedEngineerEmails = cleaned
+	rec.UpdatedAtEpochMs = time.Now().UnixMilli()
+	s.routers[cleanID] = rec
+	if err := s.saveToDiskLocked(); err != nil {
+		return nil, err
+	}
+	return cleaned, nil
+}
+
+func (s *Store) SetSupportPass(routerID, ownerUID string, ttlHours int) (string, SupportPass, error) {
+	cleanID := strings.TrimSpace(routerID)
+	cleanOwner := strings.TrimSpace(ownerUID)
+	if err := ValidateRouterID(cleanID); err != nil {
+		return "", SupportPass{}, err
+	}
+	if ttlHours != 1 && ttlHours != 6 && ttlHours != 24 {
+		return "", SupportPass{}, errors.New("ttlHours must be 1, 6, or 24")
+	}
+
+	code := GenerateSupportPassCode()
+	nowMs := time.Now().UnixMilli()
+	pass := SupportPass{
+		HashSHA256:       hashSupportPass(code),
+		ExpiresAtEpochMs: nowMs + int64(ttlHours)*int64(time.Hour/time.Millisecond),
+		CreatedAtEpochMs: nowMs,
+		CreatedByUID:     cleanOwner,
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.routers[cleanID]
+	if !ok {
+		return "", SupportPass{}, ErrRouterNotFound
+	}
+	if rec.OwnerUID != cleanOwner {
+		return "", SupportPass{}, ErrForbidden
+	}
+	rec.ActiveSupportPass = &pass
+	rec.UpdatedAtEpochMs = nowMs
+	s.routers[cleanID] = rec
+	if err := s.saveToDiskLocked(); err != nil {
+		return "", SupportPass{}, err
+	}
+	return code, pass, nil
+}
+
+func (s *Store) RevokeSupportPass(routerID, ownerUID string) error {
+	cleanID := strings.TrimSpace(routerID)
+	cleanOwner := strings.TrimSpace(ownerUID)
+	if err := ValidateRouterID(cleanID); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.routers[cleanID]
+	if !ok {
+		return ErrRouterNotFound
+	}
+	if rec.OwnerUID != cleanOwner {
+		return ErrForbidden
+	}
+	rec.ActiveSupportPass = nil
+	rec.UpdatedAtEpochMs = time.Now().UnixMilli()
+	s.routers[cleanID] = rec
+	return s.saveToDiskLocked()
+}
+
+func VerifySupportPass(rec RouterRecord, candidateCode string, nowMs int64) bool {
+	if rec.ActiveSupportPass == nil || rec.ActiveSupportPass.HashSHA256 == "" {
+		return false
+	}
+	if rec.ActiveSupportPass.ExpiresAtEpochMs <= 0 || nowMs > rec.ActiveSupportPass.ExpiresAtEpochMs {
+		return false
+	}
+	clean := normalizeSupportPass(candidateCode)
+	if clean == "" {
+		return false
+	}
+	candHash := hashSupportPass(clean)
+	return subtle.ConstantTimeCompare([]byte(candHash), []byte(rec.ActiveSupportPass.HashSHA256)) == 1
+}
+
+func IsAuthorizedEngineer(rec RouterRecord, email string, emailVerified bool) bool {
+	if !emailVerified {
+		return false
+	}
+	clean := strings.ToLower(strings.TrimSpace(email))
+	if clean == "" {
+		return false
+	}
+	for _, allowed := range rec.AuthorizedEngineerEmails {
+		if strings.EqualFold(strings.TrimSpace(allowed), clean) {
+			return true
+		}
+	}
+	return false
+}
+
+func GenerateSupportPassCode() string {
+	alphaLen := big.NewInt(int64(len(supportPassAlphabet)))
+	chars := make([]byte, 8)
+	for i := range chars {
+		n, err := rand.Int(rand.Reader, alphaLen)
+		if err != nil {
+			chars[i] = supportPassAlphabet[i%len(supportPassAlphabet)]
+		} else {
+			chars[i] = supportPassAlphabet[n.Int64()]
+		}
+	}
+	return fmt.Sprintf("ENG-%s-%s", string(chars[:4]), string(chars[4:]))
+}
+
+func normalizeSupportPass(raw string) string {
+	return strings.ToUpper(strings.TrimSpace(raw))
+}
+
+func hashSupportPass(code string) string {
+	sum := sha256.Sum256([]byte(normalizeSupportPass(code)))
+	return hex.EncodeToString(sum[:])
 }
 
 func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, error) {
@@ -374,20 +554,22 @@ func (s *Store) PairRouter(ctx context.Context, input PairInput) (RouterRecord, 
 	}
 
 	rec := RouterRecord{
-		RouterID:            routerID,
-		OwnerUID:            owner,
-		RouterName:          strings.TrimSpace(input.RouterName),
-		Protocol:            proto,
-		TunnelIP:            tunnelIP,
-		WGPublicKey:         strings.TrimSpace(input.WGPublicKey),
-		SSTPUsername:        sstpUser,
-		SSTPSecret:          sstpSecret,
-		SocksPort:           socksPort,
-		SocksUsername:       socksUser,
-		SocksPassword:       socksPass,
-		RouterTLSCertSHA256: strings.TrimSpace(input.RouterTLSCertSHA256),
-		CreatedAtEpochMs:    createdAt,
-		UpdatedAtEpochMs:    nowMs,
+		RouterID:                 routerID,
+		OwnerUID:                 owner,
+		RouterName:               strings.TrimSpace(input.RouterName),
+		Protocol:                 proto,
+		TunnelIP:                 tunnelIP,
+		WGPublicKey:              strings.TrimSpace(input.WGPublicKey),
+		SSTPUsername:             sstpUser,
+		SSTPSecret:               sstpSecret,
+		SocksPort:                socksPort,
+		SocksUsername:            socksUser,
+		SocksPassword:            socksPass,
+		RouterTLSCertSHA256:      strings.TrimSpace(input.RouterTLSCertSHA256),
+		AuthorizedEngineerEmails: append([]string(nil), existing.AuthorizedEngineerEmails...),
+		ActiveSupportPass:        existing.ActiveSupportPass,
+		CreatedAtEpochMs:         createdAt,
+		UpdatedAtEpochMs:         nowMs,
 	}
 	s.mu.Unlock()
 

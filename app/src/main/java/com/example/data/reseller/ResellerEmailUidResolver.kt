@@ -35,6 +35,14 @@ object ResellerEmailUidResolver {
         return CloudUserIdentityBinding.sanitizeEmailKey(normalizedEmail)
     }
 
+    private val legacySanitizedEmailRegex = Regex("^[a-z0-9._-]+_at_[a-z0-9._-]+$", RegexOption.IGNORE_CASE)
+
+    fun isLegacySanitizedEmailId(candidate: String?): Boolean {
+        val clean = candidate?.let(::normalizeInput).orEmpty()
+        if (clean.isBlank()) return false
+        return legacySanitizedEmailRegex.matches(clean)
+    }
+
     fun isLocalPlaceholderUid(candidate: String?): Boolean {
         val clean = candidate?.let(::normalizeInput).orEmpty()
         if (clean.isBlank()) return false
@@ -50,6 +58,7 @@ object ResellerEmailUidResolver {
         if (clean.length < 6) return false
         if (clean.any { it.isWhitespace() } || clean.contains("@") || clean.contains("/")) return false
         if (isLocalPlaceholderUid(clean)) return false
+        if (isLegacySanitizedEmailId(clean)) return false
         return true
     }
 
@@ -68,7 +77,9 @@ object ResellerEmailUidResolver {
         for (raw in directCandidates) {
             val clean = raw?.let(::normalizeInput).orEmpty()
             if (isValidFirebaseAuthUid(clean)) return UidCandidate.Valid(clean)
-            if (localFallback == null && isLocalPlaceholderUid(clean)) localFallback = clean
+            if (localFallback == null && (isLocalPlaceholderUid(clean) || isLegacySanitizedEmailId(clean))) {
+                localFallback = clean
+            }
         }
 
         // Only allow ownerUid/networkId fallback when the document belongs to a NETWORK_OWNER
@@ -83,7 +94,9 @@ object ResellerEmailUidResolver {
             for (raw in ownerCandidates) {
                 val clean = raw?.let(::normalizeInput).orEmpty()
                 if (isValidFirebaseAuthUid(clean)) return UidCandidate.Valid(clean)
-                if (localFallback == null && isLocalPlaceholderUid(clean)) localFallback = clean
+                if (localFallback == null && (isLocalPlaceholderUid(clean) || isLegacySanitizedEmailId(clean))) {
+                    localFallback = clean
+                }
             }
         }
 
@@ -104,7 +117,9 @@ object ResellerEmailUidResolver {
         for (raw in directCandidates) {
             val clean = raw?.let(::normalizeInput).orEmpty()
             if (isValidFirebaseAuthUid(clean)) return UidCandidate.Valid(clean)
-            if (localFallback == null && isLocalPlaceholderUid(clean)) localFallback = clean
+            if (localFallback == null && (isLocalPlaceholderUid(clean) || isLegacySanitizedEmailId(clean))) {
+                localFallback = clean
+            }
         }
 
         val roleRaw = data["role"]?.toString()?.trim()?.uppercase(Locale.US).orEmpty()
@@ -116,7 +131,9 @@ object ResellerEmailUidResolver {
             for (raw in ownerCandidates) {
                 val clean = raw?.let(::normalizeInput).orEmpty()
                 if (isValidFirebaseAuthUid(clean)) return UidCandidate.Valid(clean)
-                if (localFallback == null && isLocalPlaceholderUid(clean)) localFallback = clean
+                if (localFallback == null && (isLocalPlaceholderUid(clean) || isLegacySanitizedEmailId(clean))) {
+                    localFallback = clean
+                }
             }
         }
 

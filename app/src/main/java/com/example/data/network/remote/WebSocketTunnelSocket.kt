@@ -49,7 +49,8 @@ data class CloudTunnelTarget(
     val targetHost: String = ROUTER_SELF_HOST,
     val targetPort: Int = 8728,
     val tlsUnwrapLan: Boolean = false,
-    val routerTlsCertSha256: String = ""
+    val routerTlsCertSha256: String = "",
+    val supportPass: String = ""
 ) {
     companion object {
         const val ROUTER_SELF_HOST = "ROUTER_SELF"
@@ -347,7 +348,8 @@ class WebSocketTunnelSocket(
             allowLocalTestWs = allowLocalTestWs
         )
         val auth = authProvider.resolveAuthHeadersBlocking()
-        cachedAuthTokens = auth.sensitiveTokens()
+        val cleanSupportPass = target.supportPass.trim()
+        cachedAuthTokens = auth.sensitiveTokens() + listOfNotNull(cleanSupportPass.takeIf { it.isNotBlank() })
 
         val requestBuilder = Request.Builder().url(url)
         if (auth.firebaseIdToken.isNotBlank()) {
@@ -361,6 +363,9 @@ class WebSocketTunnelSocket(
         }
         if (auth.deviceId.isNotBlank()) {
             requestBuilder.header("X-Sam-Device-Id", auth.deviceId)
+        }
+        if (cleanSupportPass.isNotBlank()) {
+            requestBuilder.header("X-Sam-Support-Pass", cleanSupportPass)
         }
 
         val factory = webSocketFactory ?: defaultClient(connectTimeoutMs)
@@ -562,8 +567,9 @@ class WebSocketTunnelSocket(
             )
             val sanitizedExceptionMsg = sanitizeMessage(t, "")
             val detail = when (httpCode) {
-                401, 403 -> "رفضت البوابة السحابية المصادقة ($httpCode): تحقق من تسجيل الدخول وصلاحية الحساب."
-                402 -> "ميزة الوصول السحابي عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط (402)."
+                401 -> sanitizedBody.ifBlank { "رفضت البوابة السحابية المصادقة (401): تحقق من تسجيل الدخول." }
+                403 -> sanitizedBody.ifBlank { "رفضت البوابة السحابية الوصول (403): تحقق من صلاحية الحساب أو ارتباط الجهاز." }
+                402 -> sanitizedBody.ifBlank { "ميزة الوصول السحابي عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط (402)." }
                 404 -> "الراوتر غير مسجل أو غير متصل حالياً بالنفق السحابي (404)."
                 502, 503, 504 -> RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
                     rawError = sanitizedBody.ifBlank { sanitizedExceptionMsg },

@@ -354,7 +354,8 @@ class SmartAutoRouteResolver(
                 targetHost = targetHost,
                 targetPort = targetPort,
                 tlsUnwrapLan = tlsUnwrapLan,
-                routerTlsCertSha256 = if (applyRouterSslPin) profile.routerTlsCertSha256.trim() else ""
+                routerTlsCertSha256 = if (applyRouterSslPin) profile.routerTlsCertSha256.trim() else "",
+                supportPass = profile.cloudSupportPass.trim()
             ),
             reasonArabic = reasonArabic
         )

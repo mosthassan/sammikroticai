@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Lock
@@ -195,6 +196,7 @@ fun RouterLoginScreen(
         mutableStateOf(RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT)
     }
     var cloudLanFallbackInput by rememberSaveable { mutableStateOf("") }
+    var cloudSupportPassInput by remember { mutableStateOf("") }
     var draftCloudRouterIdInput by rememberSaveable { mutableStateOf("") }
     var editingCloudProtocol by rememberSaveable { mutableStateOf("") }
     var editingCertSha256 by rememberSaveable { mutableStateOf("") }
@@ -251,6 +253,7 @@ fun RouterLoginScreen(
             RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
         }
         cloudLanFallbackInput = profile.effectiveLanHost
+        cloudSupportPassInput = ""
         draftCloudRouterIdInput = profile.cloudRouterId
         editingCloudProtocol = profile.cloudTunnelProtocol
         editingCertSha256 = profile.routerTlsCertSha256
@@ -276,6 +279,7 @@ fun RouterLoginScreen(
         routerMacInput = ""
         cloudRelayEndpointInput = RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
         cloudLanFallbackInput = ""
+        cloudSupportPassInput = ""
         draftCloudRouterIdInput = ""
         editingCloudProtocol = ""
         editingCertSha256 = ""
@@ -778,6 +782,11 @@ fun RouterLoginScreen(
                         },
                         cloudLanFallbackInput = cloudLanFallbackInput,
                         onCloudLanFallbackChange = { cloudLanFallbackInput = it },
+                        cloudSupportPassInput = cloudSupportPassInput,
+                        onCloudSupportPassChange = {
+                            cloudSupportPassInput = it
+                            connectionTestResult = null
+                        },
                         portInput = portInput,
                         onPortChange = {
                             portInput = it
@@ -827,7 +836,10 @@ fun RouterLoginScreen(
                                 isTestingConnection = true
                                 val port = portInput.toIntOrNull() ?: RemoteAccessProvisioner.DEFAULT_CLOUD_API_PORT
                                 if (connectionType == RouterConnectionType.CLOUD) {
-                                    if (!com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()) {
+                                    val cleanSupportPass = cloudSupportPassInput.trim()
+                                    if (cleanSupportPass.isBlank() &&
+                                        !com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()
+                                    ) {
                                         val msg = com.example.domain.subscription.SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
                                         cloudUpgradeDialogMessage = msg
                                         connectionTestResult = ConnectionTestResult(
@@ -843,7 +855,8 @@ fun RouterLoginScreen(
                                     val status = provisioner.verifyCloudStatus(
                                         routerId = hostInput.trim(),
                                         relayEndpoint = cloudRelayEndpointInput.trim(),
-                                        probePort = port
+                                        probePort = port,
+                                        supportPass = cleanSupportPass
                                     )
                                     if (status.isSubscriptionRequired402) {
                                         val msg = status.errorMessage
@@ -995,10 +1008,14 @@ fun RouterLoginScreen(
                                     } else {
                                         RouterConnectMode.AUTO
                                     }
-                                    val res = viewModel.verifyAndConnectRouter(savedProfile, connectMode = connectMode)
+                                    val connectProfile = savedProfile.copy(
+                                        password = profile.password,
+                                        cloudSupportPass = cloudSupportPassInput.trim()
+                                    )
+                                    val res = viewModel.verifyAndConnectRouter(connectProfile, connectMode = connectMode)
                                     if (res.isSuccess) {
                                         Toast.makeText(context, "تم حفظ بيانات الراوتر والاتصال الحقيقي بنجاح", Toast.LENGTH_SHORT).show()
-                                        completeLogin(savedProfile)
+                                        completeLogin(connectProfile)
                                     } else {
                                         val msg = res.exceptionOrNull()?.message ?: "فشل الاتصال بمنفذ الراوتر"
                                         if (msg.contains("402")) {
@@ -2149,6 +2166,8 @@ private fun LoginCredentialsTabContent(
     onCloudRelayEndpointChange: (String) -> Unit,
     cloudLanFallbackInput: String,
     onCloudLanFallbackChange: (String) -> Unit,
+    cloudSupportPassInput: String,
+    onCloudSupportPassChange: (String) -> Unit,
     portInput: String,
     onPortChange: (String) -> Unit,
     usernameInput: String,
@@ -2435,6 +2454,34 @@ private fun LoginCredentialsTabContent(
                         placeholder = { Text("مثال: 192.168.88.1", color = TextMutedDark) },
                         leadingIcon = {
                             Icon(imageVector = Icons.Default.Lan, contentDescription = null, tint = TextSecondaryDark)
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MikroTikCyan,
+                            unfocusedBorderColor = CyberBorder,
+                            focusedTextColor = TextPrimaryDark,
+                            unfocusedTextColor = TextPrimaryDark
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        singleLine = true
+                    )
+
+                    OutlinedTextField(
+                        value = cloudSupportPassInput,
+                        onValueChange = onCloudSupportPassChange,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_cloud_support_pass"),
+                        label = { Text("كود تصريح فني (اختياري)", color = TextSecondaryDark) },
+                        placeholder = { Text("مثال: ENG-XXXX-XXXX", color = TextMutedDark) },
+                        leadingIcon = {
+                            Icon(imageVector = Icons.Default.Key, contentDescription = null, tint = MikroTikCyan)
+                        },
+                        supportingText = {
+                            Text(
+                                text = "للفنيين فقط: يُستخدم لهذه الجلسة فقط ولا يُحفظ على الجهاز.",
+                                color = TextMutedDark,
+                                fontSize = 11.sp
+                            )
                         },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = MikroTikCyan,

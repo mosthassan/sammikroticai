@@ -186,15 +186,19 @@ fun AdminDashboardScreen(
                 title = {
                     Column {
                         Text(
-                            text = "لوحة تحكم المسؤول والمدفوعات",
+                            text = "لوحة المسؤول",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFFFFD700)
+                            color = Color(0xFFFFD700),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                         Text(
                             text = currentUser?.email ?: "المسؤول الأعلى للنظام",
                             style = MaterialTheme.typography.labelSmall,
-                            color = BrandCyanPrimary
+                            color = BrandCyanPrimary,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -211,17 +215,6 @@ fun AdminDashboardScreen(
                     }
                 },
                 actions = {
-                    if (onOpenTeamAccessCodes != null) {
-                        OutlinedButton(
-                            onClick = onOpenTeamAccessCodes,
-                            modifier = Modifier
-                                .padding(end = 8.dp)
-                                .testTag("admin_open_team_codes_btn"),
-                            border = BorderStroke(1.dp, BrandCyanPrimary)
-                        ) {
-                            Text("إدارة الوكلاء والأكواد", color = BrandCyanPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
                     Surface(
                         color = Color(0xFFFFD700).copy(alpha = 0.2f),
                         shape = RoundedCornerShape(8.dp),
@@ -253,6 +246,25 @@ fun AdminDashboardScreen(
                 stats = platformStats,
                 onRefresh = { viewModel.loadPlatformUserStats() }
             )
+            if (onOpenTeamAccessCodes != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenTeamAccessCodes,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("admin_open_team_codes_btn"),
+                    border = BorderStroke(1.dp, BrandCyanPrimary),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = "إدارة الوكلاء والأكواد",
+                        color = BrandCyanPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(10.dp))
 
             // Scrollable Tab Strip
@@ -288,7 +300,6 @@ fun AdminDashboardScreen(
                     selected = selectedTab == 8,
                     onClick = {
                         selectedTab = 8
-                        viewModel.loadAdminActiveSubscribers()
                     },
                     label = { Text("المشتركون وحالة الحسابات", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
                     colors = FilterChipDefaults.filterChipColors(

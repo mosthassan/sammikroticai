@@ -45,8 +45,14 @@ type CloudRouterDoc struct {
 	UpdatedAtEpochMs    int64  `json:"updatedAtEpochMs"`
 }
 
+type DeviceBindingDoc struct {
+	BoundDeviceIDs []string
+	MaxDevices     int
+}
+
 type Store interface {
 	GetUserSubscription(ctx context.Context, uid string) (*SubscriptionDoc, error)
+	GetDeviceBinding(ctx context.Context, uid string) (*DeviceBindingDoc, error)
 	ListUsedVouchersByUID(ctx context.Context, uid string) ([]VoucherDoc, error)
 	UpsertCloudRouter(ctx context.Context, ownerUID string, doc CloudRouterDoc) error
 	DeleteCloudRouter(ctx context.Context, ownerUID string, routerID string) error
@@ -143,6 +149,40 @@ func (c *Client) GetUserSubscription(ctx context.Context, uid string) (*Subscrip
 		Tier:              strings.ToUpper(strings.TrimSpace(readString(doc.Fields["tier"]))),
 		ExpirationEpochMs: readInt64(doc.Fields["expirationEpochMs"]),
 		IsActive:          isActive,
+	}, nil
+}
+
+func (c *Client) GetDeviceBinding(ctx context.Context, uid string) (*DeviceBindingDoc, error) {
+	cleanUID := strings.TrimSpace(uid)
+	if cleanUID == "" {
+		return nil, ErrNotFound
+	}
+	target := c.docURL("users/" + url.PathEscape(cleanUID) + "/subscription/device_binding")
+	status, body, err := c.doAuthedRequest(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, ErrNotFound
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("firestore GetDeviceBinding status %d: %s", status, string(body))
+	}
+
+	var doc struct {
+		Fields map[string]fsValue `json:"fields"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+
+	maxDev := int(readInt64(doc.Fields["maxDevices"]))
+	if maxDev < 1 {
+		maxDev = 1
+	}
+	return &DeviceBindingDoc{
+		BoundDeviceIDs: readStringSlice(doc.Fields["boundDeviceIds"]),
+		MaxDevices:     maxDev,
 	}, nil
 }
 
@@ -269,11 +309,16 @@ func (c *Client) DeleteCloudRouter(ctx context.Context, ownerUID string, routerI
 	return fmt.Errorf("firestore DeleteCloudRouter status %d: %s", status, string(body))
 }
 
+type fsArrayValue struct {
+	Values []fsValue `json:"values"`
+}
+
 type fsValue struct {
-	StringValue  *string `json:"stringValue"`
-	IntegerValue *string `json:"integerValue"`
-	DoubleValue  *float64 `json:"doubleValue"`
-	BooleanValue *bool   `json:"booleanValue"`
+	StringValue  *string       `json:"stringValue"`
+	IntegerValue *string       `json:"integerValue"`
+	DoubleValue  *float64      `json:"doubleValue"`
+	BooleanValue *bool         `json:"booleanValue"`
+	ArrayValue   *fsArrayValue `json:"arrayValue"`
 }
 
 func readString(v fsValue) string {
@@ -281,6 +326,20 @@ func readString(v fsValue) string {
 		return *v.StringValue
 	}
 	return ""
+}
+
+func readStringSlice(v fsValue) []string {
+	if v.ArrayValue == nil || len(v.ArrayValue.Values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(v.ArrayValue.Values))
+	for _, item := range v.ArrayValue.Values {
+		s := strings.TrimSpace(readString(item))
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func readInt64(v fsValue) int64 {

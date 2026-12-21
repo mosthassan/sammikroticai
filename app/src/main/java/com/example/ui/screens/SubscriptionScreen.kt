@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AdminPanelSettings
@@ -139,6 +140,8 @@ fun SubscriptionScreen(
     val isAdmin by viewModel.isAdmin.collectAsState()
     val pendingAdminRequestsCount by viewModel.pendingAdminSubscriptionRequestsCount.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
+    val deviceLockConflict by viewModel.deviceLockConflict.collectAsState()
+    var isTransferringDevice by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
     val totalDevices = networkDevices.size
@@ -354,6 +357,99 @@ fun SubscriptionScreen(
                                     },
                                     fontWeight = FontWeight.Bold
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Device-Bound Subscription Lock Warning Card
+            deviceLockConflict?.let { conflict ->
+                item {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("card_device_lock_conflict"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = SemanticExpenseRed.copy(alpha = 0.14f)),
+                        border = BorderStroke(1.5.dp, SemanticExpenseRed)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = SemanticExpenseRed
+                                )
+                                Text(
+                                    text = "الاشتراك مرتبط بجهاز آخر (${conflict.boundDeviceCount}/${conflict.maxDevices})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SemanticExpenseRed
+                                )
+                            }
+                            Text(
+                                text = conflict.messageArabic,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White
+                            )
+                            if (conflict.canSelfTransferNow) {
+                                Button(
+                                    enabled = !isTransferringDevice,
+                                    onClick = {
+                                        isTransferringDevice = true
+                                        viewModel.transferSubscriptionToThisDevice { ok, msg ->
+                                            isTransferringDevice = false
+                                            actionMessage = msg
+                                            isError = !ok
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = BrandCyanPrimary,
+                                        contentColor = Color.Black
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("btn_transfer_subscription_device")
+                                ) {
+                                    if (isTransferringDevice) {
+                                        CircularProgressIndicator(
+                                            color = Color.Black,
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Text("نقل الاشتراك إلى هذا الجهاز", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val supportPhone = SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER
+                                    val msg = "مرحباً دعم SamMikrotik، أحتاج المساعدة في فك ارتباط جهازي.\nالبريد: ${currentUser?.email.orEmpty()}\nUID: ${currentUser?.uid.orEmpty()}"
+                                    com.example.util.WhatsAppDispatcher.sendTextMessage(
+                                        context = context,
+                                        phoneNumber = supportPhone,
+                                        message = msg,
+                                        pickerTitleAr = "التواصل مع الدعم الفني"
+                                    )
+                                },
+                                border = BorderStroke(1.dp, SemanticWarningAmber),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("btn_device_lock_support_whatsapp")
+                            ) {
+                                Text("طلب فك الارتباط عبر واتساب الدعم", color = SemanticWarningAmber, fontWeight = FontWeight.Bold)
                             }
                         }
                     }

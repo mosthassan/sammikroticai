@@ -114,6 +114,7 @@ class CloudAuthSessionViewModel(
     private val showSubscriptionLimitDialog: MutableStateFlow<Boolean>,
     private val resolveCurrentNetworkId: () -> String,
     private val resolveCurrentNetworkName: () -> String,
+    private val resolveCurrentOwnerName: () -> String = { "" },
     private val onRefreshDashboard: () -> Unit,
     private val onRunInvariantCheck: () -> Unit,
     private val onRefreshActivePosNetworkData: () -> Unit,
@@ -184,7 +185,11 @@ class CloudAuthSessionViewModel(
     private val _inspectCustomerError = MutableStateFlow<String?>(null)
     val inspectCustomerError: StateFlow<String?> = _inspectCustomerError.asStateFlow()
 
+    private val _deviceLockConflict = MutableStateFlow<com.example.domain.subscription.DeviceLockConflictState?>(null)
+    val deviceLockConflict: StateFlow<com.example.domain.subscription.DeviceLockConflictState?> = _deviceLockConflict.asStateFlow()
+
     private var subscriptionListenerRegistration: ListenerRegistration? = null
+    private var deviceBindingListenerRegistration: ListenerRegistration? = null
     private var activeSubscriptionListenerUid: String? = null
     private var adminPendingRequestsListenerRegistration: ListenerRegistration? = null
     private var adminPendingInitialProcessed = false
@@ -396,24 +401,75 @@ class CloudAuthSessionViewModel(
                     val isActive = data["isActive"] as? Boolean
 
                     val previousStatus = licenseManager.subscriptionStatus.value
-                    licenseManager.applyCloudSubscription(
-                        tierName = tierStr,
-                        expirationEpochMs = expiry,
-                        customerName = name,
-                        isActive = isActive
-                    )
-                    val updatedStatus = licenseManager.subscriptionStatus.value
-                    recordActiveUserHeartbeat(cleanUid)
+                    workScope.launch {
+                        val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
+                            .getOrDefault(SubscriptionTier.FREE)
+                        val shouldEnforceBinding = parsedTier.isPaidTier &&
+                            (isActive ?: true) &&
+                            !AdminAuthPolicy.isAdmin(currentUser.value?.email)
+                        if (shouldEnforceBinding) {
+                            val decision = syncManager.registerOrVerifyDeviceBinding(
+                                uid = cleanUid,
+                                deviceId = licenseManager.hardwareDeviceId,
+                                deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                                userEmail = currentUser.value?.email
+                            )
+                            if (decision is com.example.domain.subscription.DeviceBindingDecision.Blocked) {
+                                _deviceLockConflict.value = decision.conflict
+                                if (licenseManager.subscriptionStatus.value.isPro) {
+                                    licenseManager.deactivateLicense()
+                                }
+                                sharedUserMessage.emit(decision.conflict.messageArabic)
+                                return@launch
+                            }
+                        }
+                        _deviceLockConflict.value = null
+                        licenseManager.applyCloudSubscription(
+                            tierName = tierStr,
+                            expirationEpochMs = expiry,
+                            customerName = name,
+                            isActive = isActive
+                        )
+                        val updatedStatus = licenseManager.subscriptionStatus.value
+                        recordActiveUserHeartbeat(cleanUid)
 
-                    val newlyActivatedPaid = updatedStatus.isPro && !updatedStatus.isExpired && (
-                        !previousStatus.isPro ||
-                            previousStatus.isTempReceiptActive ||
-                            previousStatus.tier != updatedStatus.tier
-                    )
-                    if (newlyActivatedPaid) {
-                        workScope.launch {
+                        val newlyActivatedPaid = updatedStatus.isPro && !updatedStatus.isExpired && (
+                            !previousStatus.isPro ||
+                                previousStatus.isTempReceiptActive ||
+                                previousStatus.tier != updatedStatus.tier
+                        )
+                        if (newlyActivatedPaid) {
                             sharedUserMessage.emit("مبارك! تم تفعيل ${updatedStatus.tier.titleAr} لحسابك بنجاح.")
                         }
+                    }
+                }
+            deviceBindingListenerRegistration = fs.collection("users")
+                .document(cleanUid)
+                .collection("subscription")
+                .document("device_binding")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null || snapshot == null || !snapshot.exists()) return@addSnapshotListener
+                    val email = currentUser.value?.email
+                    if (AdminAuthPolicy.isAdmin(email)) {
+                        _deviceLockConflict.value = null
+                        return@addSnapshotListener
+                    }
+                    val binding = syncManager.parseSubscriptionDeviceBinding(snapshot.data)
+                    val decision = com.example.domain.subscription.DeviceBindingPolicy.evaluate(
+                        binding = binding,
+                        currentDeviceId = licenseManager.hardwareDeviceId,
+                        userEmail = email
+                    )
+                    if (decision is com.example.domain.subscription.DeviceBindingDecision.Blocked) {
+                        _deviceLockConflict.value = decision.conflict
+                        if (licenseManager.subscriptionStatus.value.isPro) {
+                            licenseManager.deactivateLicense()
+                            workScope.launch {
+                                sharedUserMessage.emit(decision.conflict.messageArabic)
+                            }
+                        }
+                    } else if (decision == com.example.domain.subscription.DeviceBindingDecision.Allowed) {
+                        _deviceLockConflict.value = null
                     }
                 }
         }.onFailure {
@@ -424,6 +480,8 @@ class CloudAuthSessionViewModel(
     private fun stopSubscriptionRealtimeListener() {
         runCatching { subscriptionListenerRegistration?.remove() }
         subscriptionListenerRegistration = null
+        runCatching { deviceBindingListenerRegistration?.remove() }
+        deviceBindingListenerRegistration = null
         activeSubscriptionListenerUid = null
     }
 
@@ -803,9 +861,11 @@ class CloudAuthSessionViewModel(
         if (uid.isBlank()) return
         val email = emailOverride?.trim()?.takeIf { it.contains("@") }
             ?: currentUser.value?.email?.trim()?.takeIf { it.contains("@") }
-        val networkName = networkNameOverride?.trim()?.takeIf { it.isNotBlank() }
+        val rawNetwork = networkNameOverride?.trim()?.takeIf { it.isNotBlank() }
             ?: runCatching { resolveCurrentNetworkName().trim() }.getOrNull()?.takeIf { it.isNotBlank() }
+        val networkName = rawNetwork?.takeUnless { it == "الشبكة الرئيسية" }
         val ownerDisplayName = ownerDisplayNameOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: runCatching { resolveCurrentOwnerName().trim() }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: currentUser.value?.displayName?.trim()?.takeIf { it.isNotBlank() }
         workScope.launch(Dispatchers.IO) {
             runCatching {
@@ -1282,6 +1342,7 @@ class CloudAuthSessionViewModel(
         _resellerVouchers.value = emptyList()
         _adminTrainingSubmissions.value = emptyList()
         _adminKnowledgeRules.value = emptyList()
+        _deviceLockConflict.value = null
     }
 
     /**
@@ -1768,6 +1829,28 @@ class CloudAuthSessionViewModel(
                     val expiry = (data["expirationEpochMs"] as? Number)?.toLong()
                     val name = data["customerName"]?.toString()
                     val isActive = data["isActive"] as? Boolean
+                    val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
+                        .getOrDefault(SubscriptionTier.FREE)
+                    if (parsedTier.isPaidTier && (isActive ?: true) && !AdminAuthPolicy.isAdmin(user.email)) {
+                        val bindingDecision = syncManager.registerOrVerifyDeviceBinding(
+                            uid = user.uid,
+                            deviceId = licenseManager.hardwareDeviceId,
+                            deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                            userEmail = user.email
+                        )
+                        if (bindingDecision is com.example.domain.subscription.DeviceBindingDecision.Blocked) {
+                            _deviceLockConflict.value = bindingDecision.conflict
+                            if (licenseManager.subscriptionStatus.value.isPro) {
+                                licenseManager.deactivateLicense()
+                            }
+                            if (!silentIfFree) {
+                                sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                            }
+                            onComplete(false, bindingDecision.conflict.messageArabic)
+                            return@launch
+                        }
+                    }
+                    _deviceLockConflict.value = null
                     licenseManager.applyCloudSubscription(
                         tierName = tierStr,
                         expirationEpochMs = expiry,
@@ -1880,20 +1963,104 @@ class CloudAuthSessionViewModel(
         )
     }
 
+    fun transferSubscriptionToThisDevice(
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        val user = currentUser.value
+        val uid = resolveAuthenticatedFirebaseUid().ifBlank { user?.uid.orEmpty() }
+        if (uid.isBlank()) {
+            onComplete(false, "يجب تسجيل الدخول بحساب Google أولاً.")
+            return
+        }
+        workScope.launch {
+            val res = syncManager.transferSubscriptionToThisDevice(
+                uid = uid,
+                deviceId = licenseManager.hardwareDeviceId,
+                deviceModel = AnalyticsTracker.resolveDeviceModel()
+            )
+            res.fold(
+                onSuccess = {
+                    _deviceLockConflict.value = null
+                    syncSubscriptionFromCloud(silentIfFree = false, onComplete = onComplete)
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "تعذر نقل الاشتراك إلى هذا الجهاز."
+                    sharedUserMessage.emit(msg)
+                    onComplete(false, msg)
+                }
+            )
+        }
+    }
+
+    fun adminResetDeviceBinding(
+        targetUid: String,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        val adminEmail = currentUser.value?.email.orEmpty()
+        workScope.launch {
+            val res = syncManager.adminResetDeviceBinding(targetUid, adminEmail)
+            res.fold(
+                onSuccess = {
+                    loadAdminActiveSubscribers()
+                    val msg = "تم فك ارتباط الجهاز للعميل بنجاح."
+                    sharedUserMessage.emit(msg)
+                    onComplete(true, msg)
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "تعذر فك ارتباط الجهاز."
+                    sharedUserMessage.emit(msg)
+                    onComplete(false, msg)
+                }
+            )
+        }
+    }
+
+    fun adminSetMaxDevicesForUser(
+        targetUid: String,
+        maxDevices: Int,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        val adminEmail = currentUser.value?.email.orEmpty()
+        workScope.launch {
+            val res = syncManager.adminSetMaxDevicesForUser(targetUid, maxDevices, adminEmail)
+            res.fold(
+                onSuccess = { saved ->
+                    loadAdminActiveSubscribers()
+                    val msg = "تم تحديث الحد الأقصى للأجهزة إلى $saved."
+                    sharedUserMessage.emit(msg)
+                    onComplete(true, msg)
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "تعذر تحديث حد الأجهزة."
+                    sharedUserMessage.emit(msg)
+                    onComplete(false, msg)
+                }
+            )
+        }
+    }
+
     fun loadAdminActiveSubscribers() {
+        if (_isLoadingActiveSubscribers.value) return
         workScope.launch {
             _isLoadingActiveSubscribers.value = true
             _adminActiveSubscribersError.value = null
-            val res = syncManager.fetchActiveCloudSubscriptions()
-            res.fold(
-                onSuccess = { list ->
-                    _adminActiveSubscribers.value = list
-                },
-                onFailure = { err ->
-                    _adminActiveSubscribersError.value = err.message ?: "تعذر تحميل قائمة المشتركين."
-                }
-            )
-            _isLoadingActiveSubscribers.value = false
+            try {
+                val res = syncManager.fetchActiveCloudSubscriptions()
+                res.fold(
+                    onSuccess = { list ->
+                        _adminActiveSubscribers.value = list
+                    },
+                    onFailure = { err ->
+                        _adminActiveSubscribersError.value = err.message ?: "تعذر تحميل قائمة المشتركين."
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _adminActiveSubscribersError.value = t.message ?: "حدث خطأ غير متوقع أثناء تحميل المشتركين."
+            } finally {
+                _isLoadingActiveSubscribers.value = false
+            }
         }
     }
 

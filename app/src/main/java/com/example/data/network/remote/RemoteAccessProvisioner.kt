@@ -19,8 +19,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -66,6 +68,24 @@ data class CloudPairResponse(
 )
 
 @Keep
+data class SupportPassResult(
+    val routerId: String,
+    val code: String,
+    val ttlHours: Int,
+    val expiresAtEpochMs: Long
+)
+
+@Keep
+data class WinboxSessionResult(
+    val routerId: String,
+    val publicHost: String,
+    val port: Int,
+    val winboxAddress: String,
+    val expiresAtEpochMs: Long,
+    val lockedClientIp: String = ""
+)
+
+@Keep
 data class CloudRouterStatusResult(
     val routerId: String,
     val tunnelIp: String,
@@ -73,7 +93,11 @@ data class CloudRouterStatusResult(
     val isOnline: Boolean,
     val latencyMs: Long?,
     val errorMessage: String? = null,
-    val isSubscriptionRequired402: Boolean = false
+    val isSubscriptionRequired402: Boolean = false,
+    val accessRole: String = "",
+    val authorizedEngineerEmails: List<String> = emptyList(),
+    val supportPassExpiresAtEpochMs: Long = 0L,
+    val activeWinboxSession: WinboxSessionResult? = null
 )
 
 sealed class CloudProvisioningResult {
@@ -208,7 +232,7 @@ class RemoteAccessProvisioner(
         }
 
         val routerId = sanitizeRouterId(
-            profile.cloudRouterId.ifBlank { profile.id }.ifBlank { UUID.randomUUID().toString() }
+            profile.cloudRouterId.trim().ifBlank { generateFreshCloudRouterId() }
         )
         val safeSocksPort = socksPort.takeIf { it in 1024..65535 } ?: DEFAULT_SOCKS_PORT
 
@@ -401,7 +425,8 @@ class RemoteAccessProvisioner(
     suspend fun verifyCloudStatus(
         routerId: String,
         relayEndpoint: String,
-        probePort: Int = DEFAULT_CLOUD_API_PORT
+        probePort: Int = DEFAULT_CLOUD_API_PORT,
+        supportPass: String = ""
     ): CloudRouterStatusResult = withContext(Dispatchers.IO) {
         val cleanId = routerId.trim()
         if (cleanId.isBlank()) {
@@ -432,7 +457,8 @@ class RemoteAccessProvisioner(
             executeAuthenticatedJsonRequest(
                 method = "GET",
                 url = "$httpBase/v1/routers/$encodedId/status?port=$safePort",
-                jsonBody = null
+                jsonBody = null,
+                supportPass = supportPass
             )
         } catch (e: CancellationException) {
             throw e
@@ -469,6 +495,18 @@ class RemoteAccessProvisioner(
                 val online = obj.optBoolean("isOnline", false)
                 val latency = if (obj.has("latencyMs") && !obj.isNull("latencyMs")) obj.optLong("latencyMs") else null
                 val rawErr = obj.optString("error").takeIf { it.isNotBlank() }
+                val engineers = buildList {
+                    val arr = obj.optJSONArray("authorizedEngineerEmails")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optString(i).trim()
+                            if (item.isNotBlank()) add(item)
+                        }
+                    }
+                }
+                val activeWb = obj.optJSONObject("activeWinboxSession")?.let { wb ->
+                    parseWinboxSession(wb, cleanId)
+                }
                 CloudRouterStatusResult(
                     routerId = obj.optString("routerId", cleanId),
                     tunnelIp = obj.optString("tunnelIp", ""),
@@ -482,9 +520,141 @@ class RemoteAccessProvisioner(
                             rawError = rawErr,
                             targetPort = safePort
                         )
-                    }
+                    },
+                    accessRole = obj.optString("accessRole", ""),
+                    authorizedEngineerEmails = engineers,
+                    supportPassExpiresAtEpochMs = obj.optLong("supportPassExpiresAtEpochMs", 0L),
+                    activeWinboxSession = activeWb
                 )
             }
+        }
+    }
+
+    suspend fun createSupportPass(
+        routerId: String,
+        relayEndpoint: String,
+        ttlHours: Int
+    ): Result<SupportPassResult> = withContext(Dispatchers.IO) {
+        val cleanId = routerId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرّف الراوتر السحابي فارغ."))
+        val httpBase = runCatching { toHttpBaseUrl(relayEndpoint, allowLocalTestHttp) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+        val body = JSONObject().put("ttlHours", ttlHours).toString()
+        val resp = runCatching {
+            executeAuthenticatedJsonRequest("POST", "$httpBase/v1/routers/$encodedId/support-pass", body)
+        }.getOrElse { return@withContext Result.failure(it) }
+        when (resp) {
+            is HttpApiResponse.HttpError -> Result.failure(
+                IllegalStateException(parseServerErrorMessage(resp.body) ?: "تعذر إنشاء تصريح الدعم الفني (${resp.code}).")
+            )
+            is HttpApiResponse.Ok -> runCatching {
+                val obj = JSONObject(resp.body)
+                SupportPassResult(
+                    routerId = obj.optString("routerId", cleanId),
+                    code = obj.optString("code"),
+                    ttlHours = obj.optInt("ttlHours", ttlHours),
+                    expiresAtEpochMs = obj.optLong("expiresAtEpochMs", 0L)
+                )
+            }
+        }
+    }
+
+    suspend fun revokeSupportPass(
+        routerId: String,
+        relayEndpoint: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanId = routerId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرّف الراوتر السحابي فارغ."))
+        val httpBase = runCatching { toHttpBaseUrl(relayEndpoint, allowLocalTestHttp) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+        val resp = runCatching {
+            executeAuthenticatedJsonRequest("DELETE", "$httpBase/v1/routers/$encodedId/support-pass", null)
+        }.getOrElse { return@withContext Result.failure(it) }
+        when (resp) {
+            is HttpApiResponse.HttpError -> Result.failure(
+                IllegalStateException(parseServerErrorMessage(resp.body) ?: "تعذر إلغاء التصريح (${resp.code}).")
+            )
+            is HttpApiResponse.Ok -> Result.success(Unit)
+        }
+    }
+
+    suspend fun updateAuthorizedEngineers(
+        routerId: String,
+        relayEndpoint: String,
+        emails: List<String>
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        val cleanId = routerId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرّف الراوتر السحابي فارغ."))
+        val httpBase = runCatching { toHttpBaseUrl(relayEndpoint, allowLocalTestHttp) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+        val arr = JSONArray()
+        emails.map { it.trim().lowercase(Locale.US) }.filter { it.isNotBlank() }.distinct().forEach { arr.put(it) }
+        val body = JSONObject().put("emails", arr).toString()
+        val resp = runCatching {
+            executeAuthenticatedJsonRequest("PUT", "$httpBase/v1/routers/$encodedId/engineers", body)
+        }.getOrElse { return@withContext Result.failure(it) }
+        when (resp) {
+            is HttpApiResponse.HttpError -> Result.failure(
+                IllegalStateException(parseServerErrorMessage(resp.body) ?: "تعذر تحديث قائمة المهندسين (${resp.code}).")
+            )
+            is HttpApiResponse.Ok -> runCatching {
+                val obj = JSONObject(resp.body)
+                val outArr = obj.optJSONArray("emails") ?: JSONArray()
+                buildList {
+                    for (i in 0 until outArr.length()) {
+                        val e = outArr.optString(i).trim()
+                        if (e.isNotBlank()) add(e)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun openWinboxSession(
+        routerId: String,
+        relayEndpoint: String,
+        ttlMinutes: Int = 60
+    ): Result<WinboxSessionResult> = withContext(Dispatchers.IO) {
+        val cleanId = routerId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرّف الراوتر السحابي فارغ."))
+        val httpBase = runCatching { toHttpBaseUrl(relayEndpoint, allowLocalTestHttp) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+        val body = JSONObject().put("ttlMinutes", ttlMinutes).toString()
+        val resp = runCatching {
+            executeAuthenticatedJsonRequest("POST", "$httpBase/v1/routers/$encodedId/winbox-session", body)
+        }.getOrElse { return@withContext Result.failure(it) }
+        when (resp) {
+            is HttpApiResponse.HttpError -> Result.failure(
+                IllegalStateException(parseServerErrorMessage(resp.body) ?: "تعذر فتح جلسة WinBox المؤقتة (${resp.code}).")
+            )
+            is HttpApiResponse.Ok -> runCatching {
+                parseWinboxSession(JSONObject(resp.body), cleanId)
+                    ?: throw IllegalStateException("استجابة غير صالحة لرابط WinBox.")
+            }
+        }
+    }
+
+    suspend fun closeWinboxSession(
+        routerId: String,
+        relayEndpoint: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanId = routerId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرّف الراوتر السحابي فارغ."))
+        val httpBase = runCatching { toHttpBaseUrl(relayEndpoint, allowLocalTestHttp) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
+        val resp = runCatching {
+            executeAuthenticatedJsonRequest("DELETE", "$httpBase/v1/routers/$encodedId/winbox-session", null)
+        }.getOrElse { return@withContext Result.failure(it) }
+        when (resp) {
+            is HttpApiResponse.HttpError -> Result.failure(
+                IllegalStateException(parseServerErrorMessage(resp.body) ?: "تعذر إغلاق جلسة WinBox (${resp.code}).")
+            )
+            is HttpApiResponse.Ok -> Result.success(Unit)
         }
     }
 
@@ -574,10 +744,12 @@ class RemoteAccessProvisioner(
     private fun executeAuthenticatedJsonRequest(
         method: String,
         url: String,
-        jsonBody: String?
+        jsonBody: String?,
+        supportPass: String = ""
     ): HttpApiResponse {
         val auth = authProvider.resolveAuthHeadersBlocking()
-        lastAuthSensitiveTokens = auth.sensitiveTokens()
+        val cleanSupportPass = supportPass.trim()
+        lastAuthSensitiveTokens = auth.sensitiveTokens() + listOfNotNull(cleanSupportPass.takeIf { it.isNotBlank() })
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
@@ -594,9 +766,13 @@ class RemoteAccessProvisioner(
         if (auth.deviceId.isNotBlank()) {
             builder.header("X-Sam-Device-Id", auth.deviceId)
         }
+        if (cleanSupportPass.isNotBlank()) {
+            builder.header("X-Sam-Support-Pass", cleanSupportPass)
+        }
 
         when (method) {
             "POST" -> builder.post((jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE))
+            "PUT" -> builder.put((jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE))
             "DELETE" -> builder.delete()
             else -> builder.get()
         }
@@ -758,7 +934,7 @@ class RemoteAccessProvisioner(
         // Ensure RouterOS API service is enabled on port 8728 (and allow tunnel server IP if address list is restricted)
         ensureRouterApiServiceEnabled(execute, srvIp)
 
-        // Strict firewall isolation: ONLY allow 8728, 8729, and socksPort from 100.96.0.1/32
+        // Strict firewall isolation: ONLY allow 8728, 8729, 8291 (WinBox), and socksPort from 100.96.0.1/32
         removeByComment(
             execute,
             "/ip/firewall/filter",
@@ -771,7 +947,7 @@ class RemoteAccessProvisioner(
                 "=in-interface=$TUNNEL_INTERFACE_NAME",
                 "=src-address=$srvIp/32",
                 "=protocol=tcp",
-                "=dst-port=8728,8729,${pair.socksPort}",
+                "=dst-port=8728,8729,$WINBOX_PORT,${pair.socksPort}",
                 "=action=accept",
                 "=place-before=0",
                 "=comment=$COMMENT_FW_ALLOW"
@@ -910,6 +1086,26 @@ class RemoteAccessProvisioner(
             }
             execute(cmd)
         }
+        // Enable WinBox service strictly for temporary sam_cloud bridge (tunnel firewall restricts to srvIp/32)
+        runCatching {
+            val wbRows = execute(listOf("/ip/service/print", "?=name=winbox"))
+            val wbRow = wbRows.firstOrNull() ?: return@runCatching
+            val wbId = wbRow[".id"].orEmpty()
+            if (wbId.isBlank()) return@runCatching
+            val wbCmd = mutableListOf(
+                "/ip/service/set",
+                "=.id=$wbId",
+                "=disabled=no"
+            )
+            val existingAddr = wbRow["address"].orEmpty().trim()
+            if (existingAddr.isNotBlank() &&
+                !existingAddr.contains(tunnelServerIp) &&
+                !existingAddr.contains("100.96.0.0/16")
+            ) {
+                wbCmd.add("=address=$existingAddr,$tunnelServerIp/32")
+            }
+            execute(wbCmd)
+        }
     }
 
     private fun cleanupRouterTunnelConfiguration(
@@ -968,6 +1164,7 @@ class RemoteAccessProvisioner(
     companion object {
         const val DEFAULT_CLOUD_RELAY_ENDPOINT = "wss://relay.samtecai.com"
         const val DEFAULT_CLOUD_API_PORT = 8728
+        const val WINBOX_PORT = 8291
         const val DEFAULT_TUNNEL_SERVER_IP = "100.96.0.1"
         const val DEFAULT_SOCKS_PORT = 1080
         const val API_SSL_PORT = 8729
@@ -987,6 +1184,28 @@ class RemoteAccessProvisioner(
         private const val STATUS_PROBE_RETRY_DELAY_MS = 1_200L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+        private val SECURE_RANDOM = SecureRandom()
+
+        fun generateFreshCloudRouterId(): String {
+            val bytes = ByteArray(8)
+            SECURE_RANDOM.nextBytes(bytes)
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            return "rtr_$hex"
+        }
+
+        internal fun parseWinboxSession(obj: JSONObject, fallbackRouterId: String): WinboxSessionResult? {
+            val addr = obj.optString("winboxAddress").trim()
+            val port = obj.optInt("port", 0)
+            if (addr.isBlank() || port <= 0) return null
+            return WinboxSessionResult(
+                routerId = obj.optString("routerId", fallbackRouterId),
+                publicHost = obj.optString("publicHost"),
+                port = port,
+                winboxAddress = addr,
+                expiresAtEpochMs = obj.optLong("expiresAtEpochMs", 0L),
+                lockedClientIp = obj.optString("lockedClientIp")
+            )
+        }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -1029,7 +1248,7 @@ class RemoteAccessProvisioner(
         fun sanitizeRouterId(raw: String): String {
             val trimmed = raw.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64)
             return when {
-                trimmed.isBlank() -> UUID.randomUUID().toString()
+                trimmed.isBlank() -> generateFreshCloudRouterId()
                 trimmed.length < 3 -> "rtr_$trimmed"
                 else -> trimmed
             }

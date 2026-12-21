@@ -95,10 +95,53 @@ service cloud.firestore {
       allow delete: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
     }
 
-    // 1a. Private User Subscriptions (Read by Owner or Admin, Written by Admin only)
-    match /users/{userId}/subscription/{docId} {
+    // 1a. Private User Subscriptions
+    // - status: Read by Owner or Admin, Written by Admin only.
+    match /users/{userId}/subscription/status {
       allow read: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
       allow write: if isSystemAdmin();
+    }
+
+    // - device_binding: Default maxDevices = 1 for both Pro and Pro Max.
+    //   Owner can bind initial device and self-transfer once every 30 days (2592000000 ms)
+    //   using authoritative server time (`request.time`). Super Admin has full control.
+    match /users/{userId}/subscription/device_binding {
+      allow read: if signedIn() && (request.auth.uid == userId || isSystemAdmin());
+      allow create: if isSystemAdmin() || (
+        signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.get('maxDevices', 1) == 1
+        && request.resource.data.get('boundDeviceIds', []) is list
+        && request.resource.data.get('boundDeviceIds', []).size() >= 1
+        && request.resource.data.get('boundDeviceIds', []).size() <= 1
+        && !('lastTransferAt' in request.resource.data)
+        && request.resource.data.get('lastTransferAtEpochMs', 0) == 0
+      );
+      allow update: if isSystemAdmin() || (
+        signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.get('maxDevices', 1) == resource.data.get('maxDevices', 1)
+        && request.resource.data.get('boundDeviceIds', []) is list
+        && request.resource.data.get('boundDeviceIds', []).size() >= 1
+        && request.resource.data.get('boundDeviceIds', []).size() <= resource.data.get('maxDevices', 1)
+        && (
+          // Filling an available slot (e.g., when Admin raised maxDevices to 2)
+          (request.resource.data.get('boundDeviceIds', []).hasAll(resource.data.get('boundDeviceIds', []))
+            && request.resource.data.get('lastTransferAt', null) == resource.data.get('lastTransferAt', null)
+            && request.resource.data.get('lastTransferAtEpochMs', 0) == resource.data.get('lastTransferAtEpochMs', 0))
+          // Self-transfer strictly once per 30 days by server clock (FieldValue.serverTimestamp())
+          || ((!('lastTransferAt' in resource.data)
+                || resource.data.lastTransferAt == null
+                || resource.data.lastTransferAt.toMillis() + 2592000000 <= request.time.toMillis())
+            && request.resource.data.get('lastTransferAt', null) == request.time)
+        )
+      );
+      allow delete: if isSystemAdmin();
+    }
+
+    // CollectionGroup/Admin read fallback for subscription documents
+    match /{path=**}/subscription/{docId} {
+      allow read: if isSystemAdmin();
     }
 
     // 1b. User FCM Push Tokens (Owner Only)

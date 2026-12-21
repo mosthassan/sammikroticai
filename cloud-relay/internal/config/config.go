@@ -38,6 +38,9 @@ type Config struct {
 	SSTPChapSecretsFile        string
 	EnableWGCLI                bool
 	RSAPublicKeyBase64         string
+	WinboxPublicHost           string
+	WinboxPortMin              int
+	WinboxPortMax              int
 }
 
 func LoadFromEnv() Config {
@@ -63,6 +66,9 @@ func LoadFromEnv() Config {
 		SSTPChapSecretsFile:        envStr("SSTP_CHAP_SECRETS_FILE", "/etc/accel-ppp/chap-secrets"),
 		EnableWGCLI:                envBool("ENABLE_WG_CLI", true),
 		RSAPublicKeyBase64:         envStr("RSA_PUBLIC_KEY_BASE64", DefaultRSAPublicKeyBase64),
+		WinboxPublicHost:           envStr("WINBOX_PUBLIC_HOST", "winbox.samtecai.com"),
+		WinboxPortMin:              envInt("WINBOX_PORT_MIN", 30000),
+		WinboxPortMax:              envInt("WINBOX_PORT_MAX", 39999),
 	}
 }
 

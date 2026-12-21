@@ -90,10 +90,26 @@ func NewChecker(store firestore.Store, rsaPublicKeyBase64 string, cacheTTL time.
 	}, nil
 }
 
+func cacheKeyFor(uid, deviceID string) string {
+	return strings.TrimSpace(uid) + "|" + strings.ToUpper(strings.TrimSpace(deviceID))
+}
+
 func (c *Checker) Invalidate(uid string) {
+	prefix := strings.TrimSpace(uid) + "|"
 	c.mu.Lock()
-	delete(c.cache, strings.TrimSpace(uid))
+	for k := range c.cache {
+		if strings.HasPrefix(k, prefix) || k == strings.TrimSpace(uid) {
+			delete(c.cache, k)
+		}
+	}
 	c.mu.Unlock()
+}
+
+// CheckOwnerSubscriptionOnly checks whether the router owner holds an active Pro Max
+// subscription without applying the owner's device binding lock (used for authorized
+// remote engineers and temporary support passes).
+func (c *Checker) CheckOwnerSubscriptionOnly(ctx context.Context, ownerUID string) Decision {
+	return c.checkInternal(ctx, ownerUID, "", false, "", "", false)
 }
 
 func (c *Checker) CheckAccess(
@@ -104,8 +120,21 @@ func (c *Checker) CheckAccess(
 	rsaLicenseToken string,
 	deviceID string,
 ) Decision {
+	return c.checkInternal(ctx, uid, email, emailVerified, rsaLicenseToken, deviceID, true)
+}
+
+func (c *Checker) checkInternal(
+	ctx context.Context,
+	uid string,
+	email string,
+	emailVerified bool,
+	rsaLicenseToken string,
+	deviceID string,
+	enforceDeviceBinding bool,
+) Decision {
 	cleanUID := strings.TrimSpace(uid)
 	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	cleanDeviceID := strings.ToUpper(strings.TrimSpace(deviceID))
 	nowTime := c.now()
 	nowMs := nowTime.UnixMilli()
 
@@ -128,10 +157,16 @@ func (c *Checker) CheckAccess(
 		}
 	}
 
-	// 3. Check 5-minute positive / 30s negative in-memory cache
+	// 3. Check 5-minute positive / 30s negative in-memory cache (keyed by uid|UPPER(deviceID))
+	cKey := ""
 	if cleanUID != "" {
+		if enforceDeviceBinding {
+			cKey = cacheKeyFor(cleanUID, cleanDeviceID)
+		} else {
+			cKey = cacheKeyFor(cleanUID, "__OWNER_SUB_ONLY__")
+		}
 		c.mu.RLock()
-		entry, ok := c.cache[cleanUID]
+		entry, ok := c.cache[cKey]
 		c.mu.RUnlock()
 		if ok && nowTime.Before(entry.expiresAt) {
 			return entry.decision
@@ -156,13 +191,19 @@ func (c *Checker) CheckAccess(
 			graceLimitMs = sub.ExpirationEpochMs + (offlineGraceDays * dayMs)
 		}
 		if sub.ExpirationEpochMs <= 0 || nowMs <= graceLimitMs {
+			if enforceDeviceBinding {
+				if devDec, blocked := c.checkDeviceBinding(ctx, cleanUID, cleanDeviceID, nowTime); blocked {
+					c.putCache(cKey, devDec, negativeCacheTTL, nowTime)
+					return devDec
+				}
+			}
 			dec := Decision{
 				Allowed:   true,
 				Tier:      sub.Tier,
 				Source:    "FIRESTORE_SUBSCRIPTION",
 				CheckedAt: nowTime,
 			}
-			c.putCache(cleanUID, dec, c.cacheTTL, nowTime)
+			c.putCache(cKey, dec, c.cacheTTL, nowTime)
 			return dec
 		}
 	}
@@ -180,13 +221,19 @@ func (c *Checker) CheckAccess(
 			}
 			expiryMs := v.UsedAtEpochMs + (months * 30 * dayMs) + (offlineGraceDays * dayMs)
 			if nowMs <= expiryMs {
+				if enforceDeviceBinding {
+					if devDec, blocked := c.checkDeviceBinding(ctx, cleanUID, cleanDeviceID, nowTime); blocked {
+						c.putCache(cKey, devDec, negativeCacheTTL, nowTime)
+						return devDec
+					}
+				}
 				dec := Decision{
 					Allowed:   true,
 					Tier:      v.Tier,
 					Source:    "RESELLER_VOUCHER",
 					CheckedAt: nowTime,
 				}
-				c.putCache(cleanUID, dec, c.cacheTTL, nowTime)
+				c.putCache(cKey, dec, c.cacheTTL, nowTime)
 				return dec
 			}
 		}
@@ -202,19 +249,54 @@ func (c *Checker) CheckAccess(
 	}
 	if err != nil && !errors.Is(err, firestore.ErrNotFound) {
 		denied.Reason = "تعذر التحقق من حالة الاشتراك حالياً؛ حاول مرة أخرى."
-		c.putCache(cleanUID, denied, 10*time.Second, nowTime)
+		c.putCache(cKey, denied, 10*time.Second, nowTime)
 	} else {
-		c.putCache(cleanUID, denied, negativeCacheTTL, nowTime)
+		c.putCache(cKey, denied, negativeCacheTTL, nowTime)
 	}
 	return denied
 }
 
-func (c *Checker) putCache(uid string, dec Decision, ttl time.Duration, now time.Time) {
-	if uid == "" {
+func (c *Checker) checkDeviceBinding(ctx context.Context, cleanUID, cleanUpperDeviceID string, nowTime time.Time) (Decision, bool) {
+	if c.store == nil {
+		return Decision{}, false
+	}
+	binding, err := c.store.GetDeviceBinding(ctx, cleanUID)
+	if err != nil || binding == nil {
+		// Backward-compatible grace: users without a device_binding doc yet remain allowed
+		return Decision{}, false
+	}
+	if len(binding.BoundDeviceIDs) == 0 {
+		return Decision{}, false
+	}
+	if cleanUpperDeviceID == "" {
+		return Decision{
+			Allowed:   false,
+			Tier:      "FREE",
+			Source:    "DEVICE_MISMATCH",
+			Reason:    "معرّف الجهاز مفقود؛ هذا الاشتراك مرتبط بجهاز آخر.",
+			CheckedAt: nowTime,
+		}, true
+	}
+	for _, bound := range binding.BoundDeviceIDs {
+		if strings.EqualFold(strings.TrimSpace(bound), cleanUpperDeviceID) {
+			return Decision{}, false
+		}
+	}
+	return Decision{
+		Allowed:   false,
+		Tier:      "FREE",
+		Source:    "DEVICE_MISMATCH",
+		Reason:    "هذا الاشتراك مرتبط بجهاز آخر. افتح شاشة الاشتراك لنقل الاشتراك إلى هذا الجهاز.",
+		CheckedAt: nowTime,
+	}, true
+}
+
+func (c *Checker) putCache(key string, dec Decision, ttl time.Duration, now time.Time) {
+	if key == "" {
 		return
 	}
 	c.mu.Lock()
-	c.cache[uid] = cacheEntry{
+	c.cache[key] = cacheEntry{
 		decision:  dec,
 		expiresAt: now.Add(ttl),
 	}

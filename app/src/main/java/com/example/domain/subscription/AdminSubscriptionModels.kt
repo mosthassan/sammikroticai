@@ -54,7 +54,11 @@ data class AdminSubscriberRecord(
     val phoneLastPlan: String = "",
     val phoneLastActiveAtMs: Long = 0L,
     val phoneAppVersion: String = "",
-    val phoneDeviceModel: String = ""
+    val phoneDeviceModel: String = "",
+    val boundDeviceIds: List<String> = emptyList(),
+    val boundDeviceModels: Map<String, String> = emptyMap(),
+    val maxDevices: Int = 1,
+    val lastTransferAtEpochMs: Long = 0L
 ) {
     val isCurrentlyValid: Boolean
         get() = isActive && tier.isPaidTier &&
@@ -106,7 +110,11 @@ data class AdminCustomerInspectionResult(
     val phoneAppVersion: String = "",
     val phoneDeviceModel: String = "",
     val hasHeartbeatDoc: Boolean = false,
-    val redeemedVouchers: List<ActivationVoucher> = emptyList()
+    val redeemedVouchers: List<ActivationVoucher> = emptyList(),
+    val boundDeviceIds: List<String> = emptyList(),
+    val boundDeviceModels: Map<String, String> = emptyMap(),
+    val maxDevices: Int = 1,
+    val lastTransferAtEpochMs: Long = 0L
 ) {
     val isCloudSubscriptionCurrentlyActive: Boolean
         get() = hasCloudSubscriptionDoc &&
@@ -125,3 +133,95 @@ data class AdminCustomerInspectionResult(
             }
         }
 }
+
+/**
+ * R8-safe DTO representing `users/{uid}/subscription/device_binding`.
+ */
+@Keep
+data class SubscriptionDeviceBinding(
+    val boundDeviceIds: List<String> = emptyList(),
+    val boundDeviceModels: Map<String, String> = emptyMap(),
+    val maxDevices: Int = 1,
+    val lastTransferAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L
+)
+
+/**
+ * UI state surfaced in SubscriptionScreen when the current device is blocked by the
+ * subscription device-binding lock.
+ */
+@Keep
+data class DeviceLockConflictState(
+    val boundDeviceModels: List<String> = emptyList(),
+    val boundDeviceCount: Int = 1,
+    val maxDevices: Int = 1,
+    val canSelfTransferNow: Boolean = false,
+    val remainingCooldownDays: Int = 0,
+    val messageArabic: String = ""
+)
+
+sealed interface DeviceBindingDecision {
+    data object Allowed : DeviceBindingDecision
+    data object NeedsInitialOrSlotBind : DeviceBindingDecision
+    data class Blocked(val conflict: DeviceLockConflictState) : DeviceBindingDecision
+}
+
+/**
+ * Pure policy helper for Subscription Device-Bound Lock evaluation.
+ * - Default maxDevices = 1 for both Pro and Pro Max.
+ * - Self-transfer cooldown = 30 days (2,592,000,000 ms).
+ * - Super Admin accounts are exempt.
+ */
+object DeviceBindingPolicy {
+    const val TRANSFER_COOLDOWN_MS = 30L * 24L * 60L * 60L * 1000L
+
+    fun evaluate(
+        binding: SubscriptionDeviceBinding?,
+        currentDeviceId: String,
+        userEmail: String?,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): DeviceBindingDecision {
+        if (AdminAuthPolicy.isAdmin(userEmail)) return DeviceBindingDecision.Allowed
+        val cleanId = currentDeviceId.trim().uppercase(java.util.Locale.US)
+        if (cleanId.isBlank()) return DeviceBindingDecision.Allowed
+
+        val ids = binding?.boundDeviceIds
+            ?.map { it.trim().uppercase(java.util.Locale.US) }
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+            .orEmpty()
+        val maxAllowed = (binding?.maxDevices ?: 1).coerceAtLeast(1)
+
+        if (ids.contains(cleanId)) return DeviceBindingDecision.Allowed
+        if (ids.size < maxAllowed) return DeviceBindingDecision.NeedsInitialOrSlotBind
+
+        val lastTransfer = binding?.lastTransferAtEpochMs ?: 0L
+        val elapsed = nowEpochMs - lastTransfer
+        val canTransfer = lastTransfer <= 0L || elapsed >= TRANSFER_COOLDOWN_MS
+        val remainingDays = if (canTransfer) {
+            0
+        } else {
+            val remainingMs = (TRANSFER_COOLDOWN_MS - elapsed).coerceAtLeast(0L)
+            ((remainingMs + 86_399_999L) / 86_400_000L).toInt().coerceAtLeast(1)
+        }
+        val models = ids.map { id ->
+            binding?.boundDeviceModels?.get(id)?.takeIf { it.isNotBlank() } ?: id.take(8)
+        }
+        val msg = if (canTransfer) {
+            "هذا الاشتراك مرتبط حالياً بجهاز آخر (${models.joinToString("، ")}). يمكنك نقل الاشتراك إلى هذا الجهاز الآن (يُسمح بالنقل مرة واحدة كل 30 يوماً)."
+        } else {
+            "هذا الاشتراك مرتبط حالياً بجهاز آخر (${models.joinToString("، ")}). يمكنك نقل الاشتراك إلى هذا الجهاز بعد $remainingDays يوم."
+        }
+        return DeviceBindingDecision.Blocked(
+            DeviceLockConflictState(
+                boundDeviceModels = models,
+                boundDeviceCount = ids.size,
+                maxDevices = maxAllowed,
+                canSelfTransferNow = canTransfer,
+                remainingCooldownDays = remainingDays,
+                messageArabic = msg
+            )
+        )
+    }
+}
+

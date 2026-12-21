@@ -231,7 +231,7 @@ class RemoteAccessProvisionerTest {
             it.firstOrNull() == "/ip/firewall/filter/add" &&
                 it.contains("=in-interface=sam_cloud") &&
                 it.contains("=src-address=100.96.0.1/32") &&
-                it.contains("=dst-port=8728,8729,1080")
+                it.contains("=dst-port=8728,8729,8291,1080")
         })
         assertTrue(routerCommands.any {
             it.firstOrNull() == "/ip/firewall/filter/add" &&

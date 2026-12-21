@@ -23,6 +23,7 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -650,45 +651,45 @@ class FirestoreSyncManager(
             }
         }
 
-        // 1. Canonical users_by_email/{sanitizedEmail}
-        runCatching { adapter.get("users_by_email/$sanitizedKey") }.getOrNull()?.let { doc ->
-            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
-                ?.let { return@withContext Result.success(it to emailLower) }
-        }
-
-        // 2. global_role_directory/{emailLower}
-        runCatching { adapter.get("global_role_directory/$emailLower") }.getOrNull()?.let { doc ->
-            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromGlobalRoleDirectoryDoc(doc))
-                ?.let { return@withContext Result.success(it to emailLower) }
-        }
-
-        // 3. Legacy raw users_by_email/{emailLower}
-        if (emailLower != sanitizedKey) {
-            runCatching { adapter.get("users_by_email/$emailLower") }.getOrNull()?.let { doc ->
-                handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
-                    ?.let { return@withContext Result.success(it to emailLower) }
-            }
-        }
-
-        // 4. users collection indexed by email (with scan fallback for case-variant/legacy docs)
+        // 1. users collection indexed by email (authoritative Firebase Auth UID)
         val usersMatches = adapter.queryCollectionWithIds("users", "email", emailLower).getOrDefault(emptyList())
         for ((docId, data) in usersMatches) {
             handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersDoc(docId, data, emailLower))
                 ?.let { return@withContext Result.success(it to emailLower) }
         }
 
-        // 5. subscription_requests matching userEmail
+        // 2. subscription_requests matching userEmail
         val reqMatches = adapter.queryCollectionWithIds("subscription_requests", "userEmail", emailLower).getOrDefault(emptyList())
         for ((_, data) in reqMatches) {
             handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromSubscriptionRequestDoc(data, emailLower))
                 ?.let { return@withContext Result.success(it to emailLower) }
         }
 
-        // 6. app_resellers matching email
+        // 3. app_resellers matching email
         val resellerMatches = adapter.queryCollectionWithIds("app_resellers", "email", emailLower).getOrDefault(emptyList())
         for ((docId, data) in resellerMatches) {
             handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromResellerDoc(docId, data, emailLower))
                 ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 4. Canonical users_by_email/{sanitizedEmail}
+        runCatching { adapter.get("users_by_email/$sanitizedKey") }.getOrNull()?.let { doc ->
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 5. global_role_directory/{emailLower}
+        runCatching { adapter.get("global_role_directory/$emailLower") }.getOrNull()?.let { doc ->
+            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromGlobalRoleDirectoryDoc(doc))
+                ?.let { return@withContext Result.success(it to emailLower) }
+        }
+
+        // 6. Legacy raw users_by_email/{emailLower}
+        if (emailLower != sanitizedKey) {
+            runCatching { adapter.get("users_by_email/$emailLower") }.getOrNull()?.let { doc ->
+                handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
+                    ?.let { return@withContext Result.success(it to emailLower) }
+            }
         }
 
         // 7. Full scan fallback on users (handles uppercase emails or userEmail field)
@@ -1158,7 +1159,7 @@ class FirestoreSyncManager(
 
     /**
      * Fetches the Super Admin list of active/managed cloud subscribers from `admin_active_subscriptions`
-     * enriched with live phone heartbeat metadata from `users/{uid}`.
+     * enriched with live phone heartbeat metadata from `users/{uid}` and device-binding docs in parallel.
      */
     suspend fun fetchActiveCloudSubscriptions(): Result<List<com.example.domain.subscription.AdminSubscriberRecord>> =
         withContext(Dispatchers.IO) {
@@ -1166,13 +1167,15 @@ class FirestoreSyncManager(
             if (!adapter.isAvailable()) {
                 return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة أو لا يوجد اتصال بالإنترنت."))
             }
-            val mirrorRes = adapter.listCollectionResult("admin_active_subscriptions")
+            val mirrorRes = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                adapter.listCollectionResult("admin_active_subscriptions")
+            } ?: return@withContext Result.failure(IllegalStateException("انتهت مهلة جلب قائمة المشتركين. تحقق من اتصال الإنترنت."))
             if (mirrorRes.isFailure) {
                 return@withContext Result.failure(mirrorRes.exceptionOrNull() ?: IllegalStateException("تعذر جلب قائمة المشتركين."))
             }
-            val userHeartbeatsByUid = adapter.listCollectionResult("users")
-                .getOrDefault(emptyList())
-                .toMap()
+            val userHeartbeatsByUid = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                adapter.listCollectionResult("users").getOrDefault(emptyList()).toMap()
+            }.orEmpty()
 
             val byUid = linkedMapOf<String, com.example.domain.subscription.AdminSubscriberRecord>()
 
@@ -1216,46 +1219,83 @@ class FirestoreSyncManager(
             }
 
             // Include legacy paid users visible in `users` heartbeats who were activated before mirror indexing
-            userHeartbeatsByUid.forEach { (uid, hb) ->
-                if (uid in byUid) return@forEach
+            val legacyCandidates = userHeartbeatsByUid.entries.filter { (uid, hb) ->
+                if (uid in byUid) return@filter false
                 val normalizedPlan = com.example.data.analytics.AnalyticsTracker.normalizePlanName(
                     hb["currentPlan"]?.toString()
                 )
-                if (normalizedPlan == "PRO" || normalizedPlan == "ENTERPRISE") {
-                    val subDoc = runCatching { adapter.get("users/$uid/subscription/status") }.getOrNull()
-                    val tier = runCatching {
-                        com.example.domain.subscription.SubscriptionTier.valueOf(
-                            subDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US)
-                                ?: normalizedPlan
+                normalizedPlan == "PRO" || normalizedPlan == "ENTERPRISE"
+            }
+
+            kotlinx.coroutines.coroutineScope {
+                val legacyResults = legacyCandidates.map { (uid, hb) ->
+                    async {
+                        val normalizedPlan = com.example.data.analytics.AnalyticsTracker.normalizePlanName(
+                            hb["currentPlan"]?.toString()
                         )
-                    }.getOrDefault(com.example.domain.subscription.SubscriptionTier.PRO)
-                    val isActive = (subDoc?.get("isActive") as? Boolean) ?: tier.isPaidTier
-                    val legacyCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty()
-                    val legacyNetworkName = subDoc?.get("networkName")?.toString()?.trim().orEmpty()
-                        .ifBlank { hb["networkName"]?.toString()?.trim().orEmpty() }
-                    val legacyOwnerName = subDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty()
-                        .ifBlank { hb["ownerDisplayName"]?.toString()?.trim().orEmpty() }
-                        .ifBlank { hb["displayName"]?.toString()?.trim().orEmpty() }
-                        .ifBlank { legacyCustomerName }
-                    byUid[uid] = com.example.domain.subscription.AdminSubscriberRecord(
-                        uid = uid,
-                        email = subDoc?.get("userEmail")?.toString()?.trim().orEmpty()
-                            .ifBlank { hb["email"]?.toString()?.trim().orEmpty() },
-                        customerName = legacyCustomerName,
-                        networkName = legacyNetworkName,
-                        ownerDisplayName = legacyOwnerName,
-                        tier = tier,
-                        isActive = isActive,
-                        expirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
-                        updatedAtEpochMs = (subDoc?.get("updatedAt") as? Number)?.toLong()
-                            ?: (hb["lastActiveAt"] as? Number)?.toLong() ?: 0L,
-                        activatedBy = subDoc?.get("activatedBy")?.toString()?.trim().orEmpty(),
-                        source = subDoc?.get("source")?.toString()?.trim().orEmpty().ifBlank { "LEGACY_SYNC" },
-                        phoneLastPlan = normalizedPlan,
-                        phoneLastActiveAtMs = (hb["lastActiveAt"] as? Number)?.toLong() ?: 0L,
-                        phoneAppVersion = hb["appVersion"]?.toString()?.trim().orEmpty(),
-                        phoneDeviceModel = hb["deviceModel"]?.toString()?.trim().orEmpty()
-                    )
+                        val subDoc = kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                            runCatching { adapter.get("users/$uid/subscription/status") }.getOrNull()
+                        }
+                        val tier = runCatching {
+                            com.example.domain.subscription.SubscriptionTier.valueOf(
+                                subDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US)
+                                    ?: normalizedPlan
+                            )
+                        }.getOrDefault(com.example.domain.subscription.SubscriptionTier.PRO)
+                        val isActive = (subDoc?.get("isActive") as? Boolean) ?: tier.isPaidTier
+                        val legacyCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty()
+                        val legacyNetworkName = subDoc?.get("networkName")?.toString()?.trim().orEmpty()
+                            .ifBlank { hb["networkName"]?.toString()?.trim().orEmpty() }
+                        val legacyOwnerName = subDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty()
+                            .ifBlank { hb["ownerDisplayName"]?.toString()?.trim().orEmpty() }
+                            .ifBlank { hb["displayName"]?.toString()?.trim().orEmpty() }
+                            .ifBlank { legacyCustomerName }
+                        uid to com.example.domain.subscription.AdminSubscriberRecord(
+                            uid = uid,
+                            email = subDoc?.get("userEmail")?.toString()?.trim().orEmpty()
+                                .ifBlank { hb["email"]?.toString()?.trim().orEmpty() },
+                            customerName = legacyCustomerName,
+                            networkName = legacyNetworkName,
+                            ownerDisplayName = legacyOwnerName,
+                            tier = tier,
+                            isActive = isActive,
+                            expirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
+                            updatedAtEpochMs = (subDoc?.get("updatedAt") as? Number)?.toLong()
+                                ?: (hb["lastActiveAt"] as? Number)?.toLong() ?: 0L,
+                            activatedBy = subDoc?.get("activatedBy")?.toString()?.trim().orEmpty(),
+                            source = subDoc?.get("source")?.toString()?.trim().orEmpty().ifBlank { "LEGACY_SYNC" },
+                            phoneLastPlan = normalizedPlan,
+                            phoneLastActiveAtMs = (hb["lastActiveAt"] as? Number)?.toLong() ?: 0L,
+                            phoneAppVersion = hb["appVersion"]?.toString()?.trim().orEmpty(),
+                            phoneDeviceModel = hb["deviceModel"]?.toString()?.trim().orEmpty()
+                        )
+                    }
+                }
+                legacyResults.forEach { deferred ->
+                    val (uid, record) = deferred.await()
+                    byUid[uid] = record
+                }
+
+                // Fetch device_binding docs in parallel with 6s per-doc timeout
+                val bindingsMap = byUid.keys.map { uid ->
+                    async {
+                        val bDoc = kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                            runCatching { adapter.get("users/$uid/subscription/device_binding") }.getOrNull()
+                        }
+                        uid to parseSubscriptionDeviceBinding(bDoc)
+                    }
+                }.associate { it.await() }
+
+                bindingsMap.forEach { (uid, binding) ->
+                    val current = byUid[uid] ?: return@forEach
+                    if (binding != null) {
+                        byUid[uid] = current.copy(
+                            boundDeviceIds = binding.boundDeviceIds,
+                            boundDeviceModels = binding.boundDeviceModels,
+                            maxDevices = binding.maxDevices,
+                            lastTransferAtEpochMs = binding.lastTransferAtEpochMs
+                        )
+                    }
                 }
             }
 
@@ -1268,7 +1308,7 @@ class FirestoreSyncManager(
 
     /**
      * Inspects a single customer's Cloud Subscription (`users/{uid}/subscription/status`),
-     * Phone Heartbeat (`users/{uid}`), and Redeemed Vouchers by Email or Firebase UID.
+     * Phone Heartbeat (`users/{uid}`), Device Binding, and Redeemed Vouchers in parallel.
      */
     suspend fun inspectCustomerSubscription(
         emailOrUid: String
@@ -1280,9 +1320,30 @@ class FirestoreSyncManager(
         val (resolvedUid, resolvedEmail) = resolveUserUidByEmailOrUid(emailOrUid)
             .getOrElse { return@withContext Result.failure(it) }
 
-        val subDoc = runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
-        val hbDoc = runCatching { adapter.get("users/$resolvedUid") }.getOrNull()
-        val vouchers = fetchRedeemedVouchersForUser(resolvedUid)
+        val (subDoc, hbDoc, bindingDoc, vouchers) = kotlinx.coroutines.coroutineScope {
+            val subDef = async {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
+                }
+            }
+            val hbDef = async {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    runCatching { adapter.get("users/$resolvedUid") }.getOrNull()
+                }
+            }
+            val bindDef = async {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    runCatching { adapter.get("users/$resolvedUid/subscription/device_binding") }.getOrNull()
+                }
+            }
+            val vouchDef = async {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    fetchRedeemedVouchersForUser(resolvedUid)
+                }.orEmpty()
+            }
+            Quadruple(subDef.await(), hbDef.await(), bindDef.await(), vouchDef.await())
+        }
+        val binding = parseSubscriptionDeviceBinding(bindingDoc)
 
         val cloudTier = runCatching {
             com.example.domain.subscription.SubscriptionTier.valueOf(
@@ -1321,9 +1382,289 @@ class FirestoreSyncManager(
                 phoneAppVersion = hbDoc?.get("appVersion")?.toString()?.trim().orEmpty(),
                 phoneDeviceModel = hbDoc?.get("deviceModel")?.toString()?.trim().orEmpty(),
                 hasHeartbeatDoc = hbDoc != null,
-                redeemedVouchers = vouchers
+                redeemedVouchers = vouchers,
+                boundDeviceIds = binding?.boundDeviceIds.orEmpty(),
+                boundDeviceModels = binding?.boundDeviceModels.orEmpty(),
+                maxDevices = binding?.maxDevices ?: 1,
+                lastTransferAtEpochMs = binding?.lastTransferAtEpochMs ?: 0L
             )
         )
+    }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    internal fun parseSubscriptionDeviceBinding(
+        data: Map<String, Any?>?
+    ): com.example.domain.subscription.SubscriptionDeviceBinding? {
+        if (data == null) return null
+        val ids = (data["boundDeviceIds"] as? List<*>)
+            ?.mapNotNull { it?.toString()?.trim()?.uppercase(java.util.Locale.US) }
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+            .orEmpty()
+        val models = buildMap {
+            val raw = data["boundDeviceModels"] as? Map<*, *>
+            raw?.forEach { (k, v) ->
+                val key = k?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+                val value = v?.toString()?.trim().orEmpty()
+                if (key.isNotBlank() && value.isNotBlank()) put(key, value)
+            }
+        }
+        val maxDevices = ((data["maxDevices"] as? Number)?.toInt() ?: 1).coerceAtLeast(1)
+        val tsObj = data["lastTransferAt"]
+        val lastTransferMs = when (tsObj) {
+            is com.google.firebase.Timestamp -> tsObj.toDate().time
+            is Number -> tsObj.toLong()
+            else -> (data["lastTransferAtEpochMs"] as? Number)?.toLong() ?: 0L
+        }
+        val updatedAtMs = (data["updatedAtEpochMs"] as? Number)?.toLong() ?: 0L
+        return com.example.domain.subscription.SubscriptionDeviceBinding(
+            boundDeviceIds = ids,
+            boundDeviceModels = models,
+            maxDevices = maxDevices,
+            lastTransferAtEpochMs = lastTransferMs,
+            updatedAtEpochMs = updatedAtMs
+        )
+    }
+
+    suspend fun getSubscriptionDeviceBinding(
+        uid: String
+    ): com.example.domain.subscription.SubscriptionDeviceBinding? = withContext(Dispatchers.IO) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return@withContext null
+        val doc = kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+            runCatching { effectiveAdapter.get("users/$cleanUid/subscription/device_binding") }.getOrNull()
+        }
+        parseSubscriptionDeviceBinding(doc)
+    }
+
+    /**
+     * Atomically verifies or binds the current device inside `users/{uid}/subscription/device_binding`.
+     * Never exceeds `maxDevices` (default 1 for both Pro and Pro Max).
+     */
+    suspend fun registerOrVerifyDeviceBinding(
+        uid: String,
+        deviceId: String,
+        deviceModel: String,
+        userEmail: String?
+    ): com.example.domain.subscription.DeviceBindingDecision = withContext(Dispatchers.IO) {
+        if (com.example.domain.subscription.AdminAuthPolicy.isAdmin(userEmail)) {
+            return@withContext com.example.domain.subscription.DeviceBindingDecision.Allowed
+        }
+        val cleanUid = uid.trim()
+        val cleanDeviceId = deviceId.trim().uppercase(java.util.Locale.US)
+        val cleanModel = deviceModel.trim().ifBlank { cleanDeviceId.take(8) }
+        if (cleanUid.isBlank() || cleanDeviceId.isBlank()) {
+            return@withContext com.example.domain.subscription.DeviceBindingDecision.Allowed
+        }
+
+        val fs = firestore
+        if (fs == null) {
+            return@withContext com.example.domain.subscription.DeviceBindingDecision.Allowed
+        }
+
+        val ref = fs.collection("users").document(cleanUid)
+            .collection("subscription").document("device_binding")
+        return@withContext try {
+            fs.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) {
+                    val payload = mapOf(
+                        "boundDeviceIds" to listOf(cleanDeviceId),
+                        "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
+                        "maxDevices" to 1,
+                        "lastTransferAtEpochMs" to 0L,
+                        "updatedAtEpochMs" to System.currentTimeMillis()
+                    )
+                    tx.set(ref, payload)
+                    return@runTransaction com.example.domain.subscription.DeviceBindingDecision.Allowed
+                }
+
+                val current = parseSubscriptionDeviceBinding(snap.data)
+                val decision = com.example.domain.subscription.DeviceBindingPolicy.evaluate(
+                    binding = current,
+                    currentDeviceId = cleanDeviceId,
+                    userEmail = userEmail
+                )
+                when (decision) {
+                    com.example.domain.subscription.DeviceBindingDecision.Allowed -> decision
+                    com.example.domain.subscription.DeviceBindingDecision.NeedsInitialOrSlotBind -> {
+                        val updatedIds = ((current?.boundDeviceIds.orEmpty()) + cleanDeviceId).distinct()
+                        val updatedModels = (current?.boundDeviceModels.orEmpty()) + (cleanDeviceId to cleanModel)
+                        val updateMap = hashMapOf<String, Any>(
+                            "boundDeviceIds" to updatedIds,
+                            "boundDeviceModels" to updatedModels,
+                            "maxDevices" to (current?.maxDevices ?: 1),
+                            "lastTransferAtEpochMs" to (current?.lastTransferAtEpochMs ?: 0L),
+                            "updatedAtEpochMs" to System.currentTimeMillis()
+                        )
+                        val existingTs = snap.get("lastTransferAt")
+                        if (existingTs != null) {
+                            updateMap["lastTransferAt"] = existingTs
+                        }
+                        tx.set(ref, updateMap)
+                        com.example.domain.subscription.DeviceBindingDecision.Allowed
+                    }
+                    is com.example.domain.subscription.DeviceBindingDecision.Blocked -> decision
+                }
+            }.await()
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "registerOrVerifyDeviceBinding failed: ${e.message}")
+            com.example.domain.subscription.DeviceBindingDecision.Allowed
+        }
+    }
+
+    /**
+     * Self-transfers the user's subscription binding to the current device.
+     * Enforced strictly once per 30 days by Firestore server time (`FieldValue.serverTimestamp()`).
+     */
+    suspend fun transferSubscriptionToThisDevice(
+        uid: String,
+        deviceId: String,
+        deviceModel: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanUid = uid.trim()
+        val cleanDeviceId = deviceId.trim().uppercase(java.util.Locale.US)
+        val cleanModel = deviceModel.trim().ifBlank { cleanDeviceId.take(8) }
+        if (cleanUid.isBlank() || cleanDeviceId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("تعذر تحديد هوية الحساب أو الجهاز."))
+        }
+        val fs = firestore ?: return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة حالياً."))
+        val ref = fs.collection("users").document(cleanUid)
+            .collection("subscription").document("device_binding")
+        return@withContext try {
+            fs.runTransaction { tx ->
+                val snap = tx.get(ref)
+                val maxDevices = if (snap.exists()) {
+                    ((snap.getLong("maxDevices") ?: 1L).toInt()).coerceAtLeast(1)
+                } else 1
+                val payload = mapOf(
+                    "boundDeviceIds" to listOf(cleanDeviceId),
+                    "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
+                    "maxDevices" to maxDevices,
+                    "lastTransferAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                    "lastTransferAtEpochMs" to System.currentTimeMillis(),
+                    "updatedAtEpochMs" to System.currentTimeMillis()
+                )
+                tx.set(ref, payload)
+                null
+            }.await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            val msg = if (e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true) {
+                "لا يمكن نقل الاشتراك الآن: يُسمح بالنقل مرة واحدة فقط كل 30 يوماً، أو تواصل مع الدعم الفني لفك الارتباط."
+            } else {
+                e.message ?: "تعذر نقل الاشتراك إلى هذا الجهاز."
+            }
+            Result.failure(IllegalStateException(msg, e))
+        }
+    }
+
+    /**
+     * Super Admin: clears bound device IDs for a user while preserving `maxDevices`,
+     * and notifies the user.
+     */
+    suspend fun adminResetDeviceBinding(
+        targetUid: String,
+        adminEmail: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanUid = targetUid.trim()
+        if (cleanUid.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرّف العميل فارغ."))
+        val fs = firestore ?: return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة حالياً."))
+        return@withContext try {
+            val ref = fs.collection("users").document(cleanUid)
+                .collection("subscription").document("device_binding")
+            fs.runTransaction { tx ->
+                val snap = tx.get(ref)
+                val currentMax = if (snap.exists()) ((snap.getLong("maxDevices") ?: 1L).toInt()).coerceAtLeast(1) else 1
+                tx.set(
+                    ref,
+                    mapOf(
+                        "boundDeviceIds" to emptyList<String>(),
+                        "boundDeviceModels" to emptyMap<String, String>(),
+                        "maxDevices" to currentMax,
+                        "lastTransferAt" to null,
+                        "lastTransferAtEpochMs" to 0L,
+                        "updatedAtEpochMs" to System.currentTimeMillis(),
+                        "resetByAdmin" to adminEmail
+                    )
+                )
+                null
+            }.await()
+            runCatching {
+                effectiveAdapter.set(
+                    "users/$cleanUid/notifications/dev_reset_${System.currentTimeMillis()}",
+                    mapOf(
+                        "recipientUid" to cleanUid,
+                        "title" to "تم فك ارتباط الجهاز بنجاح",
+                        "body" to "قام المسؤول بفك ارتباط اشتراكك من الجهاز السابق. يمكنك الآن تفعيله على جهازك الحالي.",
+                        "isRead" to false,
+                        "createdAt" to System.currentTimeMillis()
+                    )
+                )
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.message ?: "تعذر فك ارتباط الجهاز.", e))
+        }
+    }
+
+    /**
+     * Super Admin: sets `maxDevices` (1 or 2) for a subscriber.
+     */
+    suspend fun adminSetMaxDevicesForUser(
+        targetUid: String,
+        maxDevices: Int,
+        adminEmail: String
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val cleanUid = targetUid.trim()
+        val safeMax = maxDevices.coerceIn(1, 2)
+        if (cleanUid.isBlank()) return@withContext Result.failure(IllegalArgumentException("معرّف العميل فارغ."))
+        val fs = firestore ?: return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة حالياً."))
+        return@withContext try {
+            val ref = fs.collection("users").document(cleanUid)
+                .collection("subscription").document("device_binding")
+            fs.runTransaction { tx ->
+                val snap = tx.get(ref)
+                val existingIds = if (snap.exists()) {
+                    (snap.get("boundDeviceIds") as? List<*>)
+                        ?.mapNotNull { it?.toString()?.trim()?.uppercase(java.util.Locale.US) }
+                        ?.filter { it.isNotBlank() }
+                        ?.distinct()
+                        .orEmpty()
+                } else emptyList()
+                val existingModels = if (snap.exists()) {
+                    (snap.get("boundDeviceModels") as? Map<*, *>)
+                        ?.entries
+                        ?.mapNotNull { (k, v) ->
+                            val ks = k?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+                            val vs = v?.toString()?.trim().orEmpty()
+                            if (ks.isNotBlank() && vs.isNotBlank()) ks to vs else null
+                        }
+                        ?.toMap()
+                        .orEmpty()
+                } else emptyMap()
+                val keptIds = existingIds.take(safeMax)
+                val keptModels = existingModels.filterKeys { it in keptIds }
+                val payload = hashMapOf<String, Any>(
+                    "boundDeviceIds" to keptIds,
+                    "boundDeviceModels" to keptModels,
+                    "maxDevices" to safeMax,
+                    "lastTransferAtEpochMs" to (if (snap.exists()) snap.getLong("lastTransferAtEpochMs") ?: 0L else 0L),
+                    "updatedAtEpochMs" to System.currentTimeMillis(),
+                    "updatedByAdmin" to adminEmail
+                )
+                val existingTs = if (snap.exists()) snap.get("lastTransferAt") else null
+                if (existingTs != null) {
+                    payload["lastTransferAt"] = existingTs
+                }
+                tx.set(ref, payload)
+                null
+            }.await()
+            Result.success(safeMax)
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.message ?: "تعذر تحديث حد الأجهزة.", e))
+        }
     }
 
     /**

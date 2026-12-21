@@ -127,6 +127,7 @@ fun RemoteAccessSettingsCard(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var upgradePromptMessage by remember { mutableStateOf<String?>(null) }
     var showUnpairConfirmDialog by remember { mutableStateOf(false) }
+    var statusRefreshKey by remember { mutableStateOf(0) }
 
     val isPaired = activeRouter?.hasCloudRelayConfig == true
     val protocolLabel = remember(activeRouter?.cloudTunnelProtocol) {
@@ -390,6 +391,7 @@ fun RemoteAccessSettingsCard(
                                     } else if (status.isOnline) {
                                         val latText = status.latencyMs?.let { " (${it}ms)" }.orEmpty()
                                         statusMessage = "✅ الاتصال السحابي بالراوتر نشط وجاهز$latText"
+                                        statusRefreshKey++
                                     } else {
                                         errorMessage = status.errorMessage
                                             ?: RemoteAccessProvisioner.formatCloudTunnelErrorArabic(
@@ -445,6 +447,24 @@ fun RemoteAccessSettingsCard(
                             }
                         }
                     }
+
+                    RemoteAccessEngineerWinboxSection(
+                        activeRouter = activeRouter,
+                        provisioner = provisioner,
+                        hasRemoteAccess = hasRemoteAccess,
+                        statusRefreshKey = statusRefreshKey,
+                        onRequireUpgrade = {
+                            upgradePromptMessage = SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
+                        },
+                        onStatusMessage = { msg ->
+                            statusMessage = msg
+                            if (msg != null) errorMessage = null
+                        },
+                        onErrorMessage = { err ->
+                            errorMessage = err
+                            if (err != null) statusMessage = null
+                        }
+                    )
                 } else {
                     Text(
                         text = "يكتشف المعالج إصدار RouterOS تلقائياً (WireGuard لـ v7 أو SSTP لـ v6) ويفعّل عزل الجدار الناري + فتح الأكسسات عن بُعد بضغطة واحدة.",

@@ -286,6 +286,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         showSubscriptionLimitDialog = accountingViewModel.showSubscriptionLimitDialog,
         resolveCurrentNetworkId = { posWalletViewModel.resolveCurrentNetworkId() },
         resolveCurrentNetworkName = { posWalletViewModel.resolveCurrentNetworkName() },
+        resolveCurrentOwnerName = { networkRepository.config.value.ownerName },
         onRefreshDashboard = { reportsViewModel.refreshDashboard() },
         onRunInvariantCheck = { reportsViewModel.runInvariantCheck() },
         onRefreshActivePosNetworkData = { posWalletViewModel.refreshActivePosNetworkData() },
@@ -441,6 +442,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val isLoadingActiveSubscribers: StateFlow<Boolean> get() = cloudAuthViewModel.isLoadingActiveSubscribers
     val adminActiveSubscribersError: StateFlow<String?> get() = cloudAuthViewModel.adminActiveSubscribersError
     val inspectedCustomer: StateFlow<com.example.domain.subscription.AdminCustomerInspectionResult?> get() = cloudAuthViewModel.inspectedCustomer
+    val deviceLockConflict: StateFlow<com.example.domain.subscription.DeviceLockConflictState?> get() = cloudAuthViewModel.deviceLockConflict
     val isInspectingCustomer: StateFlow<Boolean> get() = cloudAuthViewModel.isInspectingCustomer
     val inspectCustomerError: StateFlow<String?> get() = cloudAuthViewModel.inspectCustomerError
     val isAdmin: StateFlow<Boolean> get() = cloudAuthViewModel.isAdmin
@@ -847,6 +849,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         cloudAuthViewModel.suspendCloudSubscriptionForUser(targetEmailOrUid, onComplete)
     fun loadAdminActiveSubscribers() = cloudAuthViewModel.loadAdminActiveSubscribers()
     fun inspectCustomerSubscription(emailOrUid: String) = cloudAuthViewModel.inspectCustomerSubscription(emailOrUid)
+    fun transferSubscriptionToThisDevice(onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
+        cloudAuthViewModel.transferSubscriptionToThisDevice(onComplete)
+    fun adminResetDeviceBinding(targetUid: String, onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
+        cloudAuthViewModel.adminResetDeviceBinding(targetUid, onComplete)
+    fun adminSetMaxDevicesForUser(targetUid: String, maxDevices: Int, onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
+        cloudAuthViewModel.adminSetMaxDevicesForUser(targetUid, maxDevices, onComplete)
+    fun recordActiveUserHeartbeat(
+        uidOverride: String? = null,
+        emailOverride: String? = null,
+        networkNameOverride: String? = null,
+        ownerDisplayNameOverride: String? = null
+    ) = cloudAuthViewModel.recordActiveUserHeartbeat(uidOverride, emailOverride, networkNameOverride, ownerDisplayNameOverride)
     fun startProTrial(onComplete: (Boolean, String) -> Unit = { _, _ -> }) = cloudAuthViewModel.startProTrial(onComplete)
     fun activateEmergencyInvoiceExtension(onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
         cloudAuthViewModel.activateEmergencyInvoiceExtension(onComplete)

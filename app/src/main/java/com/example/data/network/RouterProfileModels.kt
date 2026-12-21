@@ -80,7 +80,9 @@ data class RouterConnectionProfile(
     val cloudRelayEndpoint: String = "",
     val cloudTunnelEnabled: Boolean = false,
     val cloudTunnelProtocol: String = "",
-    val routerTlsCertSha256: String = ""
+    val routerTlsCertSha256: String = "",
+    /** Transient support pass code for one-off remote engineer sessions (never persisted to disk). */
+    val cloudSupportPass: String = ""
 ) {
     val hasCloudRelayConfig: Boolean
         get() = (cloudTunnelEnabled || connectionType == RouterConnectionType.CLOUD) &&

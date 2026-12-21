@@ -19,6 +19,8 @@ import (
 type fakeFirestoreStore struct {
 	sub      *firestore.SubscriptionDoc
 	subErr   error
+	binding  *firestore.DeviceBindingDoc
+	bindErr  error
 	vouchers []firestore.VoucherDoc
 	calls    atomic.Int32
 }
@@ -26,6 +28,16 @@ type fakeFirestoreStore struct {
 func (f *fakeFirestoreStore) GetUserSubscription(_ context.Context, _ string) (*firestore.SubscriptionDoc, error) {
 	f.calls.Add(1)
 	return f.sub, f.subErr
+}
+
+func (f *fakeFirestoreStore) GetDeviceBinding(_ context.Context, _ string) (*firestore.DeviceBindingDoc, error) {
+	if f.bindErr != nil {
+		return nil, f.bindErr
+	}
+	if f.binding == nil {
+		return nil, firestore.ErrNotFound
+	}
+	return f.binding, nil
 }
 
 func (f *fakeFirestoreStore) ListUsedVouchersByUID(_ context.Context, _ string) ([]firestore.VoucherDoc, error) {
@@ -195,3 +207,65 @@ func TestChecker_RSALicenseTokenAndAdminAllowlist(t *testing.T) {
 		t.Fatalf("expected admin allowlist, got %+v", dAdmin)
 	}
 }
+
+func TestChecker_DeviceBindingAndOwnerOnlyBypass(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	store := &fakeFirestoreStore{
+		sub: &firestore.SubscriptionDoc{
+			Tier:              "ENTERPRISE",
+			ExpirationEpochMs: now.Add(24 * time.Hour).UnixMilli(),
+			IsActive:          true,
+		},
+		binding: &firestore.DeviceBindingDoc{
+			BoundDeviceIDs: []string{"DEV-A"},
+			MaxDevices:     1,
+		},
+	}
+	checker, err := NewChecker(store, "", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	checker.now = func() time.Time { return now }
+
+	// Matching device allowed
+	if d := checker.CheckAccess(context.Background(), "uid-bind", "owner@isp.com", true, "", "dev-a"); !d.Allowed {
+		t.Fatalf("expected bound device DEV-A allowed, got %+v", d)
+	}
+
+	// Second device blocked with DEVICE_MISMATCH
+	d2 := checker.CheckAccess(context.Background(), "uid-bind", "owner@isp.com", true, "", "DEV-B")
+	if d2.Allowed || d2.Source != "DEVICE_MISMATCH" {
+		t.Fatalf("expected DEVICE_MISMATCH for DEV-B, got %+v", d2)
+	}
+
+	// Owner-only check (used for authorized engineer / support pass) bypasses device binding
+	if dOwner := checker.CheckOwnerSubscriptionOnly(context.Background(), "uid-bind"); !dOwner.Allowed {
+		t.Fatalf("expected CheckOwnerSubscriptionOnly to allow owner subscription, got %+v", dOwner)
+	}
+
+	// Invalidate clears all device-specific cache entries for uid-bind
+	store.binding = &firestore.DeviceBindingDoc{
+		BoundDeviceIDs: []string{"DEV-B"},
+		MaxDevices:     1,
+	}
+	checker.Invalidate("uid-bind")
+	if dAfter := checker.CheckAccess(context.Background(), "uid-bind", "owner@isp.com", true, "", "DEV-B"); !dAfter.Allowed {
+		t.Fatalf("expected DEV-B allowed after binding transfer + Invalidate, got %+v", dAfter)
+	}
+
+	// ErrNotFound binding doc keeps backward-compatible grace allow
+	storeNoBind := &fakeFirestoreStore{
+		sub: &firestore.SubscriptionDoc{
+			Tier:              "ENTERPRISE",
+			ExpirationEpochMs: now.Add(24 * time.Hour).UnixMilli(),
+			IsActive:          true,
+		},
+		bindErr: firestore.ErrNotFound,
+	}
+	checkerGrace, _ := NewChecker(storeNoBind, "", 5*time.Minute)
+	checkerGrace.now = func() time.Time { return now }
+	if d := checkerGrace.CheckAccess(context.Background(), "uid-legacy", "legacy@isp.com", true, "", "DEV-ANY"); !d.Allowed {
+		t.Fatalf("expected ErrNotFound device_binding to allow legacy subscriber, got %+v", d)
+	}
+}
+

@@ -16,6 +16,7 @@ import (
 	"sammikrotik/cloud-relay/internal/firestore"
 	"sammikrotik/cloud-relay/internal/gateway"
 	"sammikrotik/cloud-relay/internal/registry"
+	"sammikrotik/cloud-relay/internal/winbox"
 )
 
 func main() {
@@ -64,12 +65,15 @@ func main() {
 	}
 	bootCancel()
 
+	winboxMgr := winbox.NewManager(cfg.WinboxPublicHost, cfg.WinboxPortMin, cfg.WinboxPortMax, nil)
+
 	srv := gateway.NewServer(gateway.Dependencies{
 		Config:      cfg,
 		Verifier:    verifier,
 		Entitlement: entChecker,
 		Registry:    store,
 		Firestore:   fsClient,
+		Winbox:      winboxMgr,
 		Logger:      logger,
 	})
 
