@@ -23,6 +23,37 @@ object MikrotikClientFactory {
 
     private const val API_SSL_PORT = 8729
 
+    private val activeSessionConnectModeByRouterId =
+        java.util.concurrent.ConcurrentHashMap<String, com.example.data.network.RouterConnectMode>()
+
+    fun setActiveSessionConnectMode(
+        routerId: String,
+        mode: com.example.data.network.RouterConnectMode
+    ) {
+        val cleanId = routerId.trim()
+        if (cleanId.isEmpty()) return
+        if (mode == com.example.data.network.RouterConnectMode.AUTO) {
+            activeSessionConnectModeByRouterId.remove(cleanId)
+        } else {
+            activeSessionConnectModeByRouterId[cleanId] = mode
+        }
+    }
+
+    fun getActiveSessionConnectMode(routerId: String): com.example.data.network.RouterConnectMode? {
+        val cleanId = routerId.trim()
+        if (cleanId.isEmpty()) return null
+        return activeSessionConnectModeByRouterId[cleanId]
+    }
+
+    fun clearActiveSessionConnectModes(exceptRouterId: String? = null) {
+        val keep = exceptRouterId?.trim()?.takeIf { it.isNotEmpty() }
+        if (keep == null) {
+            activeSessionConnectModeByRouterId.clear()
+        } else {
+            activeSessionConnectModeByRouterId.keys.removeAll { it != keep }
+        }
+    }
+
     private fun safeAppContext(explicit: Context?): Context? {
         if (explicit != null) return explicit.applicationContext ?: explicit
         return runCatching { SamMikrotikApp.instance }.getOrNull()
@@ -80,7 +111,13 @@ object MikrotikClientFactory {
         val httpPort = profile.webPort.takeIf { it in 1..65535 } ?: 80
         val username = profile.username.ifBlank { "admin" }
 
-        if (connectMode == com.example.data.network.RouterConnectMode.LOCAL_ONLY) {
+        val effectiveConnectMode = if (connectMode == com.example.data.network.RouterConnectMode.AUTO) {
+            getActiveSessionConnectMode(profile.id) ?: com.example.data.network.RouterConnectMode.AUTO
+        } else {
+            connectMode
+        }
+
+        if (effectiveConnectMode == com.example.data.network.RouterConnectMode.LOCAL_ONLY) {
             val directLanHost = profile.effectiveLanHost.ifBlank { cleanHost }
             return MikrotikApiClient(
                 host = directLanHost,
@@ -93,7 +130,7 @@ object MikrotikClientFactory {
         }
 
         if (!profile.hasCloudRelayConfig) {
-            if (connectMode == com.example.data.network.RouterConnectMode.CLOUD_ONLY) {
+            if (effectiveConnectMode == com.example.data.network.RouterConnectMode.CLOUD_ONLY) {
                 return MikrotikApiClient(
                     host = cleanHost,
                     apiPort = apiPort,
@@ -118,9 +155,10 @@ object MikrotikClientFactory {
         val appCtx = safeAppContext(context)
         val resolver = resolverOverride ?: defaultResolver(appCtx)
         val authProvider = authProviderOverride ?: defaultAuthProvider(appCtx)
-        val explicitCloudOnly = connectMode == com.example.data.network.RouterConnectMode.CLOUD_ONLY ||
-            (connectMode == com.example.data.network.RouterConnectMode.AUTO && profile.connectionType == RouterConnectionType.CLOUD) ||
+        val explicitCloudOnly = effectiveConnectMode == com.example.data.network.RouterConnectMode.CLOUD_ONLY ||
+            (effectiveConnectMode == com.example.data.network.RouterConnectMode.AUTO && profile.connectionType == RouterConnectionType.CLOUD) ||
             profile.linkMode == com.example.data.network.RouterLinkMode.CLOUD_ONLY
+        val cloudRouteAttempted = java.util.concurrent.atomic.AtomicBoolean(explicitCloudOnly)
 
         return MikrotikApiClient(
             host = cleanHost.ifBlank { profile.cloudRouterId.trim() },
@@ -129,13 +167,16 @@ object MikrotikClientFactory {
             username = username,
             password = profile.password,
             isCloudTunneled = explicitCloudOnly,
+            cloudRouteAttemptedFlag = cloudRouteAttempted,
             customSocketOpener = { connectMs, readMs ->
                 val route = resolver.resolveForRouter(
                     profile = profile,
                     targetPortOverride = apiPort,
-                    connectMode = connectMode
+                    connectMode = effectiveConnectMode
                 )
                 if (route.kind == ResolvedRouteKind.CLOUD_RELAY && route.cloudTarget != null) {
+                    // Block local HTTP Basic Auth REST fallback if Cloud Relay fails (public Wi-Fi protection).
+                    cloudRouteAttempted.set(true)
                     WebSocketTunnelSocket(
                         target = route.cloudTarget,
                         authProvider = authProvider,
@@ -143,6 +184,7 @@ object MikrotikClientFactory {
                         initialReadTimeoutMs = readMs
                     ).connectBlocking()
                 } else {
+                    cloudRouteAttempted.set(false)
                     openDirectSocket(
                         host = route.host,
                         port = route.port,

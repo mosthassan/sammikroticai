@@ -792,12 +792,21 @@ class CloudAuthSessionViewModel(
         }
     }
 
-    fun recordActiveUserHeartbeat(uidOverride: String? = null, emailOverride: String? = null) {
+    fun recordActiveUserHeartbeat(
+        uidOverride: String? = null,
+        emailOverride: String? = null,
+        networkNameOverride: String? = null,
+        ownerDisplayNameOverride: String? = null
+    ) {
         val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() }
             ?: currentUser.value?.uid?.trim().orEmpty()
         if (uid.isBlank()) return
         val email = emailOverride?.trim()?.takeIf { it.contains("@") }
             ?: currentUser.value?.email?.trim()?.takeIf { it.contains("@") }
+        val networkName = networkNameOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: runCatching { resolveCurrentNetworkName().trim() }.getOrNull()?.takeIf { it.isNotBlank() }
+        val ownerDisplayName = ownerDisplayNameOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: currentUser.value?.displayName?.trim()?.takeIf { it.isNotBlank() }
         workScope.launch(Dispatchers.IO) {
             runCatching {
                 val planName = runCatching { licenseManager.subscriptionStatus.value.tier.name }.getOrDefault("FREE")
@@ -806,7 +815,9 @@ class CloudAuthSessionViewModel(
                     currentPlan = planName,
                     appVersion = BuildConfig.VERSION_NAME,
                     deviceModel = AnalyticsTracker.resolveDeviceModel(),
-                    email = email
+                    email = email,
+                    networkName = networkName,
+                    ownerDisplayName = ownerDisplayName
                 )
             }
         }

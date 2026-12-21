@@ -173,6 +173,13 @@ object RouterProfileDeduplicator {
             return true
         }
 
+        // Two routers with different known hardware MACs are never the same physical router.
+        val aMac = a.routerMac.trim()
+        val bMac = b.routerMac.trim()
+        if (aMac.isNotEmpty() && bMac.isNotEmpty() && !aMac.equals(bMac, ignoreCase = true)) {
+            return false
+        }
+
         val aLan = a.effectiveLanHost.trim()
         val bLan = b.effectiveLanHost.trim()
         if (aLan.isNotEmpty() && bLan.isNotEmpty() &&
@@ -182,8 +189,28 @@ object RouterProfileDeduplicator {
             val aUser = a.username.trim()
             val bUser = b.username.trim()
             val userMatches = aUser.isEmpty() || bUser.isEmpty() || aUser.equals(bUser, ignoreCase = true)
-            if (userMatches) {
-                return true
+            if (!userMatches) return false
+
+            val singleSidedCloud = (aCloud.isNotEmpty() && bCloud.isEmpty()) ||
+                (bCloud.isNotEmpty() && aCloud.isEmpty())
+            val bothHaveMacAndMatch = aMac.isNotEmpty() && bMac.isNotEmpty() && aMac.equals(bMac, ignoreCase = true)
+            if (bothHaveMacAndMatch) return true
+
+            val aGeneric = isGenericName(a.name, a)
+            val bGeneric = isGenericName(b.name, b)
+            val bothNonGeneric = !aGeneric && !bGeneric
+            val namesMatch = a.name.trim().equals(b.name.trim(), ignoreCase = true)
+            val bothHavePassword = a.password.isNotBlank() && b.password.isNotBlank()
+            val passwordsConflict = bothHavePassword && a.password != b.password
+
+            if (passwordsConflict) return false
+            if (bothNonGeneric && !namesMatch) return false
+
+            return if (singleSidedCloud) {
+                // Allow single-sided cloud merge when legacy generic name matches OR same custom name + compatible password.
+                !bothNonGeneric || (namesMatch && !passwordsConflict)
+            } else {
+                true
             }
         }
         return false
@@ -267,8 +294,10 @@ object RouterProfileDeduplicator {
                 }
             }
             else -> {
-                // Dual router: preserve explicit DOMAIN if present, otherwise keep preferred non-destructive type.
-                if (preferred.connectionType == RouterConnectionType.DOMAIN) {
+                // Dual router: preserve explicit DOMAIN if present on either side, otherwise keep preferred non-destructive type.
+                if (preferred.connectionType == RouterConnectionType.DOMAIN ||
+                    fallback.connectionType == RouterConnectionType.DOMAIN
+                ) {
                     RouterConnectionType.DOMAIN
                 } else if (preferred.connectionType == RouterConnectionType.CLOUD && fallback.connectionType == RouterConnectionType.IP && !preferIncomingFields) {
                     RouterConnectionType.IP
@@ -278,7 +307,11 @@ object RouterProfileDeduplicator {
             }
         }
 
-        val mergedPassword = preferred.password.ifBlank { fallback.password }
+        val explicitForgetPassword = preferIncomingFields && !incoming.isRememberPassword
+        val mergedPassword = when {
+            explicitForgetPassword -> ""
+            else -> preferred.password.ifBlank { fallback.password }
+        }
         val mergedUsername = preferred.username.trim().ifBlank { fallback.username.trim() }
         val mergedMac = preferred.routerMac.trim().ifBlank { fallback.routerMac.trim() }
         val mergedRadius = preferred.radiusHost.trim().ifBlank { fallback.radiusHost.trim() }
@@ -316,10 +349,10 @@ object RouterProfileDeduplicator {
             mergedLastConnectedAt = maxNullableLong(existing.lastConnectedAt, incoming.lastConnectedAt)
         }
 
-        val mergedRememberPassword = if (mergedPassword.isNotBlank()) {
-            preferred.isRememberPassword || fallback.isRememberPassword
-        } else {
-            preferred.isRememberPassword
+        val mergedRememberPassword = when {
+            explicitForgetPassword -> false
+            mergedPassword.isNotBlank() -> preferred.isRememberPassword || fallback.isRememberPassword
+            else -> preferred.isRememberPassword
         }
 
         return RouterConnectionProfile(
@@ -468,6 +501,7 @@ class RouterProfilesRepository(context: Context) {
     private val appContext: Context = context.applicationContext ?: context
     private val profilesFile = File(appContext.filesDir, "router_connection_profiles.json")
     private val prefs = appContext.getSharedPreferences("sammikrotik_router_profiles_prefs", Context.MODE_PRIVATE)
+    private val preservedEncryptedPasswords = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private val _profiles = MutableStateFlow<List<RouterConnectionProfile>>(loadProfiles())
     val profiles: StateFlow<List<RouterConnectionProfile>> = _profiles.asStateFlow()
@@ -510,14 +544,22 @@ class RouterProfilesRepository(context: Context) {
                 var needsMigration = false
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
+                    val profileId = obj.optString("id", UUID.randomUUID().toString())
                     val rawPassword = obj.optString("password", "")
-                    if (rawPassword.isNotEmpty() && !com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawPassword)) {
+                    val isEnc = com.example.util.RouterCredentialsCryptoHelper.isEncrypted(rawPassword)
+                    if (rawPassword.isNotEmpty() && !isEnc) {
                         needsMigration = true
                     }
                     val decrypted = com.example.util.RouterCredentialsCryptoHelper.decrypt(rawPassword)
+                    if (isEnc && decrypted.isEmpty()) {
+                        // Preserve original ciphertext on transient KeyStore failure so auto-saves never wipe it.
+                        preservedEncryptedPasswords[profileId] = rawPassword
+                    } else if (decrypted.isNotEmpty()) {
+                        preservedEncryptedPasswords.remove(profileId)
+                    }
                     list.add(
                         RouterConnectionProfile(
-                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            id = profileId,
                             name = obj.optString("name", ""),
                             connectionType = runCatching {
                                 RouterConnectionType.valueOf(obj.optString("connectionType", "IP"))
@@ -574,6 +616,7 @@ class RouterProfilesRepository(context: Context) {
     fun resetForNewTenant() {
         runCatching { if (profilesFile.exists()) profilesFile.delete() }
         runCatching { prefs.edit().clear().commit() }
+        preservedEncryptedPasswords.clear()
         _profiles.value = emptyList()
         _activeProfile.value = null
     }
@@ -591,6 +634,10 @@ class RouterProfilesRepository(context: Context) {
             incoming = profile,
             allowClearCloudConfig = allowClearCloudConfig
         )
+        if (!profile.isRememberPassword || profile.password.isNotBlank()) {
+            preservedEncryptedPasswords.remove(profile.id)
+            preservedEncryptedPasswords.remove(merged.id)
+        }
         saveProfilesInternal(updatedList)
         _profiles.value = updatedList
         val currentActive = _activeProfile.value
@@ -756,7 +803,12 @@ class RouterProfilesRepository(context: Context) {
                 put("apiPort", p.apiPort)
                 put("webPort", p.webPort)
                 put("username", p.username)
-                put("password", if (p.isRememberPassword) com.example.util.RouterCredentialsCryptoHelper.encrypt(p.password) else "")
+                val storedPassword = when {
+                    !p.isRememberPassword -> ""
+                    p.password.isNotEmpty() -> com.example.util.RouterCredentialsCryptoHelper.encrypt(p.password)
+                    else -> preservedEncryptedPasswords[p.id].orEmpty()
+                }
+                put("password", storedPassword)
                 put("isRememberPassword", p.isRememberPassword)
                 put("syncDatabaseOnLogin", p.syncDatabaseOnLogin)
                 put("ignoreSessionsOnSync", p.ignoreSessionsOnSync)

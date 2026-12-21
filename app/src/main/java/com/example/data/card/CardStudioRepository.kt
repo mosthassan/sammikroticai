@@ -715,20 +715,20 @@ class CardStudioRepository(
             val knownIds = injectedIdsByBatch.getOrPut(batchId) { batch.injectedCardIds.toMutableSet() }
             val newIds = cardIds.filterNot { it in knownIds }.distinct()
             if (newIds.isEmpty()) return@withLock
-            knownIds.addAll(newIds)
-            pendingJournalSyncCount += newIds.size
+            val projectedSyncCount = pendingJournalSyncCount + newIds.size
             val shouldSync = forceSync ||
-                pendingJournalSyncCount >= JOURNAL_FSYNC_INTERVAL ||
-                knownIds.size >= batch.cardCount
+                projectedSyncCount >= JOURNAL_FSYNC_INTERVAL ||
+                (knownIds.size + newIds.size) >= batch.cardCount
             FileOutputStream(injectionJournalFile, true).use { output ->
                 newIds.forEach { id ->
                     output.write("$batchId\t$id\n".toByteArray(Charsets.UTF_8))
                 }
                 if (shouldSync) {
                     output.fd.sync()
-                    pendingJournalSyncCount = 0
                 }
             }
+            knownIds.addAll(newIds)
+            pendingJournalSyncCount = if (shouldSync) 0 else projectedSyncCount
         }
     }
 

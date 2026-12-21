@@ -96,10 +96,22 @@ data class AppVersionControlConfig(
         }
 
         fun isAllowedStoreUrl(raw: String): Boolean {
-            val lower = raw.trim().lowercase()
-            return lower.startsWith("market://details") ||
-                lower.startsWith("https://play.google.com/") ||
-                lower.startsWith("https://")
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return false
+            val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+            if (uri.userInfo != null) return false
+            val scheme = uri.scheme?.lowercase(java.util.Locale.US) ?: return false
+            val host = uri.host?.lowercase(java.util.Locale.US) ?: return false
+            val path = uri.path.orEmpty()
+            val id = uri.getQueryParameter("id")?.trim().orEmpty()
+            if (id != DEFAULT_PACKAGE_NAME) return false
+            return when (scheme) {
+                "market" -> host == "details" && path.isEmpty() && uri.port == -1
+                "https" -> host == "play.google.com" &&
+                    path == "/store/apps/details" &&
+                    (uri.port == -1 || uri.port == 443)
+                else -> false
+            }
         }
 
         private fun parseLong(raw: Any?): Long = when (raw) {

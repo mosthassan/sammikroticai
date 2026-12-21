@@ -40,7 +40,8 @@ class MikrotikApiClient(
     private val username: String = "admin",
     private val password: String = "",
     private val customSocketOpener: ((connectTimeoutMs: Int, readTimeoutMs: Int) -> Socket)? = null,
-    private val isCloudTunneled: Boolean = false
+    private val isCloudTunneled: Boolean = false,
+    private val cloudRouteAttemptedFlag: java.util.concurrent.atomic.AtomicBoolean? = null
 ) {
     private val lastSocketWasCloudTunnel = java.util.concurrent.atomic.AtomicBoolean(isCloudTunneled)
 
@@ -2229,7 +2230,7 @@ class MikrotikApiClient(
     }
 
     private fun ensureDirectRestAllowed() {
-        if (isCloudTunneled || lastSocketWasCloudTunnel.get()) {
+        if (isCloudTunneled || lastSocketWasCloudTunnel.get() || cloudRouteAttemptedFlag?.get() == true) {
             throw java.io.IOException("REST API غير متاح في وضع النفق السحابي؛ يتم الاعتماد على RouterOS API.")
         }
     }

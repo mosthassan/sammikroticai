@@ -195,6 +195,7 @@ fun RouterLoginScreen(
         mutableStateOf(RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT)
     }
     var cloudLanFallbackInput by rememberSaveable { mutableStateOf("") }
+    var draftCloudRouterIdInput by rememberSaveable { mutableStateOf("") }
     var editingCloudProtocol by rememberSaveable { mutableStateOf("") }
     var editingCertSha256 by rememberSaveable { mutableStateOf("") }
     var cloudUpgradeDialogMessage by rememberSaveable { mutableStateOf<String?>(null) }
@@ -208,6 +209,7 @@ fun RouterLoginScreen(
 
     // Authentication and real connection feedback states
     var isAuthenticatingWithRouter by remember { mutableStateOf(false) }
+    var isRefreshingAll by remember { mutableStateOf(false) }
     var authJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var authErrorTitle by remember { mutableStateOf<String?>(null) }
     var authErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -249,8 +251,10 @@ fun RouterLoginScreen(
             RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
         }
         cloudLanFallbackInput = profile.effectiveLanHost
+        draftCloudRouterIdInput = profile.cloudRouterId
         editingCloudProtocol = profile.cloudTunnelProtocol
         editingCertSha256 = profile.routerTlsCertSha256
+        isPasswordVisible = false
         selectedTab = 0
     }
 
@@ -266,11 +270,13 @@ fun RouterLoginScreen(
         syncDbOnLogin = true
         ignoreSessionsOnSync = false
         isAdvancedExpanded = false
+        isPasswordVisible = false
         customRouterName = ""
         radiusHostInput = ""
         routerMacInput = ""
         cloudRelayEndpointInput = RemoteAccessProvisioner.DEFAULT_CLOUD_RELAY_ENDPOINT
         cloudLanFallbackInput = ""
+        draftCloudRouterIdInput = ""
         editingCloudProtocol = ""
         editingCertSha256 = ""
         connectionTestResult = null
@@ -297,7 +303,15 @@ fun RouterLoginScreen(
                     authErrorMessage = null
                     val profileWithMac = savedProfile.copy(routerMac = router.macAddress)
                     repository.saveProfile(profileWithMac)
-                    val result = viewModel.verifyAndConnectRouter(profileWithMac)
+                    val discoveredConnectMode = if (profileWithMac.linkMode == RouterLinkMode.DUAL) {
+                        RouterConnectMode.AUTO_PREFER_LAN
+                    } else {
+                        RouterConnectMode.LOCAL_ONLY
+                    }
+                    val result = viewModel.verifyAndConnectRouter(
+                        profileWithMac,
+                        connectMode = discoveredConnectMode
+                    )
                     if (result.isSuccess) {
                         completeLogin(profileWithMac)
                     } else {
@@ -610,56 +624,62 @@ fun RouterLoginScreen(
                             selectedTab = 0
                         },
                         onRefreshAll = {
+                            if (isRefreshingAll) return@SavedRoutersTabContent
                             scope.launch {
-                                val provisioner = RemoteAccessProvisioner.createDefault(context)
-                                val hasRemoteLicense = com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()
-                                for (p in profiles) {
-                                    val res = when (p.linkMode) {
-                                        RouterLinkMode.CLOUD_ONLY -> {
-                                            if (!hasRemoteLicense) {
-                                                ConnectionTestResult(false, 0L, "")
-                                            } else {
-                                                val status = provisioner.verifyCloudStatus(
-                                                    routerId = p.cloudRouterId,
-                                                    relayEndpoint = p.cloudRelayEndpoint,
-                                                    probePort = p.apiPort
-                                                )
-                                                ConnectionTestResult(
-                                                    success = status.isOnline,
-                                                    latencyMs = status.latencyMs ?: 0L,
-                                                    message = status.errorMessage ?: ""
-                                                )
+                                isRefreshingAll = true
+                                try {
+                                    val provisioner = RemoteAccessProvisioner.createDefault(context)
+                                    val hasRemoteLicense = com.example.util.LicenseManager.getInstance(context).hasRemoteRouterAccess()
+                                    for (p in profiles) {
+                                        val res = when (p.linkMode) {
+                                            RouterLinkMode.CLOUD_ONLY -> {
+                                                if (!hasRemoteLicense) {
+                                                    ConnectionTestResult(false, 0L, "")
+                                                } else {
+                                                    val status = provisioner.verifyCloudStatus(
+                                                        routerId = p.cloudRouterId,
+                                                        relayEndpoint = p.cloudRelayEndpoint,
+                                                        probePort = p.apiPort
+                                                    )
+                                                    ConnectionTestResult(
+                                                        success = status.isOnline,
+                                                        latencyMs = status.latencyMs ?: 0L,
+                                                        message = status.errorMessage ?: ""
+                                                    )
+                                                }
+                                            }
+                                            RouterLinkMode.DUAL -> {
+                                                val lanRes = repository.testConnection(p.effectiveLanHost, p.apiPort)
+                                                if (lanRes.success || !hasRemoteLicense) {
+                                                    lanRes
+                                                } else {
+                                                    val status = provisioner.verifyCloudStatus(
+                                                        routerId = p.cloudRouterId,
+                                                        relayEndpoint = p.cloudRelayEndpoint,
+                                                        probePort = p.apiPort
+                                                    )
+                                                    ConnectionTestResult(
+                                                        success = status.isOnline,
+                                                        latencyMs = status.latencyMs ?: 0L,
+                                                        message = status.errorMessage ?: ""
+                                                    )
+                                                }
+                                            }
+                                            RouterLinkMode.LOCAL_ONLY -> {
+                                                repository.testConnection(p.effectiveLanHost.ifBlank { p.host }, p.apiPort)
                                             }
                                         }
-                                        RouterLinkMode.DUAL -> {
-                                            val lanRes = repository.testConnection(p.effectiveLanHost, p.apiPort)
-                                            if (lanRes.success || !hasRemoteLicense) {
-                                                lanRes
-                                            } else {
-                                                val status = provisioner.verifyCloudStatus(
-                                                    routerId = p.cloudRouterId,
-                                                    relayEndpoint = p.cloudRelayEndpoint,
-                                                    probePort = p.apiPort
-                                                )
-                                                ConnectionTestResult(
-                                                    success = status.isOnline,
-                                                    latencyMs = status.latencyMs ?: 0L,
-                                                    message = status.errorMessage ?: ""
-                                                )
-                                            }
-                                        }
-                                        RouterLinkMode.LOCAL_ONLY -> {
-                                            repository.testConnection(p.effectiveLanHost.ifBlank { p.host }, p.apiPort)
-                                        }
-                                    }
-                                    repository.saveProfile(
-                                        p.copy(
-                                            lastLatencyMs = if (res.success) res.latencyMs else null,
-                                            status = if (res.success) DeviceStatus.ONLINE else DeviceStatus.OFFLINE
+                                        repository.saveProfile(
+                                            p.copy(
+                                                lastLatencyMs = if (res.success) res.latencyMs else null,
+                                                status = if (res.success) DeviceStatus.ONLINE else DeviceStatus.OFFLINE
+                                            )
                                         )
-                                    )
+                                    }
+                                    Toast.makeText(context, "تم تحديث استجابة الراوترات", Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    isRefreshingAll = false
                                 }
-                                Toast.makeText(context, "تم تحديث استجابة الراوترات", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onLoginSelected = {
@@ -715,12 +735,40 @@ fun RouterLoginScreen(
                         editingProfile = editingProfile,
                         connectionType = connectionType,
                         onConnectionTypeChange = { newType ->
-                            connectionType = newType
+                            val previousType = connectionType
+                            if (newType != previousType) {
+                                when {
+                                    previousType != RouterConnectionType.CLOUD && newType == RouterConnectionType.CLOUD -> {
+                                        // Preserve current LAN/Domain host before loading the Cloud Router ID.
+                                        if (hostInput.isNotBlank()) {
+                                            cloudLanFallbackInput = hostInput.trim()
+                                        }
+                                        hostInput = draftCloudRouterIdInput.ifBlank {
+                                            editingProfile?.cloudRouterId.orEmpty()
+                                        }
+                                    }
+                                    previousType == RouterConnectionType.CLOUD && newType != RouterConnectionType.CLOUD -> {
+                                        // Preserve current Cloud Router ID before restoring LAN/Domain host.
+                                        if (hostInput.isNotBlank()) {
+                                            draftCloudRouterIdInput = hostInput.trim()
+                                        }
+                                        hostInput = cloudLanFallbackInput.ifBlank {
+                                            editingProfile?.effectiveLanHost.orEmpty()
+                                        }
+                                    }
+                                }
+                                connectionType = newType
+                            }
                             connectionTestResult = null
                         },
                         hostInput = hostInput,
                         onHostChange = {
                             hostInput = it
+                            if (connectionType == RouterConnectionType.CLOUD) {
+                                draftCloudRouterIdInput = it
+                            } else {
+                                cloudLanFallbackInput = it
+                            }
                             connectionTestResult = null
                         },
                         cloudRelayEndpointInput = cloudRelayEndpointInput,
@@ -1324,6 +1372,11 @@ private fun SavedRoutersTabContent(
     var activeFilter by rememberSaveable { mutableStateOf(RouterLinkFilter.ALL) }
     val filteredProfiles = remember(profiles, activeFilter) {
         profiles.filter { activeFilter.matches(it) }
+    }
+    LaunchedEffect(activeFilter, filteredProfiles) {
+        if (filteredProfiles.isNotEmpty() && filteredProfiles.none { it.id == selectedProfileId }) {
+            onSelectProfile(filteredProfiles.first().id)
+        }
     }
     val localCount = remember(profiles) { profiles.count { RouterLinkFilter.LOCAL.matches(it) } }
     val cloudCount = remember(profiles) { profiles.count { RouterLinkFilter.CLOUD.matches(it) } }

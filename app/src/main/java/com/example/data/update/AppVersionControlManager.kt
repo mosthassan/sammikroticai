@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Lightweight app-global manager for Firestore `app_config/version_control`.
@@ -47,6 +48,8 @@ class AppVersionControlManager internal constructor(
     @Volatile
     private var lastAttemptEpochMs: Long = 0L
 
+    private val refreshInFlight = AtomicBoolean(false)
+
     fun isForceUpdateRequired(
         currentVersionCode: Long = BuildConfig.VERSION_CODE.toLong()
     ): Boolean = _config.value.isForceUpdateRequired(currentVersionCode)
@@ -63,6 +66,9 @@ class AppVersionControlManager internal constructor(
     }
 
     suspend fun refreshFromCloud(): AppVersionControlConfig = withContext(Dispatchers.IO) {
+        if (!refreshInFlight.compareAndSet(false, true)) {
+            return@withContext _config.value
+        }
         lastAttemptEpochMs = clockMs()
         _isRefreshing.value = true
         try {
@@ -110,6 +116,7 @@ class AppVersionControlManager internal constructor(
             _config.value
         } finally {
             _isRefreshing.value = false
+            refreshInFlight.set(false)
         }
     }
 

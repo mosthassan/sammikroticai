@@ -12,10 +12,7 @@ import com.example.data.auth.AppUserRole
 import com.example.data.auth.TenantIsolationManager
 import com.example.data.auth.UserSession
 import com.example.data.local.AppDatabase
-import com.example.data.local.entity.AiTrainingExampleEntity
 import com.example.data.local.entity.AuditLogEntity
-import com.example.data.local.entity.DocumentEntity
-import com.example.data.local.entity.DocumentItemEntity
 import com.example.data.local.entity.FiscalPeriodEntity
 import com.example.data.local.entity.IdempotencyKeyEntity
 import com.example.data.local.entity.NumberSequenceEntity
@@ -44,7 +41,6 @@ import com.example.ui.viewmodel.CloudAuthSessionViewModel
 import com.example.util.AppBackupData
 import com.example.util.DataJsonHelper
 import com.example.util.LicenseManager
-import com.example.util.PdfDocumentGenerator
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject

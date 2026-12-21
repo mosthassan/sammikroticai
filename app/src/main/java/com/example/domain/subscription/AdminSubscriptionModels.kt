@@ -3,6 +3,24 @@ package com.example.domain.subscription
 import androidx.annotation.Keep
 
 /**
+ * R8-safe plan filter for the Super Admin Active Subscribers directory.
+ */
+@Keep
+enum class AdminSubscriberPlanFilter(val labelArabic: String) {
+    ALL("الكل"),
+    PRO_MAX("Pro Max"),
+    PRO("Pro"),
+    INACTIVE("متوقف/منتهي");
+
+    fun matches(record: AdminSubscriberRecord): Boolean = when (this) {
+        ALL -> true
+        PRO_MAX -> record.isCurrentlyValid && record.tier == SubscriptionTier.ENTERPRISE
+        PRO -> record.isCurrentlyValid && record.tier == SubscriptionTier.PRO
+        INACTIVE -> !record.isCurrentlyValid
+    }
+}
+
+/**
  * R8-safe DTO returned after direct or request-approved cloud subscription activation.
  */
 @Keep
@@ -25,6 +43,8 @@ data class AdminSubscriberRecord(
     val uid: String,
     val email: String = "",
     val customerName: String = "",
+    val networkName: String = "",
+    val ownerDisplayName: String = "",
     val tier: SubscriptionTier = SubscriptionTier.FREE,
     val isActive: Boolean = false,
     val expirationEpochMs: Long = -1L,
@@ -50,6 +70,16 @@ data class AdminSubscriberRecord(
                 SubscriptionTier.FREE -> true
             }
         }
+
+    fun matchesSearch(query: String): Boolean {
+        val clean = query.trim()
+        if (clean.isEmpty()) return true
+        return networkName.contains(clean, ignoreCase = true) ||
+            ownerDisplayName.contains(clean, ignoreCase = true) ||
+            customerName.contains(clean, ignoreCase = true) ||
+            email.contains(clean, ignoreCase = true) ||
+            uid.contains(clean, ignoreCase = true)
+    }
 }
 
 /**
@@ -65,6 +95,8 @@ data class AdminCustomerInspectionResult(
     val cloudIsActive: Boolean = false,
     val cloudExpirationEpochMs: Long = -1L,
     val cloudCustomerName: String = "",
+    val networkName: String = "",
+    val ownerDisplayName: String = "",
     val cloudUpdatedAtEpochMs: Long = 0L,
     val cloudActivatedBy: String = "",
     val cloudSource: String = "",

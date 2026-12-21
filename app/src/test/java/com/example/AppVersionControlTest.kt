@@ -167,4 +167,25 @@ class AppVersionControlTest {
         manager.refreshIfStale(minIntervalMs = 60_000L)
         assertEquals(3, calls)
     }
+
+    @Test
+    fun `isAllowedStoreUrl strictly blocks open redirects and wrong package IDs`() {
+        assertTrue(AppVersionControlConfig.isAllowedStoreUrl("market://details?id=com.samtecai.sammikrotic"))
+        assertTrue(AppVersionControlConfig.isAllowedStoreUrl("https://play.google.com/store/apps/details?id=com.samtecai.sammikrotic"))
+
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("https://evil.example/fake.apk"))
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("https://play.google.com/store/apps/details?id=com.evil.clone"))
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("https://user@play.google.com/store/apps/details?id=com.samtecai.sammikrotic"))
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("https://play.google.com:8443/store/apps/details?id=com.samtecai.sammikrotic"))
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("market://details?id=com.other.app"))
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("market://search?q=com.samtecai.sammikrotic"))
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("http://play.google.com/store/apps/details?id=com.samtecai.sammikrotic"))
+        assertFalse(AppVersionControlConfig.isAllowedStoreUrl("javascript:alert(1)"))
+
+        val sanitized = AppVersionControlConfig.fromMap(
+            mapOf("playStoreUrl" to "https://evil.example/phishing")
+        )
+        assertEquals(AppVersionControlConfig.DEFAULT_MARKET_URL, sanitized.playStoreUrl)
+    }
 }
+

@@ -1357,8 +1357,9 @@ fun WifiSpectrumScreen(
                                 uiState.selectedRemoteTarget?.sourceDevice?.id == sector.id ||
                                     uiState.selectedRemoteTarget?.ipAddress?.trim() == sector.ipAddress.trim()
                                 )
-                            val currentFreqDisplay = if (isScannedTarget && uiState.remoteNoiseFloor?.currentFrequencyMhz != null) {
-                                "${uiState.remoteNoiseFloor!!.currentFrequencyMhz} MHz (مقاس حياً)"
+                            val measuredFreqMhz = uiState.remoteNoiseFloor?.currentFrequencyMhz
+                            val currentFreqDisplay = if (isScannedTarget && measuredFreqMhz != null) {
+                                "$measuredFreqMhz MHz (مقاس حياً)"
                             } else {
                                 sector.frequency.ifBlank { "غير محدد" }
                             }

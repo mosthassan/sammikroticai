@@ -1189,10 +1189,19 @@ class FirestoreSyncManager(
                 val hb = userHeartbeatsByUid[uid]
                 val email = data["userEmail"]?.toString()?.trim().orEmpty()
                     .ifBlank { hb?.get("email")?.toString()?.trim().orEmpty() }
+                val customerName = data["customerName"]?.toString()?.trim().orEmpty()
+                val networkName = data["networkName"]?.toString()?.trim().orEmpty()
+                    .ifBlank { hb?.get("networkName")?.toString()?.trim().orEmpty() }
+                val ownerDisplayName = data["ownerDisplayName"]?.toString()?.trim().orEmpty()
+                    .ifBlank { hb?.get("ownerDisplayName")?.toString()?.trim().orEmpty() }
+                    .ifBlank { hb?.get("displayName")?.toString()?.trim().orEmpty() }
+                    .ifBlank { customerName }
                 byUid[uid] = com.example.domain.subscription.AdminSubscriberRecord(
                     uid = uid,
                     email = email,
-                    customerName = data["customerName"]?.toString()?.trim().orEmpty(),
+                    customerName = customerName,
+                    networkName = networkName,
+                    ownerDisplayName = ownerDisplayName,
                     tier = tier,
                     isActive = isActive,
                     expirationEpochMs = expiry,
@@ -1221,11 +1230,20 @@ class FirestoreSyncManager(
                         )
                     }.getOrDefault(com.example.domain.subscription.SubscriptionTier.PRO)
                     val isActive = (subDoc?.get("isActive") as? Boolean) ?: tier.isPaidTier
+                    val legacyCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty()
+                    val legacyNetworkName = subDoc?.get("networkName")?.toString()?.trim().orEmpty()
+                        .ifBlank { hb["networkName"]?.toString()?.trim().orEmpty() }
+                    val legacyOwnerName = subDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty()
+                        .ifBlank { hb["ownerDisplayName"]?.toString()?.trim().orEmpty() }
+                        .ifBlank { hb["displayName"]?.toString()?.trim().orEmpty() }
+                        .ifBlank { legacyCustomerName }
                     byUid[uid] = com.example.domain.subscription.AdminSubscriberRecord(
                         uid = uid,
                         email = subDoc?.get("userEmail")?.toString()?.trim().orEmpty()
                             .ifBlank { hb["email"]?.toString()?.trim().orEmpty() },
-                        customerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty(),
+                        customerName = legacyCustomerName,
+                        networkName = legacyNetworkName,
+                        ownerDisplayName = legacyOwnerName,
                         tier = tier,
                         isActive = isActive,
                         expirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
@@ -1276,6 +1294,14 @@ class FirestoreSyncManager(
             .ifBlank { subDoc?.get("userEmail")?.toString()?.trim().orEmpty() }
             .ifBlank { hbDoc?.get("email")?.toString()?.trim().orEmpty() }
 
+        val inspectedCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty()
+        val inspectedNetworkName = subDoc?.get("networkName")?.toString()?.trim().orEmpty()
+            .ifBlank { hbDoc?.get("networkName")?.toString()?.trim().orEmpty() }
+        val inspectedOwnerName = subDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty()
+            .ifBlank { hbDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty() }
+            .ifBlank { hbDoc?.get("displayName")?.toString()?.trim().orEmpty() }
+            .ifBlank { inspectedCustomerName }
+
         Result.success(
             com.example.domain.subscription.AdminCustomerInspectionResult(
                 resolvedUid = resolvedUid,
@@ -1283,7 +1309,9 @@ class FirestoreSyncManager(
                 cloudTier = cloudTier,
                 cloudIsActive = cloudIsActive,
                 cloudExpirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
-                cloudCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty(),
+                cloudCustomerName = inspectedCustomerName,
+                networkName = inspectedNetworkName,
+                ownerDisplayName = inspectedOwnerName,
                 cloudUpdatedAtEpochMs = (subDoc?.get("updatedAt") as? Number)?.toLong() ?: 0L,
                 cloudActivatedBy = subDoc?.get("activatedBy")?.toString()?.trim().orEmpty(),
                 cloudSource = subDoc?.get("source")?.toString()?.trim().orEmpty(),
@@ -1299,15 +1327,18 @@ class FirestoreSyncManager(
     }
 
     /**
-     * Records a privacy-safe Active User Heartbeat in `users/{uid}` containing only:
-     * `lastActiveAt`, `appVersion`, `deviceModel`, and `currentPlan`.
+     * Records a privacy-safe Active User Heartbeat in `users/{uid}` containing:
+     * `lastActiveAt`, `appVersion`, `deviceModel`, `currentPlan`, and optional
+     * `email`, `networkName`, and `ownerDisplayName` for Super Admin clarity.
      */
     suspend fun recordUserHeartbeat(
         uid: String,
         currentPlan: String,
         appVersion: String,
         deviceModel: String,
-        email: String? = null
+        email: String? = null,
+        networkName: String? = null,
+        ownerDisplayName: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) {
@@ -1325,6 +1356,8 @@ class FirestoreSyncManager(
                     null
                 }
             }.getOrNull()?.takeIf { it.contains("@") }
+        val cleanNetworkName = networkName?.trim()?.takeIf { it.isNotBlank() }
+        val cleanOwnerDisplayName = ownerDisplayName?.trim()?.takeIf { it.isNotBlank() }
         return@withContext try {
             val payload = mutableMapOf<String, Any?>(
                 "lastActiveAt" to System.currentTimeMillis(),
@@ -1334,6 +1367,12 @@ class FirestoreSyncManager(
             )
             if (!effectiveEmail.isNullOrBlank()) {
                 payload["email"] = effectiveEmail
+            }
+            if (!cleanNetworkName.isNullOrBlank()) {
+                payload["networkName"] = cleanNetworkName
+            }
+            if (!cleanOwnerDisplayName.isNullOrBlank()) {
+                payload["ownerDisplayName"] = cleanOwnerDisplayName
             }
             adapter.set("users/$effectiveUid", payload, true)
             Result.success(Unit)

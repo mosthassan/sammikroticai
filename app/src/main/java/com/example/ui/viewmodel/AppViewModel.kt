@@ -1109,6 +1109,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching {
                         syncManager.pushNetworkIdentityAndConfig(uid, user?.email.orEmpty())
                     }
+                    cloudAuthViewModel.recordActiveUserHeartbeat(
+                        uidOverride = uid,
+                        emailOverride = user?.email,
+                        networkNameOverride = cleanNetName,
+                        ownerDisplayNameOverride = cleanOwnerName.ifBlank { user?.displayName }
+                    )
                 }
 
                 reportsViewModel.refreshDashboard()

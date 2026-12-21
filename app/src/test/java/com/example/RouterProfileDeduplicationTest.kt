@@ -321,4 +321,95 @@ class RouterProfileDeduplicationTest {
         assertEquals(ResolvedRouteKind.DIRECT_LAN, forcedLan.kind)
         assertEquals("10.0.0.1", forcedLan.host)
     }
+
+    @Test
+    fun `does not merge distinct tower routers sharing LAN IP when routerMac differs`() {
+        val towerA = RouterConnectionProfile(
+            id = "tower-a",
+            name = "10.0.0.1",
+            connectionType = RouterConnectionType.IP,
+            host = "10.0.0.1",
+            routerMac = "AA:AA:AA:AA:AA:01",
+            apiPort = 8728,
+            username = "admin",
+            password = "same-password"
+        )
+        val towerB = RouterConnectionProfile(
+            id = "tower-b",
+            name = "10.0.0.1",
+            connectionType = RouterConnectionType.IP,
+            host = "10.0.0.1",
+            routerMac = "BB:BB:BB:BB:BB:02",
+            apiPort = 8728,
+            username = "admin",
+            password = "same-password"
+        )
+        assertFalse(RouterProfileDeduplicator.areSameRouter(towerA, towerB))
+        assertEquals(2, RouterProfileDeduplicator.deduplicateProfiles(listOf(towerA, towerB)).size)
+    }
+
+    @Test
+    fun `does not auto-merge single-sided cloudRouterId with different custom names or passwords`() {
+        val localTower = RouterConnectionProfile(
+            id = "loc-north",
+            name = "برج الشمال",
+            connectionType = RouterConnectionType.IP,
+            host = "10.0.0.1",
+            apiPort = 8728,
+            username = "admin",
+            password = "pw1"
+        )
+        val cloudSouth = RouterConnectionProfile(
+            id = "cloud-south",
+            name = "برج الجنوب",
+            connectionType = RouterConnectionType.CLOUD,
+            host = "10.0.0.1",
+            apiPort = 8728,
+            username = "admin",
+            password = "pw1",
+            cloudRouterId = "12345678-aaaa-bbbb-cccc-123456789012",
+            cloudRelayEndpoint = "wss://relay.samtecai.com",
+            cloudTunnelEnabled = true
+        )
+        assertFalse(RouterProfileDeduplicator.areSameRouter(localTower, cloudSouth))
+
+        val cloudDifferentPw = cloudSouth.copy(name = "برج الشمال", password = "pw2")
+        assertFalse(RouterProfileDeduplicator.areSameRouter(localTower, cloudDifferentPw))
+
+        val cloudMatchingNameAndPw = cloudSouth.copy(name = "برج الشمال", password = "pw1")
+        assertTrue(RouterProfileDeduplicator.areSameRouter(localTower, cloudMatchingNameAndPw))
+    }
+
+    @Test
+    fun `explicit isRememberPassword false clears stored password and DOMAIN+CLOUD preserves DOMAIN`() {
+        val existingDomain = RouterConnectionProfile(
+            id = "dom-1",
+            name = "Main Domain",
+            connectionType = RouterConnectionType.DOMAIN,
+            host = "router.example.net",
+            apiPort = 8728,
+            username = "admin",
+            password = "saved-secret",
+            isRememberPassword = true
+        )
+        val incomingCloudForget = existingDomain.copy(
+            connectionType = RouterConnectionType.CLOUD,
+            password = "",
+            isRememberPassword = false,
+            cloudRouterId = "99999999-1111-2222-3333-444444444444",
+            cloudRelayEndpoint = "wss://relay.samtecai.com",
+            cloudTunnelEnabled = true
+        )
+        val merged = RouterProfileDeduplicator.mergeProfiles(
+            existing = existingDomain,
+            incoming = incomingCloudForget,
+            preferIncomingFields = true
+        )
+        assertEquals("", merged.password)
+        assertFalse(merged.isRememberPassword)
+        assertEquals(RouterConnectionType.DOMAIN, merged.connectionType)
+        assertEquals(RouterLinkMode.DUAL, merged.linkMode)
+        assertEquals("router.example.net", merged.effectiveLanHost)
+    }
 }
+

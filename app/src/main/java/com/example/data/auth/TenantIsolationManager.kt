@@ -229,6 +229,7 @@ object TenantIsolationManager {
             runCatching { com.example.ui.screens.RemoteDeviceBrowserLauncher.dismiss() }
             runCatching { com.example.data.network.remote.LocalLoopbackProxyRegistry.closeAll() }
             runCatching { com.example.data.network.remote.ActiveTunnelRegistry.closeAllActiveTunnels("tenant_wipe") }
+            runCatching { com.example.data.network.remote.MikrotikClientFactory.clearActiveSessionConnectModes() }
             runCatching { com.example.data.network.remote.SmartAutoRouteResolver.clearDefaultCache() }
             runCatching {
                 com.example.core.model.CurrencyCode.FUNCTIONAL = com.example.core.model.CurrencyCode.YER

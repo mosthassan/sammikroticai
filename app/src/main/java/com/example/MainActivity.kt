@@ -521,11 +521,12 @@ class MainActivity : FragmentActivity() {
                     versionControlManager.refreshFromCloud()
                 }
 
-                androidx.compose.runtime.DisposableEffect(this@MainActivity, versionControlManager, isForceUpdateBlocked) {
+                val currentIsForceUpdateBlocked by androidx.compose.runtime.rememberUpdatedState(isForceUpdateBlocked)
+                androidx.compose.runtime.DisposableEffect(this@MainActivity, versionControlManager) {
                     val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                         if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                             forceUpdateScope.launch {
-                                versionControlManager.refreshIfStale(force = isForceUpdateBlocked)
+                                versionControlManager.refreshIfStale(force = currentIsForceUpdateBlocked)
                             }
                         }
                     }

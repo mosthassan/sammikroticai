@@ -243,6 +243,8 @@ class RouterMonitoringViewModel(
             runCatching {
                 val saved = routerProfilesRepository.saveAndMergeProfile(updatedProfile)
                 routerProfilesRepository.setActiveProfile(saved.id)
+                com.example.data.network.remote.MikrotikClientFactory.clearActiveSessionConnectModes(exceptRouterId = saved.id)
+                com.example.data.network.remote.MikrotikClientFactory.setActiveSessionConnectMode(saved.id, connectMode)
                 networkRepository.saveConfig(
                     networkRepository.config.value.copy(adminPort = saved.apiPort)
                 )

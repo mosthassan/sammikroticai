@@ -390,9 +390,9 @@ object DataJsonHelper {
             } else {
                 // Backward compatibility: If invoice was exported as a single flat total
                 val summaryObj = obj.optJSONObject("summary")
+                val parsedOriginalAmount = if (obj.has("originalAmount")) parseJsonDecimal(obj, "originalAmount") else null
                 val amountDecimal = when {
-                    obj.has("originalAmount") && (parseJsonDecimal(obj, "originalAmount") ?: BigDecimal.ZERO) > BigDecimal.ZERO ->
-                        parseJsonDecimal(obj, "originalAmount")!!
+                    parsedOriginalAmount != null && parsedOriginalAmount > BigDecimal.ZERO -> parsedOriginalAmount
                     obj.has("totalAmount") -> parseJsonDecimal(obj, "totalAmount") ?: BigDecimal("100")
                     summaryObj?.has("net_amount") == true -> parseJsonDecimal(summaryObj, "net_amount") ?: BigDecimal("100")
                     summaryObj?.has("total_amount") == true -> parseJsonDecimal(summaryObj, "total_amount") ?: BigDecimal("100")

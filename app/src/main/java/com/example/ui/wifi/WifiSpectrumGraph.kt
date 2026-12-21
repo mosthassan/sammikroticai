@@ -730,10 +730,12 @@ fun WifiSpectrumGraph(
                             val nfPath = Path()
                             var prevFreq: Float? = null
                             nfSamples.forEach { s ->
+                                val noiseDbm = s.noiseFloorDbm ?: return@forEach
                                 val f = s.freqMhz.toFloat()
                                 val x = freqToX(f)
-                                val y = dbmToY(s.noiseFloorDbm!!.toFloat())
-                                if (prevFreq == null || !isSamePanel(prevFreq!!, f)) {
+                                val y = dbmToY(noiseDbm.toFloat())
+                                val previous = prevFreq
+                                if (previous == null || !isSamePanel(previous, f)) {
                                     nfPath.moveTo(x, y)
                                 } else {
                                     nfPath.lineTo(x, y)
@@ -774,7 +776,8 @@ fun WifiSpectrumGraph(
                                 val f = pt.freqMhz.toFloat()
                                 val x = freqToX(f)
                                 val yAvg = dbmToY(pt.powerDbm.toFloat())
-                                val breakSegment = prevFreq == null || !isSamePanel(prevFreq!!, f) || (f - prevFreq!! > 25f)
+                                val previous = prevFreq
+                                val breakSegment = previous == null || !isSamePanel(previous, f) || (f - previous > 25f)
                                 if (breakSegment) avgPath.moveTo(x, yAvg) else avgPath.lineTo(x, yAvg)
                                 if (pt.maxPowerDbm != null) {
                                     hasMax = true

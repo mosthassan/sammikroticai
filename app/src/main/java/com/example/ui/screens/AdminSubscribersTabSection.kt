@@ -55,7 +55,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.domain.subscription.AdminCustomerInspectionResult
+import com.example.domain.subscription.AdminSubscriberPlanFilter
 import com.example.domain.subscription.AdminSubscriberRecord
 import com.example.domain.subscription.SubscriptionTier
 import com.example.ui.theme.BrandCyanPrimary
@@ -87,8 +92,25 @@ fun AdminSubscribersTabSection(
     val inspectError by viewModel.inspectCustomerError.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
+    var directoryFilter by remember { mutableStateOf(AdminSubscriberPlanFilter.ALL) }
+    var directorySearchQuery by remember { mutableStateOf("") }
     var isActionBusy by remember { mutableStateOf(false) }
     var pendingSuspendTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val proMaxCount = remember(activeSubscribers) {
+        activeSubscribers.count { AdminSubscriberPlanFilter.PRO_MAX.matches(it) }
+    }
+    val proCount = remember(activeSubscribers) {
+        activeSubscribers.count { AdminSubscriberPlanFilter.PRO.matches(it) }
+    }
+    val inactiveCount = remember(activeSubscribers) {
+        activeSubscribers.count { AdminSubscriberPlanFilter.INACTIVE.matches(it) }
+    }
+    val filteredSubscribers = remember(activeSubscribers, directoryFilter, directorySearchQuery) {
+        activeSubscribers.filter { sub ->
+            directoryFilter.matches(sub) && sub.matchesSearch(directorySearchQuery)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.loadAdminActiveSubscribers()
@@ -229,6 +251,68 @@ fun AdminSubscribersTabSection(
             }
         }
 
+        if (activeSubscribers.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val filterChips = listOf(
+                    Triple(AdminSubscriberPlanFilter.ALL, activeSubscribers.size, BrandCyanPrimary),
+                    Triple(AdminSubscriberPlanFilter.PRO_MAX, proMaxCount, BrandCyanPrimary),
+                    Triple(AdminSubscriberPlanFilter.PRO, proCount, Color(0xFFFFD700)),
+                    Triple(AdminSubscriberPlanFilter.INACTIVE, inactiveCount, Color.Gray)
+                )
+                filterChips.forEach { (filter, count, accent) ->
+                    val selected = directoryFilter == filter
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) accent.copy(alpha = 0.22f) else CyberDarkSurface,
+                        border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accent else Color.White.copy(alpha = 0.16f)),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { directoryFilter = filter }
+                            .testTag("filter_admin_subscribers_${filter.name}")
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "${filter.labelArabic} ($count)",
+                                color = if (selected) accent else Color.LightGray,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = directorySearchQuery,
+                onValueChange = { directorySearchQuery = it },
+                label = { Text("بحث سريع بالاسم أو الشبكة أو البريد") },
+                placeholder = { Text("ابحث في المشتركين...") },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = null, tint = BrandCyanPrimary, modifier = Modifier.size(18.dp))
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("input_admin_subscribers_search"),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = BrandCyanPrimary,
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White
+                )
+            )
+        }
+
         if (subscribersError != null) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -286,8 +370,33 @@ fun AdminSubscribersTabSection(
                     )
                 }
             }
+        } else if (filteredSubscribers.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("لا توجد نتائج مطابقة للفلتر أو البحث الحالي", fontWeight = FontWeight.Bold, color = Color.White)
+                    TextButton(
+                        onClick = {
+                            directoryFilter = AdminSubscriberPlanFilter.ALL
+                            directorySearchQuery = ""
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("إظهار جميع المشتركين", color = BrandCyanPrimary, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         } else {
-            activeSubscribers.forEach { sub ->
+            filteredSubscribers.forEach { sub ->
                 AdminSubscriberListCard(
                     subscriber = sub,
                     isBusy = isActionBusy,
@@ -301,7 +410,7 @@ fun AdminSubscribersTabSection(
                             targetUid = sub.uid,
                             tier = if (sub.tier.isPaidTier) sub.tier.name else SubscriptionTier.ENTERPRISE.name,
                             months = 3,
-                            customerName = sub.customerName
+                            customerName = sub.customerName.ifBlank { sub.ownerDisplayName }
                         ) { _, msg ->
                             isActionBusy = false
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
@@ -380,13 +489,25 @@ private fun InspectedCustomerDetailCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val hasNetwork = result.networkName.isNotBlank()
+                    val primaryTitle = when {
+                        hasNetwork -> "شبكة ${result.networkName}"
+                        result.ownerDisplayName.isNotBlank() -> result.ownerDisplayName
+                        result.cloudCustomerName.isNotBlank() -> result.cloudCustomerName
+                        result.resolvedEmail.isNotBlank() -> result.resolvedEmail
+                        else -> "حساب عميل"
+                    }
                     Text(
-                        text = result.cloudCustomerName.ifBlank { result.resolvedEmail.ifBlank { "حساب عميل" } },
+                        text = primaryTitle,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
                         fontSize = 14.sp
                     )
+                    val ownerText = result.ownerDisplayName.ifBlank { result.cloudCustomerName }
+                    if (ownerText.isNotBlank() && ownerText != primaryTitle) {
+                        Text("المالك: $ownerText", color = Color.LightGray, fontSize = 11.sp)
+                    }
                     if (result.resolvedEmail.isNotBlank()) {
                         Text(result.resolvedEmail, color = BrandCyanPrimary, fontSize = 12.sp)
                     }
@@ -580,15 +701,37 @@ private fun AdminSubscriberListCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val displayNetwork = subscriber.networkName.trim()
+                    val displayOwner = subscriber.ownerDisplayName.ifBlank { subscriber.customerName }.trim()
+                    val headline = displayNetwork.ifBlank {
+                        displayOwner.ifBlank { subscriber.email.ifBlank { subscriber.uid } }
+                    }
                     Text(
-                        text = subscriber.customerName.ifBlank { subscriber.email.ifBlank { subscriber.uid } },
+                        text = headline,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
-                        fontSize = 13.sp
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    if (displayNetwork.isNotBlank() && displayOwner.isNotBlank() && displayOwner != displayNetwork) {
+                        Text(
+                            text = "المالك: $displayOwner",
+                            color = Color.LightGray,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     if (subscriber.email.isNotBlank()) {
-                        Text(subscriber.email, color = BrandCyanPrimary, fontSize = 11.sp)
+                        Text(
+                            text = subscriber.email,
+                            color = BrandCyanPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 Surface(
