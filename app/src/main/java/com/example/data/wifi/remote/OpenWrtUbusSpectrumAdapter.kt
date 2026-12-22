@@ -125,7 +125,8 @@ object OpenWrtUbusParser {
         val channelWidthMhz: Int?,
         val qualityPercent: Int?,
         val band: WifiBand?,
-        val countryCode: String? = null
+        val countryCode: String? = null,
+        val bssid: String? = null
     )
 
     fun parseIwinfoInfo(interfaceName: String, infoObj: JSONObject): ParsedOpenWrtRadioInfo {
@@ -147,6 +148,10 @@ object OpenWrtUbusParser {
         } else null
         val band = resolvedFreq?.let { RfMath.frequencyToBand(it) }
         val country = infoObj.optString("country", "").trim().takeIf { it.isNotEmpty() && it != "00" }
+        val bssid = infoObj.optString("bssid", infoObj.optString("mac", ""))
+            .trim()
+            .uppercase(Locale.ROOT)
+            .takeIf { it.length >= 12 && it != "00:00:00:00:00:00" }
 
         return ParsedOpenWrtRadioInfo(
             interfaceName = interfaceName,
@@ -156,7 +161,8 @@ object OpenWrtUbusParser {
             channelWidthMhz = width,
             qualityPercent = qualityPercent,
             band = band,
-            countryCode = country
+            countryCode = country,
+            bssid = bssid
         )
     }
 
@@ -491,7 +497,8 @@ object OpenWrtUbusSpectrumAdapter {
                 },
                 countryCode = chosenInfo.countryCode,
                 scanIntensity = scanIntensity,
-                readiness = readiness
+                readiness = readiness,
+                ownInterfaceMacs = parsedInfos.mapNotNull { it.bssid }.toSet()
             )
 
             return RemoteSpectrumResult(
@@ -580,7 +587,8 @@ object OpenWrtUbusSpectrumAdapter {
             },
             countryCode = chosenInfo.countryCode,
             scanIntensity = scanIntensity,
-            readiness = readiness
+            readiness = readiness,
+            ownInterfaceMacs = parsedInfos.mapNotNull { it.bssid }.toSet()
         )
 
         return RemoteSpectrumResult(

@@ -54,10 +54,10 @@ object LocalNotificationDispatcher {
 
         val networkOutagesChannel = NotificationChannel(
             NotificationChannels.CHANNEL_NETWORK_OUTAGES,
-            "انقطاع وعودة أجهزة الشبكة",
+            "انقطاع وتشويش أجهزة الشبكة",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "تنبيهات فورية عند انقطاع أو عودة الراوترات والأكسسات وأبراج الشبكة"
+            description = "تنبيهات فورية عند انقطاع أو تشويش وتدهور جودة الروابط اللاسلكية لأجهزة الشبكة"
             enableVibration(true)
         }
 
@@ -82,6 +82,9 @@ object LocalNotificationDispatcher {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(NotificationChannels.EXTRA_DEEP_LINK_TARGET, notification.deepLinkTarget)
             putExtra(NotificationChannels.EXTRA_NOTIFICATION_ID, notification.id)
+            if (notification.referenceId.isNotBlank()) {
+                putExtra(NotificationChannels.EXTRA_REFERENCE_ID, notification.referenceId)
+            }
         }
     }
 

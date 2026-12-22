@@ -54,6 +54,7 @@ object TenantIsolationManager {
         "sam_router_terminal_prefs",
         "sam_pos_wallet_pending_dispatch",
         "sammikrotik_outage_watchdog_prefs",
+        "sammikrotik_rf_watchdog_prefs",
         "sammikrotik_card_template_sync_prefs",
         "sam_ai_encrypted_prefs",
         "sam_ai_prefs_fallback",
@@ -73,6 +74,8 @@ object TenantIsolationManager {
         "card_batch_injection_state.log",
         "channel_change_history.json",
         "channel_change_history.json.bak",
+        "rf_link_baselines.json",
+        "rf_link_baselines.json.bak",
         "pending_wallet_vouchers_queue.json",
         "pending_voucher_transfers_queue.json"
     )
@@ -224,6 +227,7 @@ object TenantIsolationManager {
             runCatching { notificationRepository?.clearLocalCacheAndStop() }
             runCatching { com.example.domain.network.VlanTelemetryService.invalidateCache() }
             runCatching { com.example.domain.network.DeviceOutageWatchdog.resetForTenantSwitch(appCtx) }
+            runCatching { com.example.domain.network.RfDegradationWatchdog.resetForTenantSwitch(appCtx) }
             runCatching { com.example.data.wifi.remote.RemoteSpectrumSessionCache.clearAll() }
             runCatching { com.example.util.DeviceCloudPasswordCrypto.clearKeyCache() }
             runCatching { com.example.ui.screens.RemoteDeviceBrowserLauncher.dismiss() }

@@ -31,7 +31,9 @@ object UbiquitiAirOsParser {
         val channelWidthMhz: Int?,
         val ccqPercent: Int?,
         val band: WifiBand?,
-        val countryCode: String? = null
+        val countryCode: String? = null,
+        val ownMacs: Set<String> = emptySet(),
+        val connectedClientsCount: Int? = null
     )
 
     fun parseStatusCgiJson(rawJson: String, fallbackInterface: String = "ath0"): ParsedAirOsStatus {
@@ -67,6 +69,21 @@ object UbiquitiAirOsParser {
         val country = wireless.optString("country", root.optString("country", ""))
             .trim().takeIf { it.isNotEmpty() && it != "0" }
 
+        val ownMacs = buildSet {
+            wireless.optString("apmac", "").trim().uppercase(Locale.ROOT)
+                .takeIf { it.length >= 12 && it != "00:00:00:00:00:00" }?.let { add(it) }
+            root.optJSONArray("interfaces")?.let { arr ->
+                for (idx in 0 until arr.length()) {
+                    arr.optJSONObject(idx)?.optString("hwaddr", "")?.trim()?.uppercase(Locale.ROOT)
+                        ?.takeIf { it.length >= 12 && it != "00:00:00:00:00:00" }
+                        ?.let { add(it) }
+                }
+            }
+        }
+        val clientsCount = if (wireless.has("count") && !wireless.isNull("count")) {
+            wireless.optInt("count", -1).takeIf { it >= 0 }
+        } else null
+
         val iface = root.optJSONArray("interfaces")?.let { arr ->
             (0 until arr.length())
                 .mapNotNull { arr.optJSONObject(it)?.optString("ifname") }
@@ -81,7 +98,9 @@ object UbiquitiAirOsParser {
             channelWidthMhz = chanbw,
             ccqPercent = ccqPercent,
             band = band,
-            countryCode = country
+            countryCode = country,
+            ownMacs = ownMacs,
+            connectedClientsCount = clientsCount
         )
     }
 
@@ -188,6 +207,14 @@ object UbiquitiAirOsParser {
             else -> null
         }
         val country = map["country"]?.trim()?.takeIf { it.isNotEmpty() && it != "0" }
+        val ownMacs = buildSet {
+            listOf("apmac", "wlanmac", "lanmac", "mac").forEach { key ->
+                map[key]?.trim()?.uppercase(Locale.ROOT)
+                    ?.takeIf { it.length >= 12 && it != "00:00:00:00:00:00" }
+                    ?.let { add(it) }
+            }
+        }
+        val clientsCount = (map["wlanconnections"] ?: map["count"])?.toIntOrNull()?.takeIf { it >= 0 }
         return ParsedAirOsStatus(
             interfaceName = fallbackInterface,
             noiseFloorDbm = noise,
@@ -196,7 +223,9 @@ object UbiquitiAirOsParser {
             channelWidthMhz = chanbw,
             ccqPercent = ccqPercent,
             band = band,
-            countryCode = country
+            countryCode = country,
+            ownMacs = ownMacs,
+            connectedClientsCount = clientsCount
         )
     }
 
@@ -493,6 +522,7 @@ object UbiquitiAirOsSpectrumAdapter {
                 channelWidthMhz = parsedStatus.channelWidthMhz,
                 txCcqPercent = parsedStatus.ccqPercent,
                 neighborCount = accessPoints.size,
+                connectedStationCount = parsedStatus.connectedClientsCount,
                 transportPath = if (usedTunnel) RemoteScanTransportPath.CLOUD_RELAY_TUNNEL else RemoteScanTransportPath.DIRECT_LAN_HTTP,
                 statusNoteArabic = buildString {
                     append(if (usedTunnel) "Ubiquiti airOS • عبر نفق كلاود" else "Ubiquiti airOS • status.cgi")
@@ -500,7 +530,8 @@ object UbiquitiAirOsSpectrumAdapter {
                 },
                 countryCode = parsedStatus.countryCode,
                 scanIntensity = scanIntensity,
-                readiness = readiness
+                readiness = readiness,
+                ownInterfaceMacs = parsedStatus.ownMacs
             )
 
             return RemoteSpectrumResult(
@@ -571,6 +602,7 @@ object UbiquitiAirOsSpectrumAdapter {
             channelWidthMhz = parsedStatus.channelWidthMhz,
             txCcqPercent = parsedStatus.ccqPercent,
             neighborCount = accessPoints.size,
+            connectedStationCount = parsedStatus.connectedClientsCount,
             transportPath = RemoteScanTransportPath.ROUTER_SSH_FALLBACK,
             statusNoteArabic = buildString {
                 append("Ubiquiti airOS (عبر الميكروتك الرئيسي) • $safeDev")
@@ -578,7 +610,8 @@ object UbiquitiAirOsSpectrumAdapter {
             },
             countryCode = parsedStatus.countryCode,
             scanIntensity = scanIntensity,
-            readiness = readiness
+            readiness = readiness,
+            ownInterfaceMacs = parsedStatus.ownMacs
         )
 
         return RemoteSpectrumResult(

@@ -377,7 +377,9 @@ class NotificationRepository(private val context: Context) {
                     !notif.id.startsWith("local_") &&
                     !notif.id.startsWith("outage_") &&
                     !notif.id.startsWith("low_stock_") &&
-                    !notif.id.startsWith("watchdog_")
+                    !notif.id.startsWith("watchdog_") &&
+                    !notif.id.startsWith("rf_watchdog_") &&
+                    !notif.id.startsWith("net_")
             }
             .map { it.id }
             .distinct()
@@ -477,6 +479,35 @@ class NotificationRepository(private val context: Context) {
             type = type.name,
             deepLinkTarget = NotificationChannels.DEEP_LINK_DEVICE_MONITOR,
             referenceId = deviceKey
+        )
+        return sendNotification(
+            targetUid = "",
+            notification = notification,
+            dispatchLocallyIfSelf = true
+        )
+    }
+
+    suspend fun dispatchLocalRfAlert(
+        title: String,
+        body: String,
+        isRecovery: Boolean,
+        deviceReferenceId: String
+    ): Result<AppNotification> {
+        val type = if (isRecovery) {
+            NotificationType.DEVICE_RF_RECOVERED
+        } else {
+            NotificationType.DEVICE_RF_DEGRADATION
+        }
+        val notification = AppNotification(
+            id = "rf_watchdog_${type.name.lowercase(Locale.ROOT)}_${deviceReferenceId.hashCode()}_${System.currentTimeMillis()}",
+            recipientUid = activeListeningUid.orEmpty(),
+            senderUid = "",
+            networkId = "",
+            title = title,
+            body = body,
+            type = type.name,
+            deepLinkTarget = NotificationChannels.DEEP_LINK_SPECTRUM_DEVICE,
+            referenceId = deviceReferenceId
         )
         return sendNotification(
             targetUid = "",

@@ -27,7 +27,7 @@ const (
 	firebaseSecureTokenCertsURL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
 	firebaseAppCheckJWKSURL     = "https://firebaseappcheck.googleapis.com/v1/jwks"
 	googleOAuthTokenURL         = "https://oauth2.googleapis.com/token"
-	firestoreScope              = "https://www.googleapis.com/auth/datastore"
+	firestoreScope              = "https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging"
 )
 
 var cacheControlMaxAgeRe = regexp.MustCompile(`max-age=(\d+)`)

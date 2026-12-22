@@ -309,6 +309,113 @@ func (c *Client) DeleteCloudRouter(ctx context.Context, ownerUID string, routerI
 	return fmt.Errorf("firestore DeleteCloudRouter status %d: %s", status, string(body))
 }
 
+type NotificationDoc struct {
+	ID               string
+	RecipientUID     string
+	SenderUID        string
+	NetworkID        string
+	Title            string
+	Body             string
+	Type             string
+	DeepLinkTarget   string
+	ReferenceID      string
+	IsRead           bool
+	CreatedAtEpochMs int64
+}
+
+// WatchdogStore is a dedicated Firestore interface for Cloud Watchdog notifications and FCM token
+// lookups, kept separate from Store so existing gateway/entitlement test mocks remain unchanged.
+type WatchdogStore interface {
+	ListUserFCMTokens(ctx context.Context, uid string) ([]string, error)
+	WriteUserNotification(ctx context.Context, uid string, doc NotificationDoc) error
+}
+
+func (c *Client) ListUserFCMTokens(ctx context.Context, uid string) ([]string, error) {
+	cleanUID := strings.TrimSpace(uid)
+	if cleanUID == "" {
+		return nil, nil
+	}
+	target := c.docURL("users/"+url.PathEscape(cleanUID)+"/fcmTokens") + "?pageSize=20"
+	status, body, err := c.doAuthedRequest(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, nil
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("firestore ListUserFCMTokens status %d: %s", status, string(body))
+	}
+
+	var parsed struct {
+		Documents []struct {
+			Fields map[string]fsValue `json:"fields"`
+		} `json:"documents"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{}, len(parsed.Documents))
+	tokens := make([]string, 0, len(parsed.Documents))
+	for _, doc := range parsed.Documents {
+		tok := strings.TrimSpace(readString(doc.Fields["token"]))
+		if tok == "" {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+	}
+	return tokens, nil
+}
+
+func (c *Client) WriteUserNotification(ctx context.Context, uid string, doc NotificationDoc) error {
+	cleanUID := strings.TrimSpace(uid)
+	cleanID := strings.TrimSpace(doc.ID)
+	if cleanUID == "" || cleanID == "" {
+		return errors.New("uid and notification id are required")
+	}
+	createdMs := doc.CreatedAtEpochMs
+	if createdMs <= 0 {
+		createdMs = time.Now().UnixMilli()
+	}
+	sender := strings.TrimSpace(doc.SenderUID)
+	if sender == "" {
+		sender = "cloud_watchdog"
+	}
+	networkID := strings.TrimSpace(doc.NetworkID)
+	if networkID == "" {
+		networkID = cleanUID
+	}
+	target := c.docURL("users/" + url.PathEscape(cleanUID) + "/notifications/" + url.PathEscape(cleanID))
+	payload := map[string]any{
+		"fields": map[string]any{
+			"recipientUid":     map[string]string{"stringValue": cleanUID},
+			"senderUid":        map[string]string{"stringValue": sender},
+			"networkId":        map[string]string{"stringValue": networkID},
+			"title":            map[string]string{"stringValue": doc.Title},
+			"body":             map[string]string{"stringValue": doc.Body},
+			"type":             map[string]string{"stringValue": doc.Type},
+			"deepLinkTarget":   map[string]string{"stringValue": doc.DeepLinkTarget},
+			"referenceId":      map[string]string{"stringValue": doc.ReferenceID},
+			"isRead":           map[string]bool{"booleanValue": doc.IsRead},
+			"createdAtEpochMs": map[string]string{"integerValue": strconv.FormatInt(createdMs, 10)},
+		},
+	}
+
+	status, body, err := c.doAuthedRequest(ctx, http.MethodPatch, target, payload)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("firestore WriteUserNotification status %d: %s", status, string(body))
+	}
+	return nil
+}
+
 type fsArrayValue struct {
 	Values []fsValue `json:"values"`
 }

@@ -5,27 +5,26 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Physics-based RF channel recommendation engine (Phase 2 overhaul).
- *
- * Key invariants fixed:
- * - C4: Honest [EvaluationReadiness] gating — NEVER awards 10/10 "طيف نظيف" when data is
- *   passive-only, insufficient, or errored.
- * - C5: Logarithmic power summation in mW (`10^(dBm/10)`) with IEEE 802.11 CCA-PD (-82 dBm)
- *   and CCA-ED (-62 dBm) contention thresholds instead of additive linear penalties.
- * - H3/H4: Uses actual `centerFreq0Mhz` (and `centerFreq1Mhz` for 80+80); any overlapping
- *   40/80/160 MHz sub-channel is counted as true CCI/OBSS (weight 0.85x), never downgraded to ACI.
- * - H7/M2: Accepts separate [FrequencyOccupancySample] list (`%` and per-freq `noiseFloorDbm`)
- *   without fabricating fake AP RSSI markers or smearing one channel's noise floor across the band.
- * - M3: Supports `5, 10, 20, 40, 80, 160` MHz channel widths.
- * - M4: Respects [RegulatoryResolution] (`FCC_US` default fallback, `ETSI` 600s CAC on `120–128`,
- *   `SUPERCHANNEL` warnings).
- * - M8: Excludes unmeasured APs (`hasMeasuredRssi == false`) from mW power math.
- * - L5: Explicitly explains non-overlapping 2.4 GHz (`1, 6, 11`) preference in `rationale`.
+ * Physics-based RF channel recommendation engine with credibility & anti-oscillation guarantees:
+ * - CRED-1: Fair band-wide ambient noise floor reference (`ambientBandFloorDbm`) and symmetric
+ *   utilization blending so single-channel NF/util never unfairly penalizes the active channel.
+ * - CRED-2: Own-AP / Virtual-AP BSSID exclusion (`excludedBssids`, 5-byte/LAA prefix on current
+ *   channel) + own connected-client airtime discount on `frequency-usage`.
+ * - CRED-3: Strict 2.4 GHz CCI (exact channel `<= 2 MHz`) vs Partial-Overlap ACI (`3..22 MHz`
+ *   via OFDM spectral mask integration with 1.35x uncoordinated collision weight), while 5/6 GHz
+ *   bonded sub-channel overlap remains true CCI/OBSS.
+ * - CRED-4: Unsampled-channel disqualification guard when frequency-usage samples are present.
+ * - CRED-5: Switching Hysteresis (`STAY_ON_CURRENT` when current channel is already clean `<= 22%`
+ *   & `>= 8` stars OR when alternative gain is `< 15%` congestion AND `< 5.5 dB` I+N).
  */
 object ChannelRecommendationEngine {
 
     private const val REFERENCE_CLIENT_SIGNAL_DBM = -65.0
     private const val STALE_EXCLUDE_AGE_MS = 120_000L
+    private const val HYSTERESIS_MIN_CONGESTION_GAIN = 15
+    private const val HYSTERESIS_MIN_SINR_GAIN_DB = 5.5
+    private const val CLEAN_CURRENT_MAX_CONGESTION = 22
+    private const val CLEAN_CURRENT_MIN_STARS = 8
 
     fun evaluateBand(
         accessPoints: List<WifiAccessPoint>,
@@ -42,9 +41,17 @@ object ChannelRecommendationEngine {
             null
         ),
         readinessOverride: EvaluationReadiness? = null,
-        errorMessage: String? = null
+        errorMessage: String? = null,
+        excludedBssids: Set<String> = emptySet(),
+        excludedSsidsOnCurrentChannel: Set<String> = emptySet(),
+        ownConnectedClientsCount: Int = 0
     ): ChannelRecommendation {
         val safeWidth = normalizeWidthForBand(band, targetWidthMhz)
+        val normalizedExcludedMacs = excludedBssids.mapNotNull { normalizeMac(it).takeIf(String::isNotEmpty) }.toSet()
+        val normalizedExcludedSsids = excludedSsidsOnCurrentChannel
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
 
         // Exclude stale local scans (>120s), synthetic legacy MIKROTIK_FREQ_USAGE markers, and wrong band
         val bandAps = accessPoints.filter { ap ->
@@ -52,7 +59,15 @@ object ChannelRecommendationEngine {
                 !WifiFrequencyHelper.isMikrotikOccupancyMarker(ap) &&
                 ap.ageMs <= STALE_EXCLUDE_AGE_MS
         }
-        val measuredAps = bandAps.filter { it.hasMeasuredRssi }
+        val measuredBeforeSelfFilter = bandAps.filter { it.hasMeasuredRssi }
+        val measuredAps = measuredBeforeSelfFilter.filterNot { ap ->
+            isOwnRadioAp(
+                ap = ap,
+                normalizedExcludedMacs = normalizedExcludedMacs,
+                normalizedExcludedSsids = normalizedExcludedSsids,
+                currentChannel = currentChannel
+            )
+        }
 
         val bandOccupancy = occupancySamples.filter { sample ->
             RfMath.frequencyToBand(sample.freqMhz) == band
@@ -62,7 +77,10 @@ object ChannelRecommendationEngine {
         // Determine EvaluationReadiness honestly (C4)
         val effectiveReadiness = readinessOverride ?: when {
             !errorMessage.isNullOrBlank() -> EvaluationReadiness.ERROR
-            measuredAps.isEmpty() && bandOccupancy.isEmpty() -> EvaluationReadiness.INSUFFICIENT_DATA
+            measuredAps.isEmpty() &&
+                measuredBeforeSelfFilter.isEmpty() &&
+                bandOccupancy.isEmpty() &&
+                remoteNoiseFloorDbm == null -> EvaluationReadiness.INSUFFICIENT_DATA
             else -> EvaluationReadiness.READY_FULL_SCAN
         }
 
@@ -89,6 +107,7 @@ object ChannelRecommendationEngine {
                 currentChannel = currentChannel,
                 currentChannelNoiseFloorDbm = remoteNoiseFloorDbm,
                 currentChannelUtilPercent = remoteChannelUtilizationPercent,
+                ownConnectedClientsCount = ownConnectedClientsCount.coerceAtLeast(0),
                 regulatory = regulatoryResolution
             )
             WifiBand.BAND_5_GHZ, WifiBand.SUPERCHANNEL_5G, WifiBand.BAND_6_GHZ -> evaluate5Ghz(
@@ -100,9 +119,52 @@ object ChannelRecommendationEngine {
                 currentChannel = currentChannel,
                 currentChannelNoiseFloorDbm = remoteNoiseFloorDbm,
                 currentChannelUtilPercent = remoteChannelUtilizationPercent,
+                ownConnectedClientsCount = ownConnectedClientsCount.coerceAtLeast(0),
                 regulatory = regulatoryResolution
             )
         }
+    }
+
+    internal fun normalizeMac(raw: String): String {
+        val hexOnly = raw.trim().uppercase().replace(Regex("[^0-9A-F]"), "")
+        if (hexOnly.length != 12) return raw.trim().uppercase()
+        return hexOnly.chunked(2).joinToString(":")
+    }
+
+    private fun isOwnRadioAp(
+        ap: WifiAccessPoint,
+        normalizedExcludedMacs: Set<String>,
+        normalizedExcludedSsids: Set<String>,
+        currentChannel: Int?
+    ): Boolean {
+        val apMac = normalizeMac(ap.bssid)
+        if (apMac.isNotEmpty() && apMac in normalizedExcludedMacs) return true
+
+        val onCurrentChannel = currentChannel != null && ap.channel == currentChannel
+        if (onCurrentChannel && apMac.length == 17 && normalizedExcludedMacs.isNotEmpty()) {
+            val apPrefix5 = apMac.substring(0, 14) // First 5 bytes: XX:XX:XX:XX:XX
+            val apFirstByte = apMac.substring(0, 2).toIntOrNull(16)
+            val apMidBytes = apMac.substring(3, 14) // Bytes 2..5
+            for (excl in normalizedExcludedMacs) {
+                if (excl.length != 17) continue
+                // Standard Virtual AP (same 5-byte OUI+NIC prefix on the same active radio channel)
+                if (apPrefix5 == excl.substring(0, 14)) return true
+                // RouterOS Locally-Administered Virtual AP (bit 1 of byte 0 toggled, bytes 2..5 identical)
+                val exclFirstByte = excl.substring(0, 2).toIntOrNull(16)
+                if (apFirstByte != null && exclFirstByte != null &&
+                    (apFirstByte xor exclFirstByte) == 0x02 &&
+                    apMidBytes == excl.substring(3, 14)
+                ) {
+                    return true
+                }
+            }
+        }
+
+        if (onCurrentChannel && normalizedExcludedSsids.isNotEmpty()) {
+            val cleanSsid = ap.ssid.trim().lowercase()
+            if (cleanSsid.isNotEmpty() && cleanSsid in normalizedExcludedSsids) return true
+        }
+        return false
     }
 
     private fun normalizeWidthForBand(band: WifiBand, requested: Int): Int {
@@ -128,6 +190,29 @@ object ChannelRecommendationEngine {
                 requested >= 40 -> 40
                 else -> 20
             }
+        }
+    }
+
+    private fun resolveAmbientBandFloorDbm(
+        widthMhz: Int,
+        occupancyByFreq: Map<Int, FrequencyOccupancySample>,
+        currentChannelNoiseFloorDbm: Int?
+    ): Double {
+        val thermalFloorDbm = RfMath.defaultThermalNoiseFloorDbm(widthMhz)
+        val measuredNoiseFloors = occupancyByFreq.values.mapNotNull { it.noiseFloorDbm }
+        return when {
+            measuredNoiseFloors.size >= 3 ->
+                RfMath.medianDbm(measuredNoiseFloors)?.toDouble() ?: thermalFloorDbm
+            currentChannelNoiseFloorDbm != null && measuredNoiseFloors.size < 2 -> {
+                // CRED-1: Equal band baseline when only current-channel NF is available.
+                // If current NF > -78 dBm, anchor peers at -82 dBm so only confirmed non-Wi-Fi excess counts.
+                if (currentChannelNoiseFloorDbm > -78) {
+                    -82.0
+                } else {
+                    currentChannelNoiseFloorDbm.toDouble().coerceIn(-96.0, -78.0)
+                }
+            }
+            else -> thermalFloorDbm
         }
     }
 
@@ -171,7 +256,8 @@ object ChannelRecommendationEngine {
                 measuredUtilizationPercent = if (isCurrent) remoteChannelUtilizationPercent else null,
                 dfsCacSeconds = RegulatoryDomainPolicy.dfsCacSeconds(ch, regulatoryResolution),
                 isNonOverlappingStandard24 = band == WifiBand.BAND_2_4_GHZ && ch in WifiFrequencyHelper.STANDARD_2_4_GHZ_CHANNELS,
-                evaluationReadiness = readiness
+                evaluationReadiness = readiness,
+                isUnsampled = !isCurrent
             )
         }
         val fallbackCh = currentChannel ?: candidateChannels.firstOrNull() ?: if (band == WifiBand.BAND_2_4_GHZ) 1 else 36
@@ -202,8 +288,91 @@ object ChannelRecommendationEngine {
             overallHealthLabel = healthLabel,
             readiness = readiness,
             regulatoryBadgeAr = regulatoryResolution.shortBadgeAr,
-            regulatoryCountryRaw = regulatoryResolution.countryRaw
+            regulatoryCountryRaw = regulatoryResolution.countryRaw,
+            action = RecommendationAction.INSUFFICIENT_DATA,
+            currentChannelScore = scores.firstOrNull { it.channel == currentChannel }
         )
+    }
+
+    private data class HysteresisDecision(
+        val chosen: ChannelScore,
+        val action: RecommendationAction,
+        val currentScore: ChannelScore?,
+        val improvementPercent: Int,
+        val improvementDb: Double
+    )
+
+    private fun resolveHysteresisDecision(
+        rawScores: List<ChannelScore>,
+        eligiblePool: List<ChannelScore>,
+        currentChannel: Int?,
+        excludeChannel: Int?,
+        rankMetric: (ChannelScore) -> Double
+    ): HysteresisDecision {
+        val fallbackBest = eligiblePool.minByOrNull(rankMetric) ?: rawScores.first()
+        val currentScore = currentChannel?.let { ch -> rawScores.firstOrNull { it.channel == ch } }
+
+        // If caller explicitly excluded currentChannel, honor exclusion without STAY_ON_CURRENT
+        if (currentChannel == null || (excludeChannel != null && excludeChannel == currentChannel)) {
+            return HysteresisDecision(
+                chosen = fallbackBest,
+                action = RecommendationAction.SWITCH_RECOMMENDED,
+                currentScore = currentScore,
+                improvementPercent = 0,
+                improvementDb = 0.0
+            )
+        }
+
+        if (currentScore == null || currentScore.isUnsampled) {
+            return HysteresisDecision(
+                chosen = fallbackBest,
+                action = RecommendationAction.SWITCH_RECOMMENDED,
+                currentScore = currentScore,
+                improvementPercent = 0,
+                improvementDb = 0.0
+            )
+        }
+
+        val bestAlternative = eligiblePool
+            .filterNot { it.channel == currentChannel }
+            .minByOrNull(rankMetric)
+
+        if (bestAlternative == null) {
+            return HysteresisDecision(
+                chosen = currentScore,
+                action = RecommendationAction.STAY_ON_CURRENT,
+                currentScore = currentScore,
+                improvementPercent = 0,
+                improvementDb = 0.0
+            )
+        }
+
+        val congestionGain = currentScore.congestionPercent - bestAlternative.congestionPercent
+        val sinrGainDb = (currentScore.noisePlusInterferenceDbm ?: -95.0) -
+            (bestAlternative.noisePlusInterferenceDbm ?: -95.0)
+
+        val currentAlreadyClean = currentScore.congestionPercent <= CLEAN_CURRENT_MAX_CONGESTION &&
+            currentScore.starRating >= CLEAN_CURRENT_MIN_STARS
+        val marginalGainOnly = congestionGain < HYSTERESIS_MIN_CONGESTION_GAIN &&
+            sinrGainDb < HYSTERESIS_MIN_SINR_GAIN_DB
+
+        return if (currentAlreadyClean || marginalGainOnly) {
+            HysteresisDecision(
+                chosen = currentScore,
+                action = RecommendationAction.STAY_ON_CURRENT,
+                currentScore = currentScore,
+                improvementPercent = congestionGain.coerceAtLeast(0),
+                improvementDb = sinrGainDb.coerceAtLeast(0.0)
+            )
+        } else {
+            HysteresisDecision(
+                chosen = bestAlternative,
+                action = RecommendationAction.SWITCH_RECOMMENDED,
+                currentScore = currentScore,
+                improvementPercent = congestionGain.coerceAtLeast(0),
+                improvementDb = sinrGainDb.coerceAtLeast(0.0)
+            )
+        }
     }
 
     private fun evaluate24Ghz(
@@ -214,9 +383,18 @@ object ChannelRecommendationEngine {
         currentChannel: Int?,
         currentChannelNoiseFloorDbm: Int?,
         currentChannelUtilPercent: Int?,
+        ownConnectedClientsCount: Int,
         regulatory: RegulatoryResolution
     ): ChannelRecommendation {
         val candidateChannels = RegulatoryDomainPolicy.allowed24GhzChannels(regulatory.profile)
+        val ambientBandFloorDbm = resolveAmbientBandFloorDbm(
+            widthMhz = targetWidthMhz,
+            occupancyByFreq = occupancyByFreq,
+            currentChannelNoiseFloorDbm = currentChannelNoiseFloorDbm
+        )
+        val hasComparativeUtil = occupancyByFreq.size >= 2 ||
+            measuredAps.count { it.bssLoadUtilizationPercent != null } >= 2
+
         val rawScores = candidateChannels.map { channel ->
             val centerFreq = RfMath.channelToFrequency(channel, WifiBand.BAND_2_4_GHZ) ?: (2407 + channel * 5)
             val isStandardNonOverlapping = channel in WifiFrequencyHelper.STANDARD_2_4_GHZ_CHANNELS
@@ -228,9 +406,12 @@ object ChannelRecommendationEngine {
                 widthMhz = targetWidthMhz,
                 measuredAps = measuredAps,
                 occupancyByFreq = occupancyByFreq,
+                ambientBandFloorDbm = ambientBandFloorDbm,
+                hasComparativeUtil = hasComparativeUtil,
                 currentChannel = currentChannel,
                 currentChannelNoiseFloorDbm = currentChannelNoiseFloorDbm,
                 currentChannelUtilPercent = currentChannelUtilPercent,
+                ownConnectedClientsCount = ownConnectedClientsCount,
                 isDfs = false,
                 segmentLabel = if (isStandardNonOverlapping) "غير متداخلة (1/6/11)" else "2.4 GHz",
                 isNonOverlappingStandard24 = isStandardNonOverlapping,
@@ -243,16 +424,27 @@ object ChannelRecommendationEngine {
         } else {
             rawScores
         }
+        // CRED-4: Disqualify unsampled channels from winning when occupancy samples exist
+        val sampledPool = rankedPool.filterNot { it.isUnsampled }.ifEmpty { rankedPool }
 
-        // Slight tie-breaker preference for standard non-overlapping channels 1/6/11 (L5 documented in rationale)
-        val best = rankedPool.minByOrNull { score ->
+        val rankMetric24: (ChannelScore) -> Double = { score ->
             val stdBias = if (score.isNonOverlappingStandard24) -2.5 else 1.5
             score.congestionPercent + stdBias + (score.totalInterferenceEnergy * 0.01)
-        } ?: rawScores.first()
+        }
 
-        val sortedTop = rankedPool
+        val decision = resolveHysteresisDecision(
+            rawScores = rawScores,
+            eligiblePool = sampledPool,
+            currentChannel = currentChannel,
+            excludeChannel = excludeChannel,
+            rankMetric = rankMetric24
+        )
+        val best = decision.chosen
+
+        val sortedTop = sampledPool
             .sortedWith(
-                compareByDescending<ChannelScore> { it.starRating }
+                compareByDescending<ChannelScore> { it.channel == best.channel }
+                    .thenByDescending { it.starRating }
                     .thenBy { it.congestionPercent + if (it.isNonOverlappingStandard24) -2 else 2 }
                     .thenBy { it.noisePlusInterferenceDbm ?: -120.0 }
             )
@@ -264,10 +456,20 @@ object ChannelRecommendationEngine {
         val finalizedTop = sortedTop.map { it.copy(bestChannelRecommendation = it.channel == best.channel) }
 
         val bestFinal = finalizedScores.first { it.channel == best.channel }
+        val currentFinal = decision.currentScore?.let { cur ->
+            finalizedScores.firstOrNull { it.channel == cur.channel }
+        }
         val healthLabel = computeHealthLabel(bestFinal.starRating, bestFinal.congestionPercent)
 
         val rationale = buildString {
-            append("القناة ${bestFinal.channel} (${bestFinal.frequencyMhz} MHz) بعرض $targetWidthMhz MHz")
+            if (decision.action == RecommendationAction.STAY_ON_CURRENT) {
+                append("يُنصح بالبقاء على القناة الحالية ${bestFinal.channel} (${bestFinal.frequencyMhz} MHz) — مستقرة ولا يوجد بديل يتفوق بهامش يستدعي فصل المشتركين")
+            } else {
+                append("القناة ${bestFinal.channel} (${bestFinal.frequencyMhz} MHz) بعرض $targetWidthMhz MHz")
+                if (currentFinal != null && decision.improvementPercent > 0) {
+                    append(" — تحسّن متوقع ${decision.improvementPercent}% (${decision.improvementDb.roundToInt()} dB)")
+                }
+            }
             append(" — I+N = ${formatDbm(bestFinal.noisePlusInterferenceDbm)}")
             bestFinal.estimatedCinrDb?.let { append("، CINR ≈ ${it.roundToInt()} dB") }
             if (bestFinal.measuredUtilizationPercent != null) {
@@ -277,7 +479,10 @@ object ChannelRecommendationEngine {
             if (bestFinal.coChannelCount == 0 && bestFinal.adjacentChannelCount == 0 && (bestFinal.measuredUtilizationPercent ?: 0) < 10) {
                 append(" قناة هادئة بتداخل ضئيل جداً.")
             } else {
-                append(" متداخلة مع ${bestFinal.coChannelCount} (CCI) و${bestFinal.adjacentChannelCount} (ACI).")
+                append(" متداخلة مع ${bestFinal.coChannelCount} على نفس القناة (CCI) و${bestFinal.adjacentChannelCount} مجاورة (ACI).")
+            }
+            if (ownConnectedClientsCount > 0 && currentChannel != null) {
+                append(" تم تعويض ترافيك مشتركيك المتصلين ($ownConnectedClientsCount) لتجنب احتسابه كتشويش خارجي.")
             }
             if (bestFinal.isNonOverlappingStandard24) {
                 append(" تم تفضيل القنوات القياسية غير المتداخلة (1، 6، 11) لتقليل تصادمات CSMA/CA.")
@@ -302,7 +507,11 @@ object ChannelRecommendationEngine {
             overallHealthLabel = healthLabel,
             readiness = EvaluationReadiness.READY_FULL_SCAN,
             regulatoryBadgeAr = regulatory.shortBadgeAr,
-            regulatoryCountryRaw = regulatory.countryRaw
+            regulatoryCountryRaw = regulatory.countryRaw,
+            action = decision.action,
+            currentChannelScore = currentFinal,
+            improvementPercent = decision.improvementPercent,
+            improvementDb = decision.improvementDb
         )
     }
 
@@ -315,10 +524,19 @@ object ChannelRecommendationEngine {
         currentChannel: Int?,
         currentChannelNoiseFloorDbm: Int?,
         currentChannelUtilPercent: Int?,
+        ownConnectedClientsCount: Int,
         regulatory: RegulatoryResolution
     ): ChannelRecommendation {
         val allowed = RegulatoryDomainPolicy.allowed5GhzChannels(regulatory.profile)
         val nonDfsAllowed = allowed.filterNot { WifiFrequencyHelper.isDfsChannel(it) }
+        val ambientBandFloorDbm = resolveAmbientBandFloorDbm(
+            widthMhz = targetWidthMhz,
+            occupancyByFreq = occupancyByFreq,
+            currentChannelNoiseFloorDbm = currentChannelNoiseFloorDbm
+        )
+        val hasComparativeUtil = occupancyByFreq.size >= 2 ||
+            measuredAps.count { it.bssLoadUtilizationPercent != null } >= 2
+
         val nonDfsScores = nonDfsAllowed.map { channel ->
             val primaryFreq = RfMath.channelToFrequency(channel, WifiBand.BAND_5_GHZ) ?: (5000 + channel * 5)
             val centerFreq = RfMath.resolveCenterFreq0Mhz(primaryFreq, targetWidthMhz).toDouble()
@@ -330,9 +548,12 @@ object ChannelRecommendationEngine {
                 widthMhz = targetWidthMhz,
                 measuredAps = measuredAps,
                 occupancyByFreq = occupancyByFreq,
+                ambientBandFloorDbm = ambientBandFloorDbm,
+                hasComparativeUtil = hasComparativeUtil,
                 currentChannel = currentChannel,
                 currentChannelNoiseFloorDbm = currentChannelNoiseFloorDbm,
                 currentChannelUtilPercent = currentChannelUtilPercent,
+                ownConnectedClientsCount = ownConnectedClientsCount,
                 isDfs = false,
                 segmentLabel = WifiFrequencyHelper.get5GhzSegmentLabel(channel),
                 isNonOverlappingStandard24 = false,
@@ -358,9 +579,12 @@ object ChannelRecommendationEngine {
                 widthMhz = targetWidthMhz,
                 measuredAps = measuredAps,
                 occupancyByFreq = occupancyByFreq,
+                ambientBandFloorDbm = ambientBandFloorDbm,
+                hasComparativeUtil = hasComparativeUtil,
                 currentChannel = currentChannel,
                 currentChannelNoiseFloorDbm = currentChannelNoiseFloorDbm,
                 currentChannelUtilPercent = currentChannelUtilPercent,
+                ownConnectedClientsCount = ownConnectedClientsCount,
                 isDfs = isDfs,
                 segmentLabel = WifiFrequencyHelper.get5GhzSegmentLabel(channel),
                 isNonOverlappingStandard24 = false,
@@ -373,19 +597,30 @@ object ChannelRecommendationEngine {
         } else {
             rawScores
         }
+        val sampledPool = rankedPool.filterNot { it.isUnsampled }.ifEmpty { rankedPool }
 
-        val best = rankedPool.minByOrNull { score ->
+        val rankMetric5: (ChannelScore) -> Double = { score ->
             val dfsBias = when {
                 !score.isDfs -> 0.0
-                score.dfsCacSeconds >= 600 -> 10.0 // Penalize ETSI 10-min weather radar channels slightly
+                score.dfsCacSeconds >= 600 -> 10.0
                 else -> 4.0
             }
             score.congestionPercent + dfsBias + (score.totalInterferenceEnergy * 0.01)
-        } ?: rawScores.first()
+        }
 
-        val sortedTop = rankedPool
+        val decision = resolveHysteresisDecision(
+            rawScores = rawScores,
+            eligiblePool = sampledPool,
+            currentChannel = currentChannel,
+            excludeChannel = excludeChannel,
+            rankMetric = rankMetric5
+        )
+        val best = decision.chosen
+
+        val sortedTop = sampledPool
             .sortedWith(
-                compareByDescending<ChannelScore> { it.starRating }
+                compareByDescending<ChannelScore> { it.channel == best.channel }
+                    .thenByDescending { it.starRating }
                     .thenBy { it.congestionPercent + if (it.isDfs) (if (it.dfsCacSeconds >= 600) 8 else 3) else 0 }
                     .thenBy { it.noisePlusInterferenceDbm ?: -120.0 }
             )
@@ -394,6 +629,9 @@ object ChannelRecommendationEngine {
         val finalizedScores = rawScores.map { it.copy(bestChannelRecommendation = it.channel == best.channel) }
         val finalizedTop = sortedTop.map { it.copy(bestChannelRecommendation = it.channel == best.channel) }
         val bestFinal = finalizedScores.first { it.channel == best.channel }
+        val currentFinal = decision.currentScore?.let { cur ->
+            finalizedScores.firstOrNull { it.channel == cur.channel }
+        }
 
         val spannedBest = WifiFrequencyHelper.getSpanned5GhzChannels(bestFinal.channel, targetWidthMhz)
         val dfsNotice = RegulatoryDomainPolicy.buildDfsNoticeArabic(
@@ -404,7 +642,14 @@ object ChannelRecommendationEngine {
         val healthLabel = computeHealthLabel(bestFinal.starRating, bestFinal.congestionPercent)
 
         val rationale = buildString {
-            append("القناة ${bestFinal.channel} (${bestFinal.frequencyMhz} MHz • ${bestFinal.segmentLabel}) بعرض $targetWidthMhz MHz")
+            if (decision.action == RecommendationAction.STAY_ON_CURRENT) {
+                append("يُنصح بالبقاء على القناة الحالية ${bestFinal.channel} (${bestFinal.frequencyMhz} MHz • ${bestFinal.segmentLabel}) — مستقرة ولا يوجد بديل يتفوق بهامش يستدعي التغيير")
+            } else {
+                append("القناة ${bestFinal.channel} (${bestFinal.frequencyMhz} MHz • ${bestFinal.segmentLabel}) بعرض $targetWidthMhz MHz")
+                if (currentFinal != null && decision.improvementPercent > 0) {
+                    append(" — تحسّن متوقع ${decision.improvementPercent}% (${decision.improvementDb.roundToInt()} dB)")
+                }
+            }
             append(" — I+N = ${formatDbm(bestFinal.noisePlusInterferenceDbm)}")
             bestFinal.estimatedCinrDb?.let { append("، CINR ≈ ${it.roundToInt()} dB") }
             if (bestFinal.measuredUtilizationPercent != null) {
@@ -415,6 +660,9 @@ object ChannelRecommendationEngine {
                 append(" قناة خالية من التداخل.")
             } else {
                 append(" متداخلة مع ${bestFinal.coChannelCount} (CCI/OBSS) و${bestFinal.adjacentChannelCount} (ACI).")
+            }
+            if (ownConnectedClientsCount > 0 && currentChannel != null) {
+                append(" تم تعويض ترافيك مشتركيك المتصلين ($ownConnectedClientsCount) على القناة الحالية.")
             }
             if (dfsNotice != null) append(" $dfsNotice")
             if (excludeChannel != null) append(" (استُبعدت القناة الحالية $excludeChannel.)")
@@ -435,12 +683,16 @@ object ChannelRecommendationEngine {
             overallHealthLabel = healthLabel,
             readiness = EvaluationReadiness.READY_FULL_SCAN,
             regulatoryBadgeAr = regulatory.shortBadgeAr,
-            regulatoryCountryRaw = regulatory.countryRaw
+            regulatoryCountryRaw = regulatory.countryRaw,
+            action = decision.action,
+            currentChannelScore = currentFinal,
+            improvementPercent = decision.improvementPercent,
+            improvementDb = decision.improvementDb
         )
     }
 
     /**
-     * Core physics-based interference & utilization scorer for one candidate channel (fixes C5, H4, M2).
+     * Core physics-based interference & utilization scorer for one candidate channel.
      */
     private fun computePhysicalChannelScore(
         channel: Int,
@@ -450,9 +702,12 @@ object ChannelRecommendationEngine {
         widthMhz: Int,
         measuredAps: List<WifiAccessPoint>,
         occupancyByFreq: Map<Int, FrequencyOccupancySample>,
+        ambientBandFloorDbm: Double,
+        hasComparativeUtil: Boolean,
         currentChannel: Int?,
         currentChannelNoiseFloorDbm: Int?,
         currentChannelUtilPercent: Int?,
+        ownConnectedClientsCount: Int,
         isDfs: Boolean,
         segmentLabel: String,
         isNonOverlappingStandard24: Boolean,
@@ -460,14 +715,25 @@ object ChannelRecommendationEngine {
     ): ChannelScore {
         val ccaPd = RfMath.adjustedCcaPdDbm(widthMhz)
         val ccaEd = RfMath.adjustedCcaEdDbm(widthMhz)
+        val is24GhzBand = band == WifiBand.BAND_2_4_GHZ || band == WifiBand.SUPERCHANNEL_2G
+        val isCurrentChannel = currentChannel != null && currentChannel == channel
 
-        // M2: Per-frequency noise floor lookup (fallback to thermal NF; NEVER smear single-channel NF across whole band)
+        // Tight frequency-sample lookup so 2.4 GHz neighbors (5 MHz apart) don't steal each other's sample
+        val matchToleranceMhz = if (is24GhzBand) 2 else (if (widthMhz <= 20) 5 else widthMhz / 2)
         val freqSample = occupancyByFreq[primaryFreqMhz]
-            ?: occupancyByFreq.values.firstOrNull { abs(it.freqMhz - primaryFreqMhz) <= (widthMhz / 2) }
-        val perFreqNoiseFloor = freqSample?.noiseFloorDbm
-            ?: if (currentChannel != null && currentChannel == channel) currentChannelNoiseFloorDbm else null
+            ?: occupancyByFreq.values.firstOrNull { abs(it.freqMhz - primaryFreqMhz) <= matchToleranceMhz }
+        val isUnsampled = occupancyByFreq.isNotEmpty() && freqSample == null
+
+        // CRED-1: Fair ambient noise floor across band; never punish active channel against -95 dBm
         val thermalFloorDbm = RfMath.defaultThermalNoiseFloorDbm(widthMhz)
-        val effectiveFloorDbm = perFreqNoiseFloor?.toDouble() ?: thermalFloorDbm
+        val effectiveFloorDbm: Double = when {
+            freqSample?.noiseFloorDbm != null -> freqSample.noiseFloorDbm.toDouble()
+            isCurrentChannel && currentChannelNoiseFloorDbm != null && currentChannelNoiseFloorDbm > -78 ->
+                currentChannelNoiseFloorDbm.toDouble()
+            else -> ambientBandFloorDbm
+        }
+        val displayNoiseFloorDbm: Int? = freqSample?.noiseFloorDbm
+            ?: if (isCurrentChannel) currentChannelNoiseFloorDbm else null
         val noiseFloorMw = RfMath.dbmToMw(effectiveFloorDbm)
 
         var cciMw = 0.0
@@ -475,7 +741,7 @@ object ChannelRecommendationEngine {
         var weightedContentionScore = 0.0
         var coChannelCount = 0
         var adjacentChannelCount = 0
-        var bssLoadSamples = mutableListOf<Int>()
+        val bssLoadSamples = mutableListOf<Int>()
 
         for (ap in measuredAps) {
             val apCenters = buildList {
@@ -485,20 +751,25 @@ object ChannelRecommendationEngine {
             val apSliceWidth = if (ap.centerFreq1Mhz != null) ap.channelWidthMhz / 2 else ap.channelWidthMhz
             val apPowerDbm = ap.rssiDbm.toDouble()
             val apPowerMw = RfMath.dbmToMw(apPowerDbm)
+            val freqDeltaMhz = abs(ap.frequencyMhz - primaryFreqMhz)
 
-            // Collect BSS Load utilization IE if AP sits on this channel
-            if (ap.bssLoadUtilizationPercent != null &&
-                apCenters.any { RfMath.hasPassbandOverlap(it, apSliceWidth, centerFreqMhz, widthMhz) }
-            ) {
+            // CRED-3: In 2.4 GHz, ONLY exact same channel (<= 2 MHz) is CCI; channels 3..22 MHz away
+            // go strictly to Partial-Overlap ACI via spectral mask coupling + 1.35x collision factor.
+            // In 5/6 GHz, any overlapping 40/80/160 MHz sub-channel remains true CCI/OBSS.
+            val isTrueCoChannel = if (is24GhzBand) {
+                freqDeltaMhz <= 2
+            } else {
+                apCenters.any { apC ->
+                    RfMath.hasPassbandOverlap(apC, apSliceWidth, centerFreqMhz, widthMhz)
+                }
+            }
+
+            if (ap.bssLoadUtilizationPercent != null && isTrueCoChannel) {
                 bssLoadSamples.add(ap.bssLoadUtilizationPercent)
             }
 
-            // Check nominal passband overlap (CCI / OBSS — H4 fix: wide overlapping sub-channels are ALWAYS CCI)
-            val overlapsPassband = apCenters.any { apC ->
-                RfMath.hasPassbandOverlap(apC, apSliceWidth, centerFreqMhz, widthMhz)
-            }
-            if (overlapsPassband) {
-                val isPrimaryAligned = abs(ap.frequencyMhz - primaryFreqMhz) <= 2
+            if (isTrueCoChannel) {
+                val isPrimaryAligned = freqDeltaMhz <= 2
                 val obssWeight = if (isPrimaryAligned) 1.0 else 0.85
                 val ccaWeight = when {
                     apPowerDbm < RfMath.WEAK_SIGNAL_IGNORE_CONTENTION_DBM -> 0.05
@@ -513,7 +784,7 @@ object ChannelRecommendationEngine {
                 continue
             }
 
-            // Non-overlapping passband -> compute IEEE 802.11 OFDM spectral mask ACI coupling
+            // Partial-Overlap (2.4 GHz 3..22 MHz) & Adjacent channel -> IEEE 802.11 OFDM spectral mask coupling
             var bestCoupling = 0.0
             for (apC in apCenters) {
                 if (abs(apC - centerFreqMhz) <= (apSliceWidth + widthMhz) * 1.6) {
@@ -532,7 +803,7 @@ object ChannelRecommendationEngine {
                 if (coupledDbm >= -96.0) {
                     aciMw += coupledMw
                     adjacentChannelCount++
-                    // ACI causes collisions without clean CSMA deferral -> 1.35x qualitative weight
+                    // Uncoordinated partial-overlap / ACI causes collisions without CSMA/CA -> 1.35x weight
                     val aciFactor = ((coupledDbm + 96.0) / 55.0).coerceIn(0.02, 1.2)
                     weightedContentionScore += 1.35 * aciFactor
                 }
@@ -544,10 +815,25 @@ object ChannelRecommendationEngine {
         val iPlusNDbm = RfMath.mwToDbm(totalIPlusNMw)
         val cinrDb = (REFERENCE_CLIENT_SIGNAL_DBM - iPlusNDbm)
 
-        // Separate airtime utilization % (never converted to dBm — fixes H7)
-        val measuredUtilPercent: Int? = freqSample?.usagePercent?.roundToInt()
+        // CRED-2: Own-BSS Airtime Discount on current channel frequency-usage
+        val ownClientAirtimeDiscount = if (isCurrentChannel && ownConnectedClientsCount > 0) {
+            (ownConnectedClientsCount * 2.5).coerceAtMost(25.0)
+        } else {
+            0.0
+        }
+
+        val displayUtilPercent: Int? = freqSample?.usagePercent?.roundToInt()
             ?: bssLoadSamples.takeIf { it.isNotEmpty() }?.maxOrNull()
-            ?: if (currentChannel != null && currentChannel == channel) currentChannelUtilPercent else null
+            ?: if (isCurrentChannel) currentChannelUtilPercent else null
+
+        // CRED-1: Only blend utilization into congestion when comparative utilization data exists
+        val scoringUtilPercent: Double? = when {
+            freqSample != null -> (freqSample.usagePercent - ownClientAirtimeDiscount).coerceIn(0.0, 100.0)
+            bssLoadSamples.isNotEmpty() -> bssLoadSamples.maxOrNull()?.toDouble()?.coerceIn(0.0, 100.0)
+            isCurrentChannel && currentChannelUtilPercent != null && hasComparativeUtil ->
+                (currentChannelUtilPercent.toDouble() - ownClientAirtimeDiscount).coerceIn(0.0, 100.0)
+            else -> null
+        }
 
         // Map physical I+N rise above thermal floor into 0..100 congestion index
         val interferenceRiseDb = (iPlusNDbm - thermalFloorDbm).coerceAtLeast(0.0)
@@ -555,10 +841,10 @@ object ChannelRecommendationEngine {
         val contentionBoost = (weightedContentionScore * 6.5).coerceIn(0.0, 35.0)
         val combinedRf = (rfCongestion + contentionBoost).coerceIn(0.0, 100.0)
 
-        val finalCongestion = if (measuredUtilPercent != null) {
-            // Blend real measured utilization % directly with RF power congestion
-            val util = measuredUtilPercent.toDouble().coerceIn(0.0, 100.0)
-            maxOf(combinedRf * 0.60 + util * 0.40, util * 0.85).roundToInt().coerceIn(0, 100)
+        val finalCongestion = if (scoringUtilPercent != null) {
+            maxOf(combinedRf * 0.60 + scoringUtilPercent * 0.40, scoringUtilPercent * 0.85)
+                .roundToInt()
+                .coerceIn(0, 100)
         } else {
             combinedRf.roundToInt().coerceIn(0, 100)
         }
@@ -586,15 +872,16 @@ object ChannelRecommendationEngine {
             bestChannelRecommendation = false,
             isDfs = isDfs,
             segmentLabel = segmentLabel,
-            effectiveNoiseFloorDbm = perFreqNoiseFloor,
+            effectiveNoiseFloorDbm = displayNoiseFloorDbm,
             noisePlusInterferenceDbm = iPlusNDbm,
             cciPowerDbm = if (cciMw > 0.0) RfMath.mwToDbm(cciMw) else null,
             aciPowerDbm = if (aciMw > 0.0) RfMath.mwToDbm(aciMw) else null,
             estimatedCinrDb = cinrDb,
-            measuredUtilizationPercent = measuredUtilPercent,
+            measuredUtilizationPercent = displayUtilPercent,
             dfsCacSeconds = dfsCac,
             isNonOverlappingStandard24 = isNonOverlappingStandard24,
-            evaluationReadiness = EvaluationReadiness.READY_FULL_SCAN
+            evaluationReadiness = EvaluationReadiness.READY_FULL_SCAN,
+            isUnsampled = isUnsampled
         )
     }
 

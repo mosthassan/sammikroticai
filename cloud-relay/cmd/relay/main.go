@@ -13,9 +13,11 @@ import (
 	"sammikrotik/cloud-relay/internal/auth"
 	"sammikrotik/cloud-relay/internal/config"
 	"sammikrotik/cloud-relay/internal/entitlement"
+	"sammikrotik/cloud-relay/internal/fcm"
 	"sammikrotik/cloud-relay/internal/firestore"
 	"sammikrotik/cloud-relay/internal/gateway"
 	"sammikrotik/cloud-relay/internal/registry"
+	"sammikrotik/cloud-relay/internal/watchdog"
 	"sammikrotik/cloud-relay/internal/winbox"
 )
 
@@ -25,6 +27,8 @@ func main() {
 
 	var saAuth *auth.GoogleServiceAccountAuth
 	var fsClient firestore.Store
+	var wdStore firestore.WatchdogStore
+	var fcmPusher fcm.Pusher
 	if strings.TrimSpace(cfg.FirebaseServiceAccountFile) != "" || strings.TrimSpace(cfg.FirebaseServiceAccountJSON) != "" {
 		loaded, err := auth.LoadServiceAccountAuth(cfg.FirebaseServiceAccountFile, cfg.FirebaseServiceAccountJSON)
 		if err != nil {
@@ -34,7 +38,10 @@ func main() {
 		if cfg.FirebaseProjectID == "" {
 			cfg.FirebaseProjectID = loaded.ProjectID()
 		}
-		fsClient = firestore.NewClient(saAuth)
+		concreteFS := firestore.NewClient(saAuth)
+		fsClient = concreteFS
+		wdStore = concreteFS
+		fcmPusher = fcm.NewSender(saAuth)
 	} else {
 		logger.Println("WARNING: No Firebase Service Account configured; Firestore subscription checks will be unavailable unless RSA-2048 tokens or admin accounts are used.")
 	}
@@ -67,15 +74,55 @@ func main() {
 
 	winboxMgr := winbox.NewManager(cfg.WinboxPublicHost, cfg.WinboxPortMin, cfg.WinboxPortMax, nil)
 
-	srv := gateway.NewServer(gateway.Dependencies{
+	var wdCipher *watchdog.CredentialCipher
+	if strings.TrimSpace(cfg.WatchdogMasterKeyBase64) != "" {
+		ciph, cErr := watchdog.NewCredentialCipher(cfg.WatchdogMasterKeyBase64)
+		if cErr != nil {
+			logger.Fatalf("invalid WATCHDOG_MASTER_KEY_BASE64: %v", cErr)
+		}
+		wdCipher = ciph
+	} else if cfg.WatchdogEnabled {
+		logger.Println("WARNING: WATCHDOG_MASTER_KEY_BASE64 not set; Cloud Watchdog Tier 2 read-only ROS credentials storage disabled (Tier 1 RTT probing remains available).")
+	}
+
+	var srv *gateway.Server
+	var wdScheduler *watchdog.Scheduler
+	if cfg.WatchdogEnabled {
+		sched, sErr := watchdog.NewScheduler(watchdog.SchedulerDeps{
+			StateFile:     cfg.WatchdogStateFile,
+			Interval:      cfg.WatchdogInterval,
+			Cipher:        wdCipher,
+			Registry:      store,
+			Entitlement:   entChecker,
+			WatchdogStore: wdStore,
+			FCMPusher:     fcmPusher,
+			HasActiveSession: func(routerID string) bool {
+				return srv != nil && srv.HasActiveSessionForRouter(routerID)
+			},
+			Logger: logger,
+		})
+		if sErr != nil {
+			logger.Fatalf("failed to initialize cloud watchdog scheduler: %v", sErr)
+		}
+		wdScheduler = sched
+	}
+
+	srv = gateway.NewServer(gateway.Dependencies{
 		Config:      cfg,
 		Verifier:    verifier,
 		Entitlement: entChecker,
 		Registry:    store,
 		Firestore:   fsClient,
 		Winbox:      winboxMgr,
+		Watchdog:    wdScheduler,
 		Logger:      logger,
 	})
+
+	wdCtx, wdCancel := context.WithCancel(context.Background())
+	if wdScheduler != nil {
+		go wdScheduler.Start(wdCtx)
+		logger.Printf("cloud watchdog 24/7 scheduler active (interval=%s, state=%s)", cfg.WatchdogInterval, cfg.WatchdogStateFile)
+	}
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -96,11 +143,13 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		logger.Printf("received signal %s; shutting down gracefully...", sig)
+		wdCancel()
 		srv.CloseAllTunnels()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = httpServer.Shutdown(shutCtx)
 		cancel()
 	case err := <-errCh:
+		wdCancel()
 		if err != nil && err != http.ErrServerClosed {
 			logger.Fatalf("http server error: %v", err)
 		}

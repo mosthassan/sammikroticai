@@ -47,6 +47,16 @@ enum class EvaluationReadiness(val labelAr: String) {
 }
 
 /**
+ * Actionable switching decision with stability hysteresis (prevents CH 1 <-> CH 11 ping-pong).
+ */
+@Keep
+enum class RecommendationAction(val labelAr: String) {
+    STAY_ON_CURRENT("البقاء على القناة الحالية (مستقرة)"),
+    SWITCH_RECOMMENDED("يُنصح بالانتقال إلى قناة أنظف"),
+    INSUFFICIENT_DATA("بيانات غير كافية للتوصية")
+}
+
+/**
  * Represents a scanned WiFi Access Point with accurate center frequency, width, and freshness metadata.
  * [rssiDbm] may be null when a remote adapter reports a neighbor without a real signal measurement (fixes M8).
  */
@@ -154,7 +164,8 @@ data class ChannelScore(
     val measuredUtilizationPercent: Int? = null,
     val dfsCacSeconds: Int = 0,
     val isNonOverlappingStandard24: Boolean = false,
-    val evaluationReadiness: EvaluationReadiness = EvaluationReadiness.READY_FULL_SCAN
+    val evaluationReadiness: EvaluationReadiness = EvaluationReadiness.READY_FULL_SCAN,
+    val isUnsampled: Boolean = false
 ) {
     val totalApCount: Int
         get() = coChannelCount
@@ -179,7 +190,11 @@ data class ChannelRecommendation(
     val overallHealthLabel: String = "",
     val readiness: EvaluationReadiness = EvaluationReadiness.READY_FULL_SCAN,
     val regulatoryBadgeAr: String = "FCC (افتراضي)",
-    val regulatoryCountryRaw: String? = null
+    val regulatoryCountryRaw: String? = null,
+    val action: RecommendationAction = RecommendationAction.SWITCH_RECOMMENDED,
+    val currentChannelScore: ChannelScore? = null,
+    val improvementPercent: Int = 0,
+    val improvementDb: Double = 0.0
 )
 
 /**

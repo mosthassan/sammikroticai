@@ -209,12 +209,17 @@ class MainActivity : FragmentActivity() {
     private val appViewModel: AppViewModel by viewModels()
     private val pendingDeepLinkTarget = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     private val pendingNotificationId = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    private val pendingDeepLinkReferenceId = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
 
     private fun extractNotificationDeepLink(intent: android.content.Intent?) {
         val target = intent?.getStringExtra(com.example.data.notifications.NotificationChannels.EXTRA_DEEP_LINK_TARGET)
         val notifId = intent?.getStringExtra(com.example.data.notifications.NotificationChannels.EXTRA_NOTIFICATION_ID)
+        val refId = intent?.getStringExtra(com.example.data.notifications.NotificationChannels.EXTRA_REFERENCE_ID)
         if (!notifId.isNullOrBlank()) {
             pendingNotificationId.value = notifId
+        }
+        if (!refId.isNullOrBlank()) {
+            pendingDeepLinkReferenceId.value = refId
         }
         if (!target.isNullOrBlank()) {
             pendingDeepLinkTarget.value = target
@@ -302,6 +307,7 @@ class MainActivity : FragmentActivity() {
                 val unreadNotificationsCount by appViewModel.unreadNotificationsCount.collectAsState()
                 val deepLinkTarget by this@MainActivity.pendingDeepLinkTarget.collectAsState()
                 val deepLinkNotificationId by this@MainActivity.pendingNotificationId.collectAsState()
+                val deepLinkReferenceId by this@MainActivity.pendingDeepLinkReferenceId.collectAsState()
 
                 val visibleTabs = remember(activeRole, activeAgentPermissions) {
                     MainTab.visibleTabsForRole(activeRole, activeAgentPermissions)
@@ -365,7 +371,7 @@ class MainActivity : FragmentActivity() {
                     pendingAiAssistantPrompt = null
                 }
 
-                val handleNotificationDeepLink: (String) -> Unit = { target ->
+                val handleNotificationDeepLink: (String, String?) -> Unit = { target, refId ->
                     clearAllOverlays()
                     when (target) {
                         com.example.data.notifications.NotificationChannels.DEEP_LINK_POS_INBOX_ORDERS -> {
@@ -385,6 +391,13 @@ class MainActivity : FragmentActivity() {
                         com.example.data.notifications.NotificationChannels.DEEP_LINK_DEVICE_MONITOR -> {
                             showDeviceMonitorScreen = true
                         }
+                        com.example.data.notifications.NotificationChannels.DEEP_LINK_SPECTRUM_DEVICE -> {
+                            if (!refId.isNullOrBlank()) {
+                                selectedSpectrumDeviceId = refId
+                            }
+                            mikrotikSubTab = 2
+                            selectedTabIndex = 0
+                        }
                         com.example.data.notifications.NotificationChannels.DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS -> {
                             if (isAdmin) {
                                 adminDashboardInitialTab = 4
@@ -399,7 +412,7 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                LaunchedEffect(deepLinkTarget, deepLinkNotificationId) {
+                LaunchedEffect(deepLinkTarget, deepLinkNotificationId, deepLinkReferenceId) {
                     val notifId = deepLinkNotificationId
                     if (!notifId.isNullOrBlank()) {
                         appViewModel.markNotificationRead(notifId)
@@ -408,8 +421,9 @@ class MainActivity : FragmentActivity() {
                     val target = deepLinkTarget
                     if (!target.isNullOrBlank()) {
                         showSplashScreen = false
-                        handleNotificationDeepLink(target)
+                        handleNotificationDeepLink(target, deepLinkReferenceId)
                         this@MainActivity.pendingDeepLinkTarget.value = null
+                        this@MainActivity.pendingDeepLinkReferenceId.value = null
                     }
                 }
                 var skipSplashAnimation by rememberSaveable { mutableStateOf(false) }

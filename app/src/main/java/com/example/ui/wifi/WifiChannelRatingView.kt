@@ -58,6 +58,7 @@ import com.example.data.wifi.ChannelRecommendation
 import com.example.data.wifi.ChannelScore
 import com.example.data.wifi.CurrentWifiConnection
 import com.example.data.wifi.EvaluationReadiness
+import com.example.data.wifi.RecommendationAction
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.WifiBandWidthOption
 import kotlin.math.roundToInt
@@ -91,7 +92,8 @@ fun WifiChannelRatingView(
     onSelectWidthMhz: (Int) -> Unit = {},
     remoteCurrentChannel: Int? = null,
     inspectedChannel: Int? = null,
-    onChannelInspected: (Int?) -> Unit = {}
+    onChannelInspected: (Int?) -> Unit = {},
+    isRemoteMode: Boolean = false
 ) {
     val isReady = recommendation != null && recommendation.readiness == EvaluationReadiness.READY_FULL_SCAN
     val scores = recommendation?.allChannelScores ?: emptyList()
@@ -141,8 +143,8 @@ fun WifiChannelRatingView(
                 .fillMaxWidth()
                 .padding(14.dp)
         ) {
-            // 1. Current Connection Header Banner (Local Wi-Fi telemetry)
-            if (currentConnection.isConnected) {
+            // 1. Current Connection Header Banner (Local phone Wi-Fi telemetry only — hidden in Remote Mode / CRED-6)
+            if (!isRemoteMode && currentConnection.isConnected) {
                 CurrentConnectionBanner(currentConnection = currentConnection)
                 Spacer(modifier = Modifier.height(10.dp))
             }
@@ -243,6 +245,45 @@ fun WifiChannelRatingView(
                                     text = recommendation.readiness.labelAr,
                                     color = bannerColor,
                                     fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = recommendation.rationale,
+                                    color = Color.White.copy(alpha = 0.9f),
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // CRED-5: Honest STAY_ON_CURRENT stability banner when current channel is already clean or gain is below hysteresis
+                if (isReady && recommendation != null && recommendation.action == RecommendationAction.STAY_ON_CURRENT) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = SemanticIncomeGreen.copy(alpha = 0.13f),
+                        border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("banner_stay_on_current_channel")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = "القناة الحالية مستقرة",
+                                tint = SemanticIncomeGreen,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "ابقَ على CH ${recommendation.recommendedChannel} (مستقرة ✓)",
+                                    color = SemanticIncomeGreen,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
@@ -446,8 +487,8 @@ fun WifiChannelRatingView(
                         .testTag("channel_occupancy_heatmap")
                 ) {
                     scores.forEach { score ->
-                        val isActiveChannel = (currentConnection.isConnected && currentConnection.channel == score.channel) ||
-                            (remoteCurrentChannel != null && remoteCurrentChannel == score.channel)
+                        val isActiveChannel = (!isRemoteMode && currentConnection.isConnected && currentConnection.channel == score.channel) ||
+                            (isRemoteMode && remoteCurrentChannel != null && remoteCurrentChannel == score.channel)
                         val isSelected = selectedChannelForApply?.channel == score.channel ||
                             inspectedChannel == score.channel
 
@@ -589,16 +630,16 @@ fun WifiChannelRatingView(
 
             // 5. Channel Rating Rows
             scores.forEach { score ->
-                val isLocalCurrent = currentConnection.isConnected &&
+                val isLocalCurrent = !isRemoteMode && currentConnection.isConnected &&
                     currentConnection.channel == score.channel
-                val isRemoteCurrent = remoteCurrentChannel != null &&
+                val isRemoteCurrent = isRemoteMode && remoteCurrentChannel != null &&
                     remoteCurrentChannel == score.channel
                 val isRowSelected = selectedChannelForApply?.channel == score.channel
 
                 ChannelRatingRowItem(
                     score = score,
                     isCurrentNetworkChannel = isLocalCurrent || isRemoteCurrent,
-                    currentBadgeLabel = if (isRemoteCurrent && !isLocalCurrent) "قناة الجهاز" else "شبكتك الحالية",
+                    currentBadgeLabel = if (isRemoteCurrent) "قناة الجهاز" else "شبكتك الحالية",
                     isSelectedForApply = isRowSelected,
                     onClick = {
                         selectedChannelForApply = score

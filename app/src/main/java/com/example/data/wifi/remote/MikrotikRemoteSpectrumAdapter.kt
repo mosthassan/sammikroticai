@@ -29,7 +29,8 @@ data class RawMikrotikSpectrumPayload(
     val streamTrapError: String? = null,
     val scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
     val cpuLoadPercent: Int? = null,
-    val usedCloudRelay: Boolean = false
+    val usedCloudRelay: Boolean = false,
+    val ownInterfaceMacs: Set<String> = emptySet()
 )
 
 /**
@@ -263,7 +264,12 @@ object MikrotikSpectrumParser {
             scanIntensity = payload.scanIntensity,
             readiness = readiness,
             streamTrapError = trapError,
-            cpuLoadPercent = payload.cpuLoadPercent
+            cpuLoadPercent = payload.cpuLoadPercent,
+            ownInterfaceMacs = buildSet {
+                addAll(payload.ownInterfaceMacs)
+                config["mac-address"]?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it.uppercase(Locale.ROOT)) }
+                config["default-mac-address"]?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it.uppercase(Locale.ROOT)) }
+            }
         )
 
         return RemoteSpectrumResult(
@@ -403,10 +409,10 @@ object MikrotikRemoteSpectrumAdapter {
     suspend fun scan(
         target: RemoteScanTarget,
         band: WifiBand,
-        durationMs: Long = 3_500L,
+        durationMs: Long = 5_000L,
         mainRouterProfile: com.example.data.network.RouterConnectionProfile? = null,
         scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
-        includeNeighborScan: Boolean = false,
+        includeNeighborScan: Boolean = true,
         includeSpectralScan: Boolean = false
     ): RemoteSpectrumResult {
         val safeIp = PrivateIpGuard.requirePrivateIpv4(target.ipAddress)
@@ -432,7 +438,7 @@ object MikrotikRemoteSpectrumAdapter {
             val rawResult = client.fetchWirelessSpectrumTelemetry(
                 targetBand = band,
                 preferredInterface = target.preferredInterface.ifBlank { null },
-                durationMs = durationMs.coerceIn(3_000L, 6_000L),
+                durationMs = durationMs.coerceIn(3_000L, 9_000L),
                 scanIntensity = scanIntensity,
                 includeNeighborScan = includeNeighborScan,
                 includeSpectralScan = includeSpectralScan,

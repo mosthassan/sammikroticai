@@ -36,7 +36,7 @@ object RemoteSpectrumProvider {
         httpTransport: LanHttpTransport = PrivateLanHttpClient,
         preferredInterfaceOverride: String? = null,
         scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
-        includeNeighborScan: Boolean = false,
+        includeNeighborScan: Boolean = true,
         includeSpectralScan: Boolean = false
     ): Result<RemoteSpectrumResult> {
         if (!RoleAccessPolicy.canAccessRemoteSpectrum(activeRole)) {
@@ -68,7 +68,11 @@ object RemoteSpectrumProvider {
                     httpTransport
                 }
 
-                val durationMs = if (isCloudRelay) 5_000L else 3_500L
+                val baseDurationMs = when (band) {
+                    WifiBand.BAND_2_4_GHZ, WifiBand.SUPERCHANNEL_2G -> 5_000L
+                    else -> 6_500L
+                }
+                val durationMs = if (isCloudRelay) baseDurationMs + 1_500L else baseDurationMs
 
                 val result = when (effectiveTarget.vendor) {
                     DeviceVendorProtocol.MIKROTIK_ROUTEROS -> {

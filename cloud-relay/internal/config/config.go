@@ -41,6 +41,10 @@ type Config struct {
 	WinboxPublicHost           string
 	WinboxPortMin              int
 	WinboxPortMax              int
+	WatchdogEnabled            bool
+	WatchdogStateFile          string
+	WatchdogInterval           time.Duration
+	WatchdogMasterKeyBase64    string
 }
 
 func LoadFromEnv() Config {
@@ -69,6 +73,10 @@ func LoadFromEnv() Config {
 		WinboxPublicHost:           envStr("WINBOX_PUBLIC_HOST", "winbox.samtecai.com"),
 		WinboxPortMin:              envInt("WINBOX_PORT_MIN", 30000),
 		WinboxPortMax:              envInt("WINBOX_PORT_MAX", 39999),
+		WatchdogEnabled:            envBool("WATCHDOG_ENABLED", true),
+		WatchdogStateFile:          envStr("WATCHDOG_STATE_FILE", "/var/lib/sam-relay/watchdog.json"),
+		WatchdogInterval:           time.Duration(envInt("WATCHDOG_INTERVAL_SEC", 180)) * time.Second,
+		WatchdogMasterKeyBase64:    envStr("WATCHDOG_MASTER_KEY_BASE64", ""),
 	}
 }
 

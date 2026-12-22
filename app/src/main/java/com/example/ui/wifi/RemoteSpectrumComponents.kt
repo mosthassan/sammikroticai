@@ -88,6 +88,7 @@ import com.example.data.network.DeviceVendorProtocol
 import com.example.data.wifi.ChannelChangeRecord
 import com.example.data.wifi.ChannelRecommendation
 import com.example.data.wifi.CurrentWifiConnection
+import com.example.data.wifi.RecommendationAction
 import com.example.data.wifi.EvaluationReadiness
 import com.example.data.wifi.RegulatoryDomainPreference
 import com.example.data.wifi.RegulatoryResolution
@@ -278,6 +279,8 @@ fun SpectrumOverviewHeroCard(
                 NoiseMetricTile(
                     label = "أفضل توصية",
                     value = when {
+                        recReady && recommendation != null && recommendation.action == RecommendationAction.STAY_ON_CURRENT ->
+                            "ابقَ على CH ${recommendation.recommendedChannel} ✓"
                         recReady && recommendation != null ->
                             "CH ${recommendation.recommendedChannel} (${recommendation.topRecommendedChannels.firstOrNull()?.starRating ?: "-"}★)"
                         recommendation != null -> "غير مكتمل"
@@ -294,7 +297,7 @@ fun SpectrumOverviewHeroCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (recReady && recommendation != null) {
+                    if (recReady && recommendation != null && recommendation.action == RecommendationAction.SWITCH_RECOMMENDED) {
                         Button(
                             onClick = {
                                 onQuickApplyRecommended(
@@ -310,7 +313,7 @@ fun SpectrumOverviewHeroCard(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 40.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("btn_hero_quick_apply")
                         ) {
                             Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -322,6 +325,37 @@ fun SpectrumOverviewHeroCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                        }
+                    } else if (recReady && recommendation != null && recommendation.action == RecommendationAction.STAY_ON_CURRENT) {
+                        Surface(
+                            color = SemanticIncomeGreen.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, SemanticIncomeGreen.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("badge_hero_stay_on_current")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = "القناة الحالية مستقرة",
+                                    tint = SemanticIncomeGreen,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "ابقَ على CH ${recommendation.recommendedChannel} (مستقرة ✓)",
+                                    color = SemanticIncomeGreen,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
@@ -1169,7 +1203,7 @@ fun RemoteDeviceSelectorCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "مسح عميق للترددات (قد يفصل ~4 ث)",
+                            text = "مسح عميق للترددات (قد يفصل ~5–8 ث)",
                             color = Color(0xFFF59E0B),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -2461,7 +2495,7 @@ fun DisruptiveSpectrumScanConfirmDialog(
                     Text(
                         text = "تحذير: سيؤدي المسح العميق على ($targetName" +
                             (if (interfaceName.isNotBlank()) " • واجهة $interfaceName" else "") +
-                            ") إلى فصل مؤقت للمشتركين (~4 ثوانٍ). إذا كان اتصالك الإداري يمر عبر نفس الواجهة اللاسلكية فقد ينقطع لحظياً.",
+                            ") إلى فصل مؤقت للمشتركين (~5–8 ثوانٍ). إذا كان اتصالك الإداري يمر عبر نفس الواجهة اللاسلكية فقد ينقطع لحظياً.",
                         color = Color(0xFFFFD54F),
                         fontSize = 11.sp,
                         lineHeight = 16.sp,

@@ -21,6 +21,7 @@ import (
 	"sammikrotik/cloud-relay/internal/firestore"
 	"sammikrotik/cloud-relay/internal/registry"
 	"sammikrotik/cloud-relay/internal/tunnel"
+	"sammikrotik/cloud-relay/internal/watchdog"
 	"sammikrotik/cloud-relay/internal/winbox"
 	"sammikrotik/cloud-relay/internal/ws"
 )
@@ -41,6 +42,7 @@ type Dependencies struct {
 	Registry    *registry.Store
 	Firestore   firestore.Store
 	Winbox      *winbox.Manager
+	Watchdog    *watchdog.Scheduler
 	DialTarget  DialTargetFunc
 	Logger      *log.Logger
 }
@@ -129,12 +131,30 @@ func (s *Server) closeWsSessionsMatching(pred func(wsSessionMeta) bool, reason s
 	}
 }
 
+// HasActiveSessionForRouter reports whether any live WebSocket tunnel is currently open
+// for routerID so the 24/7 Cloud Watchdog never competes with an active owner session.
+func (s *Server) HasActiveSessionForRouter(routerID string) bool {
+	cleanID := strings.TrimSpace(routerID)
+	if cleanID == "" {
+		return false
+	}
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	for _, meta := range s.activeWsConns {
+		if meta.routerID == cleanID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/v1/pair", s.handlePair)
 	s.mux.HandleFunc("/v1/pair/", s.handleUnpair)
 	s.mux.HandleFunc("/v1/routers/", s.handleRouterRoutes)
 	s.mux.HandleFunc("/v1/tunnel/", s.handleTunnel)
+	s.mux.HandleFunc("/v1/watchdog/configure", s.handleWatchdogConfigure)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -378,6 +398,9 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Winbox != nil {
 		s.deps.Winbox.CloseSession(routerID)
 	}
+	if s.deps.Watchdog != nil {
+		_ = s.deps.Watchdog.Disable(routerID, user.UID)
+	}
 	s.closeWsSessionsMatching(func(m wsSessionMeta) bool {
 		return m.routerID == routerID
 	}, "router_unpaired")
@@ -385,6 +408,104 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 		_ = s.deps.Firestore.DeleteCloudRouter(r.Context(), user.UID, routerID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "routerId": routerID})
+}
+
+func (s *Server) handleWatchdogConfigure(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Watchdog == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "خدمة المراقبة السحابية 24/7 غير مفعّلة على هذه البوابة.")
+		return
+	}
+	user, dec, ok := s.authenticateAndCheckSubscription(w, r)
+	if !ok {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(dec.Tier), "ENTERPRISE") {
+		writeJSONError(w, http.StatusPaymentRequired, "المراقبة السحابية 24/7 حصرية لمشتركي الباقة الشاملة Pro Max فقط.")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodDelete:
+		routerID := strings.TrimSpace(r.URL.Query().Get("routerId"))
+		if err := registry.ValidateRouterID(routerID); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, err := s.deps.Registry.GetAuthorized(routerID, user.UID); err != nil {
+			if errors.Is(err, registry.ErrRouterNotFound) {
+				writeJSONError(w, http.StatusNotFound, "router not found")
+			} else {
+				writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
+			}
+			return
+		}
+		if err := s.deps.Watchdog.Disable(routerID, user.UID); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"routerId": routerID,
+			"enabled":  false,
+		})
+
+	case http.MethodPost:
+		var req struct {
+			RouterID   string                 `json:"routerId"`
+			Enabled    bool                   `json:"enabled"`
+			ROUsername string                 `json:"roUsername"`
+			ROPassword string                 `json:"roPassword"`
+			APIPort    int                    `json:"apiPort"`
+			Targets    []watchdog.WatchTarget `json:"targets"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		routerID := strings.TrimSpace(req.RouterID)
+		if err := registry.ValidateRouterID(routerID); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, err := s.deps.Registry.GetAuthorized(routerID, user.UID); err != nil {
+			if errors.Is(err, registry.ErrRouterNotFound) {
+				writeJSONError(w, http.StatusNotFound, "router not found")
+			} else {
+				writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
+			}
+			return
+		}
+		cfg, err := s.deps.Watchdog.Configure(watchdog.ConfigureInput{
+			RouterID:   routerID,
+			OwnerUID:   user.UID,
+			Enabled:    req.Enabled,
+			ROUsername: req.ROUsername,
+			ROPassword: req.ROPassword,
+			APIPort:    req.APIPort,
+			Targets:    req.Targets,
+		})
+		if err != nil {
+			if errors.Is(err, watchdog.ErrMasterKeyMissing) {
+				writeJSONError(w, http.StatusServiceUnavailable, "مفتاح تشفير المراقبة السحابية (WATCHDOG_MASTER_KEY_BASE64) غير مهيأ على الخادم.")
+				return
+			}
+			if errors.Is(err, registry.ErrForbidden) {
+				writeJSONError(w, http.StatusForbidden, "router does not belong to caller")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"routerId":         cfg.RouterID,
+			"enabled":          cfg.Enabled,
+			"hasRoCredentials": cfg.EncryptedROPassword != "",
+			"targetsCount":     len(cfg.Targets),
+			"updatedAtEpochMs": cfg.UpdatedAtEpochMs,
+		})
+
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 func (s *Server) handleRouterRoutes(w http.ResponseWriter, r *http.Request) {

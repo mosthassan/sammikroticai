@@ -449,5 +449,86 @@ class RemoteSpectrumParsersTest {
         assertEquals(1, parsedNoRssi.size)
         assertFalse(parsedNoRssi.first().hasMeasuredRssi)
     }
+
+    @Test
+    fun `Phase 2 MikroTik deep scan merges neighbor APs, excludes own interface MAC, and prevents unsampled channels from winning`() {
+        val payload = RawMikrotikSpectrumPayload(
+            interfaceName = "wlan1",
+            isWifiWave2 = false,
+            stack = RouterOsWirelessStack.LEGACY_WIRELESS,
+            allInterfaceNames = listOf("wlan1"),
+            interfaceConfigRow = mapOf(
+                "name" to "wlan1",
+                "band" to "2ghz-b/g/n",
+                "frequency" to "2412",
+                "mac-address" to "CC:2D:E0:11:22:33"
+            ),
+            monitorRow = mapOf(
+                "channel" to "2412/20/gn",
+                "noise-floor" to "-94",
+                "registered-clients" to "10"
+            ),
+            frequencyUsageRows = listOf(
+                mapOf("freq" to "2412", "usage" to "30.0", "noise-floor" to "-93"),
+                mapOf("freq" to "2437", "usage" to "12.0", "noise-floor" to "-95"),
+                mapOf("freq" to "2462", "usage" to "58.0", "noise-floor" to "-84")
+            ),
+            neighborScanRows = listOf(
+                // Own AP + own VAP on CH 1 -> must be excluded by CRED-2!
+                mapOf("address" to "CC:2D:E0:11:22:33", "ssid" to "MyTower", "channel" to "2412/20/gn", "sig" to "-35"),
+                mapOf("address" to "CC:2D:E0:11:22:34", "ssid" to "MyTower_Guest", "channel" to "2412/20/gn", "sig" to "-38"),
+                // Real external interference on CH 11
+                mapOf("address" to "AA:BB:CC:11:22:01", "ssid" to "Rival1", "channel" to "2462/20/gn", "sig" to "-58"),
+                mapOf("address" to "AA:BB:CC:11:22:02", "ssid" to "Rival2", "channel" to "2462/20/gn", "sig" to "-61")
+            ),
+            ownInterfaceMacs = setOf("CC:2D:E0:11:22:33"),
+            scanIntensity = RemoteScanIntensity.DEEP_DISRUPTIVE
+        )
+
+        val result = MikrotikSpectrumParser.parsePayload(
+            targetId = "dev_mt_p2",
+            deviceName = "Sector P2",
+            requestedBand = WifiBand.BAND_2_4_GHZ,
+            payload = payload
+        )
+        assertTrue(result.noiseFloor.ownInterfaceMacs.contains("CC:2D:E0:11:22:33"))
+        assertEquals(4, result.accessPoints.size)
+
+        val evaluation = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = result.accessPoints,
+            band = WifiBand.BAND_2_4_GHZ,
+            remoteNoiseFloorDbm = result.noiseFloor.noiseFloorDbm,
+            remoteChannelUtilizationPercent = result.noiseFloor.channelUtilizationPercent,
+            currentChannel = result.noiseFloor.currentChannel,
+            occupancySamples = result.occupancySamples,
+            excludedBssids = result.noiseFloor.ownInterfaceMacs,
+            ownConnectedClientsCount = result.noiseFloor.connectedStationCount ?: 0
+        )
+
+        val ch1 = evaluation.allChannelScores.first { it.channel == 1 }
+        val ch11 = evaluation.allChannelScores.first { it.channel == 11 }
+        val ch3 = evaluation.allChannelScores.first { it.channel == 3 }
+        assertEquals("Own AP & VAP must not count as co-channel interference", 0, ch1.coChannelCount)
+        assertEquals("Real external neighbors on CH 11 must be counted", 2, ch11.coChannelCount)
+        assertTrue("Unsampled CH 3 must be flagged isUnsampled", ch3.isUnsampled)
+        assertFalse("Unsampled channel must never win best recommendation", evaluation.recommendedChannel == 3)
+    }
+
+    @Test
+    fun `Phase 2 Ubiquiti status cgi and OpenWrt iwinfo info extract ownInterfaceMacs for CRED-2`() {
+        val ubntParsed = UbiquitiAirOsParser.parseStatusCgiJson(
+            """{"interfaces":[{"ifname":"ath0","hwaddr":"24:A4:3C:AA:BB:CC"}],"wireless":{"apmac":"24:A4:3C:AA:BB:CD","frequency":"5500 MHz","noisef":-94,"chanbw":20,"ccq":980,"count":8}}"""
+        )
+        assertTrue(ubntParsed.ownMacs.contains("24:A4:3C:AA:BB:CC"))
+        assertTrue(ubntParsed.ownMacs.contains("24:A4:3C:AA:BB:CD"))
+        assertEquals(8, ubntParsed.connectedClientsCount)
+
+        val openWrtParsed = OpenWrtUbusParser.parseIwinfoInfo(
+            "phy0-ap0",
+            org.json.JSONObject("""{"frequency":2437,"channel":6,"noise":-92,"htmode":"HT20","bssid":"00:25:68:11:22:33"}""")
+        )
+        assertEquals("00:25:68:11:22:33", openWrtParsed.bssid)
+    }
 }
+
 

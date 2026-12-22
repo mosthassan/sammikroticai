@@ -35,7 +35,7 @@ enum class RemoteScanTransportPath(val labelAr: String) {
 @Keep
 enum class RemoteScanIntensity(val labelAr: String) {
     SAFE_PASSIVE("قراءة سلبية آمنة (بلا انقطاع)"),
-    DEEP_DISRUPTIVE("مسح عميق للترددات (قد يفصل ~4 ث)")
+    DEEP_DISRUPTIVE("مسح عميق للترددات (قد يفصل ~5–8 ث)")
 }
 
 /**
@@ -192,7 +192,8 @@ data class RemoteNoiseFloorSnapshot(
     val scanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
     val readiness: EvaluationReadiness = EvaluationReadiness.READY_FULL_SCAN,
     val streamTrapError: String? = null,
-    val cpuLoadPercent: Int? = null
+    val cpuLoadPercent: Int? = null,
+    val ownInterfaceMacs: Set<String> = emptySet()
 ) {
     val quality: NoiseFloorQuality
         get() {

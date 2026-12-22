@@ -183,7 +183,7 @@ fun WifiSpectrumScreen(
 
     LaunchedEffect(initialDeviceId) {
         if (!initialDeviceId.isNullOrBlank()) {
-            viewModel.selectRemoteTargetByDeviceId(initialDeviceId, switchToRemoteMode = true)
+            viewModel.focusRemoteTargetByIdOrIp(initialDeviceId, switchToRemoteMode = true)
         }
     }
 
@@ -254,6 +254,90 @@ fun WifiSpectrumScreen(
                 onOpenHistory = { showChannelHistorySheet = true },
                 onRequestQuickRollback = { record -> pendingRollbackRecord = record }
             )
+        }
+
+        // 0.30 Phase 5: Automatic Passive Post-Channel-Change Verification Card (90s & 5m)
+        uiState.postChangeVerification?.let { verification ->
+            item {
+                val accent = when (verification.verdict) {
+                    com.example.domain.network.PostChangeVerdict.IMPROVED -> SemanticIncomeGreen
+                    com.example.domain.network.PostChangeVerdict.DEGRADED_ROLLBACK_RECOMMENDED -> SemanticExpenseRed
+                    com.example.domain.network.PostChangeVerdict.STABLE_ACCEPTABLE -> BrandCyanPrimary
+                    com.example.domain.network.PostChangeVerdict.PENDING -> Color(0xFFF59E0B)
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = accent.copy(alpha = 0.13f),
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("card_post_change_verification")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = verification.titleAr,
+                                color = accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { viewModel.dismissPostChangeVerification() },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_dismiss_post_change_verification")
+                            ) {
+                                Text("إغلاق", color = Color.LightGray, fontSize = 11.sp)
+                            }
+                        }
+                        Text(
+                            text = verification.checkStageLabelAr,
+                            color = BrandCyanPrimary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = verification.summaryAr,
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
+                        )
+                        val rb = verification.rollbackRecord
+                        if (verification.verdict == com.example.domain.network.PostChangeVerdict.DEGRADED_ROLLBACK_RECOMMENDED &&
+                            rb != null && rb.previousChannel != null
+                        ) {
+                            Button(
+                                onClick = { pendingRollbackRecord = rb },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SemanticExpenseRed,
+                                    contentColor = Color.White
+                                ),
+                                shape = RoundedCornerShape(9.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_post_change_instant_rollback")
+                            ) {
+                                Text(
+                                    text = "تراجع فوري للقناة السابقة (CH ${rb.previousChannel})",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 0.35 Honest Data Provenance & Regulatory Domain Selector
@@ -770,7 +854,8 @@ fun WifiSpectrumScreen(
                     onSelectWidthMhz = { width -> viewModel.setChannelWidthMhz(width) },
                     remoteCurrentChannel = if (isRemoteMode) uiState.remoteNoiseFloor?.currentChannel else null,
                     inspectedChannel = uiState.inspectedChannel,
-                    onChannelInspected = { ch -> viewModel.setInspectedChannel(ch) }
+                    onChannelInspected = { ch -> viewModel.setInspectedChannel(ch) },
+                    isRemoteMode = isRemoteMode
                 )
             }
         }

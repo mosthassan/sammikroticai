@@ -400,6 +400,24 @@ object DeviceOutageWatchdog {
                     networkRepo.applyWatchdogProbeUpdates(deviceUpdates)
                 }
 
+                // Phase 4: Run strictly passive RF Link Quality Watchdog on ONLINE wireless devices
+                val onlineIds = deviceUpdates.entries
+                    .filter { it.value.first == DeviceStatus.ONLINE }
+                    .map { it.key }
+                    .toSet()
+                if (onlineIds.isNotEmpty()) {
+                    val onlineSavedDevices = networkRepo.devices.value.filter { it.id in onlineIds }
+                    runCatching {
+                        RfDegradationWatchdog.evaluateOnlineDevices(
+                            context = app,
+                            onlineDevices = onlineSavedDevices,
+                            mainRouterClient = client,
+                            mainRouterProfile = profile,
+                            routerCpuPercent = snap.cpuLoad
+                        )
+                    }
+                }
+
                 if (eventsToNotify.isNotEmpty()) {
                     val notifRepo = NotificationRepository(app)
                     for (evt in eventsToNotify) {

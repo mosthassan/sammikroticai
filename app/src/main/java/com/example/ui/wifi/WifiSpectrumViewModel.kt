@@ -139,7 +139,7 @@ data class WifiSpectrumUiState(
     val remoteNoiseFloor: RemoteNoiseFloorSnapshot? = null,
     val remoteErrorMessage: String? = null,
     val remoteScanIntensity: RemoteScanIntensity = RemoteScanIntensity.SAFE_PASSIVE,
-    val includeNeighborScan: Boolean = false,
+    val includeNeighborScan: Boolean = true,
     val includeSpectralScan: Boolean = false,
     val showDisruptiveScanConfirmDialog: Boolean = false,
     val occupancySamples: List<FrequencyOccupancySample> = emptyList(),
@@ -165,7 +165,9 @@ data class WifiSpectrumUiState(
     // Phase 2 & 3: Supported bands for active remote target & direct apply confirmation state
     val supportedBandsForSelectedTarget: Set<WifiBand> = emptySet(),
     val pendingApplyConfirm: PendingChannelApplyConfirm? = null,
-    val showSectorPickerForApply: Pair<Int, Int>? = null
+    val showSectorPickerForApply: Pair<Int, Int>? = null,
+    // Phase 5: Automatic passive post-channel-change verifier (90s & 5m)
+    val postChangeVerification: com.example.domain.network.PostChangeVerificationResult? = null
 )
 
 enum class WifiSpectrumViewTab(val titleAr: String, val titleEn: String) {
@@ -208,6 +210,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     private val initialRole = resolveActiveRole()
     private val initialRemoteTargets = buildRemoteTargets()
     private val initialHistory = historyStore.records.value
+    private var postChangeVerifyJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         WifiSpectrumUiState(
@@ -390,6 +393,31 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             target.sourceDevice?.id == cleanId ||
                 target.id == cleanId ||
                 target.id == "device_$cleanId"
+        } ?: return false
+
+        _selectedTargetId.value = match.id
+        if (switchToRemoteMode && RoleAccessPolicy.canAccessRemoteSpectrum(resolveActiveRole())) {
+            setScanSource(SpectrumScanSource.REMOTE_DEVICE)
+        }
+        selectRemoteTarget(match)
+        return true
+    }
+
+    /**
+     * Deep-link entry point from `NotificationChannels.DEEP_LINK_SPECTRUM_DEVICE`:
+     * resolves a target by stable `deviceId`, `target.id`, or literal IP address
+     * and focuses it in Remote Spectrum mode immediately.
+     */
+    fun focusRemoteTargetByIdOrIp(referenceId: String, switchToRemoteMode: Boolean = true): Boolean {
+        val clean = referenceId.trim()
+        if (clean.isBlank()) return false
+        val targets = buildRemoteTargets()
+        val match = targets.firstOrNull { target ->
+            target.sourceDevice?.id == clean ||
+                target.id == clean ||
+                target.id == "device_$clean" ||
+                target.ipAddress.trim().equals(clean, ignoreCase = true) ||
+                target.sourceDevice?.ipAddress?.trim()?.equals(clean, ignoreCase = true) == true
         } ?: return false
 
         _selectedTargetId.value = match.id
@@ -763,6 +791,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             referenceChannel = result.noiseFloor.currentChannel,
             referenceWidthMhz = result.noiseFloor.channelWidthMhz ?: effectiveWidth
         )
+        val excludedBssids = collectExcludedBssidsForRemote(selectedTarget, result.noiseFloor)
         val recommendation = ChannelRecommendationEngine.evaluateBand(
             accessPoints = rawAps,
             band = effectiveBand,
@@ -773,7 +802,9 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             occupancySamples = result.occupancySamples,
             regulatoryResolution = resolution,
             readinessOverride = result.readiness,
-            errorMessage = result.streamTrapError
+            errorMessage = result.streamTrapError,
+            excludedBssids = excludedBssids,
+            ownConnectedClientsCount = result.noiseFloor.connectedStationCount ?: 0
         )
         val selectedMeter = filtered.firstOrNull { it.hasMeasuredRssi } ?: filtered.firstOrNull()
         val now = result.noiseFloor.scannedAtEpochMs
@@ -894,6 +925,19 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    private fun collectExcludedBssidsForRemote(
+        target: RemoteScanTarget?,
+        nf: RemoteNoiseFloorSnapshot?
+    ): Set<String> {
+        return buildSet {
+            target?.macAddress?.takeIf { it.isNotBlank() }?.let { add(it) }
+            target?.sourceDevice?.macAddress?.takeIf { it.isNotBlank() }?.let { add(it) }
+            nf?.ownInterfaceMacs?.forEach { mac ->
+                if (mac.isNotBlank()) add(mac)
+            }
+        }
+    }
+
     private fun recomputeRecommendation(
         state: WifiSpectrumUiState,
         bandOverride: WifiBand = state.selectedBand,
@@ -901,17 +945,30 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
     ): ChannelRecommendation {
         val isRemote = state.scanSource == SpectrumScanSource.REMOTE_DEVICE
         val nf = if (isRemote) state.remoteNoiseFloor else null
+        val localConn = state.currentConnection
+        val currentCh = if (isRemote) {
+            nf?.currentChannel
+        } else {
+            localConn.takeIf { it.isConnected && it.channel > 0 }?.channel
+        }
+        val excludedBssids = if (isRemote) {
+            collectExcludedBssidsForRemote(state.selectedRemoteTarget, nf)
+        } else {
+            setOfNotNull(localConn.bssid.takeIf { localConn.isConnected && it.isNotBlank() })
+        }
         return ChannelRecommendationEngine.evaluateBand(
             accessPoints = state.allAccessPoints,
             band = bandOverride,
             targetWidthMhz = widthOverride,
             remoteNoiseFloorDbm = nf?.noiseFloorDbm,
             remoteChannelUtilizationPercent = nf?.channelUtilizationPercent,
-            currentChannel = nf?.currentChannel,
+            currentChannel = currentCh,
             occupancySamples = if (isRemote) state.occupancySamples else emptyList(),
             regulatoryResolution = state.regulatoryResolution,
             readinessOverride = if (isRemote) nf?.readiness else null,
-            errorMessage = if (isRemote) state.remoteErrorMessage else null
+            errorMessage = if (isRemote) state.remoteErrorMessage else null,
+            excludedBssids = excludedBssids,
+            ownConnectedClientsCount = if (isRemote) (nf?.connectedStationCount ?: 0) else 0
         )
     }
 
@@ -1166,12 +1223,14 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             accessPoints = rawAps,
             band = currentBand,
             targetWidthMhz = currentWidth,
+            currentChannel = currentConn.takeIf { it.isConnected && it.channel > 0 }?.channel,
             regulatoryResolution = localReg,
             readinessOverride = when {
                 !hasPerms || !wifiEnabled || !locationEnabled -> EvaluationReadiness.INSUFFICIENT_DATA
                 rawAps.isEmpty() -> EvaluationReadiness.INSUFFICIENT_DATA
                 else -> EvaluationReadiness.READY_FULL_SCAN
-            }
+            },
+            excludedBssids = setOfNotNull(currentConn.bssid.takeIf { currentConn.isConnected && it.isNotBlank() })
         )
         val filtered = filterAndSortAps(
             all = rawAps,
@@ -1497,31 +1556,78 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             when (result) {
                 is ChannelApplyResult.Success -> {
                     networkRepository.updateDeviceFrequency(device.id, result.updatedFrequencyLabel)
-                    historyStore.recordChange(
-                        ChannelChangeRecord(
-                            deviceId = device.id,
-                            deviceName = device.name.ifBlank { device.ipAddress },
-                            deviceIp = device.ipAddress.trim(),
-                            vendor = device.vendor,
-                            interfaceName = effectiveInterface.orEmpty(),
-                            band = targetBand,
-                            previousChannel = prevCh,
-                            previousFrequencyMhz = prevFreq,
-                            previousChannelWidthMhz = prevWidth,
-                            previousExtensionLayout = prevLayout,
-                            newChannel = channel,
-                            newFrequencyMhz = frequencyMhz,
-                            channelWidthMhz = targetWidth,
-                            newExtensionLayout = null,
-                            isRollback = false,
-                            transportSummary = device.vendor.labelArabic,
-                            statusMessage = result.messageArabic
-                        )
+                    val changeRecord = ChannelChangeRecord(
+                        deviceId = device.id,
+                        deviceName = device.name.ifBlank { device.ipAddress },
+                        deviceIp = device.ipAddress.trim(),
+                        vendor = device.vendor,
+                        interfaceName = effectiveInterface.orEmpty(),
+                        band = targetBand,
+                        previousChannel = prevCh,
+                        previousFrequencyMhz = prevFreq,
+                        previousChannelWidthMhz = prevWidth,
+                        previousExtensionLayout = prevLayout,
+                        newChannel = channel,
+                        newFrequencyMhz = frequencyMhz,
+                        channelWidthMhz = targetWidth,
+                        newExtensionLayout = null,
+                        isRollback = false,
+                        transportSummary = device.vendor.labelArabic,
+                        statusMessage = result.messageArabic
                     )
+                    historyStore.recordChange(changeRecord)
                     refreshSectors()
+
+                    // Phase 5: Capture BeforeSnapshot and schedule passive 90s & 5m verification checks
+                    val existingBaseline = com.example.domain.network.RfDegradationWatchdog.getBaseline(
+                        getApplication(),
+                        device.id
+                    )
+                    val beforeSample = com.example.domain.network.SafeLinkTelemetrySample(
+                        deviceId = device.id,
+                        deviceName = device.name.ifBlank { device.ipAddress },
+                        deviceIp = device.ipAddress.trim(),
+                        vendor = device.vendor,
+                        interfaceName = effectiveInterface.orEmpty(),
+                        band = targetBand,
+                        channel = prevCh,
+                        frequencyMhz = prevFreq,
+                        noiseFloorDbm = matchingNoiseFloor?.noiseFloorDbm ?: existingBaseline?.lastNoiseFloorDbm,
+                        txCcqPercent = matchingNoiseFloor?.txCcqPercent ?: existingBaseline?.lastTxCcqPercent,
+                        rttAvgMs = device.pingLatencyMs ?: existingBaseline?.lastRttAvgMs,
+                        connectedClientsCount = matchingNoiseFloor?.connectedStationCount ?: existingBaseline?.lastConnectedClientsCount
+                    )
+                    val beforeScore = com.example.domain.network.RfDegradationEvaluator.computeStandaloneHealthScore(
+                        sample = beforeSample,
+                        referenceBaseline = existingBaseline
+                    )
+                    val beforeSnapshot = com.example.domain.network.BeforeChannelChangeSnapshot(
+                        deviceId = device.id,
+                        deviceName = device.name.ifBlank { device.ipAddress },
+                        deviceIp = device.ipAddress.trim(),
+                        previousChannel = prevCh,
+                        newChannel = channel,
+                        noiseFloorDbm = beforeSample.noiseFloorDbm,
+                        txCcqPercent = beforeSample.txCcqPercent,
+                        rttAvgMs = beforeSample.rttAvgMs,
+                        healthScore = beforeScore
+                    )
+                    val pendingVerification = com.example.domain.network.PostChannelChangeVerifier.createPendingResult(
+                        before = beforeSnapshot,
+                        rollbackRecord = changeRecord
+                    )
                     _uiState.update {
-                        it.copy(channelApplyState = ChannelApplyUiState.Success(result.messageArabic))
+                        it.copy(
+                            channelApplyState = ChannelApplyUiState.Success(result.messageArabic),
+                            postChangeVerification = pendingVerification
+                        )
                     }
+                    schedulePostChannelChangeVerification(
+                        device = device,
+                        before = beforeSnapshot,
+                        rollbackRecord = changeRecord,
+                        mainProfile = mainProfile
+                    )
                 }
                 is ChannelApplyResult.RequiresWebFallback -> {
                     _uiState.update {
@@ -1542,6 +1648,72 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                                 webUrl = result.webUrl,
                                 frequencyCopyText = result.frequencyCopyText
                             )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissPostChangeVerification() {
+        postChangeVerifyJob?.cancel()
+        postChangeVerifyJob = null
+        _uiState.update { it.copy(postChangeVerification = null) }
+    }
+
+    private fun schedulePostChannelChangeVerification(
+        device: NetworkDevice,
+        before: com.example.domain.network.BeforeChannelChangeSnapshot,
+        rollbackRecord: ChannelChangeRecord,
+        mainProfile: com.example.data.network.RouterConnectionProfile?
+    ) {
+        postChangeVerifyJob?.cancel()
+        postChangeVerifyJob = viewModelScope.launch {
+            val stages = listOf(
+                com.example.domain.network.PostChannelChangeVerifier.FIRST_CHECK_DELAY_MS to "فحص الاستقرار الأول (90 ثانية)",
+                (com.example.domain.network.PostChannelChangeVerifier.SECOND_CHECK_DELAY_MS -
+                    com.example.domain.network.PostChannelChangeVerifier.FIRST_CHECK_DELAY_MS) to "فحص الاستقرار النهائي (5 دقائق)"
+            )
+            var alertSent = false
+            for ((waitMs, stageLabel) in stages) {
+                delay(waitMs)
+                val app = getApplication<Application>()
+                val mainClient = mainProfile?.takeIf { it.isConnectable }?.let {
+                    com.example.data.network.remote.MikrotikClientFactory.createForProfile(it, app)
+                }
+                val transport = if (mainProfile?.hasCloudRelayConfig == true) {
+                    com.example.data.network.remote.MikrotikClientFactory.resolveLanHttpTransport(mainProfile)
+                } else {
+                    com.example.data.wifi.remote.PrivateLanHttpClient
+                }
+                val isMainRouter = mainProfile != null &&
+                    device.ipAddress.trim().equals(mainProfile.host.trim(), ignoreCase = true)
+                val sample = com.example.domain.network.SafeLinkTelemetryCollector.collectForDevice(
+                    device = device,
+                    mainRouterClient = mainClient,
+                    devicePassword = device.password,
+                    isMainRouterTarget = isMainRouter,
+                    httpTransport = transport
+                ).getOrNull() ?: continue
+
+                val baseline = com.example.domain.network.RfDegradationWatchdog.getBaseline(app, device.id)
+                val verification = com.example.domain.network.PostChannelChangeVerifier.evaluatePostChangeOutcome(
+                    before = before,
+                    afterSample = sample,
+                    referenceBaseline = baseline,
+                    checkStageLabelAr = stageLabel,
+                    rollbackRecord = rollbackRecord
+                )
+                _uiState.update { it.copy(postChangeVerification = verification) }
+
+                if (verification.verdict == com.example.domain.network.PostChangeVerdict.DEGRADED_ROLLBACK_RECOMMENDED && !alertSent) {
+                    alertSent = true
+                    runCatching {
+                        com.example.data.notifications.NotificationRepository(app).dispatchLocalRfAlert(
+                            title = verification.titleAr,
+                            body = verification.summaryAr,
+                            isRecovery = false,
+                            deviceReferenceId = device.id
                         )
                     }
                 }

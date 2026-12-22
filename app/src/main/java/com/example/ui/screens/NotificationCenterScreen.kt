@@ -95,7 +95,7 @@ private enum class NotificationFilter(val titleAr: String) {
 fun NotificationCenterScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit,
-    onDeepLink: (String) -> Unit
+    onDeepLink: (target: String, referenceId: String?) -> Unit
 ) {
     BackHandler(onBack = onBack)
 
@@ -109,7 +109,10 @@ fun NotificationCenterScreen(
             when (selectedFilter) {
                 NotificationFilter.ALL -> true
                 NotificationFilter.UNREAD -> !item.isRead
-                NotificationFilter.NETWORK_INFRA -> type == NotificationType.DEVICE_OUTAGE || type == NotificationType.DEVICE_RECOVERY
+                NotificationFilter.NETWORK_INFRA -> type == NotificationType.DEVICE_OUTAGE ||
+                    type == NotificationType.DEVICE_RECOVERY ||
+                    type == NotificationType.DEVICE_RF_DEGRADATION ||
+                    type == NotificationType.DEVICE_RF_RECOVERED
                 NotificationFilter.ORDERS -> type == NotificationType.POS_ORDER || type == NotificationType.VOUCHER_APPROVED
                 NotificationFilter.COMPLAINTS -> type == NotificationType.COMPLAINT
                 NotificationFilter.FINANCIAL -> type == NotificationType.LOW_STOCK ||
@@ -266,7 +269,10 @@ fun NotificationCenterScreen(
                                     viewModel.markNotificationRead(notification.id)
                                 }
                                 if (notification.deepLinkTarget.isNotBlank()) {
-                                    onDeepLink(notification.deepLinkTarget)
+                                    onDeepLink(
+                                        notification.deepLinkTarget,
+                                        notification.referenceId.takeIf { it.isNotBlank() }
+                                    )
                                 }
                             }
                         )
@@ -398,6 +404,8 @@ private fun notificationVisuals(type: NotificationType): Pair<ImageVector, Color
         NotificationType.FINANCIAL_ALERT -> Icons.Default.AccountBalanceWallet to MikroTikPrimary
         NotificationType.DEVICE_OUTAGE -> Icons.Default.WifiOff to SemanticExpenseRed
         NotificationType.DEVICE_RECOVERY -> Icons.Default.Router to SemanticIncomeGreen
+        NotificationType.DEVICE_RF_DEGRADATION -> Icons.Default.ReportProblem to SemanticWarningAmber
+        NotificationType.DEVICE_RF_RECOVERED -> Icons.Default.Router to SemanticIncomeGreen
     }
 }
 

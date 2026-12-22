@@ -2530,15 +2530,21 @@ class MikrotikApiClient(
     suspend fun fetchWirelessSpectrumTelemetry(
         targetBand: com.example.data.wifi.WifiBand,
         preferredInterface: String? = null,
-        durationMs: Long = 3_500L,
+        durationMs: Long = 5_000L,
         scanIntensity: com.example.data.wifi.remote.RemoteScanIntensity =
             com.example.data.wifi.remote.RemoteScanIntensity.SAFE_PASSIVE,
-        includeNeighborScan: Boolean = false,
+        includeNeighborScan: Boolean = true,
         includeSpectralScan: Boolean = false,
         isCloudRelay: Boolean = false
     ): Result<com.example.data.wifi.remote.RawMikrotikSpectrumPayload> = withContext(Dispatchers.IO) {
-        val maxWindow = if (isCloudRelay) 6_000L else 4_500L
-        val safeDurationMs = durationMs.coerceIn(3_000L, maxWindow)
+        val minBandWindow = when (targetBand) {
+            com.example.data.wifi.WifiBand.BAND_2_4_GHZ,
+            com.example.data.wifi.WifiBand.SUPERCHANNEL_2G -> 5_000L
+            else -> 6_500L
+        } + if (isCloudRelay) 1_500L else 0L
+        val maxWindow = if (isCloudRelay) 9_000L else 7_500L
+        val safeDurationMs = maxOf(durationMs, minBandWindow).coerceIn(3_000L, maxWindow)
+        val neighborWindowMs = if (isCloudRelay) 4_000L else 3_000L
         runCatching {
             val socket = openConnectedApiSocket(
                 connectTimeoutMs = API_CONNECT_TIMEOUT_MS,
@@ -2698,7 +2704,7 @@ class MikrotikApiClient(
                             } else {
                                 listOf("${stack.apiBasePath}/scan", "=number=$ifaceName")
                             }
-                            val (nRows, nTrap) = runBoundedStream(scanCmd, safeDurationMs)
+                            val (nRows, nTrap) = runBoundedStream(scanCmd, neighborWindowMs)
                             neighborRows.addAll(nRows)
                             nTrap?.let { trapErrors.add("مسح الجيران: $it") }
                         }
@@ -2722,6 +2728,13 @@ class MikrotikApiClient(
                     }
                 }
 
+                val ownInterfaceMacs = allTagged.flatMap { tagged ->
+                    listOfNotNull(
+                        tagged.row["mac-address"]?.trim()?.takeIf { it.length >= 12 }?.uppercase(),
+                        tagged.row["default-mac-address"]?.trim()?.takeIf { it.length >= 12 }?.uppercase()
+                    )
+                }.toSet()
+
                 com.example.data.wifi.remote.RawMikrotikSpectrumPayload(
                     interfaceName = ifaceName,
                     isWifiWave2 = stack != com.example.data.wifi.remote.RouterOsWirelessStack.LEGACY_WIRELESS,
@@ -2737,13 +2750,182 @@ class MikrotikApiClient(
                     streamTrapError = trapErrors.joinToString(" | ").takeIf { it.isNotBlank() },
                     scanIntensity = scanIntensity,
                     cpuLoadPercent = cpuLoadPercent,
-                    usedCloudRelay = isCloudRelay
+                    usedCloudRelay = isCloudRelay,
+                    ownInterfaceMacs = ownInterfaceMacs
                 )
             } finally {
                 sendCancelLocked()
                 runCatching { inStream.close() }
                 runCatching { outStream.close() }
                 runCatching { socket.close() }
+            }
+        }
+    }
+
+    /**
+     * Strictly PASSIVE single-session wireless link quality sampler for the RF Degradation Watchdog.
+     *
+     * Executes ONLY non-disruptive read commands:
+     * 1. `queryAllWirelessInterfaces`
+     * 2. `${stack.apiBasePath}/monitor =numbers=<iface> =once=` (`noise-floor`, `overall-tx-ccq`, `channel`)
+     * 3. `${stack.apiBasePath}/registration-table/print` (`signal-strength`, `tx-ccq`, `hw-frames`, `frames`)
+     * 4. Optional `/ping =address=<pingTargetIp> =count=4`
+     *
+     * NEVER calls `scan`, `frequency-usage`, `frequency-scan`, or `spectral-scan`.
+     */
+    suspend fun fetchPassiveLinkQualitySample(
+        deviceId: String,
+        deviceName: String,
+        deviceIp: String,
+        preferredInterface: String = "",
+        pingTargetIp: String? = null
+    ): Result<com.example.domain.network.SafeLinkTelemetrySample> = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedApiSocket(readTimeoutMs = 9_000) { inStream, outStream ->
+                val allTagged = queryAllWirelessInterfaces(inStream, outStream)
+                val selectedTagged = allTagged.firstOrNull {
+                    preferredInterface.isNotBlank() && it.name.equals(preferredInterface.trim(), ignoreCase = true)
+                } ?: allTagged.firstOrNull()
+
+                var ifaceName = selectedTagged?.name.orEmpty()
+                var noiseFloorDbm: Int? = null
+                var txCcqPercent: Int? = null
+                var channel: Int? = null
+                var freqMhz: Int? = null
+                var band: com.example.data.wifi.WifiBand? = null
+                var avgSignalDbm: Int? = null
+                var hwRetriesPercent: Int? = null
+                var connectedClientsCount: Int? = null
+
+                if (selectedTagged != null) {
+                    val stack = selectedTagged.stack
+                    ifaceName = selectedTagged.name.ifBlank {
+                        if (stack == com.example.data.wifi.remote.RouterOsWirelessStack.LEGACY_WIRELESS) "wlan1" else "wifi1"
+                    }
+
+                    val monitorRow = runCatching {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("${stack.apiBasePath}/monitor", "=numbers=$ifaceName", "=once=")
+                        ).firstOrNull().orEmpty()
+                    }.getOrDefault(emptyMap())
+
+                    val regRows = runCatching {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("${stack.apiBasePath}/registration-table/print", "?interface=$ifaceName")
+                        )
+                    }.getOrDefault(emptyList())
+
+                    noiseFloorDbm = monitorRow["noise-floor"]
+                        ?.trim()
+                        ?.replace("dBm", "", ignoreCase = true)
+                        ?.trim()
+                        ?.toIntOrNull()
+                        ?.takeIf { it in -125..-30 }
+
+                    txCcqPercent = (monitorRow["overall-tx-ccq"] ?: monitorRow["tx-ccq"])
+                        ?.trim()
+                        ?.removeSuffix("%")
+                        ?.trim()
+                        ?.toIntOrNull()
+                        ?.coerceIn(0, 100)
+
+                    val channelStr = monitorRow["channel"]
+                        ?: selectedTagged.row["frequency"]
+                        ?: selectedTagged.row["channel.frequency"]
+                        ?: ""
+                    freqMhz = com.example.data.wifi.RfMath.FREQ_MHZ_REGEX.find(channelStr)
+                        ?.groupValues?.get(1)?.toIntOrNull()
+                        ?.takeIf { com.example.data.wifi.RfMath.isSupportedRfFrequency(it) }
+                    band = freqMhz?.let { com.example.data.wifi.RfMath.frequencyToBand(it) }
+                    channel = freqMhz?.let { com.example.data.wifi.RfMath.frequencyToStandardChannel(it) }
+
+                    connectedClientsCount = regRows.size.takeIf { regRows.isNotEmpty() }
+                        ?: monitorRow["registered-clients"]?.trim()?.toIntOrNull()
+                        ?: monitorRow["authenticated-clients"]?.trim()?.toIntOrNull()
+                        ?: 0
+
+                    val stationSignals = regRows.mapNotNull { row ->
+                        val rawSig = row["signal-strength"] ?: row["signal"] ?: return@mapNotNull null
+                        Regex("-\\d{2,3}").find(rawSig)?.value?.toIntOrNull()?.takeIf { it in -110..-15 }
+                    }
+                    if (stationSignals.isNotEmpty()) {
+                        avgSignalDbm = stationSignals.average().toInt()
+                    }
+
+                    if (txCcqPercent == null && regRows.isNotEmpty()) {
+                        val regCcqs = regRows.mapNotNull { row ->
+                            row["tx-ccq"]?.trim()?.removeSuffix("%")?.toIntOrNull()?.coerceIn(0, 100)
+                        }
+                        if (regCcqs.isNotEmpty()) {
+                            txCcqPercent = regCcqs.average().toInt()
+                        }
+                    }
+
+                    var totalFrames = 0L
+                    var totalHwFrames = 0L
+                    regRows.forEach { row ->
+                        val framesRaw = row["frames"] ?: return@forEach
+                        val hwRaw = row["hw-frames"] ?: return@forEach
+                        val fPair = framesRaw.split(",").mapNotNull { it.trim().toLongOrNull() }
+                        val hPair = hwRaw.split(",").mapNotNull { it.trim().toLongOrNull() }
+                        if (fPair.isNotEmpty() && hPair.isNotEmpty()) {
+                            totalFrames += fPair.sum()
+                            totalHwFrames += hPair.sum()
+                        }
+                    }
+                    if (totalHwFrames > 0L && totalHwFrames >= totalFrames) {
+                        hwRetriesPercent = (((totalHwFrames - totalFrames).toDouble() / totalHwFrames.toDouble()) * 100.0)
+                            .toInt()
+                            .coerceIn(0, 100)
+                    }
+                }
+
+                var rttAvgMs: Double? = null
+                var rttJitterMs: Double? = null
+                var packetLossPercent: Int? = null
+
+                val cleanPingIp = pingTargetIp?.trim().orEmpty()
+                if (cleanPingIp.isNotBlank()) {
+                    val pingRows = runCatching {
+                        executeCommand(
+                            inStream,
+                            outStream,
+                            listOf("/ping", "=address=$cleanPingIp", "=count=4")
+                        )
+                    }.getOrDefault(emptyList())
+                    val pingResult = parsePingSentences(cleanPingIp, pingRows, 4)
+                    val sent = pingResult.sentCount.coerceAtLeast(1)
+                    val lost = (sent - pingResult.receivedCount).coerceAtLeast(0)
+                    packetLossPercent = ((lost * 100) / sent).coerceIn(0, 100)
+                    rttAvgMs = pingResult.avgRttMs?.toDouble()
+                    if (pingResult.minRttMs != null && pingResult.maxRttMs != null) {
+                        rttJitterMs = (pingResult.maxRttMs - pingResult.minRttMs).coerceAtLeast(0.0)
+                    }
+                }
+
+                com.example.domain.network.SafeLinkTelemetrySample(
+                    deviceId = deviceId,
+                    deviceName = deviceName,
+                    deviceIp = deviceIp,
+                    vendor = DeviceVendorProtocol.MIKROTIK_ROUTEROS,
+                    interfaceName = ifaceName,
+                    band = band,
+                    channel = channel,
+                    frequencyMhz = freqMhz,
+                    noiseFloorDbm = noiseFloorDbm,
+                    txCcqPercent = txCcqPercent,
+                    avgStationSignalDbm = avgSignalDbm,
+                    hwRetriesPercent = hwRetriesPercent,
+                    connectedClientsCount = connectedClientsCount,
+                    rttAvgMs = rttAvgMs,
+                    rttJitterMs = rttJitterMs,
+                    packetLossPercent = packetLossPercent,
+                    capturedAtEpochMs = System.currentTimeMillis()
+                )
             }
         }
     }

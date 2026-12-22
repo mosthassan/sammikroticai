@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.wifi.ChannelRating
 import com.example.data.wifi.ChannelRecommendationEngine
 import com.example.data.wifi.EvaluationReadiness
+import com.example.data.wifi.RecommendationAction
 import com.example.data.wifi.ScanState
 import com.example.data.wifi.WifiAccessPoint
 import com.example.data.wifi.WifiBand
@@ -409,7 +410,8 @@ class WifiSpectrumUnitTest {
 
         val ch6 = rec.allChannelScores.first { it.channel == 6 }
         assertTrue("Heavily congested CH 1 should score <= 4 stars", ch1.starRating <= 4)
-        assertTrue("Overlapping CH 2 (15 MHz overlap with CH 1) must also suffer heavy CCI", ch2.coChannelCount >= 1)
+        assertEquals("Partial-overlap CH 2 must NOT inflate coChannelCount (CRED-3)", 0, ch2.coChannelCount)
+        assertTrue("Partial-overlap CH 2 must suffer heavy ACI penalty", ch2.adjacentChannelCount >= 1 && ch2.starRating <= 5)
         assertTrue("Non-overlapping CH 6 should score well above CH 1", ch6.starRating > ch1.starRating)
         assertTrue("Clean CH 11 must score between 8 and 10 stars", ch11.starRating in 8..10)
     }
@@ -472,5 +474,150 @@ class WifiSpectrumUnitTest {
         assertEquals("http://10.10.1.55", fallback.webUrl)
         assertEquals("2462", fallback.frequencyCopyText)
     }
+
+    // ==================== Phase 1 Credibility & Anti-Oscillation Tests ====================
+
+    @Test
+    fun testCred1AndCred5_NoOscillationBetweenCh1AndCh11WithSingleChannelNoiseFloor() {
+        // Ubiquiti/OpenWrt scenario: only current channel noise floor (-82 dBm), 0 external APs
+        val onCh1 = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = emptyList(),
+            band = WifiBand.BAND_2_4_GHZ,
+            currentChannel = 1,
+            remoteNoiseFloorDbm = -82,
+            remoteChannelUtilizationPercent = 30
+        )
+        assertEquals(EvaluationReadiness.READY_FULL_SCAN, onCh1.readiness)
+        assertEquals(RecommendationAction.STAY_ON_CURRENT, onCh1.action)
+        assertEquals(1, onCh1.recommendedChannel)
+
+        // Move device to CH 11 under identical single-channel NF (-82 dBm) -> MUST stay on CH 11 (zero ping-pong!)
+        val onCh11 = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = emptyList(),
+            band = WifiBand.BAND_2_4_GHZ,
+            currentChannel = 11,
+            remoteNoiseFloorDbm = -82,
+            remoteChannelUtilizationPercent = 30
+        )
+        assertEquals(EvaluationReadiness.READY_FULL_SCAN, onCh11.readiness)
+        assertEquals(RecommendationAction.STAY_ON_CURRENT, onCh11.action)
+        assertEquals(11, onCh11.recommendedChannel)
+    }
+
+    @Test
+    fun testCred2_OwnApAndVirtualApExcludedAndOwnClientsDiscounted() {
+        val ownAndVapAps = listOf(
+            // Exact own sector BSSID on CH 1 at -40 dBm
+            WifiAccessPoint("CC:2D:E0:11:22:01", "My-Sector", 2412, 1, 20, -40, WifiSecurityType.WPA2, WifiBand.BAND_2_4_GHZ, ""),
+            // Virtual AP derived from same radio (5-byte prefix match on CH 1)
+            WifiAccessPoint("CC:2D:E0:11:22:02", "My-Sector-Guest", 2412, 1, 20, -41, WifiSecurityType.OPEN, WifiBand.BAND_2_4_GHZ, ""),
+            // RouterOS locally-administered VAP (bit 1 of byte 0 toggled: CC -> CE)
+            WifiAccessPoint("CE:2D:E0:11:22:01", "My-Sector-Hotspot", 2412, 1, 20, -42, WifiSecurityType.OPEN, WifiBand.BAND_2_4_GHZ, "")
+        )
+        val rec = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = ownAndVapAps,
+            band = WifiBand.BAND_2_4_GHZ,
+            currentChannel = 1,
+            excludedBssids = setOf("cc:2d:e0:11:22:01"),
+            ownConnectedClientsCount = 10
+        )
+        val ch1 = rec.allChannelScores.first { it.channel == 1 }
+        assertEquals("Own AP & derived VAPs must NOT be counted as interference", 0, ch1.coChannelCount)
+        assertEquals(RecommendationAction.STAY_ON_CURRENT, rec.action)
+        assertEquals(1, rec.recommendedChannel)
+    }
+
+    @Test
+    fun testCred3_24GhzSeparatesTrueCciFromPartialOverlapAciWithMonotonicDecay() {
+        val neighborOnCh1 = listOf(
+            WifiAccessPoint("AA:BB:CC:11:22:33", "External-Ch1", 2412, 1, 20, -52, WifiSecurityType.WPA2, WifiBand.BAND_2_4_GHZ, "")
+        )
+        val rec = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = neighborOnCh1,
+            band = WifiBand.BAND_2_4_GHZ
+        )
+        val ch1 = rec.allChannelScores.first { it.channel == 1 }
+        val ch2 = rec.allChannelScores.first { it.channel == 2 }
+        val ch3 = rec.allChannelScores.first { it.channel == 3 }
+        val ch4 = rec.allChannelScores.first { it.channel == 4 }
+        val ch6 = rec.allChannelScores.first { it.channel == 6 }
+
+        assertEquals(1, ch1.coChannelCount)
+        assertEquals(0, ch2.coChannelCount)
+        assertEquals(0, ch3.coChannelCount)
+        assertEquals(0, ch4.coChannelCount)
+        assertEquals(1, ch2.adjacentChannelCount)
+        assertEquals(1, ch3.adjacentChannelCount)
+        assertEquals(1, ch4.adjacentChannelCount)
+
+        // Impact must decay monotonically: CH 2 > CH 3 > CH 4 > CH 6
+        assertTrue("CH 2 ACI must exceed CH 3", (ch2.aciPowerDbm ?: -120.0) > (ch3.aciPowerDbm ?: -120.0))
+        assertTrue("CH 3 ACI must exceed CH 4", (ch3.aciPowerDbm ?: -120.0) > (ch4.aciPowerDbm ?: -120.0))
+        assertTrue("CH 4 congestion must be >= CH 6", ch4.congestionPercent >= ch6.congestionPercent)
+    }
+
+    @Test
+    fun testCred5_RealCongestionTriggersSwitchThenReScanStaysOnNewChannel() {
+        val externalOnCh1 = WifiAccessPoint(
+            bssid = "99:88:77:66:55:44",
+            ssid = "Strong-Competitor",
+            frequencyMhz = 2412,
+            channel = 1,
+            channelWidthMhz = 20,
+            rssiDbm = -52,
+            securityType = WifiSecurityType.WPA2,
+            band = WifiBand.BAND_2_4_GHZ,
+            capabilities = ""
+        )
+        // Step 1: Our device is on CH 1 alongside strong competitor -> MUST recommend switch to CH 11
+        val beforeSwitch = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = listOf(externalOnCh1),
+            band = WifiBand.BAND_2_4_GHZ,
+            currentChannel = 1,
+            excludedBssids = setOf("CC:2D:E0:AA:BB:CC")
+        )
+        assertEquals(RecommendationAction.SWITCH_RECOMMENDED, beforeSwitch.action)
+        assertEquals(11, beforeSwitch.recommendedChannel)
+        assertTrue(beforeSwitch.improvementPercent >= 15)
+
+        // Step 2: We switched our device to CH 11 (competitor stays on CH 1, our own beacon moves to CH 11)
+        val ownBeaconOnCh11 = WifiAccessPoint(
+            bssid = "CC:2D:E0:AA:BB:CC",
+            ssid = "My-Sector",
+            frequencyMhz = 2462,
+            channel = 11,
+            channelWidthMhz = 20,
+            rssiDbm = -38,
+            securityType = WifiSecurityType.WPA2,
+            band = WifiBand.BAND_2_4_GHZ,
+            capabilities = ""
+        )
+        val afterSwitch = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = listOf(externalOnCh1, ownBeaconOnCh11),
+            band = WifiBand.BAND_2_4_GHZ,
+            currentChannel = 11,
+            excludedBssids = setOf("CC:2D:E0:AA:BB:CC")
+        )
+        assertEquals(RecommendationAction.STAY_ON_CURRENT, afterSwitch.action)
+        assertEquals(11, afterSwitch.recommendedChannel)
+    }
+
+    @Test
+    fun testCred4_UnsampledChannelsCannotWinBestRecommendation() {
+        val partialOccupancy = listOf(
+            FrequencyOccupancySample(freqMhz = 2412, usagePercent = 45.0, noiseFloorDbm = -84),
+            FrequencyOccupancySample(freqMhz = 2437, usagePercent = 18.0, noiseFloorDbm = -91)
+            // CH 11 (2462) intentionally missing (unsampled due to short scan window)
+        )
+        val rec = ChannelRecommendationEngine.evaluateBand(
+            accessPoints = emptyList(),
+            band = WifiBand.BAND_2_4_GHZ,
+            occupancySamples = partialOccupancy
+        )
+        val ch11 = rec.allChannelScores.first { it.channel == 11 }
+        assertTrue("Unsampled CH 11 must be flagged isUnsampled", ch11.isUnsampled)
+        assertEquals("Cleanest SAMPLED channel CH 6 must win, never unsampled CH 11", 6, rec.recommendedChannel)
+    }
 }
+
 

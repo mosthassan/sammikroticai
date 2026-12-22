@@ -14,6 +14,7 @@ object NotificationChannels {
 
     const val EXTRA_DEEP_LINK_TARGET = "extra_deep_link_target"
     const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
+    const val EXTRA_REFERENCE_ID = "extra_reference_id"
 
     const val DEEP_LINK_POS_INBOX_ORDERS = "pos_inbox_orders"
     const val DEEP_LINK_POS_INBOX_TICKETS = "pos_inbox_tickets"
@@ -21,6 +22,7 @@ object NotificationChannels {
     const val DEEP_LINK_SUBSCRIPTION = "subscription"
     const val DEEP_LINK_NOTIFICATIONS = "notifications"
     const val DEEP_LINK_DEVICE_MONITOR = "device_monitor"
+    const val DEEP_LINK_SPECTRUM_DEVICE = "spectrum_device"
     const val DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS = "admin_subscription_requests"
 }
 
@@ -68,6 +70,16 @@ enum class NotificationType(
         channelId = NotificationChannels.CHANNEL_NETWORK_OUTAGES,
         labelAr = "عودة جهاز شبكة للعمل",
         defaultDeepLink = NotificationChannels.DEEP_LINK_DEVICE_MONITOR
+    ),
+    DEVICE_RF_DEGRADATION(
+        channelId = NotificationChannels.CHANNEL_NETWORK_OUTAGES,
+        labelAr = "تشويش وتدهور رابط لاسلكي",
+        defaultDeepLink = NotificationChannels.DEEP_LINK_SPECTRUM_DEVICE
+    ),
+    DEVICE_RF_RECOVERED(
+        channelId = NotificationChannels.CHANNEL_NETWORK_OUTAGES,
+        labelAr = "استقرار رابط لاسلكي",
+        defaultDeepLink = NotificationChannels.DEEP_LINK_SPECTRUM_DEVICE
     );
 
     companion object {
