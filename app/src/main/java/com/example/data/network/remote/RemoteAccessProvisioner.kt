@@ -68,6 +68,21 @@ data class CloudPairResponse(
 )
 
 @Keep
+data class ManualProvisioningScriptResult(
+    val routerId: String,
+    val ownerUid: String,
+    val routerName: String,
+    val protocol: CloudTunnelProtocol,
+    val tunnelIp: String,
+    val routerOsScript: String
+)
+
+class CloudHttpStatusException(
+    val httpCode: Int,
+    message: String
+) : IllegalStateException(message)
+
+@Keep
 data class SupportPassResult(
     val routerId: String,
     val code: String,
@@ -653,6 +668,126 @@ class RemoteAccessProvisioner(
                 IllegalStateException(parseServerErrorMessage(resp.body) ?: "تعذر إغلاق جلسة WinBox (${resp.code}).")
             )
             is HttpApiResponse.Ok -> Result.success(Unit)
+        }
+    }
+
+    /**
+     * One-step manual provisioning script generation for network owners who are currently
+     * away from their local LAN. Requests ephemeral WireGuard keys on the server for v7
+     * (never persisted on the server) or static SSTP credentials for v6.
+     */
+    suspend fun generateManualScriptForOwner(
+        relayWsEndpoint: String = DEFAULT_CLOUD_RELAY_ENDPOINT,
+        routerName: String,
+        protocol: CloudTunnelProtocol
+    ): Result<ManualProvisioningScriptResult> = withContext(Dispatchers.IO) {
+        val cleanRelay = relayWsEndpoint.trim().ifBlank { DEFAULT_CLOUD_RELAY_ENDPOINT }
+        val httpBase = runCatching { toHttpBaseUrl(cleanRelay, allowLocalTestHttp) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val cleanName = routerName.trim().ifBlank { "MikroTik Router" }
+        val payload = JSONObject()
+            .put("routerId", "")
+            .put("routerName", cleanName)
+            .put("protocol", protocol.wireValue)
+            .put("wgPublicKey", "")
+            .put("generateScriptKeys", true)
+            .toString()
+
+        val resp = try {
+            executeAuthenticatedJsonRequest(
+                method = "POST",
+                url = "$httpBase/v1/pair",
+                jsonBody = payload
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "تعذر التواصل مع خادم بوابة الكلاود: ${sanitizeError(e.message, "تحقق من اتصال الإنترنت")}"
+                )
+            )
+        }
+
+        when (resp) {
+            is HttpApiResponse.HttpError -> Result.failure(
+                CloudHttpStatusException(
+                    httpCode = resp.code,
+                    message = formatManualPairError(resp.code, resp.body, isAdmin = false)
+                )
+            )
+            is HttpApiResponse.Ok -> runCatching {
+                parseManualProvisioningScriptResult(
+                    rawJson = resp.body,
+                    fallbackRouterName = cleanName,
+                    fallbackProtocol = protocol
+                )
+            }
+        }
+    }
+
+    /**
+     * Super Admin remote pairing endpoint (`POST /v1/admin/pair`).
+     * Pairs a router on the server for a target Pro Max customer by email or UID and returns
+     * a ready-to-paste one-step RouterOS v6/v7 script.
+     */
+    suspend fun adminPairRouterForCustomer(
+        relayWsEndpoint: String = DEFAULT_CLOUD_RELAY_ENDPOINT,
+        targetEmail: String,
+        targetUid: String = "",
+        routerName: String,
+        protocol: CloudTunnelProtocol
+    ): Result<ManualProvisioningScriptResult> = withContext(Dispatchers.IO) {
+        val cleanEmail = targetEmail.trim().lowercase(Locale.ROOT)
+        val cleanUid = targetUid.trim()
+        if (cleanEmail.isBlank() && cleanUid.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("يرجى إدخال بريد العميل أو معرّف الحساب (UID).")
+            )
+        }
+        val cleanRelay = relayWsEndpoint.trim().ifBlank { DEFAULT_CLOUD_RELAY_ENDPOINT }
+        val httpBase = runCatching { toHttpBaseUrl(cleanRelay, allowLocalTestHttp) }
+            .getOrElse { return@withContext Result.failure(it) }
+        val cleanName = routerName.trim().ifBlank { "MikroTik Router" }
+        val payload = JSONObject()
+            .put("targetUid", cleanUid)
+            .put("targetEmail", cleanEmail)
+            .put("routerName", cleanName)
+            .put("protocol", protocol.wireValue)
+            .put("wgPublicKey", "")
+            .put("generateScriptKeys", true)
+            .toString()
+
+        val resp = try {
+            executeAuthenticatedJsonRequest(
+                method = "POST",
+                url = "$httpBase/v1/admin/pair",
+                jsonBody = payload
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "تعذر التواصل مع خادم بوابة الكلاود: ${sanitizeError(e.message, "تحقق من اتصال الإنترنت")}"
+                )
+            )
+        }
+
+        when (resp) {
+            is HttpApiResponse.HttpError -> Result.failure(
+                CloudHttpStatusException(
+                    httpCode = resp.code,
+                    message = formatManualPairError(resp.code, resp.body, isAdmin = true)
+                )
+            )
+            is HttpApiResponse.Ok -> runCatching {
+                parseManualProvisioningScriptResult(
+                    rawJson = resp.body,
+                    fallbackRouterName = cleanName,
+                    fallbackProtocol = protocol
+                )
+            }
         }
     }
 
@@ -1294,6 +1429,52 @@ class RemoteAccessProvisioner(
             if (rawBody.isBlank()) return null
             val parsed = runCatching { JSONObject(rawBody).optString("error") }.getOrNull()
             return parsed?.takeIf { it.isNotBlank() } ?: rawBody.trim().take(220)
+        }
+
+        fun parseManualProvisioningScriptResult(
+            rawJson: String,
+            fallbackRouterName: String = "",
+            fallbackProtocol: CloudTunnelProtocol = CloudTunnelProtocol.SSTP
+        ): ManualProvisioningScriptResult {
+            val obj = JSONObject(rawJson)
+            val routerId = obj.optString("routerId").trim()
+            val script = obj.optString("routerOsScript").trim()
+            if (routerId.isBlank() || script.isBlank()) {
+                throw IllegalStateException("استجابة الخادم غير مكتملة (معرّف الراوتر أو السكربت مفقود).")
+            }
+            val rawProto = obj.optString("protocol").trim()
+            val protocol = if (rawProto.isBlank()) fallbackProtocol else CloudTunnelProtocol.fromWire(rawProto)
+            return ManualProvisioningScriptResult(
+                routerId = routerId,
+                ownerUid = obj.optString("ownerUid").trim(),
+                routerName = obj.optString("routerName").trim().ifBlank { fallbackRouterName.trim() },
+                protocol = protocol,
+                tunnelIp = obj.optString("tunnelIp").trim(),
+                routerOsScript = script
+            )
+        }
+
+        internal fun formatManualPairError(
+            code: Int,
+            rawBody: String,
+            isAdmin: Boolean
+        ): String {
+            val serverMsg = parseServerErrorMessage(rawBody)
+            if (!serverMsg.isNullOrBlank()) return serverMsg
+            return when (code) {
+                402 -> if (isAdmin) {
+                    "اشتراك العميل المستهدف غير مفعّل على باقة Pro Max (402)."
+                } else {
+                    "ميزة توليد سكربت الوصول عن بُعد حصرية لمشتركي الباقة الشاملة Pro Max فقط (402)."
+                }
+                403 -> if (isAdmin) {
+                    "غير مصرح: هذه العملية مخصصة لحساب السوبر أدمن الموثّق فقط (403)."
+                } else {
+                    "رفضت البوابة السحابية المصادقة (403): تحقق من صلاحية الحساب."
+                }
+                404 -> "العميل غير مسجّل في السحابة بهذا البريد الإلكتروني (404)."
+                else -> "فشل التفعيل السحابي على الخادم ($code)."
+            }
         }
 
         fun resolveProvisioningRouterId(existingCloudRouterId: String?): String {

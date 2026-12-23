@@ -732,6 +732,19 @@ func (s *Store) Count() int {
 	return len(s.routers)
 }
 
+func (s *Store) ListAll() []RouterRecord {
+	s.mu.RLock()
+	list := make([]RouterRecord, 0, len(s.routers))
+	for _, r := range s.routers {
+		list = append(list, r)
+	}
+	s.mu.RUnlock()
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].RouterID < list[j].RouterID
+	})
+	return list
+}
+
 func randomHex(numBytes int) string {
 	b := make([]byte, numBytes)
 	_, _ = rand.Read(b)

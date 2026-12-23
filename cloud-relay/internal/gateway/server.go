@@ -36,15 +36,17 @@ type DialTargetFunc func(
 ) (net.Conn, error)
 
 type Dependencies struct {
-	Config      config.Config
-	Verifier    auth.TokenVerifier
-	Entitlement *entitlement.Checker
-	Registry    *registry.Store
-	Firestore   firestore.Store
-	Winbox      *winbox.Manager
-	Watchdog    *watchdog.Scheduler
-	DialTarget  DialTargetFunc
-	Logger      *log.Logger
+	Config            config.Config
+	Verifier          auth.TokenVerifier
+	Entitlement       *entitlement.Checker
+	Registry          *registry.Store
+	Firestore         firestore.Store
+	UserLookup        firestore.UserLookup
+	Winbox            *winbox.Manager
+	Watchdog          *watchdog.Scheduler
+	DialTarget        DialTargetFunc
+	GenerateWGKeypair func() (privateKey, publicKey string, err error)
+	Logger            *log.Logger
 }
 
 type wsSessionMeta struct {
@@ -67,6 +69,14 @@ type Server struct {
 func NewServer(deps Dependencies) *Server {
 	if deps.DialTarget == nil {
 		deps.DialTarget = tunnel.DialTarget
+	}
+	if deps.GenerateWGKeypair == nil {
+		deps.GenerateWGKeypair = DefaultGenerateWGKeypair
+	}
+	if deps.UserLookup == nil {
+		if ul, ok := deps.Firestore.(firestore.UserLookup); ok {
+			deps.UserLookup = ul
+		}
 	}
 	if deps.Logger == nil {
 		deps.Logger = log.Default()
@@ -152,6 +162,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/v1/pair", s.handlePair)
 	s.mux.HandleFunc("/v1/pair/", s.handleUnpair)
+	s.mux.HandleFunc("/v1/admin/pair", s.handleAdminPair)
+	s.mux.HandleFunc("/v1/admin/routers", s.handleAdminRouters)
 	s.mux.HandleFunc("/v1/routers/", s.handleRouterRoutes)
 	s.mux.HandleFunc("/v1/tunnel/", s.handleTunnel)
 	s.mux.HandleFunc("/v1/watchdog/configure", s.handleWatchdogConfigure)
@@ -274,6 +286,22 @@ func (s *Server) authorizeRouterAccess(
 	return registry.RouterRecord{}, "", false
 }
 
+func (s *Server) isAdminUser(user auth.VerifiedUser) bool {
+	if !user.EmailVerified {
+		return false
+	}
+	cleanEmail := strings.ToLower(strings.TrimSpace(user.Email))
+	if cleanEmail == "" {
+		return false
+	}
+	for _, allowed := range s.deps.Config.AdminEmails {
+		if strings.EqualFold(strings.TrimSpace(allowed), cleanEmail) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -291,6 +319,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		WGPublicKey         string `json:"wgPublicKey"`
 		SocksPort           int    `json:"socksPort"`
 		RouterTLSCertSHA256 string `json:"routerTlsCertSha256"`
+		GenerateScriptKeys  bool   `json:"generateScriptKeys"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
@@ -301,12 +330,39 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if req.Protocol == "" {
 		req.Protocol = registry.ProtocolWireGuard
 	}
+	if req.Protocol != registry.ProtocolWireGuard && req.Protocol != registry.ProtocolSSTP {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unsupported protocol %q (use WIREGUARD or SSTP)", req.Protocol))
+		return
+	}
+
+	clientPriv := ""
+	wgPublicKey := strings.TrimSpace(req.WGPublicKey)
 	if req.Protocol == registry.ProtocolWireGuard {
 		pubKey := strings.TrimSpace(s.deps.Config.WGServerPublicKey)
 		if pubKey == "" || pubKey == "REPLACE_WITH_WG_PUBLIC_KEY" {
 			writeJSONError(w, http.StatusInternalServerError, "server WireGuard public key is not configured in .env")
 			return
 		}
+		if wgPublicKey == "" && req.GenerateScriptKeys {
+			genPriv, genPub, keyErr := s.deps.GenerateWGKeypair()
+			if keyErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "تعذر توليد مفتاح WireGuard المؤقت على الخادم.")
+				return
+			}
+			// clientPriv stays strictly ephemeral in memory for script emission only.
+			clientPriv = genPriv
+			wgPublicKey = genPub
+		}
+	}
+
+	routerID := strings.TrimSpace(req.RouterID)
+	if routerID == "" {
+		genID, idErr := GenerateRandomRouterID()
+		if idErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to allocate router id")
+			return
+		}
+		routerID = genID
 	}
 
 	socksPort := req.SocksPort
@@ -315,11 +371,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rec, err := s.deps.Registry.PairRouter(r.Context(), registry.PairInput{
-		RouterID:            req.RouterID,
+		RouterID:            routerID,
 		OwnerUID:            user.UID,
 		RouterName:          req.RouterName,
 		Protocol:            req.Protocol,
-		WGPublicKey:         req.WGPublicKey,
+		WGPublicKey:         wgPublicKey,
 		SocksPort:           socksPort,
 		RouterTLSCertSHA256: req.RouterTLSCertSHA256,
 	})
@@ -351,6 +407,8 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"routerId":          rec.RouterID,
+		"ownerUid":          rec.OwnerUID,
+		"routerName":        rec.RouterName,
 		"protocol":          rec.Protocol,
 		"tunnelIp":          rec.TunnelIP,
 		"tunnelServerIp":    s.deps.Config.TunnelServerIP,
@@ -364,7 +422,191 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		"socksUsername":     rec.SocksUsername,
 		"socksPassword":     rec.SocksPassword,
 		"subscriptionTier":  dec.Tier,
-		"routerOsScript":    s.buildProvisioningScript(rec),
+		"routerOsScript":    s.buildProvisioningScript(rec, clientPriv),
+	})
+}
+
+func (s *Server) handleAdminPair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, ok := s.authenticateUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.isAdminUser(user) {
+		writeJSONError(w, http.StatusForbidden, "غير مصرح: هذه العملية متاحة للسوبر أدمن بحساب بريد موثّق فقط.")
+		return
+	}
+
+	var req struct {
+		TargetUID           string `json:"targetUid"`
+		TargetEmail         string `json:"targetEmail"`
+		RouterName          string `json:"routerName"`
+		Protocol            string `json:"protocol"`
+		WGPublicKey         string `json:"wgPublicKey"`
+		SocksPort           int    `json:"socksPort"`
+		RouterTLSCertSHA256 string `json:"routerTlsCertSha256"`
+		GenerateScriptKeys  bool   `json:"generateScriptKeys"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	ownerUID := strings.TrimSpace(req.TargetUID)
+	targetEmail := strings.ToLower(strings.TrimSpace(req.TargetEmail))
+	if ownerUID == "" {
+		if targetEmail == "" {
+			writeJSONError(w, http.StatusBadRequest, "يرجى إدخال بريد العميل أو معرّف الحساب (UID).")
+			return
+		}
+		if s.deps.UserLookup == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "خدمة البحث عن حساب العميل في Firestore غير مهيأة على الخادم.")
+			return
+		}
+		resolvedUID, lookupErr := s.deps.UserLookup.FindUserUIDByEmail(r.Context(), targetEmail)
+		if lookupErr != nil || strings.TrimSpace(resolvedUID) == "" {
+			if errors.Is(lookupErr, firestore.ErrNotFound) || strings.TrimSpace(resolvedUID) == "" {
+				writeJSONError(w, http.StatusNotFound, "العميل غير مسجّل في السحابة بهذا البريد الإلكتروني (404).")
+				return
+			}
+			writeJSONError(w, http.StatusBadGateway, "تعذر التحقق من حساب العميل في Firestore حالياً.")
+			return
+		}
+		ownerUID = strings.TrimSpace(resolvedUID)
+	}
+
+	ownerDec := s.deps.Entitlement.CheckOwnerSubscriptionOnly(r.Context(), ownerUID)
+	if !ownerDec.Allowed || !strings.EqualFold(strings.TrimSpace(ownerDec.Tier), "ENTERPRISE") {
+		writeJSONError(w, http.StatusPaymentRequired, "اشتراك العميل المستهدف غير مفعّل على باقة Pro Max (402). يرجى تفعيل الباقة أولاً.")
+		return
+	}
+
+	proto := strings.ToUpper(strings.TrimSpace(req.Protocol))
+	if proto == "" {
+		proto = registry.ProtocolSSTP
+	}
+	if proto != registry.ProtocolWireGuard && proto != registry.ProtocolSSTP {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unsupported protocol %q (use WIREGUARD or SSTP)", proto))
+		return
+	}
+
+	clientPriv := ""
+	wgPublicKey := strings.TrimSpace(req.WGPublicKey)
+	if proto == registry.ProtocolWireGuard {
+		pubKey := strings.TrimSpace(s.deps.Config.WGServerPublicKey)
+		if pubKey == "" || pubKey == "REPLACE_WITH_WG_PUBLIC_KEY" {
+			writeJSONError(w, http.StatusInternalServerError, "server WireGuard public key is not configured in .env")
+			return
+		}
+		if wgPublicKey == "" {
+			genPriv, genPub, keyErr := s.deps.GenerateWGKeypair()
+			if keyErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "تعذر توليد مفتاح WireGuard المؤقت على الخادم.")
+				return
+			}
+			clientPriv = genPriv
+			wgPublicKey = genPub
+		}
+	}
+
+	routerID, idErr := GenerateRandomRouterID()
+	if idErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to allocate router id")
+		return
+	}
+
+	socksPort := req.SocksPort
+	if socksPort <= 0 {
+		socksPort = s.deps.Config.DefaultSocksPort
+	}
+
+	rec, err := s.deps.Registry.PairRouter(r.Context(), registry.PairInput{
+		RouterID:            routerID,
+		OwnerUID:            ownerUID,
+		RouterName:          strings.TrimSpace(req.RouterName),
+		Protocol:            proto,
+		WGPublicKey:         wgPublicKey,
+		SocksPort:           socksPort,
+		RouterTLSCertSHA256: req.RouterTLSCertSHA256,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if s.deps.Firestore != nil {
+		if fsErr := s.deps.Firestore.UpsertCloudRouter(r.Context(), ownerUID, firestore.CloudRouterDoc{
+			RouterID:            rec.RouterID,
+			OwnerUID:            rec.OwnerUID,
+			RouterName:          rec.RouterName,
+			Protocol:            rec.Protocol,
+			TunnelIP:            rec.TunnelIP,
+			WGPublicKey:         rec.WGPublicKey,
+			SSTPUsername:        rec.SSTPUsername,
+			SocksPort:           rec.SocksPort,
+			RouterTLSCertSHA256: rec.RouterTLSCertSHA256,
+			UpdatedAtEpochMs:    rec.UpdatedAtEpochMs,
+		}); fsErr != nil {
+			s.deps.Logger.Printf("warn: firestore UpsertCloudRouter(%s): %v", rec.RouterID, fsErr)
+		}
+	}
+
+	// Audit log strictly omits all secrets (no private key, no SSTP/SOCKS passwords).
+	s.deps.Logger.Printf("admin_pair: admin=%s targetUid=%s routerId=%s protocol=%s",
+		strings.ToLower(strings.TrimSpace(user.Email)), ownerUID, rec.RouterID, rec.Protocol)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"routerId":       rec.RouterID,
+		"ownerUid":       rec.OwnerUID,
+		"routerName":     rec.RouterName,
+		"protocol":       rec.Protocol,
+		"tunnelIp":       rec.TunnelIP,
+		"routerOsScript": s.buildProvisioningScript(rec, clientPriv),
+	})
+}
+
+func (s *Server) handleAdminRouters(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, ok := s.authenticateUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.isAdminUser(user) {
+		writeJSONError(w, http.StatusForbidden, "غير مصرح: هذه القائمة متاحة للسوبر أدمن بحساب بريد موثّق فقط.")
+		return
+	}
+
+	type adminRouterSummary struct {
+		RouterID         string `json:"routerId"`
+		OwnerUID         string `json:"ownerUid"`
+		RouterName       string `json:"routerName"`
+		Protocol         string `json:"protocol"`
+		TunnelIP         string `json:"tunnelIp"`
+		UpdatedAtEpochMs int64  `json:"updatedAtEpochMs"`
+	}
+
+	all := s.deps.Registry.ListAll()
+	items := make([]adminRouterSummary, 0, len(all))
+	for _, rec := range all {
+		items = append(items, adminRouterSummary{
+			RouterID:         rec.RouterID,
+			OwnerUID:         rec.OwnerUID,
+			RouterName:       rec.RouterName,
+			Protocol:         rec.Protocol,
+			TunnelIP:         rec.TunnelIP,
+			UpdatedAtEpochMs: rec.UpdatedAtEpochMs,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"routers": items,
+		"count":   len(items),
 	})
 }
 
@@ -732,7 +974,7 @@ func (s *Server) handleRouterStatus(w http.ResponseWriter, r *http.Request, rout
 	}
 
 	start := time.Now()
-	dialCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	dialCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	conn, dialErr := s.deps.DialTarget(dialCtx, rec, tunnel.RouterSelfHost, probePort, false, "")
 	if dialErr != nil {
@@ -949,12 +1191,17 @@ func (s *Server) trackWsConn(conn *ws.Conn, meta wsSessionMeta, add bool) {
 	s.sessMu.Unlock()
 }
 
-func (s *Server) buildProvisioningScript(rec registry.RouterRecord) string {
+func (s *Server) buildProvisioningScript(rec registry.RouterRecord, clientPriv string) string {
 	srvIP := s.deps.Config.TunnelServerIP
 	var b strings.Builder
 	b.WriteString("# SamMikrotik Cloud Relay Auto-Provisioning\n")
 	if rec.Protocol == registry.ProtocolWireGuard {
-		b.WriteString("/interface wireguard add name=sam_cloud comment=\"SamMikrotik Cloud\"\n")
+		cleanPriv := strings.TrimSpace(clientPriv)
+		if cleanPriv != "" {
+			b.WriteString(fmt.Sprintf("/interface wireguard add name=sam_cloud private-key=\"%s\" comment=\"SamMikrotik Cloud\"\n", cleanPriv))
+		} else {
+			b.WriteString("/interface wireguard add name=sam_cloud comment=\"SamMikrotik Cloud\"\n")
+		}
 		b.WriteString(fmt.Sprintf("/interface wireguard peers add interface=sam_cloud public-key=\"%s\" endpoint-address=%s endpoint-port=%d allowed-address=%s/32 persistent-keepalive=25s\n",
 			s.deps.Config.WGServerPublicKey, s.deps.Config.PublicVPNHost, s.deps.Config.WGListenPort, srvIP))
 		b.WriteString(fmt.Sprintf("/ip address add address=%s/16 interface=sam_cloud comment=\"SamMikrotik Cloud Tunnel\"\n", rec.TunnelIP))

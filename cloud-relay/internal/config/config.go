@@ -45,6 +45,7 @@ type Config struct {
 	WatchdogStateFile          string
 	WatchdogInterval           time.Duration
 	WatchdogMasterKeyBase64    string
+	AdminEmails                []string
 }
 
 func LoadFromEnv() Config {
@@ -65,7 +66,7 @@ func LoadFromEnv() Config {
 		EntitlementCacheTTL:        time.Duration(envInt("ENTITLEMENT_CACHE_TTL_SEC", 300)) * time.Second,
 		MaxSessionsPerUser:         envInt("MAX_SESSIONS_PER_USER", 5),
 		SessionMaxKbps:             envInt("SESSION_MAX_KBPS", 2048),
-		IdleTimeout:                time.Duration(envInt("IDLE_TIMEOUT_SEC", 300)) * time.Second,
+		IdleTimeout:                time.Duration(envInt("IDLE_TIMEOUT_SEC", 900)) * time.Second,
 		StateFile:                  envStr("STATE_FILE", "/var/lib/sam-relay/routers.json"),
 		SSTPChapSecretsFile:        envStr("SSTP_CHAP_SECRETS_FILE", "/etc/accel-ppp/chap-secrets"),
 		EnableWGCLI:                envBool("ENABLE_WG_CLI", true),
@@ -77,7 +78,27 @@ func LoadFromEnv() Config {
 		WatchdogStateFile:          envStr("WATCHDOG_STATE_FILE", "/var/lib/sam-relay/watchdog.json"),
 		WatchdogInterval:           time.Duration(envInt("WATCHDOG_INTERVAL_SEC", 180)) * time.Second,
 		WatchdogMasterKeyBase64:    envStr("WATCHDOG_MASTER_KEY_BASE64", ""),
+		AdminEmails:                envCSV("ADMIN_EMAILS", "mosthassan.ye@gmail.com,mosthassan.ye4@gmail.com"),
 	}
+}
+
+func envCSV(key, fallback string) []string {
+	raw := envStr(key, fallback)
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		clean := strings.ToLower(strings.TrimSpace(p))
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
 }
 
 func envStr(key, fallback string) string {

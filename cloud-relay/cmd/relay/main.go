@@ -27,6 +27,7 @@ func main() {
 
 	var saAuth *auth.GoogleServiceAccountAuth
 	var fsClient firestore.Store
+	var userLookup firestore.UserLookup
 	var wdStore firestore.WatchdogStore
 	var fcmPusher fcm.Pusher
 	if strings.TrimSpace(cfg.FirebaseServiceAccountFile) != "" || strings.TrimSpace(cfg.FirebaseServiceAccountJSON) != "" {
@@ -40,6 +41,7 @@ func main() {
 		}
 		concreteFS := firestore.NewClient(saAuth)
 		fsClient = concreteFS
+		userLookup = concreteFS
 		wdStore = concreteFS
 		fcmPusher = fcm.NewSender(saAuth)
 	} else {
@@ -113,6 +115,7 @@ func main() {
 		Entitlement: entChecker,
 		Registry:    store,
 		Firestore:   fsClient,
+		UserLookup:  userLookup,
 		Winbox:      winboxMgr,
 		Watchdog:    wdScheduler,
 		Logger:      logger,

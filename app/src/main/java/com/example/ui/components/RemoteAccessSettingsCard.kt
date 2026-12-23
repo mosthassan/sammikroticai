@@ -89,6 +89,15 @@ import com.example.ui.theme.StatusWarningBg
 import com.example.ui.theme.TextMutedDark
 import com.example.ui.theme.TextPrimaryDark
 import com.example.ui.theme.TextSecondaryDark
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import com.example.data.network.remote.CloudHttpStatusException
+import com.example.data.network.remote.ManualProvisioningScriptResult
+import com.example.util.WhatsAppDispatcher
 import kotlinx.coroutines.launch
 
 /**
@@ -127,6 +136,7 @@ fun RemoteAccessSettingsCard(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var upgradePromptMessage by remember { mutableStateOf<String?>(null) }
     var showUnpairConfirmDialog by remember { mutableStateOf(false) }
+    var showManualScriptDialog by remember { mutableStateOf(false) }
     var statusRefreshKey by remember { mutableStateOf(0) }
 
     val isPaired = activeRouter?.hasCloudRelayConfig == true
@@ -266,10 +276,40 @@ fun RemoteAccessSettingsCard(
                     border = BorderStroke(1.dp, CyberBorder)
                 ) {
                     Text(
-                        text = "اتصل بالراوتر محلياً (عبر Wi-Fi) أولاً ليقوم التطبيق تلقائياً بتوليد مفاتيح التشفير وتجهيز النفق بضغطة واحدة.",
+                        text = "اتصل بالراوتر محلياً (عبر Wi-Fi) للربط التلقائي بضغطة واحدة، أو ولّد سكربت يدوي للصقه مباشرة في WinBox إذا كنت بعيداً عن الشبكة.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondaryDark,
                         modifier = Modifier.padding(10.dp)
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        if (!licenseManager.hasRemoteRouterAccess()) {
+                            upgradePromptMessage = SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
+                        } else {
+                            showManualScriptDialog = true
+                        }
+                    },
+                    border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.7f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_remote_manual_script_open")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Terminal,
+                        contentDescription = null,
+                        tint = BrandCyanPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "بعيد عن الشبكة؟ توليد سكربت يدوي (WinBox)",
+                        color = BrandCyanPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
                     )
                 }
             } else {
@@ -568,6 +608,37 @@ fun RemoteAccessSettingsCard(
                             fontSize = 13.sp
                         )
                     }
+
+                    OutlinedButton(
+                        enabled = !isProvisioning,
+                        onClick = {
+                            if (!licenseManager.hasRemoteRouterAccess()) {
+                                upgradePromptMessage = SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR
+                            } else {
+                                showManualScriptDialog = true
+                            }
+                        },
+                        border = BorderStroke(1.dp, BrandCyanPrimary.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_remote_manual_script_open")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = null,
+                            tint = BrandCyanPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "بعيد عن الشبكة؟ توليد سكربت يدوي (WinBox)",
+                            color = BrandCyanPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
 
@@ -721,4 +792,328 @@ fun RemoteAccessSettingsCard(
             }
         )
     }
+
+    if (showManualScriptDialog) {
+        OwnerManualScriptDialog(
+            initialRouterName = activeRouter?.name.orEmpty(),
+            relayEndpoint = relayEndpointInput,
+            provisioner = provisioner,
+            onDismiss = { showManualScriptDialog = false },
+            onRequireUpgrade = { msg ->
+                showManualScriptDialog = false
+                upgradePromptMessage = msg
+            }
+        )
+    }
+}
+
+@Composable
+private fun OwnerManualScriptDialog(
+    initialRouterName: String,
+    relayEndpoint: String,
+    provisioner: RemoteAccessProvisioner,
+    onDismiss: () -> Unit,
+    onRequireUpgrade: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var routerName by rememberSaveable { mutableStateOf(initialRouterName) }
+    var selectedProtocol by rememberSaveable { mutableStateOf(CloudTunnelProtocol.SSTP) }
+    var isGenerating by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var result by remember { mutableStateOf<ManualProvisioningScriptResult?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isGenerating) onDismiss() },
+        containerColor = CyberDarkCardElevated,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Terminal, contentDescription = null, tint = BrandCyanPrimary)
+                Text(
+                    text = "توليد سكربت يدوي (WinBox)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimaryDark
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "اختر إصدار RouterOS ثم الصق السكربت الناتج دفعة واحدة في New Terminal داخل WinBox.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondaryDark
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedProtocol == CloudTunnelProtocol.SSTP,
+                        onClick = { selectedProtocol = CloudTunnelProtocol.SSTP },
+                        enabled = !isGenerating,
+                        label = { Text("RouterOS v6 (SSTP)", fontSize = 11.sp, maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = BrandCyanPrimary.copy(alpha = 0.22f),
+                            selectedLabelColor = BrandCyanPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("chip_owner_manual_v6")
+                    )
+                    FilterChip(
+                        selected = selectedProtocol == CloudTunnelProtocol.WIREGUARD,
+                        onClick = { selectedProtocol = CloudTunnelProtocol.WIREGUARD },
+                        enabled = !isGenerating,
+                        label = { Text("RouterOS v7 (WG)", fontSize = 11.sp, maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = BrandCyanPrimary.copy(alpha = 0.22f),
+                            selectedLabelColor = BrandCyanPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("chip_owner_manual_v7")
+                    )
+                }
+
+                OutlinedTextField(
+                    value = routerName,
+                    onValueChange = { routerName = it },
+                    enabled = !isGenerating,
+                    label = { Text("اسم الراوتر / الشبكة", color = TextSecondaryDark) },
+                    placeholder = { Text("مثال: الراوتر الرئيسي") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MikroTikCyan,
+                        unfocusedBorderColor = CyberBorder,
+                        focusedTextColor = TextPrimaryDark,
+                        unfocusedTextColor = TextPrimaryDark
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("input_owner_manual_router_name")
+                )
+
+                Button(
+                    enabled = !isGenerating,
+                    onClick = {
+                        scope.launch {
+                            isGenerating = true
+                            errorMsg = null
+                            val res = provisioner.generateManualScriptForOwner(
+                                relayWsEndpoint = relayEndpoint,
+                                routerName = routerName,
+                                protocol = selectedProtocol
+                            )
+                            isGenerating = false
+                            res.onSuccess { generated ->
+                                result = generated
+                            }.onFailure { err ->
+                                if (err is CloudHttpStatusException && err.httpCode == 402) {
+                                    onRequireUpgrade(err.message ?: SubscriptionLimits.REMOTE_ACCESS_PRO_MAX_ONLY_MESSAGE_AR)
+                                } else {
+                                    errorMsg = err.message ?: "تعذر توليد السكربت حالياً."
+                                }
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MikroTikPrimary,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("btn_owner_manual_generate")
+                ) {
+                    if (isGenerating) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("جاري التوليد والتسجيل...", fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("توليد السكربت الجاهز", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                errorMsg?.let { err ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = StatusOfflineBg,
+                        border = BorderStroke(1.dp, SemanticExpenseRed.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = err,
+                            color = SemanticExpenseRed,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                result?.let { generated ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CyberDarkSurface,
+                        border = BorderStroke(1.dp, StatusOnline.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("card_owner_manual_result")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "معرّف الراوتر (Router ID):",
+                                        fontSize = 11.sp,
+                                        color = TextSecondaryDark
+                                    )
+                                    Text(
+                                        text = generated.routerId,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = StatusOnline
+                                    )
+                                    if (generated.tunnelIp.isNotBlank()) {
+                                        Text(
+                                            text = "IP النفق: ${generated.tunnelIp} • ${generated.protocol.labelArabic}",
+                                            fontSize = 11.sp,
+                                            color = BrandCyanPrimary
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Cloud Router ID", generated.routerId))
+                                        Toast.makeText(context, "تم نسخ Router ID", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.testTag("btn_copy_manual_router_id")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "نسخ معرّف الراوتر",
+                                        tint = BrandCyanPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFF0A111A),
+                                border = BorderStroke(1.dp, CyberBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = generated.routerOsScript,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp,
+                                    color = Color(0xFFD6F4FF),
+                                    modifier = Modifier
+                                        .padding(10.dp)
+                                        .testTag("text_manual_routeros_script")
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("SamMikrotik Script", generated.routerOsScript))
+                                        Toast.makeText(context, "تم نسخ السكربت — الصقه في WinBox Terminal", Toast.LENGTH_LONG).show()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = BrandCyanPrimary,
+                                        contentColor = Color(0xFF03252E)
+                                    ),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_copy_manual_script")
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("نسخ السكربت", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val shareText = buildString {
+                                            appendLine("سكربت تفعيل الوصول عن بُعد — SamMikrotik")
+                                            appendLine("الراوتر: ${generated.routerName.ifBlank { "MikroTik" }}")
+                                            appendLine("النوع: ${generated.protocol.labelArabic}")
+                                            appendLine("Router ID: ${generated.routerId}")
+                                            if (generated.tunnelIp.isNotBlank()) {
+                                                appendLine("Tunnel IP: ${generated.tunnelIp}")
+                                            }
+                                            appendLine()
+                                            appendLine("الصق الأوامر التالية في New Terminal داخل WinBox:")
+                                            appendLine(generated.routerOsScript)
+                                        }
+                                        WhatsAppDispatcher.sendTextMessage(
+                                            context = context,
+                                            phoneNumber = "",
+                                            message = shareText,
+                                            pickerTitleAr = "مشاركة سكربت الوصول عن بُعد"
+                                        )
+                                    },
+                                    border = BorderStroke(1.dp, SemanticIncomeGreen),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("btn_share_manual_script_whatsapp")
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, tint = SemanticIncomeGreen, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("واتساب", color = SemanticIncomeGreen, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !isGenerating,
+                onClick = onDismiss
+            ) {
+                Text("إغلاق", color = BrandCyanPrimary, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }

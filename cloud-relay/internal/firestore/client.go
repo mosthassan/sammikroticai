@@ -58,6 +58,12 @@ type Store interface {
 	DeleteCloudRouter(ctx context.Context, ownerUID string, routerID string) error
 }
 
+// UserLookup resolves customer email addresses to authoritative Firebase Auth UIDs
+// for Super Admin remote-pairing endpoints.
+type UserLookup interface {
+	FindUserUIDByEmail(ctx context.Context, email string) (string, error)
+}
+
 // Client is a pure-Go Firestore REST v1 client backed by GoogleServiceAccountAuth.
 type Client struct {
 	projectID  string
@@ -307,6 +313,132 @@ func (c *Client) DeleteCloudRouter(ctx context.Context, ownerUID string, routerI
 		return nil
 	}
 	return fmt.Errorf("firestore DeleteCloudRouter status %d: %s", status, string(body))
+}
+
+func (c *Client) FindUserUIDByEmail(ctx context.Context, email string) (string, error) {
+	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	if cleanEmail == "" || !strings.Contains(cleanEmail, "@") {
+		return "", ErrNotFound
+	}
+
+	// 1. Primary lookup: structured query on `users` where `email == cleanEmail`.
+	queryURL := fmt.Sprintf("%s/projects/%s/databases/(default)/documents:runQuery", c.baseURL, url.PathEscape(c.projectID))
+	queryBody := map[string]any{
+		"structuredQuery": map[string]any{
+			"from": []map[string]any{
+				{"collectionId": "users"},
+			},
+			"where": map[string]any{
+				"fieldFilter": map[string]any{
+					"field": map[string]string{"fieldPath": "email"},
+					"op":    "EQUAL",
+					"value": map[string]string{"stringValue": cleanEmail},
+				},
+			},
+			"limit": 5,
+		},
+	}
+
+	status, body, err := c.doAuthedRequest(ctx, http.MethodPost, queryURL, queryBody)
+	if err != nil {
+		return "", err
+	}
+	if status >= 200 && status < 300 {
+		var rows []struct {
+			Document *struct {
+				Name   string             `json:"name"`
+				Fields map[string]fsValue `json:"fields"`
+			} `json:"document"`
+		}
+		if jsonErr := json.Unmarshal(body, &rows); jsonErr == nil {
+			for _, r := range rows {
+				if r.Document == nil {
+					continue
+				}
+				if uidField := strings.TrimSpace(readString(r.Document.Fields["uid"])); isValidFirebaseUID(uidField) {
+					return uidField, nil
+				}
+				if docID := lastPathSegment(r.Document.Name); isValidFirebaseUID(docID) {
+					return docID, nil
+				}
+			}
+		}
+	}
+
+	// 2. Secondary lookup: canonical `users_by_email/{sanitizedEmail}`.
+	sanitizedKey := sanitizeEmailKey(cleanEmail)
+	if sanitizedKey != "" {
+		uid, lookupErr := c.readUIDFromDoc(ctx, "users_by_email/"+url.PathEscape(sanitizedKey))
+		if lookupErr == nil && isValidFirebaseUID(uid) {
+			return uid, nil
+		}
+	}
+
+	// 3. Tertiary lookup: `global_role_directory/{emailLower}`.
+	if uid, lookupErr := c.readUIDFromDoc(ctx, "global_role_directory/"+url.PathEscape(cleanEmail)); lookupErr == nil && isValidFirebaseUID(uid) {
+		return uid, nil
+	}
+
+	return "", ErrNotFound
+}
+
+func (c *Client) readUIDFromDoc(ctx context.Context, relPath string) (string, error) {
+	status, body, err := c.doAuthedRequest(ctx, http.MethodGet, c.docURL(relPath), nil)
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusNotFound {
+		return "", ErrNotFound
+	}
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("firestore get %s status %d", relPath, status)
+	}
+	var doc struct {
+		Fields map[string]fsValue `json:"fields"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return "", err
+	}
+	uid := strings.TrimSpace(readString(doc.Fields["uid"]))
+	if !isValidFirebaseUID(uid) {
+		return "", ErrNotFound
+	}
+	return uid, nil
+}
+
+func sanitizeEmailKey(email string) string {
+	lower := strings.ToLower(strings.TrimSpace(email))
+	lower = strings.ReplaceAll(lower, "@", "_at_")
+	lower = strings.ReplaceAll(lower, ".", "_")
+	var b strings.Builder
+	for _, r := range lower {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+func lastPathSegment(docName string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(docName), "/")
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 && idx+1 < len(trimmed) {
+		return strings.TrimSpace(trimmed[idx+1:])
+	}
+	return trimmed
+}
+
+func isValidFirebaseUID(candidate string) bool {
+	c := strings.TrimSpace(candidate)
+	if len(c) < 6 || len(c) > 128 {
+		return false
+	}
+	lower := strings.ToLower(c)
+	if strings.Contains(lower, "@") || strings.Contains(lower, "_at_") || strings.HasPrefix(lower, "local_") {
+		return false
+	}
+	return true
 }
 
 type NotificationDoc struct {

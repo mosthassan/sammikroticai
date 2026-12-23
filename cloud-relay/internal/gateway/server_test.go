@@ -45,6 +45,7 @@ type memoryFirestore struct {
 	mu       sync.Mutex
 	subs     map[string]*firestore.SubscriptionDoc
 	bindings map[string]*firestore.DeviceBindingDoc
+	emails   map[string]string
 }
 
 func (m *memoryFirestore) GetUserSubscription(_ context.Context, uid string) (*firestore.SubscriptionDoc, error) {
@@ -75,6 +76,16 @@ func (m *memoryFirestore) UpsertCloudRouter(_ context.Context, _ string, _ fires
 
 func (m *memoryFirestore) DeleteCloudRouter(_ context.Context, _ string, _ string) error {
 	return nil
+}
+
+func (m *memoryFirestore) FindUserUIDByEmail(_ context.Context, email string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clean := strings.ToLower(strings.TrimSpace(email))
+	if uid, ok := m.emails[clean]; ok && uid != "" {
+		return uid, nil
+	}
+	return "", firestore.ErrNotFound
 }
 
 func TestGateway_PairOwnershipSubscriptionAndSSRFGates(t *testing.T) {
@@ -593,5 +604,230 @@ func TestGateway_SupportPassRotationAutoExpiryAndProtocolNormalization(t *testin
 
 	waitForWsClosed(t, ws2, br2, 2*time.Second)
 }
+
+func TestGateway_ManualScriptWireGuardEphemeralKeyAndAdminEndpoints(t *testing.T) {
+	fs := &memoryFirestore{
+		subs: map[string]*firestore.SubscriptionDoc{
+			"uid-owner-ent":  {Tier: "ENTERPRISE", ExpirationEpochMs: time.Now().Add(48 * time.Hour).UnixMilli(), IsActive: true},
+			"uid-cust-promax": {Tier: "ENTERPRISE", ExpirationEpochMs: time.Now().Add(48 * time.Hour).UnixMilli(), IsActive: true},
+			"uid-cust-free":   {Tier: "FREE", IsActive: true},
+		},
+		emails: map[string]string{
+			"promax@isp.com": "uid-cust-promax",
+			"free@isp.com":   "uid-cust-free",
+		},
+	}
+	verifier := &stubVerifier{
+		users: map[string]auth.VerifiedUser{
+			"tok-owner":           {UID: "uid-owner-ent", Email: "owner@isp.com", EmailVerified: true},
+			"tok-admin-verified":  {UID: "uid-admin-1", Email: "mosthassan.ye@gmail.com", EmailVerified: true},
+			"tok-admin-unverified": {UID: "uid-admin-2", Email: "mosthassan.ye@gmail.com", EmailVerified: false},
+		},
+	}
+	entChecker, err := entitlement.NewChecker(fs, "", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	store, err := registry.NewStore("", "100.96", "100.96.0.1", registry.NoopProvisioner{})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	const fakePriv = "EPHEMERAL_WG_PRIV_KEY_DO_NOT_PERSIST"
+	const fakePub = "EPHEMERAL_WG_PUB_KEY_SAFE_TO_STORE"
+
+	srv := NewServer(Dependencies{
+		Config: config.Config{
+			PublicRelayEndpoint: "wss://relay.samtecai.com",
+			PublicVPNHost:       "vpn.samtecai.com",
+			WGListenPort:        51820,
+			WGServerPublicKey:   "SRV_PUB_KEY_LIVE",
+			TunnelServerIP:      "100.96.0.1",
+			DefaultSocksPort:    1080,
+			MaxSessionsPerUser:  5,
+			SessionMaxKbps:      2048,
+			IdleTimeout:         15 * time.Minute,
+			AdminEmails:         []string{"mosthassan.ye@gmail.com", "mosthassan.ye4@gmail.com"},
+		},
+		Verifier:    verifier,
+		Entitlement: entChecker,
+		Registry:    store,
+		Firestore:   fs,
+		UserLookup:  fs,
+		GenerateWGKeypair: func() (string, string, error) {
+			return fakePriv, fakePub, nil
+		},
+	})
+
+	// 1. Owner 1-step manual WireGuard script generation: embeds private-key in script, stores ONLY public key in Registry.
+	reqOwnerWG := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/pair",
+		bytes.NewBufferString(`{"routerId":"","routerName":"Remote-V7","protocol":"WIREGUARD","wgPublicKey":"","generateScriptKeys":true}`),
+	)
+	reqOwnerWG.Header.Set("Authorization", "Bearer tok-owner")
+	wOwnerWG := httptest.NewRecorder()
+	srv.ServeHTTP(wOwnerWG, reqOwnerWG)
+	if wOwnerWG.Code != http.StatusOK {
+		t.Fatalf("expected 200 owner manual WG pair, got %d (%s)", wOwnerWG.Code, wOwnerWG.Body.String())
+	}
+	var ownerResp map[string]any
+	if err := json.Unmarshal(wOwnerWG.Body.Bytes(), &ownerResp); err != nil {
+		t.Fatalf("unmarshal owner WG pair: %v", err)
+	}
+	ownerRouterID, _ := ownerResp["routerId"].(string)
+	if !strings.HasPrefix(ownerRouterID, "rtr_") || len(ownerRouterID) != 20 {
+		t.Fatalf("expected auto-generated rtr_<16hex> routerId, got %q", ownerRouterID)
+	}
+	ownerScript, _ := ownerResp["routerOsScript"].(string)
+	if !strings.Contains(ownerScript, `private-key="`+fakePriv+`"`) {
+		t.Fatalf("expected script to embed ephemeral private-key, got:\n%s", ownerScript)
+	}
+	storedRec, err := store.GetByID(ownerRouterID)
+	if err != nil {
+		t.Fatalf("store.GetByID(%s): %v", ownerRouterID, err)
+	}
+	if storedRec.WGPublicKey != fakePub {
+		t.Fatalf("expected stored WGPublicKey=%q, got %q", fakePub, storedRec.WGPublicKey)
+	}
+	rawRec, _ := json.Marshal(storedRec)
+	if strings.Contains(string(rawRec), fakePriv) {
+		t.Fatalf("SECURITY VIOLATION: WireGuard private key leaked into Registry record!")
+	}
+
+	// 2a. POST /v1/admin/pair rejects non-admin with 403
+	reqNonAdmin := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/admin/pair",
+		bytes.NewBufferString(`{"targetEmail":"promax@isp.com","routerName":"Net-A","protocol":"SSTP","generateScriptKeys":true}`),
+	)
+	reqNonAdmin.Header.Set("Authorization", "Bearer tok-owner")
+	wNonAdmin := httptest.NewRecorder()
+	srv.ServeHTTP(wNonAdmin, reqNonAdmin)
+	if wNonAdmin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin on /v1/admin/pair, got %d", wNonAdmin.Code)
+	}
+
+	// 2b. POST /v1/admin/pair rejects unverified admin email with 403
+	reqUnverified := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/admin/pair",
+		bytes.NewBufferString(`{"targetEmail":"promax@isp.com","routerName":"Net-A","protocol":"SSTP","generateScriptKeys":true}`),
+	)
+	reqUnverified.Header.Set("Authorization", "Bearer tok-admin-unverified")
+	wUnverified := httptest.NewRecorder()
+	srv.ServeHTTP(wUnverified, reqUnverified)
+	if wUnverified.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unverified admin email, got %d", wUnverified.Code)
+	}
+
+	// 2c. POST /v1/admin/pair returns 404 when email is not registered
+	reqNotFound := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/admin/pair",
+		bytes.NewBufferString(`{"targetEmail":"missing@isp.com","routerName":"Net-X","protocol":"SSTP","generateScriptKeys":true}`),
+	)
+	reqNotFound.Header.Set("Authorization", "Bearer tok-admin-verified")
+	wNotFound := httptest.NewRecorder()
+	srv.ServeHTTP(wNotFound, reqNotFound)
+	if wNotFound.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown customer email, got %d (%s)", wNotFound.Code, wNotFound.Body.String())
+	}
+
+	// 2d. POST /v1/admin/pair returns 402 when target customer is FREE
+	reqFreeTarget := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/admin/pair",
+		bytes.NewBufferString(`{"targetEmail":"free@isp.com","routerName":"Free-Net","protocol":"SSTP","generateScriptKeys":true}`),
+	)
+	reqFreeTarget.Header.Set("Authorization", "Bearer tok-admin-verified")
+	wFreeTarget := httptest.NewRecorder()
+	srv.ServeHTTP(wFreeTarget, reqFreeTarget)
+	if wFreeTarget.Code != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 for FREE target customer, got %d (%s)", wFreeTarget.Code, wFreeTarget.Body.String())
+	}
+
+	// 2e. POST /v1/admin/pair succeeds for Pro Max customer (WIREGUARD + SSTP)
+	reqAdminWG := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/admin/pair",
+		bytes.NewBufferString(`{"targetEmail":"promax@isp.com","routerName":"Customer-V7","protocol":"WIREGUARD","wgPublicKey":"","generateScriptKeys":true}`),
+	)
+	reqAdminWG.Header.Set("Authorization", "Bearer tok-admin-verified")
+	wAdminWG := httptest.NewRecorder()
+	srv.ServeHTTP(wAdminWG, reqAdminWG)
+	if wAdminWG.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin pair Pro Max WG, got %d (%s)", wAdminWG.Code, wAdminWG.Body.String())
+	}
+	var adminWGResp map[string]any
+	if err := json.Unmarshal(wAdminWG.Body.Bytes(), &adminWGResp); err != nil {
+		t.Fatalf("unmarshal admin WG resp: %v", err)
+	}
+	if adminWGResp["ownerUid"] != "uid-cust-promax" {
+		t.Fatalf("expected ownerUid=uid-cust-promax, got %v", adminWGResp["ownerUid"])
+	}
+	adminWGScript, _ := adminWGResp["routerOsScript"].(string)
+	if !strings.Contains(adminWGScript, `private-key="`+fakePriv+`"`) {
+		t.Fatalf("expected admin WG script to contain ephemeral private-key")
+	}
+
+	reqAdminSSTP := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/admin/pair",
+		bytes.NewBufferString(`{"targetEmail":"promax@isp.com","routerName":"Customer-V6","protocol":"SSTP","generateScriptKeys":true}`),
+	)
+	reqAdminSSTP.Header.Set("Authorization", "Bearer tok-admin-verified")
+	wAdminSSTP := httptest.NewRecorder()
+	srv.ServeHTTP(wAdminSSTP, reqAdminSSTP)
+	if wAdminSSTP.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin pair Pro Max SSTP, got %d (%s)", wAdminSSTP.Code, wAdminSSTP.Body.String())
+	}
+	var adminSSTPResp map[string]any
+	_ = json.Unmarshal(wAdminSSTP.Body.Bytes(), &adminSSTPResp)
+	sstpRec, err := store.GetByID(fmt.Sprint(adminSSTPResp["routerId"]))
+	if err != nil {
+		t.Fatalf("GetByID SSTP router: %v", err)
+	}
+
+	// 3. GET /v1/admin/routers rejects non-admin (403) and returns sanitized list without secrets for admin (200)
+	reqListNonAdmin := httptest.NewRequest(http.MethodGet, "/v1/admin/routers", nil)
+	reqListNonAdmin.Header.Set("Authorization", "Bearer tok-owner")
+	wListNonAdmin := httptest.NewRecorder()
+	srv.ServeHTTP(wListNonAdmin, reqListNonAdmin)
+	if wListNonAdmin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin on /v1/admin/routers, got %d", wListNonAdmin.Code)
+	}
+
+	reqListAdmin := httptest.NewRequest(http.MethodGet, "/v1/admin/routers", nil)
+	reqListAdmin.Header.Set("Authorization", "Bearer tok-admin-verified")
+	wListAdmin := httptest.NewRecorder()
+	srv.ServeHTTP(wListAdmin, reqListAdmin)
+	if wListAdmin.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin on /v1/admin/routers, got %d (%s)", wListAdmin.Code, wListAdmin.Body.String())
+	}
+	bodyStr := wListAdmin.Body.String()
+	for _, secretNeedle := range []string{
+		"sstpSecret",
+		"socksPassword",
+		sstpRec.SSTPSecret,
+		sstpRec.SocksPassword,
+		fakePriv,
+	} {
+		if secretNeedle != "" && strings.Contains(bodyStr, secretNeedle) {
+			t.Fatalf("SECURITY VIOLATION: /v1/admin/routers response leaked secret %q", secretNeedle)
+		}
+	}
+	var listResp struct {
+		Count   int              `json:"count"`
+		Routers []map[string]any `json:"routers"`
+	}
+	if err := json.Unmarshal(wListAdmin.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal /v1/admin/routers: %v", err)
+	}
+	if listResp.Count != 3 || len(listResp.Routers) != 3 {
+		t.Fatalf("expected 3 paired routers, got count=%d len=%d", listResp.Count, len(listResp.Routers))
+	}
+}
+
 
 

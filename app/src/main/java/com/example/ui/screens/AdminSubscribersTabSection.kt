@@ -98,6 +98,10 @@ fun AdminSubscribersTabSection(
     var pendingSuspendTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingResetDeviceTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingMaxDevicesTarget by remember { mutableStateOf<Triple<String, String, Int>?>(null) }
+    var pairPrefillEmail by remember { mutableStateOf("") }
+    var pairPrefillUid by remember { mutableStateOf("") }
+    var pairPrefillRouterName by remember { mutableStateOf("") }
+    var pairPrefillTrigger by remember { mutableStateOf(0) }
 
     val proMaxCount = remember(activeSubscribers) {
         activeSubscribers.count { AdminSubscriberPlanFilter.PRO_MAX.matches(it) }
@@ -224,11 +228,28 @@ fun AdminSubscribersTabSection(
                                 inspected.resolvedEmail.ifBlank { inspected.resolvedUid },
                                 nextMax
                             )
+                        },
+                        onPrefillRemotePairing = {
+                            pairPrefillEmail = inspected.resolvedEmail
+                            pairPrefillUid = inspected.resolvedUid
+                            pairPrefillRouterName = inspected.networkName.ifBlank {
+                                inspected.ownerDisplayName.ifBlank { inspected.cloudCustomerName }
+                            }
+                            pairPrefillTrigger++
+                            Toast.makeText(context, "تم تعبئة بيانات العميل في بطاقة الوصول عن بُعد", Toast.LENGTH_SHORT).show()
                         }
                     )
                 }
             }
         }
+
+        // 1.5 Super Admin Remote Pairing Card (RouterOS v6 / v7)
+        AdminRemotePairingCard(
+            prefilledEmail = pairPrefillEmail,
+            prefilledUid = pairPrefillUid,
+            prefilledRouterName = pairPrefillRouterName,
+            prefillTriggerKey = pairPrefillTrigger
+        )
 
         // 2. Active Cloud Subscribers Directory
         Row(
@@ -449,6 +470,15 @@ fun AdminSubscribersTabSection(
                             sub.email.ifBlank { sub.uid },
                             nextMax
                         )
+                    },
+                    onPrefillRemotePairing = {
+                        pairPrefillEmail = sub.email
+                        pairPrefillUid = sub.uid
+                        pairPrefillRouterName = sub.networkName.ifBlank {
+                            sub.ownerDisplayName.ifBlank { sub.customerName }
+                        }
+                        pairPrefillTrigger++
+                        Toast.makeText(context, "تم تعبئة بيانات العميل في بطاقة الوصول عن بُعد أعلاه", Toast.LENGTH_SHORT).show()
                     }
                 )
             }
@@ -573,7 +603,8 @@ private fun InspectedCustomerDetailCard(
     onQuickActivate: (SubscriptionTier, Int) -> Unit,
     onRequestSuspend: () -> Unit,
     onRequestResetDevice: () -> Unit,
-    onRequestSetMaxDevices: (Int) -> Unit
+    onRequestSetMaxDevices: (Int) -> Unit,
+    onPrefillRemotePairing: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -803,6 +834,17 @@ private fun InspectedCustomerDetailCard(
                     )
                 }
                 OutlinedButton(
+                    onClick = onPrefillRemotePairing,
+                    enabled = !isActionBusy,
+                    border = BorderStroke(1.dp, Color(0xFFFFD700)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("btn_admin_prefill_remote_inspected")
+                ) {
+                    Text("تفعيل عن بُعد", color = Color(0xFFFFD700), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                }
+                OutlinedButton(
                     onClick = onRequestSuspend,
                     enabled = !isActionBusy,
                     border = BorderStroke(1.dp, SemanticExpenseRed),
@@ -824,7 +866,8 @@ private fun AdminSubscriberListCard(
     onExtend3Months: () -> Unit,
     onSuspend: () -> Unit,
     onResetDevice: () -> Unit,
-    onToggleMaxDevices: (Int) -> Unit
+    onToggleMaxDevices: (Int) -> Unit,
+    onPrefillRemotePairing: () -> Unit
 ) {
     val accent = when {
         !subscriber.isCurrentlyValid -> Color.Gray
@@ -960,6 +1003,16 @@ private fun AdminSubscriberListCard(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
                     )
+                }
+                OutlinedButton(
+                    onClick = onPrefillRemotePairing,
+                    enabled = !isBusy,
+                    border = BorderStroke(1.dp, Color(0xFFFFD700)),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("btn_admin_prefill_remote_${subscriber.uid}")
+                ) {
+                    Text("تفعيل عن بُعد", color = Color(0xFFFFD700), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
                 if (subscriber.isCurrentlyValid) {
                     OutlinedButton(

@@ -78,7 +78,9 @@ func NewManager(publicHost string, portMin, portMax int, dial DialFunc) *Manager
 	}
 	if dial == nil {
 		d := &net.Dialer{Timeout: 8 * time.Second}
-		dial = d.DialContext
+		dial = func(ctx context.Context, addr string) (net.Conn, error) {
+			return d.DialContext(ctx, "tcp", addr)
+		}
 	}
 	return &Manager{
 		publicHost:  strings.TrimSpace(publicHost),
