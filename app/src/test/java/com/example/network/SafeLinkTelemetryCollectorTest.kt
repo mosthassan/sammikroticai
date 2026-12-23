@@ -140,4 +140,122 @@ class SafeLinkTelemetryCollectorTest {
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull() is SecurityException)
     }
+
+    @Test
+    fun `Ubiquiti airOS 8 AC falls back to api auth, reads status cgi only, and calls api logout`() = runTest {
+        val requests = mutableListOf<Pair<String, String>>()
+        val transport = object : LanHttpTransport {
+            override fun execute(request: LanHttpRequest): LanHttpResponse {
+                requests.add(request.method to request.path)
+                return when (request.path) {
+                    "/login.cgi" -> LanHttpResponse(404, emptyMap(), "Not Found")
+                    "/api/auth" -> LanHttpResponse(
+                        200,
+                        mapOf("Set-Cookie" to listOf("AIROS_AC=sess_ac8; Path=/; HttpOnly")),
+                        """{"ok":true}"""
+                    )
+                    "/status.cgi" -> {
+                        assertTrue(
+                            "Expected airOS 8 session cookie on /status.cgi",
+                            request.headers["Cookie"].orEmpty().contains("AIROS_AC=sess_ac8")
+                        )
+                        LanHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"interfaces":[{"ifname":"ath0"}],"wireless":{"frequency":"5540 MHz","noisef":-91,"chanbw":40,"ccq":940,"signal":-58,"count":22,"polling":{"quality":91,"capacity":74}}}"""
+                        )
+                    }
+                    "/api/logout" -> LanHttpResponse(200, emptyMap(), """{"ok":true}""")
+                    else -> LanHttpResponse(404, emptyMap(), "")
+                }
+            }
+        }
+        val device = NetworkDevice(
+            id = "dev_ubnt_ac8",
+            name = "LiteAP GPS AC",
+            ipAddress = "10.10.2.50",
+            webManagementPort = 443,
+            deviceType = DeviceType.ACCESS_POINT,
+            vendor = DeviceVendorProtocol.UBIQUITI_AIROS,
+            credentials = "ubnt"
+        )
+
+        val result = SafeLinkTelemetryCollector.collectForDevice(
+            device = device,
+            mainRouterClient = null,
+            devicePassword = "secret",
+            httpTransport = transport
+        )
+        assertTrue(result.isSuccess)
+        val sample = result.getOrThrow()
+        assertEquals(-91, sample.noiseFloorDbm)
+        assertEquals(94, sample.txCcqPercent)
+        assertEquals(91, sample.airmaxQualityPercent)
+        assertEquals(74, sample.airmaxCapacityPercent)
+        assertTrue("Expected POST /api/auth", requests.any { it == ("POST" to "/api/auth") })
+        assertFalse("Disruptive survey.json.cgi must NEVER be called", requests.any { it.second.contains("survey") })
+        assertEquals("POST" to "/api/logout", requests.last())
+    }
+
+    @Test
+    fun `Passive collectors ignore wired interfaceName like ether9 bridge-LAN`() = runTest {
+        val ubntDevice = NetworkDevice(
+            id = "dev_ubnt_wired",
+            name = "Rocket M2",
+            ipAddress = "10.10.3.20",
+            interfaceName = "ether9,bridge-LAN",
+            wirelessInterface = "",
+            deviceType = DeviceType.ACCESS_POINT,
+            vendor = DeviceVendorProtocol.UBIQUITI_AIROS
+        )
+        val ubntSample = SafeLinkTelemetryCollector.parseUbiquitiPassiveStatus(
+            device = ubntDevice,
+            statusJsonRaw = """{"wireless":{"frequency":"2412 MHz","noisef":-92,"ccq":950}}"""
+        )
+        assertEquals("ath0", ubntSample.interfaceName)
+        assertFalse(ubntSample.interfaceName.contains("ether9"))
+
+        val requestedInfoDevs = mutableListOf<String>()
+        val openWrtTransport = object : LanHttpTransport {
+            override fun execute(request: LanHttpRequest): LanHttpResponse {
+                val body = request.body.orEmpty()
+                return when {
+                    body.contains("\"login\"") ->
+                        LanHttpResponse(200, emptyMap(), """{"jsonrpc":"2.0","id":1,"result":[0,{"ubus_rpc_session":"sid_w"}]}""")
+                    body.contains("\"devices\"") ->
+                        LanHttpResponse(200, emptyMap(), """{"jsonrpc":"2.0","id":2,"result":[0,{"devices":["phy0-ap0","ether9,bridge-LAN"]}]}""")
+                    body.contains("\"info\"") -> {
+                        requestedInfoDevs.add(body)
+                        LanHttpResponse(200, emptyMap(), """{"jsonrpc":"2.0","id":3,"result":[0,{"frequency":2462,"channel":11,"noise":-91,"htmode":"HT20"}]}""")
+                    }
+                    body.contains("\"assoclist\"") ->
+                        LanHttpResponse(200, emptyMap(), """{"jsonrpc":"2.0","id":4,"result":[0,{"results":[]}]}""")
+                    body.contains("\"destroy\"") ->
+                        LanHttpResponse(200, emptyMap(), """{"jsonrpc":"2.0","id":5,"result":[0]}""")
+                    else -> LanHttpResponse(404, emptyMap(), "")
+                }
+            }
+        }
+        val openWrtDevice = NetworkDevice(
+            id = "dev_owrt_wired",
+            name = "OpenWrt AP",
+            ipAddress = "192.168.10.44",
+            interfaceName = "ether9,bridge-LAN",
+            wirelessInterface = "",
+            deviceType = DeviceType.ACCESS_POINT,
+            vendor = DeviceVendorProtocol.OPENWRT_KASDA,
+            credentials = "root"
+        )
+        val openWrtResult = SafeLinkTelemetryCollector.collectForDevice(
+            device = openWrtDevice,
+            mainRouterClient = null,
+            devicePassword = "secret",
+            httpTransport = openWrtTransport
+        )
+        assertTrue(openWrtResult.isSuccess)
+        assertEquals("phy0-ap0", openWrtResult.getOrThrow().interfaceName)
+        assertTrue(requestedInfoDevs.single().contains("phy0-ap0"))
+        assertFalse(requestedInfoDevs.single().contains("ether9"))
+    }
 }
+

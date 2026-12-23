@@ -618,6 +618,33 @@ class WifiSpectrumUnitTest {
         assertTrue("Unsampled CH 11 must be flagged isUnsampled", ch11.isUnsampled)
         assertEquals("Cleanest SAMPLED channel CH 6 must win, never unsampled CH 11", 6, rec.recommendedChannel)
     }
+
+    @Test
+    fun testCred1_NoOscillationWhenSingleChannelNoiseFloorIsHigh() {
+        for (noiseDbm in listOf(-74, -70)) {
+            val onCh1 = ChannelRecommendationEngine.evaluateBand(
+                accessPoints = emptyList(),
+                band = WifiBand.BAND_2_4_GHZ,
+                currentChannel = 1,
+                remoteNoiseFloorDbm = noiseDbm,
+                remoteChannelUtilizationPercent = 25
+            )
+            assertEquals(EvaluationReadiness.READY_FULL_SCAN, onCh1.readiness)
+            assertEquals("Must stay on CH 1 at single-channel NF=$noiseDbm dBm", RecommendationAction.STAY_ON_CURRENT, onCh1.action)
+            assertEquals(1, onCh1.recommendedChannel)
+            val ch1Score = onCh1.allChannelScores.first { it.channel == 1 }
+            assertTrue("High noise floor $noiseDbm dBm must still lower star rating honestly (< 9)", ch1Score.starRating < 9)
+
+            val onCh11 = ChannelRecommendationEngine.evaluateBand(
+                accessPoints = emptyList(),
+                band = WifiBand.BAND_2_4_GHZ,
+                currentChannel = 11,
+                remoteNoiseFloorDbm = noiseDbm,
+                remoteChannelUtilizationPercent = 25
+            )
+            assertEquals(EvaluationReadiness.READY_FULL_SCAN, onCh11.readiness)
+            assertEquals("Must stay on CH 11 at single-channel NF=$noiseDbm dBm", RecommendationAction.STAY_ON_CURRENT, onCh11.action)
+            assertEquals(11, onCh11.recommendedChannel)
+        }
+    }
 }
-
-

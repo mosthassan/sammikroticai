@@ -204,13 +204,9 @@ object ChannelRecommendationEngine {
             measuredNoiseFloors.size >= 3 ->
                 RfMath.medianDbm(measuredNoiseFloors)?.toDouble() ?: thermalFloorDbm
             currentChannelNoiseFloorDbm != null && measuredNoiseFloors.size < 2 -> {
-                // CRED-1: Equal band baseline when only current-channel NF is available.
-                // If current NF > -78 dBm, anchor peers at -82 dBm so only confirmed non-Wi-Fi excess counts.
-                if (currentChannelNoiseFloorDbm > -78) {
-                    -82.0
-                } else {
-                    currentChannelNoiseFloorDbm.toDouble().coerceIn(-96.0, -78.0)
-                }
+                // CRED-1: Equal band baseline across all channels when only single-channel NF is available,
+                // eliminating artificial sinrGainDb oscillation (CH 1 <-> CH 11) even at NF >= -76 dBm.
+                currentChannelNoiseFloorDbm.toDouble().coerceIn(-98.0, -60.0)
             }
             else -> thermalFloorDbm
         }
@@ -726,12 +722,7 @@ object ChannelRecommendationEngine {
 
         // CRED-1: Fair ambient noise floor across band; never punish active channel against -95 dBm
         val thermalFloorDbm = RfMath.defaultThermalNoiseFloorDbm(widthMhz)
-        val effectiveFloorDbm: Double = when {
-            freqSample?.noiseFloorDbm != null -> freqSample.noiseFloorDbm.toDouble()
-            isCurrentChannel && currentChannelNoiseFloorDbm != null && currentChannelNoiseFloorDbm > -78 ->
-                currentChannelNoiseFloorDbm.toDouble()
-            else -> ambientBandFloorDbm
-        }
+        val effectiveFloorDbm: Double = freqSample?.noiseFloorDbm?.toDouble() ?: ambientBandFloorDbm
         val displayNoiseFloorDbm: Int? = freqSample?.noiseFloorDbm
             ?: if (isCurrentChannel) currentChannelNoiseFloorDbm else null
         val noiseFloorMw = RfMath.dbmToMw(effectiveFloorDbm)

@@ -149,12 +149,17 @@ func (s stubEntitlement) CheckOwnerSubscriptionOnly(context.Context, string) ent
 }
 
 type recordingWatchdogStore struct {
-	tokens []string
-	notifs []firestore.NotificationDoc
+	tokens        []string
+	deletedTokens []string
+	notifs        []firestore.NotificationDoc
 }
 
 func (r *recordingWatchdogStore) ListUserFCMTokens(context.Context, string) ([]string, error) {
 	return r.tokens, nil
+}
+func (r *recordingWatchdogStore) DeleteUserFCMToken(_ context.Context, _ string, tok string) error {
+	r.deletedTokens = append(r.deletedTokens, tok)
+	return nil
 }
 func (r *recordingWatchdogStore) WriteUserNotification(_ context.Context, _ string, doc firestore.NotificationDoc) error {
 	r.notifs = append(r.notifs, doc)
@@ -163,11 +168,12 @@ func (r *recordingWatchdogStore) WriteUserNotification(_ context.Context, _ stri
 
 type recordingPusher struct {
 	msgs []fcm.PushMessage
+	err  error
 }
 
 func (r *recordingPusher) Send(_ context.Context, msg fcm.PushMessage) error {
 	r.msgs = append(r.msgs, msg)
-	return nil
+	return r.err
 }
 
 func TestScheduler_SkipsWhenActiveWebSocketSessionOrNonProMax(t *testing.T) {
@@ -243,3 +249,111 @@ func TestROSReadOnlyCommandAllowlist(t *testing.T) {
 		t.Fatal("write command must be blocked")
 	}
 }
+
+func TestScheduler_DynamicProbePortAndFallback80To443(t *testing.T) {
+	cipher, _ := NewCredentialCipher(testMasterKeyB64(t))
+	stateFile := filepath.Join(t.TempDir(), "watchdog_ports.json")
+	var dialedPorts []int
+	dialFn := func(_ context.Context, _ registry.RouterRecord, _ string, port int, _ bool, _ string) (net.Conn, error) {
+		dialedPorts = append(dialedPorts, port)
+		if port == 80 {
+			return nil, net.ErrClosed
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	sched, err := NewScheduler(SchedulerDeps{
+		StateFile:        stateFile,
+		Cipher:           cipher,
+		Registry:         stubRouterLookup{rec: registry.RouterRecord{RouterID: "rtr_p", OwnerUID: "owner_p", TunnelIP: "100.96.0.12"}},
+		Entitlement:      stubEntitlement{dec: entitlement.Decision{Allowed: true, Tier: "ENTERPRISE"}},
+		WatchdogStore:    &recordingWatchdogStore{},
+		FCMPusher:        &recordingPusher{},
+		DialTarget:       dialFn,
+		HasActiveSession: func(string) bool { return false },
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	_, err = sched.Configure(ConfigureInput{
+		RouterID: "rtr_p",
+		OwnerUID: "owner_p",
+		Enabled:  true,
+		Targets: []WatchTarget{
+			{DeviceID: "mt_sec", DeviceName: "MT Sector", DeviceIP: "10.10.1.10", ProbePort: 8728},
+			{DeviceID: "ubnt_ac", DeviceName: "AC8 Sector", DeviceIP: "10.10.1.20", ProbePort: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	sched.RunOnce(context.Background())
+
+	saw8728 := false
+	saw443Fallback := false
+	for _, p := range dialedPorts {
+		if p == 8728 {
+			saw8728 = true
+		}
+		if p == 443 {
+			saw443Fallback = true
+		}
+	}
+	if !saw8728 {
+		t.Fatalf("expected configured port 8728 to be probed, got %v", dialedPorts)
+	}
+	if !saw443Fallback {
+		t.Fatalf("expected fallback from closed port 80 to 443, got %v", dialedPorts)
+	}
+}
+
+func TestScheduler_NotificationIDMatchesFirestoreAndCleansDeadFCMToken(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	store := &recordingWatchdogStore{tokens: []string{"dead_tok_404"}}
+	pusher := &recordingPusher{err: &fcm.SendError{StatusCode: 404, Body: `{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}`}}
+	sched, err := NewScheduler(SchedulerDeps{
+		StateFile:     filepath.Join(t.TempDir(), "watchdog_fcm.json"),
+		WatchdogStore: store,
+		FCMPusher:     pusher,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+
+	ts := int64(1_700_000_000_000)
+	for i := 0; i < 6; i++ {
+		sched.recordAndNotify(context.Background(), "owner_1", "rtr_1", TelemetrySample{
+			DeviceID:      "ap_fcm",
+			DeviceName:    "Sector East",
+			DeviceIP:      "10.10.1.30",
+			NoiseFloorDbm: intPtr(-95),
+			CCQPercent:    intPtr(96),
+			CapturedAtMs:  ts,
+		}, 20, 12)
+		ts += 180_000
+	}
+	for i := 0; i < 2; i++ {
+		sched.recordAndNotify(context.Background(), "owner_1", "rtr_1", TelemetrySample{
+			DeviceID:      "ap_fcm",
+			DeviceName:    "Sector East",
+			DeviceIP:      "10.10.1.30",
+			NoiseFloorDbm: intPtr(-78),
+			CCQPercent:    intPtr(42),
+			CapturedAtMs:  ts,
+		}, 25, 13)
+		ts += 180_000
+	}
+
+	if len(store.notifs) != 1 || len(pusher.msgs) != 1 {
+		t.Fatalf("expected 1 Firestore notif and 1 FCM push, got notifs=%d pushes=%d", len(store.notifs), len(pusher.msgs))
+	}
+	if pusher.msgs[0].NotificationID != store.notifs[0].ID {
+		t.Fatalf("FCM notificationId (%q) must match Firestore doc ID (%q)", pusher.msgs[0].NotificationID, store.notifs[0].ID)
+	}
+	if len(store.deletedTokens) != 1 || store.deletedTokens[0] != "dead_tok_404" {
+		t.Fatalf("expected dead 404 token to be deleted, got %v", store.deletedTokens)
+	}
+}
+

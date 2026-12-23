@@ -70,7 +70,7 @@ class SamMikrotikMessagingService : FirebaseMessagingService() {
             createdAtEpochMs = System.currentTimeMillis()
         )
 
-        LocalNotificationDispatcher.showNotification(applicationContext, appNotification)
+        NotificationRepository(applicationContext).recordAndDispatchIncomingPush(appNotification)
     }
 
     override fun onDestroy() {

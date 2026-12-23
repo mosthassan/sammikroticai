@@ -3,7 +3,9 @@ package com.example.domain.network
 import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.MikrotikApiClient
 import com.example.data.network.NetworkDevice
+import com.example.data.network.RouterConnectionProfile
 import com.example.data.network.RouterPingResult
+import com.example.data.network.remote.MikrotikClientFactory
 import com.example.data.wifi.WifiBand
 import com.example.data.wifi.remote.LanHttpRequest
 import com.example.data.wifi.remote.LanHttpTransport
@@ -11,10 +13,13 @@ import com.example.data.wifi.remote.OpenWrtUbusParser
 import com.example.data.wifi.remote.PrivateIpGuard
 import com.example.data.wifi.remote.PrivateLanHttpClient
 import com.example.data.wifi.remote.UbiquitiAirOsParser
+import com.example.domain.wifi.WirelessInterfaceSanitizer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -24,7 +29,7 @@ import kotlin.math.abs
  * - Enforces [PrivateIpGuard.isPrivateRfc1918Ipv4] before any LAN HTTP/API probe (SSRF protection).
  * - NEVER executes disruptive scan commands (`scan`, `frequency-usage`, `frequency-scan`,
  *   `spectral-scan`, `survey.json.cgi`, or `iwlist scanning`).
- * - Always closes Ubiquiti (`/logout.cgi`) and OpenWrt (`session.destroy`) sessions in `finally`.
+ * - Always closes Ubiquiti (`/logout.cgi` or `/api/logout`) and OpenWrt (`session.destroy`) sessions in `finally`.
  */
 object SafeLinkTelemetryCollector {
 
@@ -32,15 +37,18 @@ object SafeLinkTelemetryCollector {
      * Collects a passive [SafeLinkTelemetrySample] for a managed [device].
      *
      * @param mainRouterClient Authenticated client for the owner's main MikroTik router
-     *   (used for `/ping count=4` reachability/RTT/jitter and for reading radio metrics when
-     *   the target itself is the main router).
+     *   (used for `/ping count=4` reachability/RTT/jitter, passive SSH `mca-status` fallback for
+     *   isolated Ubiquiti subnets, and reading radio metrics when the target itself is the main router).
+     * @param mainRouterProfile Optional active main router profile enabling Cloud Relay tunneling
+     *   for behind-router MikroTik LAN sectors via [MikrotikClientFactory.createForLanDevice].
      */
     suspend fun collectForDevice(
         device: NetworkDevice,
         mainRouterClient: MikrotikApiClient?,
         devicePassword: String = "",
         isMainRouterTarget: Boolean = false,
-        httpTransport: LanHttpTransport = PrivateLanHttpClient
+        httpTransport: LanHttpTransport = PrivateLanHttpClient,
+        mainRouterProfile: RouterConnectionProfile? = null
     ): Result<SafeLinkTelemetrySample> = withContext(Dispatchers.IO) {
         val cleanIp = device.ipAddress.trim()
         if (!PrivateIpGuard.isPrivateRfc1918Ipv4(cleanIp)) {
@@ -48,6 +56,7 @@ object SafeLinkTelemetryCollector {
                 SecurityException("حارس التشويش يسمح بفحص العناوين المحلية الخاصة فقط: $cleanIp")
             )
         }
+        val cleanWirelessInterface = WirelessInterfaceSanitizer.pick(device.wirelessInterface).orEmpty()
 
         // 1. Collect lightweight 4-packet ICMP ping from main router (non-disruptive transport metrics)
         val pingResult: RouterPingResult? = if (!isMainRouterTarget && mainRouterClient != null) {
@@ -74,7 +83,7 @@ object SafeLinkTelemetryCollector {
                     deviceName = device.name,
                     deviceIp = cleanIp,
                     vendor = device.vendor,
-                    interfaceName = device.wirelessInterface.ifBlank { device.interfaceName },
+                    interfaceName = cleanWirelessInterface,
                     rttAvgMs = null,
                     rttJitterMs = null,
                     packetLossPercent = 100
@@ -88,6 +97,7 @@ object SafeLinkTelemetryCollector {
                 collectMikrotikPassive(
                     device = device,
                     mainRouterClient = mainRouterClient,
+                    mainRouterProfile = mainRouterProfile,
                     devicePassword = devicePassword,
                     isMainRouterTarget = isMainRouterTarget,
                     pingTargetIp = if (isMainRouterTarget) null else cleanIp
@@ -98,7 +108,8 @@ object SafeLinkTelemetryCollector {
                     collectUbiquitiPassive(
                         device = device,
                         password = devicePassword,
-                        httpTransport = httpTransport
+                        httpTransport = httpTransport,
+                        mainRouterClient = mainRouterClient
                     )
                 } else {
                     null
@@ -123,7 +134,7 @@ object SafeLinkTelemetryCollector {
             deviceName = device.name,
             deviceIp = cleanIp,
             vendor = device.vendor,
-            interfaceName = device.wirelessInterface.ifBlank { device.interfaceName }
+            interfaceName = cleanWirelessInterface
         )).copy(
             rttAvgMs = radioSample?.rttAvgMs ?: pingAvgMs,
             rttJitterMs = radioSample?.rttJitterMs ?: pingJitterMs,
@@ -136,16 +147,30 @@ object SafeLinkTelemetryCollector {
     private suspend fun collectMikrotikPassive(
         device: NetworkDevice,
         mainRouterClient: MikrotikApiClient?,
+        mainRouterProfile: RouterConnectionProfile?,
         devicePassword: String,
         isMainRouterTarget: Boolean,
         pingTargetIp: String?
     ): SafeLinkTelemetrySample? {
+        val cleanIp = device.ipAddress.trim()
+        val apiPort = device.managementPort.takeIf { it in 1..65535 } ?: 8728
+        val httpPort = device.webManagementPort.takeIf { it in 1..65535 } ?: 80
+        val username = device.credentials.trim().ifBlank { "admin" }
         val client = when {
             isMainRouterTarget && mainRouterClient != null -> mainRouterClient
+            devicePassword.isNotBlank() && mainRouterProfile != null -> MikrotikClientFactory.createForLanDevice(
+                deviceIp = cleanIp,
+                apiPort = apiPort,
+                httpPort = httpPort,
+                username = username,
+                password = devicePassword,
+                mainRouterProfile = mainRouterProfile
+            )
             devicePassword.isNotBlank() -> MikrotikApiClient(
-                host = device.ipAddress.trim(),
-                apiPort = device.managementPort.takeIf { it in 1..65535 } ?: 8728,
-                username = device.credentials.trim().ifBlank { "admin" },
+                host = cleanIp,
+                apiPort = apiPort,
+                httpPort = httpPort,
+                username = username,
                 password = devicePassword
             )
             else -> return null
@@ -153,20 +178,24 @@ object SafeLinkTelemetryCollector {
         return client.fetchPassiveLinkQualitySample(
             deviceId = device.id,
             deviceName = device.name,
-            deviceIp = device.ipAddress.trim(),
-            preferredInterface = device.wirelessInterface.ifBlank { device.interfaceName },
+            deviceIp = cleanIp,
+            preferredInterface = WirelessInterfaceSanitizer.pick(device.wirelessInterface).orEmpty(),
             pingTargetIp = pingTargetIp
         ).getOrNull()
     }
 
     /**
-     * Strictly passive Ubiquiti airOS telemetry: ONLY `/login.cgi`, `/status.cgi`, and `/logout.cgi`.
-     * NEVER calls `/survey.json.cgi`!
+     * Strictly passive Ubiquiti airOS telemetry:
+     * 1. Direct HTTP/HTTPS supporting both airOS 6 (`/login.cgi` -> `/status.cgi` -> `/logout.cgi`)
+     *    and airOS 8 AC (`/api/auth` -> `/status.cgi` -> `/api/logout`), NEVER calling `/survey.json.cgi`.
+     * 2. Passive SSH fallback (`mca-status` only, NEVER `iwlist scan`) via [mainRouterClient] when
+     *    direct HTTP/HTTPS fails (e.g., isolated management subnet behind MikroTik).
      */
-    internal fun collectUbiquitiPassive(
+    internal suspend fun collectUbiquitiPassive(
         device: NetworkDevice,
         password: String,
-        httpTransport: LanHttpTransport
+        httpTransport: LanHttpTransport,
+        mainRouterClient: MikrotikApiClient? = null
     ): SafeLinkTelemetrySample? {
         val host = device.ipAddress.trim()
         if (!PrivateIpGuard.isPrivateRfc1918Ipv4(host)) return null
@@ -174,9 +203,78 @@ object SafeLinkTelemetryCollector {
         val useHttps = port == 443 || port == 8443
         val username = device.credentials.trim().ifBlank { "ubnt" }
 
-        var cookieHeader: String? = null
-        return runCatching {
-            val formBody = "username=${URLEncoder.encode(username, "UTF-8")}&password=${URLEncoder.encode(password, "UTF-8")}"
+        val directSample = collectUbiquitiPassiveDirectWeb(
+            device = device,
+            host = host,
+            port = port,
+            useHttps = useHttps,
+            username = username,
+            password = password,
+            httpTransport = httpTransport
+        )
+        if (directSample != null) return directSample
+
+        if (mainRouterClient != null) {
+            val sshPort = PrivateIpGuard.requireValidPort(device.managementPort, 22)
+            val mcaResult = runCatching {
+                mainRouterClient.executeSshExecOnRouter(
+                    targetHost = host,
+                    targetPort = sshPort,
+                    targetUser = username,
+                    targetPassword = password,
+                    command = "mca-status"
+                )
+            }
+            val sshErr = mcaResult.exceptionOrNull()
+            if (sshErr is CancellationException) throw sshErr
+            val mcaOut = mcaResult.getOrNull()?.getOrNull()
+            if (!mcaOut.isNullOrBlank()) {
+                return parseUbiquitiMcaStatus(device, mcaOut)
+            }
+        }
+        return null
+    }
+
+    private fun collectUbiquitiPassiveDirectWeb(
+        device: NetworkDevice,
+        host: String,
+        port: Int,
+        useHttps: Boolean,
+        username: String,
+        password: String,
+        httpTransport: LanHttpTransport
+    ): SafeLinkTelemetrySample? {
+        val cookies = LinkedHashMap<String, String>()
+        var isAirOs8 = false
+
+        fun cookieHeader(): Map<String, String> {
+            if (cookies.isEmpty()) return emptyMap()
+            return mapOf("Cookie" to cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
+        }
+
+        return try {
+            // Step 1: Acquire initial session cookie (GET /login.cgi)
+            val initResp = runCatching {
+                httpTransport.execute(
+                    LanHttpRequest(
+                        host = host,
+                        port = port,
+                        useHttps = useHttps,
+                        method = "GET",
+                        path = "/login.cgi",
+                        connectTimeoutMs = 4_000,
+                        readTimeoutMs = 5_000
+                    )
+                )
+            }.getOrNull()
+            if (initResp != null) {
+                cookies.putAll(initResp.extractCookies())
+            }
+
+            // Step 2: Authenticate via airOS 6 (/login.cgi)
+            val formBody = "username=${URLEncoder.encode(username, "UTF-8")}" +
+                "&password=${URLEncoder.encode(password, "UTF-8")}" +
+                "&uri=/status.cgi"
             val loginResp = httpTransport.execute(
                 LanHttpRequest(
                     host = host,
@@ -184,19 +282,44 @@ object SafeLinkTelemetryCollector {
                     useHttps = useHttps,
                     method = "POST",
                     path = "/login.cgi",
-                    headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+                    headers = cookieHeader() + mapOf(
+                        "Content-Type" to "application/x-www-form-urlencoded",
+                        "Accept" to "application/json, text/html"
+                    ),
                     body = formBody,
                     connectTimeoutMs = 4_000,
                     readTimeoutMs = 5_000
                 )
             )
-            val setCookies = loginResp.headers.entries
-                .firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
-                ?.value.orEmpty()
-            cookieHeader = setCookies.mapNotNull { it.substringBefore(";").trim().takeIf(String::isNotEmpty) }
-                .joinToString("; ")
-                .takeIf { it.isNotBlank() }
+            cookies.putAll(loginResp.extractCookies())
 
+            // Step 3: Automatic fallback to airOS 8 JSON auth endpoint (/api/auth)
+            if (loginResp.statusCode == 404 || cookies.isEmpty()) {
+                val authResp = runCatching {
+                    httpTransport.execute(
+                        LanHttpRequest(
+                            host = host,
+                            port = port,
+                            useHttps = useHttps,
+                            method = "POST",
+                            path = "/api/auth",
+                            headers = cookieHeader() + mapOf(
+                                "Content-Type" to "application/x-www-form-urlencoded",
+                                "Accept" to "application/json"
+                            ),
+                            body = "username=${URLEncoder.encode(username, "UTF-8")}&password=${URLEncoder.encode(password, "UTF-8")}",
+                            connectTimeoutMs = 4_000,
+                            readTimeoutMs = 5_000
+                        )
+                    )
+                }.getOrNull()
+                if (authResp != null && authResp.statusCode in 200..299) {
+                    cookies.putAll(authResp.extractCookies())
+                    isAirOs8 = true
+                }
+            }
+
+            // Step 4: Strictly passive GET /status.cgi ONLY (NEVER /survey.json.cgi)
             val statusResp = httpTransport.execute(
                 LanHttpRequest(
                     host = host,
@@ -204,31 +327,78 @@ object SafeLinkTelemetryCollector {
                     useHttps = useHttps,
                     method = "GET",
                     path = "/status.cgi",
-                    headers = cookieHeader?.let { mapOf("Cookie" to it) } ?: emptyMap(),
+                    headers = cookieHeader() + mapOf("Accept" to "application/json"),
                     connectTimeoutMs = 4_000,
                     readTimeoutMs = 5_000
                 )
             )
-            if (statusResp.statusCode !in 200..299 || statusResp.body.isBlank()) return@runCatching null
-            parseUbiquitiPassiveStatus(device, statusResp.body)
-        }.also {
-            if (!cookieHeader.isNullOrBlank()) {
+            if (statusResp.statusCode !in 200..299 || !statusResp.body.trim().startsWith("{")) {
+                null
+            } else {
+                parseUbiquitiPassiveStatus(device, statusResp.body)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (cookies.isNotEmpty() || isAirOs8) {
                 runCatching {
                     httpTransport.execute(
                         LanHttpRequest(
                             host = host,
                             port = port,
                             useHttps = useHttps,
-                            method = "GET",
-                            path = "/logout.cgi",
-                            headers = mapOf("Cookie" to cookieHeader!!),
+                            method = if (isAirOs8) "POST" else "GET",
+                            path = if (isAirOs8) "/api/logout" else "/logout.cgi",
+                            headers = cookieHeader(),
                             connectTimeoutMs = 2_000,
                             readTimeoutMs = 2_000
                         )
                     )
                 }
             }
-        }.getOrNull()
+            cookies.clear()
+        }
+    }
+
+    internal fun parseUbiquitiMcaStatus(
+        device: NetworkDevice,
+        mcaStatusRaw: String
+    ): SafeLinkTelemetrySample {
+        val fallbackIface = WirelessInterfaceSanitizer.pick(device.wirelessInterface) ?: "ath0"
+        val parsed = UbiquitiAirOsParser.parseMcaStatusOutput(
+            rawText = mcaStatusRaw,
+            fallbackInterface = fallbackIface
+        )
+        val kv = LinkedHashMap<String, String>()
+        mcaStatusRaw.lineSequence().forEach { line ->
+            val eq = line.indexOf('=')
+            if (eq > 0) {
+                kv[line.substring(0, eq).trim().lowercase(Locale.ROOT)] = line.substring(eq + 1).trim()
+            }
+        }
+        val signalDbm = kv["signal"]?.toIntOrNull()?.takeIf { it in -110..-15 }
+        val airmaxQuality = (kv["wlanpollingquality"] ?: kv["airmaxquality"])?.toIntOrNull()?.takeIf { it in 0..100 }
+        val airmaxCapacity = (kv["wlanpollingcapacity"] ?: kv["airmaxcapacity"])?.toIntOrNull()?.takeIf { it in 0..100 }
+
+        return SafeLinkTelemetrySample(
+            deviceId = device.id,
+            deviceName = device.name,
+            deviceIp = device.ipAddress.trim(),
+            vendor = DeviceVendorProtocol.UBIQUITI_AIROS,
+            interfaceName = parsed.interfaceName,
+            band = parsed.band,
+            channel = parsed.channel,
+            frequencyMhz = parsed.frequencyMhz,
+            noiseFloorDbm = parsed.noiseFloorDbm,
+            txCcqPercent = parsed.ccqPercent,
+            avgStationSignalDbm = signalDbm,
+            airmaxQualityPercent = airmaxQuality,
+            airmaxCapacityPercent = airmaxCapacity,
+            connectedClientsCount = parsed.connectedClientsCount,
+            capturedAtEpochMs = System.currentTimeMillis()
+        )
     }
 
     internal fun parseUbiquitiPassiveStatus(
@@ -237,7 +407,7 @@ object SafeLinkTelemetryCollector {
     ): SafeLinkTelemetrySample {
         val parsed = UbiquitiAirOsParser.parseStatusCgiJson(
             rawJson = statusJsonRaw,
-            fallbackInterface = device.interfaceName.ifBlank { "ath0" }
+            fallbackInterface = WirelessInterfaceSanitizer.pick(device.wirelessInterface) ?: "ath0"
         )
         val root = runCatching { JSONObject(statusJsonRaw) }.getOrNull()
         val wireless = root?.optJSONObject("wireless") ?: root
@@ -310,8 +480,9 @@ object SafeLinkTelemetryCollector {
 
             val devicesRaw = postUbusRaw(OpenWrtUbusParser.buildDevicesRequest(sessionId!!))
             val deviceNames = devicesRaw?.let { OpenWrtUbusParser.parseDevicesList(it) }.orEmpty()
+            val preferredWireless = WirelessInterfaceSanitizer.pick(device.wirelessInterface)
             val chosenDev = deviceNames.firstOrNull {
-                device.interfaceName.isNotBlank() && it.equals(device.interfaceName.trim(), ignoreCase = true)
+                !preferredWireless.isNullOrBlank() && it.equals(preferredWireless, ignoreCase = true)
             } ?: deviceNames.firstOrNull() ?: return@runCatching null
 
             val infoRaw = postUbusRaw(OpenWrtUbusParser.buildInfoRequest(sessionId!!, chosenDev))

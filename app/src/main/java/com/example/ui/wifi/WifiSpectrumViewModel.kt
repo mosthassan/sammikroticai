@@ -412,12 +412,29 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
         val clean = referenceId.trim()
         if (clean.isBlank()) return false
         val targets = buildRemoteTargets()
+        var matchedCloudInterface: String? = null
         val match = targets.firstOrNull { target ->
-            target.sourceDevice?.id == clean ||
+            val directMatch = target.sourceDevice?.id == clean ||
                 target.id == clean ||
                 target.id == "device_$clean" ||
+                target.id == "dev_$clean" ||
                 target.ipAddress.trim().equals(clean, ignoreCase = true) ||
                 target.sourceDevice?.ipAddress?.trim()?.equals(clean, ignoreCase = true) == true
+            if (directMatch) return@firstOrNull true
+
+            val cloudId = target.sourceRouterProfile?.cloudRouterId?.trim().orEmpty()
+            if (cloudId.isNotEmpty()) {
+                if (clean.equals(cloudId, ignoreCase = true)) {
+                    return@firstOrNull true
+                }
+                val prefix = "${cloudId}_"
+                if (clean.startsWith(prefix, ignoreCase = true)) {
+                    val suffix = clean.substring(prefix.length)
+                    matchedCloudInterface = com.example.domain.wifi.WirelessInterfaceSanitizer.pick(suffix)
+                    return@firstOrNull true
+                }
+            }
+            false
         } ?: return false
 
         _selectedTargetId.value = match.id
@@ -425,6 +442,7 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
             setScanSource(SpectrumScanSource.REMOTE_DEVICE)
         }
         selectRemoteTarget(match)
+        matchedCloudInterface?.let { selectRemoteInterface(it) }
         return true
     }
 
@@ -1693,7 +1711,8 @@ class WifiSpectrumViewModel(application: Application) : AndroidViewModel(applica
                     mainRouterClient = mainClient,
                     devicePassword = device.password,
                     isMainRouterTarget = isMainRouter,
-                    httpTransport = transport
+                    httpTransport = transport,
+                    mainRouterProfile = mainProfile
                 ).getOrNull() ?: continue
 
                 val baseline = com.example.domain.network.RfDegradationWatchdog.getBaseline(app, device.id)

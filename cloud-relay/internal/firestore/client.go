@@ -327,6 +327,7 @@ type NotificationDoc struct {
 // lookups, kept separate from Store so existing gateway/entitlement test mocks remain unchanged.
 type WatchdogStore interface {
 	ListUserFCMTokens(ctx context.Context, uid string) ([]string, error)
+	DeleteUserFCMToken(ctx context.Context, uid, token string) error
 	WriteUserNotification(ctx context.Context, uid string, doc NotificationDoc) error
 }
 
@@ -370,6 +371,61 @@ func (c *Client) ListUserFCMTokens(ctx context.Context, uid string) ([]string, e
 		tokens = append(tokens, tok)
 	}
 	return tokens, nil
+}
+
+func (c *Client) DeleteUserFCMToken(ctx context.Context, uid, token string) error {
+	cleanUID := strings.TrimSpace(uid)
+	cleanToken := strings.TrimSpace(token)
+	if cleanUID == "" || cleanToken == "" {
+		return nil
+	}
+	listURL := c.docURL("users/"+url.PathEscape(cleanUID)+"/fcmTokens") + "?pageSize=50"
+	status, body, err := c.doAuthedRequest(ctx, http.MethodGet, listURL, nil)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound {
+		return nil
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("firestore DeleteUserFCMToken list status %d: %s", status, string(body))
+	}
+
+	var parsed struct {
+		Documents []struct {
+			Name   string             `json:"name"`
+			Fields map[string]fsValue `json:"fields"`
+		} `json:"documents"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return err
+	}
+
+	var firstErr error
+	for _, doc := range parsed.Documents {
+		if strings.TrimSpace(readString(doc.Fields["token"])) != cleanToken {
+			continue
+		}
+		slash := strings.LastIndex(doc.Name, "/")
+		if slash < 0 || slash+1 >= len(doc.Name) {
+			continue
+		}
+		docID := doc.Name[slash+1:]
+		delURL := c.docURL("users/" + url.PathEscape(cleanUID) + "/fcmTokens/" + url.PathEscape(docID))
+		delStatus, delBody, delErr := c.doAuthedRequest(ctx, http.MethodDelete, delURL, nil)
+		if delErr != nil {
+			if firstErr == nil {
+				firstErr = delErr
+			}
+			continue
+		}
+		if delStatus != http.StatusNotFound && (delStatus < 200 || delStatus >= 300) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("firestore DeleteUserFCMToken status %d: %s", delStatus, string(delBody))
+			}
+		}
+	}
+	return firstErr
 }
 
 func (c *Client) WriteUserNotification(ctx context.Context, uid string, doc NotificationDoc) error {

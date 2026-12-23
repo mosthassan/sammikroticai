@@ -38,6 +38,7 @@ class NotificationRepository(private val context: Context) {
         private const val KEY_PENDING_FCM_TOKEN = "pending_fcm_token"
         private const val KEY_LOW_STOCK_SENT_PREFIX = "low_stock_alert_"
         const val DEFAULT_LOW_STOCK_THRESHOLD = 15
+        private val trayDispatchLock = Any()
 
         /**
          * Strictly resolves the exclusive recipient UID for POS orders and complaints:
@@ -149,20 +150,48 @@ class NotificationRepository(private val context: Context) {
         return prefs.getStringSet(KEY_DISPATCHED_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
     }
 
-    private fun markDispatchedToTray(id: String) {
+    private fun markDispatchedToTrayLocked(id: String) {
         val current = getDispatchedIds()
         current.add(id)
         val trimmed = if (current.size > 300) current.toList().takeLast(200).toSet() else current
-        prefs.edit().putStringSet(KEY_DISPATCHED_IDS, trimmed).apply()
+        prefs.edit().putStringSet(KEY_DISPATCHED_IDS, trimmed).commit()
     }
 
     private fun dispatchIfNewUnread(notification: AppNotification) {
         if (notification.isRead) return
-        val dispatched = getDispatchedIds()
-        if (notification.id !in dispatched) {
-            LocalNotificationDispatcher.showNotification(appContext, notification)
-            markDispatchedToTray(notification.id)
+        val shouldShow = synchronized(trayDispatchLock) {
+            val dispatched = getDispatchedIds()
+            if (notification.id in dispatched) {
+                false
+            } else {
+                markDispatchedToTrayLocked(notification.id)
+                true
+            }
         }
+        if (shouldShow) {
+            LocalNotificationDispatcher.showNotification(appContext, notification)
+        }
+    }
+
+    /**
+     * Records an incoming FCM push notification into local cache (if absent) and dispatches it
+     * through the shared `dispatched_tray_ids` deduplication lock so a foreground Firestore
+     * SnapshotListener observing the same `notification.id` never emits a duplicate system tray alert.
+     */
+    fun recordAndDispatchIncomingPush(notification: AppNotification) {
+        val normalized = notification.copy(
+            id = notification.id.ifBlank { UUID.randomUUID().toString() },
+            createdAtEpochMs = if (notification.createdAtEpochMs > 0L) {
+                notification.createdAtEpochMs
+            } else {
+                System.currentTimeMillis()
+            }
+        )
+        val existing = loadCachedNotifications()
+        if (existing.none { it.id == normalized.id }) {
+            saveCachedNotifications(listOf(normalized) + existing)
+        }
+        dispatchIfNewUnread(normalized)
     }
 
     fun cachePendingFcmToken(token: String) {

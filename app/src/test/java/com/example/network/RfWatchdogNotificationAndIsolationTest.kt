@@ -166,4 +166,33 @@ class RfWatchdogNotificationAndIsolationTest {
         assertEquals(NotificationChannels.CHANNEL_NETWORK_OUTAGES, roundTripped.resolvedChannelId())
         assertEquals("dev_x", roundTripped.referenceId)
     }
+
+    @Test
+    fun `recordAndDispatchIncomingPush deduplicates same cloud notificationId across FCM and Firestore`() = runTest {
+        val repo1 = NotificationRepository(context)
+        val repo2 = NotificationRepository(context)
+        val cloudNotif = AppNotification(
+            id = "cloud_rf_rtr1_wlan1_1700010000000",
+            recipientUid = "owner_1",
+            senderUid = "cloud_watchdog",
+            title = "تشويش حاد على البرج الرئيسي",
+            body = "انخفضت جودة الرابط إلى 45/100",
+            type = NotificationType.DEVICE_RF_DEGRADATION.name,
+            deepLinkTarget = NotificationChannels.DEEP_LINK_SPECTRUM_DEVICE,
+            referenceId = "rtr1_wlan1"
+        )
+
+        repo1.recordAndDispatchIncomingPush(cloudNotif)
+        // Second call (e.g. concurrent Firestore SnapshotListener or duplicate FCM delivery) must NOT duplicate cache entry
+        repo2.recordAndDispatchIncomingPush(cloudNotif)
+
+        val cached = repo1.notifications.value.filter { it.id == cloudNotif.id }
+        assertEquals("Expected single cached notification entry for shared notificationId", 1, cached.size)
+        val dispatched = context
+            .getSharedPreferences("sammikrotik_notifications_prefs", Context.MODE_PRIVATE)
+            .getStringSet("dispatched_tray_ids", emptySet())
+            .orEmpty()
+        assertTrue("Expected cloud notificationId in dispatched_tray_ids", cloudNotif.id in dispatched)
+    }
 }
+

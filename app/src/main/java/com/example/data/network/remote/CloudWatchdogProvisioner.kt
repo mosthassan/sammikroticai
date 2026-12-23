@@ -3,12 +3,14 @@ package com.example.data.network.remote
 import android.content.Context
 import androidx.annotation.Keep
 import com.example.data.network.DeviceType
+import com.example.data.network.DeviceVendorProtocol
 import com.example.data.network.MikrotikApiClient
 import com.example.data.network.NetworkDevice
 import com.example.data.network.RouterConnectionProfile
 import com.example.data.wifi.remote.PrivateIpGuard
 import com.example.data.wifi.remote.RemoteSecretSanitizer
 import com.example.domain.network.RfDegradationWatchdog
+import com.example.domain.wifi.WirelessInterfaceSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,7 +29,8 @@ data class CloudWatchdogTargetPayload(
     val deviceId: String,
     val deviceName: String,
     val deviceIp: String,
-    val interfaceName: String = ""
+    val interfaceName: String = "",
+    val probePort: Int = 80
 )
 
 sealed class CloudWatchdogConfigResult {
@@ -117,11 +120,23 @@ object CloudWatchdogProvisioner {
             .filter { it.deviceType in WATCHABLE_RF_TYPES && PrivateIpGuard.isPrivateRfc1918Ipv4(it.ipAddress) }
             .take(32)
             .map { dev ->
+                val resolvedProbePort = when (dev.vendor) {
+                    DeviceVendorProtocol.MIKROTIK_ROUTEROS ->
+                        dev.managementPort.takeIf { it in 1..65535 } ?: 8728
+                    DeviceVendorProtocol.UBIQUITI_AIROS,
+                    DeviceVendorProtocol.OPENWRT_KASDA ->
+                        dev.webManagementPort.takeIf { it in 1..65535 } ?: 80
+                    else ->
+                        dev.webManagementPort.takeIf { it in 1..65535 }
+                            ?: dev.managementPort.takeIf { it in 1..65535 }
+                            ?: 80
+                }
                 CloudWatchdogTargetPayload(
                     deviceId = dev.id,
                     deviceName = dev.name.ifBlank { dev.ipAddress },
                     deviceIp = dev.ipAddress.trim(),
-                    interfaceName = dev.wirelessInterface.ifBlank { dev.interfaceName }.trim()
+                    interfaceName = WirelessInterfaceSanitizer.pick(dev.wirelessInterface).orEmpty(),
+                    probePort = resolvedProbePort
                 )
             }
 
@@ -138,6 +153,7 @@ object CloudWatchdogProvisioner {
                         put("deviceId", t.deviceId)
                         put("deviceName", t.deviceName)
                         put("deviceIp", t.deviceIp)
+                        put("probePort", t.probePort)
                         if (t.interfaceName.isNotBlank()) {
                             put("interfaceName", t.interfaceName)
                         }

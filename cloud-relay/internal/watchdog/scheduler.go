@@ -45,6 +45,7 @@ type WatchTarget struct {
 	DeviceName    string `json:"deviceName"`
 	DeviceIP      string `json:"deviceIp"`
 	InterfaceName string `json:"interfaceName,omitempty"`
+	ProbePort     int    `json:"probePort,omitempty"`
 }
 
 type RouterWatchConfig struct {
@@ -165,8 +166,16 @@ func (s *Scheduler) Configure(in ConfigureInput) (RouterWatchConfig, error) {
 		if ip == "" {
 			continue
 		}
+		probePort := t.ProbePort
+		if probePort < 0 || probePort > 65535 {
+			probePort = 0
+		}
+		validatePort := probePort
+		if validatePort == 0 {
+			validatePort = 80
+		}
 		// Enforce RFC1918 LAN target safety via tunnel.ValidateTarget.
-		if _, _, err := tunnel.ValidateTarget(ip, 80); err != nil {
+		if _, _, err := tunnel.ValidateTarget(ip, validatePort); err != nil {
 			continue
 		}
 		if _, dup := seenIPs[ip]; dup {
@@ -182,6 +191,7 @@ func (s *Scheduler) Configure(in ConfigureInput) (RouterWatchConfig, error) {
 			DeviceName:    strings.TrimSpace(t.DeviceName),
 			DeviceIP:      ip,
 			InterfaceName: strings.TrimSpace(t.InterfaceName),
+			ProbePort:     probePort,
 		})
 		if len(cleanTargets) >= 32 {
 			break
@@ -374,7 +384,7 @@ func (s *Scheduler) checkRouter(ctx context.Context, cfg RouterWatchConfig) {
 		if s.deps.HasActiveSession != nil && s.deps.HasActiveSession(cfg.RouterID) {
 			return
 		}
-		rtt, jitter, lossPct, ok := s.probeTargetTCP(ctx, rec, target.DeviceIP)
+		rtt, jitter, lossPct, ok := s.probeTargetTCP(ctx, rec, target.DeviceIP, target.ProbePort)
 		if !ok {
 			continue
 		}
@@ -391,9 +401,19 @@ func (s *Scheduler) checkRouter(ctx context.Context, cfg RouterWatchConfig) {
 	}
 }
 
-func (s *Scheduler) probeTargetTCP(ctx context.Context, rec registry.RouterRecord, targetIP string) (int, int, int, bool) {
+func (s *Scheduler) probeTargetTCP(ctx context.Context, rec registry.RouterRecord, targetIP string, configuredPort int) (int, int, int, bool) {
+	if configuredPort > 0 && configuredPort <= 65535 {
+		return s.probeSinglePortTCP(ctx, rec, targetIP, configuredPort)
+	}
+	// Default fallback order when ProbePort is omitted: HTTP (80), then HTTPS (443).
+	if rtt, jitter, lossPct, ok := s.probeSinglePortTCP(ctx, rec, targetIP, 80); ok {
+		return rtt, jitter, lossPct, true
+	}
+	return s.probeSinglePortTCP(ctx, rec, targetIP, 443)
+}
+
+func (s *Scheduler) probeSinglePortTCP(ctx context.Context, rec registry.RouterRecord, targetIP string, probePort int) (int, int, int, bool) {
 	const attempts = 4
-	probePort := 80
 	var samples []float64
 	var failures int
 
@@ -501,6 +521,7 @@ func (s *Scheduler) recordAndNotify(
 		}
 		for _, tok := range tokens {
 			if pushErr := s.deps.FCMPusher.Send(ctx, fcm.PushMessage{
+				NotificationID: notifID,
 				Token:          tok,
 				Type:           notifType,
 				Title:          outcome.NotificationTitle,
@@ -510,6 +531,11 @@ func (s *Scheduler) recordAndNotify(
 				ChannelID:      fcm.ChannelNetworkOutages,
 			}); pushErr != nil {
 				s.deps.Logger.Printf("warn: watchdog FCM push(%s): %v", ownerUID, pushErr)
+				if fcm.IsUnregisteredTokenError(pushErr) {
+					if delErr := s.deps.WatchdogStore.DeleteUserFCMToken(ctx, ownerUID, tok); delErr != nil {
+						s.deps.Logger.Printf("warn: watchdog DeleteUserFCMToken(%s): %v", ownerUID, delErr)
+					}
+				}
 			}
 		}
 	}

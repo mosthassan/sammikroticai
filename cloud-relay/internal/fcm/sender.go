@@ -25,6 +25,7 @@ type AccessTokenProvider interface {
 }
 
 type PushMessage struct {
+	NotificationID string
 	Token          string
 	Type           string // DEVICE_RF_DEGRADATION | DEVICE_RF_RECOVERED
 	Title          string
@@ -32,6 +33,38 @@ type PushMessage struct {
 	DeepLinkTarget string
 	ReferenceID    string
 	ChannelID      string
+}
+
+type SendError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *SendError) Error() string {
+	return fmt.Sprintf("fcm send status %d: %s", e.StatusCode, strings.TrimSpace(e.Body))
+}
+
+// IsUnregisteredTokenError reports whether an FCM HTTP v1 error indicates a dead/unregistered
+// device registration token that should be deleted from Firestore.
+func IsUnregisteredTokenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *SendError
+	if errors.As(err, &se) {
+		if se.StatusCode == http.StatusNotFound {
+			return true
+		}
+		upper := strings.ToUpper(se.Body)
+		if strings.Contains(upper, "UNREGISTERED") {
+			return true
+		}
+		if se.StatusCode == http.StatusBadRequest && strings.Contains(upper, "INVALID_ARGUMENT") && strings.Contains(upper, "REGISTRATION TOKEN") {
+			return true
+		}
+	}
+	upperErr := strings.ToUpper(err.Error())
+	return strings.Contains(upperErr, "STATUS 404") || strings.Contains(upperErr, "UNREGISTERED")
 }
 
 type Pusher interface {
@@ -97,17 +130,22 @@ func (s *Sender) Send(ctx context.Context, msg PushMessage) error {
 	// Send both `data` (parsed by SamMikrotikMessagingService in foreground & background)
 	// and `android.notification` (guaranteed system tray delivery with exact channel_id
 	// even if the Android app process is killed).
+	dataPayload := map[string]string{
+		"type":           notifType,
+		"title":          msg.Title,
+		"body":           msg.Body,
+		"deepLinkTarget": deepLink,
+		"referenceId":    msg.ReferenceID,
+		"channelId":      channelID,
+	}
+	if notifID := strings.TrimSpace(msg.NotificationID); notifID != "" {
+		dataPayload["notificationId"] = notifID
+	}
+
 	payload := map[string]any{
 		"message": map[string]any{
 			"token": cleanToken,
-			"data": map[string]string{
-				"type":           notifType,
-				"title":          msg.Title,
-				"body":           msg.Body,
-				"deepLinkTarget": deepLink,
-				"referenceId":    msg.ReferenceID,
-				"channelId":      channelID,
-			},
+			"data":  dataPayload,
 			"android": map[string]any{
 				"priority": "HIGH",
 				"notification": map[string]any{
@@ -140,7 +178,10 @@ func (s *Sender) Send(ctx context.Context, msg PushMessage) error {
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("fcm send status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return &SendError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(respBody)),
+		}
 	}
 	return nil
 }

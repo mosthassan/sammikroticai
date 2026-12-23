@@ -37,6 +37,7 @@ func TestSender_SendsNetworkOutagesChannelAndSpectrumDeepLink(t *testing.T) {
 	sender.baseURL = srv.URL
 
 	err := sender.Send(context.Background(), PushMessage{
+		NotificationID: "cloud_rf_dev_ap_north_1700000000000",
 		Token:          "fcm-device-token-1",
 		Type:           "DEVICE_RF_DEGRADATION",
 		Title:          "تشويش حاد على Sector North",
@@ -64,6 +65,9 @@ func TestSender_SendsNetworkOutagesChannelAndSpectrumDeepLink(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing data payload: %#v", msgMap)
 	}
+	if dataMap["notificationId"] != "cloud_rf_dev_ap_north_1700000000000" {
+		t.Fatalf("expected notificationId to match, got %v", dataMap["notificationId"])
+	}
 	if dataMap["channelId"] != ChannelNetworkOutages {
 		t.Fatalf("expected channelId=%s, got %v", ChannelNetworkOutages, dataMap["channelId"])
 	}
@@ -80,3 +84,19 @@ func TestSender_SendsNetworkOutagesChannelAndSpectrumDeepLink(t *testing.T) {
 		t.Fatalf("expected android.notification.channel_id=%s, got %v", ChannelNetworkOutages, notifMap["channel_id"])
 	}
 }
+
+func TestIsUnregisteredTokenError(t *testing.T) {
+	if !IsUnregisteredTokenError(&SendError{StatusCode: http.StatusNotFound, Body: `{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}`}) {
+		t.Fatal("expected 404 UNREGISTERED to be detected as unregistered token error")
+	}
+	if !IsUnregisteredTokenError(&SendError{StatusCode: http.StatusBadRequest, Body: `{"error":{"status":"INVALID_ARGUMENT","message":"The registration token is not a valid FCM registration token"}}`}) {
+		t.Fatal("expected invalid registration token error to be detected")
+	}
+	if IsUnregisteredTokenError(&SendError{StatusCode: http.StatusInternalServerError, Body: `{"error":{"status":"INTERNAL"}}`}) {
+		t.Fatal("expected 500 internal error NOT to delete token")
+	}
+	if IsUnregisteredTokenError(nil) {
+		t.Fatal("expected nil error to return false")
+	}
+}
+

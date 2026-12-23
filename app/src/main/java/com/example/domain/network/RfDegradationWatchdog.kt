@@ -260,7 +260,8 @@ object RfDegradationWatchdog {
                                 mainRouterClient = mainRouterClient,
                                 devicePassword = device.password,
                                 isMainRouterTarget = isMainRouter,
-                                httpTransport = effectiveTransport
+                                httpTransport = effectiveTransport,
+                                mainRouterProfile = mainRouterProfile
                             )
                             val sample = sampleRes.getOrNull() ?: return@async
                             processSample(
