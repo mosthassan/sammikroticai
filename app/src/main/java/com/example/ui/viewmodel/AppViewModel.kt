@@ -225,6 +225,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         repository = repository,
         writer = writer,
         licenseManager = licenseManager,
+        networkRepository = networkRepository,
         onRefreshDashboard = { reportsViewModel.refreshDashboard() },
         onCheckLowStockNotifications = { cloudAuthViewModel.checkLowStockNotifications() },
         onPublishPosPortalSnapshot = { partyId -> posWalletViewModel.publishPosPortalSnapshotForParty(partyId) },

@@ -13,6 +13,7 @@ import com.example.data.ledger.LedgerInvariants
 import com.example.data.ledger.LedgerWriter
 import com.example.data.local.AppDatabase
 import com.example.data.local.entity.DocumentEntity
+import com.example.data.network.NetworkConfig
 import java.time.LocalDate
 
 enum class ReadinessSeverity {
@@ -98,6 +99,8 @@ data class YearEndClosingOverview(
     val netFixedAssetsMinor: Long,
     val postYearEndEntriesCount: Int,
     val activeRateZone: RateZone,
+    val activeUsdRateMicros: Long? = null,
+    val activeSarRateMicros: Long? = null,
     val revaluationItems: List<RevaluationPreviewItem>,
     val totalRevaluationDeltaMinor: Long,
     val closingAccountPreviews: List<ClosingAccountLinePreview>,
@@ -137,7 +140,8 @@ class YearEndClosingUseCase(
     private val writer: LedgerWriter,
     private val invariants: LedgerInvariants,
     private val resolver: ExchangeRateResolver,
-    private val partnerEquityUseCase: PartnerEquityUseCase
+    private val partnerEquityUseCase: PartnerEquityUseCase,
+    private val networkConfigProvider: (() -> NetworkConfig)? = null
 ) {
 
     suspend fun getAvailableRetainedEarningsMinor(asOfDateEpochDay: Long? = null): Long {
@@ -152,7 +156,20 @@ class YearEndClosingUseCase(
         val calendar = FiscalCalendar(org?.fiscalYearStartMonth ?: 1)
         val yearStart = calendar.yearStart(fiscalYear)
         val yearEnd = calendar.yearEnd(fiscalYear)
-        val rateZone = resolveDefaultRateZone(org?.primaryRateZone)
+        val networkConfig = networkConfigProvider?.invoke()
+        val rateZone = networkConfig?.rateZone ?: resolveDefaultRateZone(org?.primaryRateZone)
+        val activeUsdRateMicros = resolveRevaluationRateOrNull(
+            currency = CurrencyCode.USD,
+            yearEnd = yearEnd,
+            rateZone = rateZone,
+            networkConfig = networkConfig
+        )?.rateMicros
+        val activeSarRateMicros = resolveRevaluationRateOrNull(
+            currency = CurrencyCode.SAR,
+            yearEnd = yearEnd,
+            rateZone = rateZone,
+            networkConfig = networkConfig
+        )?.rateMicros
 
         val todayYear = com.example.core.time.AppClock.todayLocalDate().year
         val entryYears = db.journalDao().getAllEntriesSync()
@@ -258,7 +275,8 @@ class YearEndClosingUseCase(
         val revalItems = buildRevaluationPreview(
             yearEnd = yearEnd,
             rateZone = rateZone,
-            treasuries = treasuryItems
+            treasuries = treasuryItems,
+            networkConfig = networkConfig
         )
         val totalRevalDelta = revalItems.sumOf { it.deltaMinor }
 
@@ -417,6 +435,8 @@ class YearEndClosingUseCase(
             netFixedAssetsMinor = netFixedAssets,
             postYearEndEntriesCount = postYearEndEntriesCount,
             activeRateZone = rateZone,
+            activeUsdRateMicros = activeUsdRateMicros,
+            activeSarRateMicros = activeSarRateMicros,
             revaluationItems = revalItems,
             totalRevaluationDeltaMinor = totalRevalDelta,
             closingAccountPreviews = closingPreviews,
@@ -534,15 +554,16 @@ class YearEndClosingUseCase(
     private suspend fun buildRevaluationPreview(
         yearEnd: Long,
         rateZone: RateZone,
-        treasuries: List<TreasurySnapshotItem>
+        treasuries: List<TreasurySnapshotItem>,
+        networkConfig: NetworkConfig?
     ): List<RevaluationPreviewItem> {
         val result = mutableListOf<RevaluationPreviewItem>()
         val partiesById = db.partyDao().getAllPartiesSync().associateBy { it.id }
 
         // 1. Foreign Treasuries (1101 / 1102)
         for (tr in treasuries) {
-            if (tr.currency != CurrencyCode.FUNCTIONAL && tr.origBalanceMinor != 0L) {
-                val rate = resolver.resolveOrNull(tr.currency, yearEnd, rateZone) ?: continue
+            if (tr.currency != CurrencyCode.FUNCTIONAL && (tr.origBalanceMinor != 0L || tr.baseBalanceMinor != 0L)) {
+                val rate = resolveRevaluationRateOrNull(tr.currency, yearEnd, rateZone, networkConfig) ?: continue
                 val marketBase = rate.convert(tr.origBalanceMinor)
                 val delta = marketBase - tr.baseBalanceMinor
                 result.add(
@@ -568,7 +589,7 @@ class YearEndClosingUseCase(
             val orig = db.journalDao().getPartyReceivableOrigBalance(item.partyId, curr.name, yearEnd)
             if (orig == 0L) continue
             val bookBase = db.journalDao().getPartyReceivableBaseBalanceByCurrency(item.partyId, curr.name, yearEnd)
-            val rate = resolver.resolveOrNull(curr, yearEnd, rateZone) ?: continue
+            val rate = resolveRevaluationRateOrNull(curr, yearEnd, rateZone, networkConfig) ?: continue
             val marketBase = rate.convert(orig)
             val delta = marketBase - bookBase
             val partyName = partiesById[item.partyId]?.name ?: item.partyId
@@ -594,7 +615,7 @@ class YearEndClosingUseCase(
             val orig = db.journalDao().getPartyPayableOrigBalance(item.partyId, curr.name, yearEnd)
             if (orig == 0L) continue
             val bookBase = db.journalDao().getPartyPayableBaseBalanceByCurrency(item.partyId, curr.name, yearEnd)
-            val rate = resolver.resolveOrNull(curr, yearEnd, rateZone) ?: continue
+            val rate = resolveRevaluationRateOrNull(curr, yearEnd, rateZone, networkConfig) ?: continue
             val marketBase = rate.convert(orig)
             // For liabilities: gain if book > market, loss if market > book (matches LedgerWriter)
             val delta = bookBase - marketBase
@@ -614,6 +635,32 @@ class YearEndClosingUseCase(
         }
 
         return result
+    }
+
+    private suspend fun resolveRevaluationRateOrNull(
+        currency: CurrencyCode,
+        yearEnd: Long,
+        rateZone: RateZone,
+        networkConfig: NetworkConfig?
+    ): ExchangeRate? {
+        if (currency == CurrencyCode.FUNCTIONAL) {
+            return ExchangeRate.parity(CurrencyCode.FUNCTIONAL)
+        }
+        if (networkConfig != null) {
+            val configuredMicros = when (currency) {
+                CurrencyCode.USD -> networkConfig.defaultUsdRateMicros
+                CurrencyCode.SAR -> networkConfig.defaultSarRateMicros
+                else -> 0L
+            }
+            if (configuredMicros > 0L) {
+                return ExchangeRate(
+                    fromCurrency = currency,
+                    toCurrency = CurrencyCode.FUNCTIONAL,
+                    rateMicros = configuredMicros
+                )
+            }
+        }
+        return resolver.resolveOrNull(currency, yearEnd, rateZone)
     }
 
     private fun resolveDefaultRateZone(zoneStr: String?): RateZone {

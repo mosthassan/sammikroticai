@@ -291,11 +291,46 @@ internal fun YearEndRevaluationStepView(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "يُعيد النظام تقييم الصناديق الأجنبية وذمم العملاء والموردين بالعملات الأجنبية فقط وفق أسعار الصرف المعتمدة لمنطقة (${overview.activeRateZone.name}) بتاريخ نهاية ${overview.fiscalYear}، ولا يمس الأصول الثابتة أو رأس المال التاريخي.",
+                    text = "يُعيد النظام تقييم الصناديق الأجنبية وذمم العملاء والموردين بالعملات الأجنبية فقط وفق أسعار الصرف المعتمدة لمنطقة (${overview.activeRateZone.arabicName} - ${overview.activeRateZone.name}) بتاريخ نهاية ${overview.fiscalYear}، ولا يمس الأصول الثابتة أو رأس المال التاريخي.",
                     color = TextSecondaryDark,
                     fontSize = 11.5.sp,
                     lineHeight = 17.sp
                 )
+
+                Surface(
+                    color = CyberDarkSurface,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MikroTikCyan.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ye_reval_rates_summary")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "منطقة التقييم المعتمدة: ${overview.activeRateZone.arabicName} (${overview.activeRateZone.name})",
+                            color = MikroTikCyan,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                        overview.activeUsdRateMicros?.let { usdMicros ->
+                            SummaryMetricRow(
+                                label = "الدولار (USD):",
+                                value = "${ExchangeRate.formatRateMicros(usdMicros)} ر.ي",
+                                valueColor = TextPrimaryDark
+                            )
+                        }
+                        overview.activeSarRateMicros?.let { sarMicros ->
+                            SummaryMetricRow(
+                                label = "السعودي (SAR):",
+                                value = "${ExchangeRate.formatRateMicros(sarMicros)} ر.ي",
+                                valueColor = TextPrimaryDark
+                            )
+                        }
+                    }
+                }
 
                 if (overview.revaluationItems.isEmpty()) {
                     Surface(
@@ -359,6 +394,14 @@ internal fun YearEndRevaluationStepView(
                                     color = TextSecondaryDark,
                                     fontSize = 10.5.sp
                                 )
+                                if (item.foreignBalanceMinor == 0L && item.bookBaseMinor != 0L) {
+                                    Text(
+                                        text = "تصفير مقابل محلي متبقٍ (الرصيد الأجنبي 0.00)",
+                                        color = SemanticWarningAmber,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween

@@ -72,16 +72,23 @@ class AccountingViewModel(
     private val repository: AccountingRepository = AccountingRepository(db),
     private val writer: LedgerWriter = repository.ledgerWriter,
     private val licenseManager: LicenseManager = LicenseManager.getInstance(application),
+    private val networkRepository: com.example.data.network.NetworkRepository? = null,
     val batchImportUseCase: BatchImportUseCase = BatchImportUseCase(db, writer),
     val exchangeRateResolver: ExchangeRateResolver = ExchangeRateResolver(db),
     val partnerEquityUseCase: PartnerEquityUseCase = PartnerEquityUseCase(db, writer),
-    val periodicRevaluationUseCase: PeriodicRevaluationUseCase = PeriodicRevaluationUseCase(db, writer, exchangeRateResolver),
+    val periodicRevaluationUseCase: PeriodicRevaluationUseCase = PeriodicRevaluationUseCase(
+        db = db,
+        writer = writer,
+        resolver = exchangeRateResolver,
+        networkConfigProvider = networkRepository?.let { repo -> { repo.config.value } }
+    ),
     val yearEndClosingUseCase: YearEndClosingUseCase = YearEndClosingUseCase(
         db = db,
         writer = writer,
         invariants = repository.invariants,
         resolver = exchangeRateResolver,
-        partnerEquityUseCase = partnerEquityUseCase
+        partnerEquityUseCase = partnerEquityUseCase,
+        networkConfigProvider = networkRepository?.let { repo -> { repo.config.value } }
     ),
     private val onRefreshDashboard: () -> Unit = {},
     private val onCheckLowStockNotifications: () -> Unit = {},
@@ -1168,9 +1175,10 @@ class AccountingViewModel(
                     val org = db.organizationDao().getOrganizationSync()
                     val calendar = FiscalCalendar(org?.fiscalYearStartMonth ?: 1)
                     val yearEnd = calendar.yearEnd(fiscalYear)
-                    val zone = org?.primaryRateZone?.let {
-                        runCatching { RateZone.valueOf(it) }.getOrDefault(RateZone.SANAA)
-                    } ?: RateZone.SANAA
+                    val zone = networkRepository?.config?.value?.rateZone
+                        ?: org?.primaryRateZone?.let {
+                            runCatching { RateZone.valueOf(it) }.getOrDefault(RateZone.SANAA)
+                        } ?: RateZone.SANAA
                     periodicRevaluationUseCase.executePeriodicRevaluationRun(
                         fiscalYear = fiscalYear,
                         dateEpochDay = yearEnd,

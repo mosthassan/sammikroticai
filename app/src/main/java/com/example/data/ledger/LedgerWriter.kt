@@ -1417,8 +1417,12 @@ class LedgerWriter(
             else -> error("Unsupported monetary account $accountCode")
         }
 
-        // Zero delta or zero foreign balance exemption
-        if (deltaMinor == 0L || foreignBalance == 0L) {
+        val isTreasuryAccount = accountCode == AccountConstants.CASH_VAULT ||
+            accountCode == AccountConstants.BANKS_WALLETS
+        // Zero delta exemption; for non-treasury accounts also skip zero foreign balance.
+        // Foreign treasuries with 0.00 foreign balance but residual local YER balance
+        // (deltaMinor = 0 - bookYerBalance != 0) are revalued so their local balance clears to 0.00 accurately.
+        if (deltaMinor == 0L || (!isTreasuryAccount && foreignBalance == 0L)) {
             return@withTransaction null
         }
 

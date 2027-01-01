@@ -8,6 +8,7 @@ import com.example.core.model.RateZone
 import com.example.data.ledger.LedgerWriter
 import com.example.data.local.AppDatabase
 import com.example.data.local.entity.DocumentEntity
+import com.example.data.network.NetworkConfig
 
 /**
  * IAS 21 Periodic Revaluation Engine (D.1):
@@ -22,7 +23,8 @@ import com.example.data.local.entity.DocumentEntity
 class PeriodicRevaluationUseCase(
     private val db: AppDatabase,
     private val writer: LedgerWriter,
-    private val resolver: ExchangeRateResolver
+    private val resolver: ExchangeRateResolver,
+    private val networkConfigProvider: (() -> NetworkConfig)? = null
 ) {
     suspend fun revalueMonetaryItem(
         accountCode: String,
@@ -63,7 +65,7 @@ class PeriodicRevaluationUseCase(
         for (tr in treasuries) {
             if (tr.currency != CurrencyCode.FUNCTIONAL.name) {
                 val curr = CurrencyCode.fromString(tr.currency)
-                val rate = resolver.resolve(curr, dateEpochDay, effectiveZone)
+                val rate = resolveRevaluationRate(curr, dateEpochDay, effectiveZone)
                 val doc = writer.postPeriodicRevaluation(
                     accountCode = tr.glAccountCode,
                     treasuryId = tr.id,
@@ -88,7 +90,7 @@ class PeriodicRevaluationUseCase(
         )
         for (item in foreignReceivableParties) {
             val curr = CurrencyCode.fromString(item.currency)
-            val rate = resolver.resolve(curr, dateEpochDay, effectiveZone)
+            val rate = resolveRevaluationRate(curr, dateEpochDay, effectiveZone)
             val doc = writer.postPeriodicRevaluation(
                 accountCode = AccountConstants.ACCOUNTS_RECEIVABLE,
                 partyId = item.partyId,
@@ -112,7 +114,7 @@ class PeriodicRevaluationUseCase(
         )
         for (item in foreignPayableParties) {
             val curr = CurrencyCode.fromString(item.currency)
-            val rate = resolver.resolve(curr, dateEpochDay, effectiveZone)
+            val rate = resolveRevaluationRate(curr, dateEpochDay, effectiveZone)
             val doc = writer.postPeriodicRevaluation(
                 accountCode = AccountConstants.ACCOUNTS_PAYABLE,
                 partyId = item.partyId,
@@ -131,7 +133,34 @@ class PeriodicRevaluationUseCase(
         postedDocs
     }
 
+    private suspend fun resolveRevaluationRate(
+        currency: CurrencyCode,
+        dateEpochDay: Long,
+        effectiveZone: RateZone
+    ): ExchangeRate {
+        if (currency == CurrencyCode.FUNCTIONAL) {
+            return ExchangeRate.parity(CurrencyCode.FUNCTIONAL)
+        }
+        val cfg = networkConfigProvider?.invoke()
+        if (cfg != null) {
+            val configuredMicros = when (currency) {
+                CurrencyCode.USD -> cfg.defaultUsdRateMicros
+                CurrencyCode.SAR -> cfg.defaultSarRateMicros
+                else -> 0L
+            }
+            if (configuredMicros > 0L) {
+                return ExchangeRate(
+                    fromCurrency = currency,
+                    toCurrency = CurrencyCode.FUNCTIONAL,
+                    rateMicros = configuredMicros
+                )
+            }
+        }
+        return resolver.resolve(currency, dateEpochDay, effectiveZone)
+    }
+
     private suspend fun resolveDefaultRateZone(): RateZone {
+        networkConfigProvider?.invoke()?.rateZone?.let { return it }
         val org = db.organizationDao().getOrganizationSync()
         return org?.primaryRateZone?.let { zoneStr ->
             try {

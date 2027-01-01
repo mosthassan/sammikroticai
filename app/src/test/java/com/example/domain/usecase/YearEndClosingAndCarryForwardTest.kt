@@ -20,6 +20,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.entity.CardPackageEntity
 import com.example.data.local.entity.CurrencyRateEntity
 import com.example.data.local.entity.PartyEntity
+import com.example.data.network.NetworkConfig
 import com.example.domain.report.EquityChangeRowType
 import com.example.domain.report.generateDailyCashRegister
 import com.example.domain.report.generateStatementOfChangesInEquityReport
@@ -673,6 +674,222 @@ class YearEndClosingAndCarryForwardTest {
         assertTrue(RoleAccessPolicy.canAccessYearEndClosing(AppUserRole.NETWORK_OWNER))
         assertFalse(RoleAccessPolicy.canAccessYearEndClosing(AppUserRole.DISTRIBUTOR_AGENT))
         assertFalse(RoleAccessPolicy.canAccessYearEndClosing(AppUserRole.POS_MERCHANT))
+    }
+
+    @Test
+    fun testYearEndRevaluationUsesNetworkIdentityAdenZoneAndCustomRatesOverDefaultSanaa() = runBlocking {
+        // Confirm organizations table still holds default SANAA zone
+        assertEquals("SANAA", db.organizationDao().getOrganizationSync()?.primaryRateZone)
+
+        val partner = PartyEntity(id = "PARTNER_ADEN_FX", name = "شريك عدن", isPartner = true)
+        val vendor = PartyEntity(id = "VENDOR_ADEN_SAR", name = "مورد سعودي عدن", isVendor = true)
+        db.partyDao().insertParty(partner)
+        db.partyDao().insertParty(vendor)
+
+        val adenConfig = NetworkConfig(
+            rateZone = RateZone.ADEN,
+            defaultUsdRateMicros = 1_570_000_000L,
+            defaultSarRateMicros = 410_000_000L
+        )
+        val configProvider = { adenConfig }
+        val configuredRevalUseCase = PeriodicRevaluationUseCase(
+            db = db,
+            writer = writer,
+            resolver = resolver,
+            networkConfigProvider = configProvider
+        )
+        val configuredYearEndUseCase = YearEndClosingUseCase(
+            db = db,
+            writer = writer,
+            invariants = invariants,
+            resolver = resolver,
+            partnerEquityUseCase = partnerEquityUseCase,
+            networkConfigProvider = configProvider
+        )
+
+        val jun10_2026 = LocalDate.of(2026, 6, 10).toEpochDay()
+        val dec31_2026 = LocalDate.of(2026, 12, 31).toEpochDay()
+
+        // USD capital receipt: $100 @ 1,570 YER (matches saved ADEN identity rate -> 0 delta)
+        writer.postCapitalReceipt(
+            targetAccountCode = AccountConstants.CAPITAL,
+            partnerPartyId = partner.id,
+            treasuryId = "TR_USD_VAULT",
+            fiscalYear = 2026,
+            dateEpochDay = jun10_2026,
+            amountOrigMinor = 10_000L,
+            currency = CurrencyCode.USD,
+            exchangeRate = ExchangeRate(CurrencyCode.USD, CurrencyCode.FUNCTIONAL, 1_570_000_000L),
+            rateZone = RateZone.ADEN,
+            notes = "رأس مال دولار عدن"
+        )
+
+        // SAR vendor purchase: 100 SAR @ 400 YER (at 410 closing rate -> liability increases 1,000 YER -> -100,000 minor loss)
+        writer.postPurchaseInvoice(
+            vendorPartyId = vendor.id,
+            fiscalYear = 2026,
+            dateEpochDay = jun10_2026,
+            currency = CurrencyCode.SAR,
+            exchangeRate = ExchangeRate(CurrencyCode.SAR, CurrencyCode.FUNCTIONAL, 400_000_000L),
+            items = listOf(
+                PurchaseItemSpec(
+                    description = "اشتراك خدمة بالريال السعودي",
+                    accountCode = AccountConstants.DIRECT_ISP_SERVICE_COST,
+                    quantity = 1,
+                    unitPriceMinor = 10_000L
+                )
+            ),
+            rateZone = RateZone.ADEN,
+            notes = "فاتورة مورد سعودي"
+        )
+
+        val overview = configuredYearEndUseCase.loadYearEndOverview(2026)
+        assertEquals(RateZone.ADEN, overview.activeRateZone)
+        assertEquals(1_570_000_000L, overview.activeUsdRateMicros)
+        assertEquals(410_000_000L, overview.activeSarRateMicros)
+
+        val usdTreasuryItem = overview.revaluationItems.first { it.currency == CurrencyCode.USD }
+        assertEquals(1_570_000_000L, usdTreasuryItem.rateMicros)
+        assertEquals("USD treasury at 1,570 must show 0 delta, not phantom SANAA loss", 0L, usdTreasuryItem.deltaMinor)
+
+        val sarPayableItem = overview.revaluationItems.first { it.currency == CurrencyCode.SAR && it.accountCode == AccountConstants.ACCOUNTS_PAYABLE }
+        assertEquals(410_000_000L, sarPayableItem.rateMicros)
+        assertEquals(-100_000L, sarPayableItem.deltaMinor)
+
+        // Execute revaluation without passing rateZone explicitly
+        val postedDocs = configuredRevalUseCase.executePeriodicRevaluationRun(
+            fiscalYear = 2026,
+            dateEpochDay = dec31_2026
+        )
+        assertEquals("Only SAR payable should post a revaluation entry", 1, postedDocs.size)
+        assertEquals("ADEN", postedDocs[0].rateZone)
+        assertEquals(410_000_000L, postedDocs[0].exchangeRateMicros)
+
+        val overviewAfter = configuredYearEndUseCase.loadYearEndOverview(2026)
+        assertEquals(0L, overviewAfter.totalRevaluationDeltaMinor)
+        assertTrue(invariants.verifyAll(failFast = false).isValid)
+    }
+
+    @Test
+    fun testZeroForeignBalanceTreasuriesClearResidualLocalBalanceAccurately() = runBlocking {
+        val partner = PartyEntity(id = "PARTNER_ZERO_FX", name = "شريك تصفير", isPartner = true)
+        val vendor = PartyEntity(id = "VENDOR_ZERO_FX", name = "مورد تصفير", isVendor = true)
+        db.partyDao().insertParty(partner)
+        db.partyDao().insertParty(vendor)
+
+        val adenConfig = NetworkConfig(
+            rateZone = RateZone.ADEN,
+            defaultUsdRateMicros = 1_570_000_000L,
+            defaultSarRateMicros = 410_000_000L
+        )
+        val configProvider = { adenConfig }
+        val configuredRevalUseCase = PeriodicRevaluationUseCase(
+            db = db,
+            writer = writer,
+            resolver = resolver,
+            networkConfigProvider = configProvider
+        )
+        val configuredYearEndUseCase = YearEndClosingUseCase(
+            db = db,
+            writer = writer,
+            invariants = invariants,
+            resolver = resolver,
+            partnerEquityUseCase = partnerEquityUseCase,
+            networkConfigProvider = configProvider
+        )
+
+        val jun10_2026 = LocalDate.of(2026, 6, 10).toEpochDay()
+        val dec31_2026 = LocalDate.of(2026, 12, 31).toEpochDay()
+
+        // TR_USD_VAULT: +$100 @ 1,550 (+155,000 YER), -$100 @ 1,570 (-157,000 YER) -> orig=0, base=-2,000 YER (-200,000 minor)
+        writer.postCapitalReceipt(
+            targetAccountCode = AccountConstants.CAPITAL,
+            partnerPartyId = partner.id,
+            treasuryId = "TR_USD_VAULT",
+            fiscalYear = 2026,
+            dateEpochDay = jun10_2026,
+            amountOrigMinor = 10_000L,
+            currency = CurrencyCode.USD,
+            exchangeRate = ExchangeRate(CurrencyCode.USD, CurrencyCode.FUNCTIONAL, 1_550_000_000L),
+            rateZone = RateZone.ADEN
+        )
+        writer.postPaymentVoucher(
+            recipientPartyId = vendor.id,
+            treasuryId = "TR_USD_VAULT",
+            fiscalYear = 2026,
+            dateEpochDay = jun10_2026,
+            amountOrigMinor = 10_000L,
+            currency = CurrencyCode.USD,
+            exchangeRate = ExchangeRate(CurrencyCode.USD, CurrencyCode.FUNCTIONAL, 1_570_000_000L),
+            paymentType = PaymentVoucherType.OPERATING_EXPENSE,
+            paymentSource = PaymentSource.TREASURY,
+            rateZone = RateZone.ADEN
+        )
+
+        // TR_SAR_VAULT: +100 SAR @ 420 (+42,000 YER), -100 SAR @ 410 (-41,000 YER) -> orig=0, base=+1,000 YER (+100,000 minor)
+        writer.postCapitalReceipt(
+            targetAccountCode = AccountConstants.CAPITAL,
+            partnerPartyId = partner.id,
+            treasuryId = "TR_SAR_VAULT",
+            fiscalYear = 2026,
+            dateEpochDay = jun10_2026,
+            amountOrigMinor = 10_000L,
+            currency = CurrencyCode.SAR,
+            exchangeRate = ExchangeRate(CurrencyCode.SAR, CurrencyCode.FUNCTIONAL, 420_000_000L),
+            rateZone = RateZone.ADEN
+        )
+        writer.postPaymentVoucher(
+            recipientPartyId = vendor.id,
+            treasuryId = "TR_SAR_VAULT",
+            fiscalYear = 2026,
+            dateEpochDay = jun10_2026,
+            amountOrigMinor = 10_000L,
+            currency = CurrencyCode.SAR,
+            exchangeRate = ExchangeRate(CurrencyCode.SAR, CurrencyCode.FUNCTIONAL, 410_000_000L),
+            paymentType = PaymentVoucherType.OPERATING_EXPENSE,
+            paymentSource = PaymentSource.TREASURY,
+            rateZone = RateZone.ADEN
+        )
+
+        assertEquals(0L, db.journalDao().getNetOrigBalanceForTreasury("TR_USD_VAULT", dec31_2026))
+        assertEquals(-200_000L, db.journalDao().getNetDebitBalanceForTreasury("TR_USD_VAULT", dec31_2026))
+        assertEquals(0L, db.journalDao().getNetOrigBalanceForTreasury("TR_SAR_VAULT", dec31_2026))
+        assertEquals(100_000L, db.journalDao().getNetDebitBalanceForTreasury("TR_SAR_VAULT", dec31_2026))
+
+        val overviewBefore = configuredYearEndUseCase.loadYearEndOverview(2026)
+        val usdPreview = overviewBefore.revaluationItems.first { it.currency == CurrencyCode.USD }
+        assertEquals(0L, usdPreview.foreignBalanceMinor)
+        assertEquals(0L, usdPreview.marketBaseMinor)
+        assertEquals(200_000L, usdPreview.deltaMinor)
+
+        val sarPreview = overviewBefore.revaluationItems.first { it.currency == CurrencyCode.SAR }
+        assertEquals(0L, sarPreview.foreignBalanceMinor)
+        assertEquals(0L, sarPreview.marketBaseMinor)
+        assertEquals(-100_000L, sarPreview.deltaMinor)
+
+        // Execute revaluation: must clear both residual local balances to 0.00
+        val postedDocs = configuredRevalUseCase.executePeriodicRevaluationRun(
+            fiscalYear = 2026,
+            dateEpochDay = dec31_2026
+        )
+        assertEquals(2, postedDocs.size)
+
+        assertEquals(0L, db.journalDao().getNetOrigBalanceForTreasury("TR_USD_VAULT", dec31_2026))
+        assertEquals(0L, db.journalDao().getNetDebitBalanceForTreasury("TR_USD_VAULT", dec31_2026))
+        assertEquals(0L, db.journalDao().getNetOrigBalanceForTreasury("TR_SAR_VAULT", dec31_2026))
+        assertEquals(0L, db.journalDao().getNetDebitBalanceForTreasury("TR_SAR_VAULT", dec31_2026))
+
+        val overviewAfter = configuredYearEndUseCase.loadYearEndOverview(2026)
+        assertTrue("Zeroed treasuries should no longer appear in revaluation preview", overviewAfter.revaluationItems.isEmpty())
+        assertEquals(0L, overviewAfter.totalRevaluationDeltaMinor)
+
+        // Re-running revaluation must be idempotent
+        val rerunDocs = configuredRevalUseCase.executePeriodicRevaluationRun(
+            fiscalYear = 2026,
+            dateEpochDay = dec31_2026
+        )
+        assertTrue(rerunDocs.isEmpty())
+        assertTrue(invariants.verifyAll(failFast = false).isValid)
     }
 
     private suspend fun assertThrowsClosedPeriod(block: suspend () -> Unit) {
