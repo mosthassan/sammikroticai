@@ -439,4 +439,88 @@ class CloudActivationAndResellerUpgradeTest {
         )
         assertEquals("تجربة Pro Max (7 يوم)", status.badgeLabelAr)
     }
+
+    @Test
+    fun firestoreRulesUpdateMaps_containStrictlyAllowedHasOnlyKeys() {
+        val now = 1_760_000_000_000L
+        val reseller = AppResellerProfile(
+            resellerUid = "reseller_legacy",
+            name = "وكيل",
+            quotas = mapOf(ResellerQuotaKey.PRO_1Y.key to 4),
+            totalSoldCount = 1,
+            totalSoldAmount = 100L,
+            totalCommissionEarned = 25L,
+            unsettledBalanceDue = 75L,
+            maxUnsettledBalanceSar = 500L,
+            updatedAtEpochMs = now
+        )
+        val issuanceMap = ResellerTransactionEngine.buildResellerIssuanceUpdateMap(reseller)
+        assertEquals(
+            setOf(
+                "quotas",
+                "totalSoldCount",
+                "totalSoldAmount",
+                "totalCommissionEarned",
+                "unsettledBalanceDue",
+                "updatedAtEpochMs"
+            ),
+            issuanceMap.keys
+        )
+
+        val redeemed = ActivationVoucher(
+            voucherCode = "ABCD2345EFGH",
+            status = ActivationVoucherStatus.USED,
+            usedByUid = "uid_cust_1",
+            usedByDeviceId = "DEV-99",
+            usedAtEpochMs = now,
+            expiresAtEpochMs = 0L
+        )
+        val redemptionMap = ResellerTransactionEngine.buildVoucherRedemptionUpdateMap(redeemed)
+        assertEquals(
+            setOf("status", "usedByUid", "usedByDeviceId", "usedAtEpochMs"),
+            redemptionMap.keys
+        )
+
+        val reapplyApp = ResellerApplication(
+            applicantUid = "uid_app_1",
+            applicantEmail = "app@example.com",
+            fullName = "أحمد الشبكي",
+            phone = "771234567",
+            country = "اليمن",
+            region = "صنعاء",
+            businessType = ResellerBusinessType.NETWORK_OWNER,
+            estimatedNetworksCount = 10,
+            notes = "إعادة تقديم",
+            acceptedTermsVersion = ResellerApplication.RESELLER_TERMS_VERSION,
+            acceptedTermsAtEpochMs = now,
+            status = ResellerApplicationStatus.PENDING,
+            rejectionReason = "",
+            createdAtEpochMs = now,
+            reviewedAtEpochMs = 0L,
+            reviewedBy = ""
+        )
+        val reapplyMap = ResellerTransactionEngine.buildApplicationReapplyUpdateMap(reapplyApp)
+        assertEquals(
+            setOf(
+                "fullName",
+                "phone",
+                "country",
+                "region",
+                "businessType",
+                "estimatedNetworksCount",
+                "notes",
+                "acceptedTermsVersion",
+                "acceptedTermsAtEpochMs",
+                "status",
+                "rejectionReason",
+                "createdAtEpochMs",
+                "reviewedAtEpochMs",
+                "reviewedBy"
+            ),
+            reapplyMap.keys
+        )
+        assertFalse(reapplyMap.containsKey("reviewedAtServer"))
+        assertFalse(reapplyMap.containsKey("applicantUid"))
+        assertFalse(reapplyMap.containsKey("applicantEmail"))
+    }
 }

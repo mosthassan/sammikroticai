@@ -318,6 +318,54 @@ object ResellerTransactionEngine {
             )
         )
     }
+
+    /**
+     * Exact 6 fields allowed by `firestore.rules` `app_resellers/{resellerUid}` `allow update` for resellers.
+     * Prevents `PERMISSION_DENIED` on legacy reseller docs that do not yet contain `maxUnsettledBalanceSar`.
+     */
+    fun buildResellerIssuanceUpdateMap(updatedProfile: AppResellerProfile): Map<String, Any> = mapOf(
+        "quotas" to updatedProfile.quotas,
+        "totalSoldCount" to updatedProfile.totalSoldCount,
+        "totalSoldAmount" to updatedProfile.totalSoldAmount,
+        "totalCommissionEarned" to updatedProfile.totalCommissionEarned,
+        "unsettledBalanceDue" to updatedProfile.unsettledBalanceDue,
+        "updatedAtEpochMs" to updatedProfile.updatedAtEpochMs
+    )
+
+    /**
+     * Exact 4 fields allowed by `firestore.rules` `activation_vouchers/{voucherCode}` `allow update` for redeemers.
+     * Prevents `PERMISSION_DENIED` on legacy unused vouchers that do not yet contain `expiresAtEpochMs`.
+     */
+    fun buildVoucherRedemptionUpdateMap(
+        redeemedVoucher: ActivationVoucher,
+        fallbackNowMs: Long = System.currentTimeMillis()
+    ): Map<String, Any> = mapOf(
+        "status" to redeemedVoucher.status.name,
+        "usedByUid" to redeemedVoucher.usedByUid,
+        "usedByDeviceId" to redeemedVoucher.usedByDeviceId,
+        "usedAtEpochMs" to (redeemedVoucher.usedAtEpochMs ?: fallbackNowMs)
+    )
+
+    /**
+     * Exact 14 fields allowed by `firestore.rules` `reseller_applications/{applicantUid}` `allow update`
+     * when re-applying after a 30-day rejection cooldown (preserves `reviewedAtServer` on the document).
+     */
+    fun buildApplicationReapplyUpdateMap(validated: ResellerApplication): Map<String, Any> = mapOf(
+        "fullName" to validated.fullName,
+        "phone" to validated.phone,
+        "country" to validated.country,
+        "region" to validated.region,
+        "businessType" to validated.businessType.name,
+        "estimatedNetworksCount" to validated.estimatedNetworksCount.coerceIn(1, 100_000),
+        "notes" to validated.notes.take(500),
+        "acceptedTermsVersion" to validated.acceptedTermsVersion,
+        "acceptedTermsAtEpochMs" to validated.acceptedTermsAtEpochMs,
+        "status" to validated.status.name,
+        "rejectionReason" to validated.rejectionReason,
+        "createdAtEpochMs" to validated.createdAtEpochMs,
+        "reviewedAtEpochMs" to validated.reviewedAtEpochMs,
+        "reviewedBy" to validated.reviewedBy
+    )
 }
 
 /**
@@ -820,7 +868,10 @@ class AppResellerRepository(context: Context) {
                         ledgerId = ledgerId
                     ).getOrThrow()
 
-                    tx.set(resellerRef, result.updatedProfile.toFirestoreMap())
+                    tx.update(
+                        resellerRef,
+                        ResellerTransactionEngine.buildResellerIssuanceUpdateMap(result.updatedProfile)
+                    )
                     tx.set(voucherRef, result.voucher.toFirestoreMap())
                     tx.set(ledgerRef, result.ledgerEntry.toFirestoreMap())
                     result
@@ -868,7 +919,10 @@ class AppResellerRepository(context: Context) {
                         hardwareDeviceId = hardwareDeviceId
                     ).getOrThrow()
                     if (voucher?.status != ActivationVoucherStatus.USED) {
-                        tx.set(voucherRef, next.toFirestoreMap())
+                        tx.update(
+                            voucherRef,
+                            ResellerTransactionEngine.buildVoucherRedemptionUpdateMap(next)
+                        )
                     }
                     next
                 }.await()
@@ -962,7 +1016,13 @@ class AppResellerRepository(context: Context) {
                     existingApplication = existing
                 ).getOrThrow()
 
-                docRef.set(validated.toFirestoreMap()).await()
+                if (existing != null) {
+                    docRef.update(
+                        ResellerTransactionEngine.buildApplicationReapplyUpdateMap(validated)
+                    ).await()
+                } else {
+                    docRef.set(validated.toFirestoreMap()).await()
+                }
                 Result.success(validated)
             }
         } catch (e: TimeoutCancellationException) {

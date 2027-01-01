@@ -444,23 +444,32 @@ exports.onActivationVoucherRedeemed = onDocumentUpdated(
 );
 
 /**
- * 5) Fires whenever a new reseller application is created in `reseller_applications/{applicantUid}`.
+ * 5) Fires whenever a reseller application is created OR re-submitted after rejection in
+ * `reseller_applications/{applicantUid}` (transitioning into `status == "PENDING"`).
  * Writes an inbox notification for every Super Admin and sends an immediate FCM push.
  */
-exports.onResellerApplicationCreated = onDocumentCreated(
+exports.onResellerApplicationCreated = onDocumentWritten(
   "reseller_applications/{applicantUid}",
   async (event) => {
-    const snap = event.data;
-    if (!snap) return;
-    const data = snap.data() || {};
+    const beforeSnap = event.data && event.data.before;
+    const afterSnap = event.data && event.data.after;
+    if (!afterSnap || !afterSnap.exists) return;
+
+    const before = beforeSnap && beforeSnap.exists ? (beforeSnap.data() || {}) : null;
+    const after = afterSnap.data() || {};
+
+    if (String(after.status || "").toUpperCase() !== "PENDING") return;
+    if (before && String(before.status || "").toUpperCase() === "PENDING") return;
+
     const applicantUid = event.params.applicantUid;
+    const isReapply = Boolean(before);
 
-    const fullName = String(data.fullName || data.applicantEmail || "متقدم جديد").trim();
-    const email = String(data.applicantEmail || "").trim();
-    const location = [data.country, data.region].map((s) => String(s || "").trim()).filter(Boolean).join(" - ");
-    const phone = String(data.phone || "").trim();
+    const fullName = String(after.fullName || after.applicantEmail || "متقدم جديد").trim();
+    const email = String(after.applicantEmail || "").trim();
+    const location = [after.country, after.region].map((s) => String(s || "").trim()).filter(Boolean).join(" - ");
+    const phone = String(after.phone || "").trim();
 
-    const title = "طلب انضمام وكيل جديد";
+    const title = isReapply ? "إعادة تقديم طلب انضمام وكيل" : "طلب انضمام وكيل جديد";
     const body = `${fullName}${location ? ` (${location})` : ""}${phone ? ` • ${phone}` : ""}${email ? ` • ${email}` : ""}`;
 
     const adminUids = await resolveSuperAdminUids();
@@ -490,6 +499,7 @@ exports.onResellerApplicationCreated = onDocumentCreated(
               isRead: false,
               deepLinkTarget: DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS,
               referenceId: applicantUid,
+              createdAtEpochMs: nowMs,
               createdAt: nowMs,
             }, { merge: true });
         } catch (err) {
