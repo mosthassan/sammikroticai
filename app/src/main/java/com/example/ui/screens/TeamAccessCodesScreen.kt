@@ -13,6 +13,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -501,7 +503,7 @@ fun TeamAccessCodesScreen(
                             }
                         }
                     } else {
-                        items(agentCodes, key = { it.code }) { entry ->
+                        itemsIndexed(agentCodes, key = { index, item -> safeLazyKey(item.code, index) }) { _, entry ->
                             AgentAccessCodeCard(
                                 entry = entry,
                                 networkName = networkName,
@@ -628,7 +630,7 @@ fun TeamAccessCodesScreen(
                             }
                         }
                     } else {
-                        items(customerParties, key = { it.id }) { party ->
+                        itemsIndexed(customerParties, key = { index, item -> safeLazyKey(item.id, index) }) { _, party ->
                             val existingCodeEntry = posCodesByPartyId[party.id]
                             PosPartyTransparencyCodeCard(
                                 party = party,

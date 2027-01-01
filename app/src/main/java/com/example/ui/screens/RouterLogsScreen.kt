@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -561,7 +563,7 @@ fun RouterLogsScreen(
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(filteredLogs, key = { it.id }) { entry ->
+                        itemsIndexed(filteredLogs, key = { index, item -> safeLazyKey(item.id, index) }) { _, entry ->
                             RouterLogEntryCard(
                                 entry = entry,
                                 isExpanded = expandedLogId == entry.id,

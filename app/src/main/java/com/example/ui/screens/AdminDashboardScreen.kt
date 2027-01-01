@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -567,7 +569,7 @@ fun AdminDashboardScreen(
                                 }
                             }
                         } else {
-                            items(adminRequests, key = { it.id }) { req ->
+                            itemsIndexed(adminRequests, key = { index, req -> safeLazyKey(req.id, index) }) { _, req ->
                                 AdminSubscriptionRequestCard(
                                     request = req,
                                     isProcessing = isProcessingRequestAction,
@@ -634,7 +636,7 @@ fun AdminDashboardScreen(
                                 }
                             }
                         } else {
-                            items(editingMethods, key = { it.id }) { method ->
+                            itemsIndexed(editingMethods, key = { index, method -> safeLazyKey(method.id, index) }) { _, method ->
                                 AdminPaymentMethodCard(
                                     method = method,
                                     onToggleActive = { enabled ->

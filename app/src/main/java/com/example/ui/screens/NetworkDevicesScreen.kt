@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -733,7 +735,7 @@ fun NetworkDevicesScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(bottom = 8.dp)
                         ) {
-                            items(filteredDevices, key = { it.id }) { dev ->
+                            itemsIndexed(filteredDevices, key = { index, item -> safeLazyKey(item.id, index) }) { _, dev ->
                                 DeviceItemCard(
                                     device = dev,
                                     onEdit = { deviceToEdit = dev; isCloningDevice = false },
@@ -866,7 +868,7 @@ fun NetworkDevicesScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                                 contentPadding = PaddingValues(bottom = 8.dp)
                             ) {
-                                items(annotatedNeighbors, key = { it.neighbor.id }) { annotated ->
+                                itemsIndexed(annotatedNeighbors, key = { index, item -> safeLazyKey(item.neighbor.id, index) }) { _, annotated ->
                                     val neighbor = annotated.neighbor
                                     val registeredDevice = annotated.registeredDevice
                                     NeighborDiscoveredCard(

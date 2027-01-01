@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -1539,7 +1541,7 @@ private fun SavedRoutersTabContent(
                     }
                 }
             } else {
-                items(filteredProfiles, key = { it.id }) { profile ->
+                itemsIndexed(filteredProfiles, key = { index, item -> safeLazyKey(item.id, index) }) { _, profile ->
                     val isSelected = profile.id == selectedProfileId
                     RouterCardItem(
                         profile = profile,
@@ -2073,7 +2075,7 @@ private fun DiscoveredRoutersTabContent(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(routers, key = { it.ipAddress }) { router ->
+            itemsIndexed(routers, key = { index, item -> safeLazyKey(item.ipAddress, index) }) { _, router ->
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()

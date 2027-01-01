@@ -5,6 +5,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -855,7 +857,7 @@ fun PosMerchantPortalScreen(
                                     }
                                 }
                             }
-                            items(filteredStatementItems, key = { "${it.entryId}_${it.docId}" }) { item ->
+                            itemsIndexed(filteredStatementItems, key = { index, item -> safeLazyKey("${item.entryId}_${item.docId}", index) }) { _, item ->
                                 val verification = verificationsMap[item.docId]
                                     ?: DocumentVerificationRecord(
                                         documentId = item.docId,
@@ -940,7 +942,7 @@ fun PosMerchantPortalScreen(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(filteredPartyDocuments, key = { it.id }) { doc ->
+                            itemsIndexed(filteredPartyDocuments, key = { index, item -> safeLazyKey(item.id, index) }) { _, doc ->
                                 val isReceipt = doc.type == "RECEIPT_VOUCHER"
                                 val portalDoc = portalDocById[doc.id]
                                 val verification = verificationsMap[doc.id]
@@ -1221,7 +1223,7 @@ fun PosMerchantPortalScreen(
                                 }
                             }
                         } else {
-                            items(myOrders, key = { it.orderId }) { order ->
+                            itemsIndexed(myOrders, key = { index, item -> safeLazyKey(item.orderId, index) }) { _, order ->
                                 PosRestockOrderHistoryCard(
                                     order = order,
                                     onOpenReplyDialog = {
@@ -1263,7 +1265,7 @@ fun PosMerchantPortalScreen(
                                 }
                             }
                         } else {
-                            items(myTickets, key = { it.ticketId }) { ticket ->
+                            itemsIndexed(myTickets, key = { index, item -> safeLazyKey(item.ticketId, index) }) { _, ticket ->
                                 PosSupportTicketHistoryCard(ticket = ticket)
                             }
                         }

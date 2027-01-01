@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -233,7 +235,7 @@ fun SpectrumOverviewHeroCard(
                         .fillMaxWidth()
                         .testTag("row_remote_interface_switcher")
                 ) {
-                    items(availableRemoteInterfaces, key = { it }) { iface ->
+                    itemsIndexed(availableRemoteInterfaces, key = { index, item -> safeLazyKey(item, index) }) { _, iface ->
                         val active = iface.equals(selectedRemoteInterface, ignoreCase = true)
                         CompactFilterPill(
                             label = "واجهة $iface",
@@ -1032,7 +1034,7 @@ fun RemoteDeviceSelectorCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        items(targets, key = { it.id }) { target ->
+                        itemsIndexed(targets, key = { index, item -> safeLazyKey(item.id, index) }) { _, target ->
                             val isSelected = selectedTarget?.id == target.id
                             val vendorBadge = vendorShortLabel(target.vendor)
                             Surface(
@@ -1479,7 +1481,7 @@ private fun RemoteTargetPickerBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(vertical = 4.dp)
                 ) {
-                    items(targets, key = { it.id }) { target ->
+                    itemsIndexed(targets, key = { index, item -> safeLazyKey(item.id, index) }) { _, target ->
                         val isSelected = selectedTarget?.id == target.id
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -1978,7 +1980,7 @@ fun ChannelChangeHistorySheet(
                             .heightIn(max = 440.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(records, key = { it.id }) { rec ->
+                        itemsIndexed(records, key = { index, item -> safeLazyKey(item.id, index) }) { _, rec ->
                             val isRolledBack = !rec.rolledBackByRecordId.isNullOrBlank()
                             val badgeColor = when {
                                 rec.isRollback -> Color(0xFFF59E0B)

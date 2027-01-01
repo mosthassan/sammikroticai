@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -805,10 +807,10 @@ fun DistributeVouchersScreen(
                     }
                 }
             } else {
-                items(
+                itemsIndexed(
                     items = scopedVoucherTransfers.take(25),
-                    key = { it.transferId }
-                ) { transfer ->
+                    key = { index, item -> safeLazyKey(item.transferId, index) }
+                ) { _, transfer ->
                     VoucherTransferHistoryCard(transfer = transfer)
                 }
             }

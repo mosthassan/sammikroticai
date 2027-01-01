@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -790,7 +791,7 @@ fun AddVouchersWizardScreen(
                                         ) {
                                             itemsIndexed(
                                                 items = editableReadyList,
-                                                key = { _, item -> item.code }
+                                                key = { index, item -> safeLazyKey(item.code, index) }
                                             ) { index, candidate ->
                                                 Row(
                                                     modifier = Modifier

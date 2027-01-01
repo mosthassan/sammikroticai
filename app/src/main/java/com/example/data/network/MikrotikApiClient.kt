@@ -1206,8 +1206,8 @@ class MikrotikApiClient(
             // Step 4: Interfaces
             val interfaceSentences = executeCommand(inStream, outStream, listOf("/interface/print"))
             val parsedInterfaces = mutableListOf<NetworkInterfaceTraffic>()
-            for (item in interfaceSentences) {
-                val ifaceName = item["name"] ?: continue
+            interfaceSentences.forEachIndexed { index, item ->
+                val ifaceName = item["name"] ?: return@forEachIndexed
                 val type = item["type"] ?: "ether"
                 val running = item["running"] == "true"
                 val mac = item["mac-address"] ?: "00:00:00:00:00:00"
@@ -1219,7 +1219,7 @@ class MikrotikApiClient(
 
                 parsedInterfaces.add(
                     NetworkInterfaceTraffic(
-                        id = item[".id"] ?: ifaceName,
+                        id = resolveMikrotikInterfaceId(item[".id"], ifaceName, index),
                         name = ifaceName,
                         displayName = "$ifaceName ($type)",
                         category = category,
@@ -2136,7 +2136,7 @@ class MikrotikApiClient(
 
             parsedInterfaces.add(
                 NetworkInterfaceTraffic(
-                    id = item.optString(".id", name),
+                    id = resolveMikrotikInterfaceId(item.optString(".id", ""), name, i),
                     name = name,
                     displayName = "$name ($type)",
                     category = cat,
@@ -3966,5 +3966,14 @@ data class RouterConfigurationBackup(
     val userManagerUsersCount: Int = 0,
     val userManagerProfilesCount: Int = 0
 )
+
+internal fun resolveMikrotikInterfaceId(
+    rawId: String?,
+    ifaceName: String?,
+    index: Int
+): String = rawId.orEmpty().trim().ifBlank {
+    ifaceName.orEmpty().trim().ifBlank { "iface_$index" }
+}
+
 
 

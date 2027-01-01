@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -824,7 +826,7 @@ fun QuickCardGeneratorScreen(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        items(uiState.routerUserManagerProfiles, key = { "${it.id}_${it.name}" }) { profile ->
+                                        itemsIndexed(uiState.routerUserManagerProfiles, key = { index, item -> safeLazyKey("${item.id}_${item.name}", index) }) { _, profile ->
                                             val isPicked = uiState.batchProfileInput == profile.name
                                             FilterChip(
                                                 selected = isPicked,
@@ -906,7 +908,7 @@ fun QuickCardGeneratorScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            items(availablePackages, key = { it.id }) { pkg ->
+                            itemsIndexed(availablePackages, key = { index, item -> safeLazyKey(item.id, index) }) { _, pkg ->
                                 val isSelected = uiState.batchProfileInput == pkg.profileName || uiState.editingTemplate.targetPackageName == pkg.name
                                 Surface(
                                     color = if (isSelected) Color(0xFF0F2B48) else Color(0xFF1E293B),
@@ -1014,7 +1016,7 @@ fun QuickCardGeneratorScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            items(templates, key = { it.id }) { tpl ->
+                            itemsIndexed(templates, key = { index, item -> safeLazyKey(item.id, index) }) { _, tpl ->
                                 val isSelected = uiState.editingTemplate.id == tpl.id
                                 Surface(
                                     color = if (isSelected) Color(0xFF0B243B) else Color(0xFF1E293B),
@@ -2539,10 +2541,10 @@ private fun WalletRecipientPickerSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 8.dp)
                 ) {
-                    items(
+                    itemsIndexed(
                         items = visibleRecipients,
-                        key = { it.holderId }
-                    ) { rec ->
+                        key = { index, item -> safeLazyKey(item.holderId, index) }
+                    ) { _, rec ->
                         val isRecSelected = selectedRecipientId == rec.holderId
                         Surface(
                             color = if (isRecSelected) BrandCyanPrimary.copy(alpha = 0.14f) else CyberDarkCardElevated,

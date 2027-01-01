@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1238,10 +1240,10 @@ fun WifiSpectrumScreen(
                 }
             }
         } else {
-            items(
+            itemsIndexed(
                 items = uiState.filteredAccessPoints,
-                key = { "${it.bssid}_${it.frequencyMhz}" }
-            ) { ap ->
+                key = { index, item -> safeLazyKey("${item.bssid}_${item.frequencyMhz}", index) }
+            ) { _, ap ->
                 val isOccupancyMarker = WifiFrequencyHelper.isMikrotikOccupancyMarker(ap)
                 val vendorName = if (!isOccupancyMarker) {
                     OuiVendorLookup.lookupVendor(ap.bssid).takeIf { it != OuiVendorLookup.UNKNOWN_VENDOR_AR }

@@ -474,7 +474,11 @@ fun NewSalesInvoiceBottomSheet(
 
                     Button(
                         onClick = {
-                            val nextPkg = packages.getOrNull(itemDrafts.size % packages.size) ?: initialPkg
+                            val nextPkg = selectNextInvoicePackage(
+                                packages = packages,
+                                currentDraftCount = itemDrafts.size,
+                                fallback = initialPkg
+                            )
                             itemDrafts.add(
                                 SalesItemDraftState(
                                     selectedPackageId = nextPkg?.id ?: "",
@@ -941,4 +945,14 @@ fun NewSalesInvoiceBottomSheet(
             }
         }
     }
+}
+
+internal fun <T> selectNextInvoicePackage(
+    packages: List<T>,
+    currentDraftCount: Int,
+    fallback: T?
+): T? = if (packages.isNotEmpty()) {
+    packages[currentDraftCount.coerceAtLeast(0) % packages.size]
+} else {
+    fallback
 }

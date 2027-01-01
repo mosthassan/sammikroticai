@@ -680,7 +680,7 @@ fun WifiSpectrumGraph(
                 when (graphMode) {
                     SpectrumGraphDisplayMode.MODE_A_CHANNEL_MAP -> {
                         measuredAps.forEachIndexed { index, ap ->
-                            val color = SPECTRUM_COLORS[index % SPECTRUM_COLORS.size]
+                            val color = SPECTRUM_COLORS[index % SPECTRUM_COLORS.size.coerceAtLeast(1)]
                             val isSelected = selectedAp?.bssid == ap.bssid
                             val center0 = (if (ap.centerFreq0Mhz > 0) ap.centerFreq0Mhz else ap.frequencyMhz).toFloat()
                             val shortName = if (ap.ssid.length > 10) ap.ssid.take(9) + ".." else ap.displaySsid

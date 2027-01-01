@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -573,7 +575,7 @@ fun HotspotUsersScreen(
                             modifier = Modifier.testTag("router_users_profile_chip_all")
                         )
                     }
-                    items(availableProfiles, key = { it }) { profileName ->
+                    itemsIndexed(availableProfiles, key = { index, profileName -> safeLazyKey(profileName, index) }) { _, profileName ->
                         val profileCount = profileFilterCounts.countByProfile[profileName] ?: 0
                         ProfileCountFilterChip(
                             label = profileName,
@@ -674,7 +676,7 @@ fun HotspotUsersScreen(
                         contentPadding = PaddingValues(bottom = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(filteredUserManagerUsers, key = { it.id.ifBlank { it.username } }) { umUser ->
+                        itemsIndexed(filteredUserManagerUsers, key = { index, umUser -> safeLazyKey(umUser.id.ifBlank { umUser.username }, index) }) { _, umUser ->
                             val rowKey = umUser.id.ifBlank { umUser.username }
                             val isBusy = togglingUserKey == rowKey
                             UserManagerUserCard(
@@ -720,7 +722,7 @@ fun HotspotUsersScreen(
                         contentPadding = PaddingValues(bottom = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(filteredHotspotUsers, key = { it.id.ifBlank { it.username } }) { user ->
+                        itemsIndexed(filteredHotspotUsers, key = { index, user -> safeLazyKey(user.id.ifBlank { user.username }, index) }) { _, user ->
                             HotspotUserCard(user = user)
                         }
                     }

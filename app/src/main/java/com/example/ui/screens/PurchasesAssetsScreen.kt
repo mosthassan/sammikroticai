@@ -1507,7 +1507,7 @@ fun NewPurchaseBottomSheet(
                                                 if (pkg.wholesalePriceMinor > 0L) {
                                                     if (selectedCurrency == CurrencyCode.FUNCTIONAL) {
                                                         itemPriceText = (pkg.wholesalePriceMinor / 100L).toString()
-                                                    } else {
+                                                    } else if (effectiveRate.rateMicros > 0L) {
                                                         val foreignMinor = (pkg.wholesalePriceMinor * 10_000L) / effectiveRate.rateMicros
                                                         itemPriceText = (foreignMinor / 100L).coerceAtLeast(1L).toString()
                                                     }

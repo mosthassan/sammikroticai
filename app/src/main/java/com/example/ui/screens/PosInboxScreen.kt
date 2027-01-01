@@ -6,6 +6,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -557,7 +559,7 @@ fun PosInboxScreen(
                             contentPadding = PaddingValues(14.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(orders, key = { it.orderId }) { order ->
+                            itemsIndexed(orders, key = { index, item -> safeLazyKey(item.orderId, index) }) { _, order ->
                                 if (isAgentRole && agentInboxDirection == 1) {
                                     OutgoingAgentRestockOrderCard(
                                         order = order,
@@ -636,7 +638,7 @@ fun PosInboxScreen(
                             contentPadding = PaddingValues(14.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(tickets, key = { it.ticketId }) { ticket ->
+                            itemsIndexed(tickets, key = { index, item -> safeLazyKey(item.ticketId, index) }) { _, ticket ->
                                 if (isAgentRole && agentInboxDirection == 1) {
                                     OutgoingAgentSupportTicketCard(ticket = ticket)
                                 } else {

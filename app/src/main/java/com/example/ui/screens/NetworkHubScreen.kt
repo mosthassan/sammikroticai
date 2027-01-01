@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -1428,7 +1430,7 @@ internal fun NetworkDevicesTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 8.dp)
             ) {
-                items(filteredDevices, key = { it.id }) { device ->
+                itemsIndexed(filteredDevices, key = { index, item -> safeLazyKey(item.id, index) }) { _, device ->
                     DeviceItemCard(
                         device = device,
                         onEdit = { onEditDevice(device) },

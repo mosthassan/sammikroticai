@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -318,7 +320,7 @@ fun VlanMonitorTabSection(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 12.dp)
             ) {
-                items(displayedVlans, key = { it.id }) { vlan ->
+                itemsIndexed(displayedVlans, key = { index, item -> safeLazyKey(item.id, index) }) { _, vlan ->
                     VlanTelemetryItemCard(
                         vlan = vlan,
                         onClick = { selectedVlanForSheet = vlan }
@@ -700,7 +702,7 @@ private fun VlanDetailBottomSheetContent(
                     }
                 }
             } else {
-                items(vlan.connectedClients, key = { "active_${it.dedupeKey}" }) { client ->
+                itemsIndexed(vlan.connectedClients, key = { index, item -> safeLazyKey("active_${item.dedupeKey}", index) }) { _, client ->
                     VlanClientRow(client = client, isWaiting = false)
                 }
             }
@@ -725,7 +727,7 @@ private fun VlanDetailBottomSheetContent(
                         )
                     }
                 }
-                items(vlan.waitingDhcpClients, key = { "waiting_${it.dedupeKey}" }) { client ->
+                itemsIndexed(vlan.waitingDhcpClients, key = { index, item -> safeLazyKey("waiting_${item.dedupeKey}", index) }) { _, client ->
                     VlanClientRow(client = client, isWaiting = true)
                 }
             }

@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -693,7 +695,7 @@ fun DeviceOutageWatchdogSheet(
                     )
                 }
 
-                items(sortedRfStatuses, key = { "rf_${it.deviceId}" }) { rfStatus ->
+                itemsIndexed(sortedRfStatuses, key = { index, item -> safeLazyKey("rf_${item.deviceId}", index) }) { _, rfStatus ->
                     RfLinkHealthCard(
                         status = rfStatus,
                         onToggleMute = {
@@ -825,7 +827,7 @@ fun DeviceOutageWatchdogSheet(
                     )
                 }
 
-                items(devices, key = { it.id }) { dev ->
+                itemsIndexed(devices, key = { index, item -> safeLazyKey(item.id, index) }) { _, dev ->
                     val targetKey = "dev_${dev.id}"
                     val isMuted = targetKey in config.mutedTargetKeys || dev.ipAddress.trim() in config.mutedTargetKeys
                     val st = targetStates[targetKey]

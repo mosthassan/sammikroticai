@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -402,7 +404,7 @@ fun NetworkDiagnosticsTabContent(
                 }
             }
         } else {
-            items(report.findings, key = { it.id }) { finding ->
+            itemsIndexed(report.findings, key = { index, item -> safeLazyKey(item.id, index) }) { _, finding ->
                 DiagnosticFindingCard(
                     finding = finding,
                     onCopyCommand = { cmd ->
@@ -448,7 +450,7 @@ fun NetworkDiagnosticsTabContent(
             }
         }
 
-        items(report.neighbors.take(30), key = { "${it.macAddress}_${it.interfaceName}" }) { device ->
+        itemsIndexed(report.neighbors.take(30), key = { index, item -> safeLazyKey("${item.macAddress}_${item.interfaceName}", index) }) { _, device ->
             NeighborDeviceRowCard(
                 device = device,
                 hasWhitelistConfigured = state.trustedMacs.isNotEmpty(),

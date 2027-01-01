@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import com.example.ui.components.safeLazyKey
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -756,9 +757,9 @@ fun PosWalletScreen(
             } else {
                 itemsIndexed(
                     items = walletCategories,
-                    key = { _, item -> item.profileName }
+                    key = { index, item -> safeLazyKey(item.profileName, index) }
                 ) { index, category ->
-                    val palette = WALLET_CARD_PALETTES[index % WALLET_CARD_PALETTES.size]
+                    val palette = WALLET_CARD_PALETTES[index % WALLET_CARD_PALETTES.size.coerceAtLeast(1)]
                     val availableForCategory = availableVouchersByProfile[category.profileName].orEmpty()
                     val isExpanded = category.profileName in expandedProfiles
                     val pendingId = pendingVoucherDispatch?.voucherId
@@ -840,10 +841,10 @@ fun PosWalletScreen(
                     }
                 }
 
-                items(
+                itemsIndexed(
                     items = recentSoldVouchers,
-                    key = { it.id }
-                ) { soldVoucher ->
+                    key = { index, item -> safeLazyKey(item.id, index) }
+                ) { _, soldVoucher ->
                     SoldVoucherHistoryRow(
                         voucher = soldVoucher,
                         onCopy = {
