@@ -208,3 +208,142 @@ func TestManager_FirstIPLockConcurrentLimitTTLExpiryAndRaceSafety(t *testing.T) 
 		t.Fatalf("expected 0 sessions and 0 usedPorts after CloseAll, got sessions=%d ports=%d", afterSess, afterPorts)
 	}
 }
+
+func TestManager_ListSessionsResetLockAndToggleLock(t *testing.T) {
+	mgr := NewManager("winbox.test.local", 45300, 45340, func(_ context.Context, _ string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			_, _ = io.Copy(c2, c2)
+		}()
+		return c1, nil
+	})
+	defer mgr.CloseAll()
+
+	if _, err := mgr.OpenSession("r-b", "u1", "100.96.0.21", 30); err != nil {
+		t.Fatalf("OpenSession r-b: %v", err)
+	}
+	sessA, err := mgr.OpenSession("r-a", "u1", "100.96.0.20", 30)
+	if err != nil {
+		t.Fatalf("OpenSession r-a: %v", err)
+	}
+	if !sessA.FirstIPLockEnabled {
+		t.Fatalf("expected FirstIPLockEnabled to default to true")
+	}
+
+	listed := mgr.ListSessions()
+	if len(listed) != 2 || listed[0].RouterID != "r-a" || listed[1].RouterID != "r-b" {
+		t.Fatalf("expected sorted sessions [r-a, r-b], got %+v", listed)
+	}
+
+	bridgeAddr := fmt.Sprintf("127.0.0.1:%d", sessA.Port)
+	// Connect once to engage First-IP Lock.
+	c1, err := net.DialTimeout("tcp", bridgeAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c1.Write([]byte("ok")); err != nil {
+		t.Fatalf("write c1: %v", err)
+	}
+	echo := make([]byte, 2)
+	if _, err := io.ReadFull(c1, echo); err != nil {
+		t.Fatalf("read c1: %v", err)
+	}
+
+	got, ok := mgr.GetSession("r-a")
+	if !ok || got.LockedClientIP == "" || got.ActiveClientConns != 1 {
+		t.Fatalf("expected locked session with 1 active conn, got ok=%v %+v", ok, got)
+	}
+
+	// Simulate lock bound to a different IP and verify rejection.
+	mgr.mu.Lock()
+	active := mgr.sessions["r-a"]
+	mgr.mu.Unlock()
+	active.mu.Lock()
+	active.info.LockedClientIP = "198.51.100.99"
+	active.mu.Unlock()
+
+	cBlocked, err := net.DialTimeout("tcp", bridgeAddr, 2*time.Second)
+	if err == nil {
+		_ = cBlocked.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+		_, _ = cBlocked.Write([]byte("no"))
+		buf := make([]byte, 2)
+		if _, rErr := io.ReadFull(cBlocked, buf); rErr == nil {
+			_ = cBlocked.Close()
+			t.Fatalf("expected blocked connection while locked to another IP")
+		}
+		_ = cBlocked.Close()
+	}
+
+	// ResetLock clears LockedClientIP, keeps lock enabled, drops old conn, and keeps listener alive.
+	resetSnap, ok := mgr.ResetLock("r-a")
+	if !ok {
+		t.Fatalf("expected ResetLock to succeed")
+	}
+	if resetSnap.LockedClientIP != "" || !resetSnap.FirstIPLockEnabled || resetSnap.ActiveClientConns != 0 {
+		t.Fatalf("unexpected ResetLock snapshot: %+v", resetSnap)
+	}
+
+	_ = c1.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	tmp := make([]byte, 1)
+	if _, rErr := c1.Read(tmp); rErr == nil {
+		t.Fatalf("expected old client connection to be closed after ResetLock")
+	}
+	_ = c1.Close()
+
+	// Disable lock: clears IP and allows connections without recording LockedClientIP.
+	offSnap, ok := mgr.SetLockEnabled("r-a", false)
+	if !ok || offSnap.FirstIPLockEnabled || offSnap.LockedClientIP != "" {
+		t.Fatalf("unexpected SetLockEnabled(false) snapshot: ok=%v %+v", ok, offSnap)
+	}
+
+	cUnlocked, err := net.DialTimeout("tcp", bridgeAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial cUnlocked: %v", err)
+	}
+	_ = cUnlocked.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := cUnlocked.Write([]byte("hi")); err != nil {
+		t.Fatalf("write cUnlocked: %v", err)
+	}
+	if _, err := io.ReadFull(cUnlocked, echo); err != nil {
+		t.Fatalf("read cUnlocked: %v", err)
+	}
+	_ = cUnlocked.Close()
+
+	afterUnlocked, ok := mgr.GetSession("r-a")
+	if !ok || afterUnlocked.LockedClientIP != "" || afterUnlocked.FirstIPLockEnabled {
+		t.Fatalf("expected unlocked session to leave LockedClientIP empty, got %+v", afterUnlocked)
+	}
+
+	// Re-enable lock: arms lock for the next incoming IP.
+	onSnap, ok := mgr.SetLockEnabled("r-a", true)
+	if !ok || !onSnap.FirstIPLockEnabled {
+		t.Fatalf("expected SetLockEnabled(true) to re-arm lock, got ok=%v %+v", ok, onSnap)
+	}
+
+	cRelock, err := net.DialTimeout("tcp", bridgeAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial cRelock: %v", err)
+	}
+	_ = cRelock.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := cRelock.Write([]byte("go")); err != nil {
+		t.Fatalf("write cRelock: %v", err)
+	}
+	if _, err := io.ReadFull(cRelock, echo); err != nil {
+		t.Fatalf("read cRelock: %v", err)
+	}
+	_ = cRelock.Close()
+
+	relocked, ok := mgr.GetSession("r-a")
+	if !ok || relocked.LockedClientIP == "" || !relocked.FirstIPLockEnabled {
+		t.Fatalf("expected session to re-lock on next connection, got %+v", relocked)
+	}
+
+	if _, ok := mgr.ResetLock("missing"); ok {
+		t.Fatalf("expected ResetLock false for missing session")
+	}
+	if _, ok := mgr.SetLockEnabled("missing", false); ok {
+		t.Fatalf("expected SetLockEnabled false for missing session")
+	}
+}

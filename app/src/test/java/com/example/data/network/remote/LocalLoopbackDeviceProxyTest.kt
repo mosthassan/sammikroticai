@@ -180,6 +180,160 @@ class LocalLoopbackDeviceProxyTest {
         }
     }
 
+    @Test
+    fun `reuses keep-alive upstream socket across multiple sequential requests`() {
+        val upstreamOpens = AtomicInteger(0)
+        val upstreamServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        thread(isDaemon = true) {
+            while (!upstreamServer.isClosed) {
+                val client = try {
+                    upstreamServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                thread(isDaemon = true) {
+                    client.use { sock ->
+                        val input = BufferedInputStream(sock.getInputStream())
+                        val out = sock.getOutputStream()
+                        var reqNum = 0
+                        while (!sock.isClosed) {
+                            val reqLine = readLineAscii(input) ?: break
+                            while (true) {
+                                val line = readLineAscii(input) ?: break
+                                if (line.isEmpty()) break
+                            }
+                            reqNum++
+                            val body = "resp-$reqNum-${reqLine.substringBefore(' ')}"
+                            val resp = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: text/plain\r\n" +
+                                "Content-Length: ${body.length}\r\n" +
+                                "Connection: keep-alive\r\n\r\n$body"
+                            out.write(resp.toByteArray(StandardCharsets.UTF_8))
+                            out.flush()
+                        }
+                    }
+                }
+            }
+        }
+
+        val proxy = LocalLoopbackDeviceProxy(
+            targetIp = "10.10.0.3",
+            targetPort = 80
+        ) { _, _ ->
+            upstreamOpens.incrementAndGet()
+            Socket("127.0.0.1", upstreamServer.localPort)
+        }
+
+        try {
+            val bootConn = URL(proxy.launchUrl).openConnection() as HttpURLConnection
+            bootConn.instanceFollowRedirects = false
+            assertEquals(302, bootConn.responseCode)
+            val authCookiePair = bootConn.getHeaderField("Set-Cookie").substringBefore(';')
+
+            repeat(3) { idx ->
+                val conn = URL("http://127.0.0.1:${proxy.localPort}/asset-$idx.js").openConnection() as HttpURLConnection
+                conn.setRequestProperty("Cookie", authCookiePair)
+                assertEquals(200, conn.responseCode)
+                val body = conn.inputStream.bufferedReader().readText()
+                assertTrue("Unexpected body: $body", body.startsWith("resp-${idx + 1}-GET"))
+            }
+
+            assertEquals("Keep-alive pool should reuse a single upstream tunnel", 1, upstreamOpens.get())
+        } finally {
+            proxy.close()
+            runCatching { upstreamServer.close() }
+        }
+    }
+
+    @Test
+    fun `retries once on fresh socket when pooled upstream socket was closed by server`() {
+        val upstreamOpens = AtomicInteger(0)
+        val upstreamServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        thread(isDaemon = true) {
+            while (!upstreamServer.isClosed) {
+                val client = try {
+                    upstreamServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                thread(isDaemon = true) {
+                    client.use { sock ->
+                        val input = BufferedInputStream(sock.getInputStream())
+                        val out = sock.getOutputStream()
+                        val reqLine = readLineAscii(input) ?: return@use
+                        while (true) {
+                            val line = readLineAscii(input) ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val body = "ok:$reqLine"
+                        // Claim keep-alive, then immediately close the socket after writing the response
+                        val resp = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: text/plain\r\n" +
+                            "Content-Length: ${body.length}\r\n" +
+                            "Connection: keep-alive\r\n\r\n$body"
+                        out.write(resp.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        }
+
+        val proxy = LocalLoopbackDeviceProxy(
+            targetIp = "10.10.0.3",
+            targetPort = 80
+        ) { _, _ ->
+            upstreamOpens.incrementAndGet()
+            Socket("127.0.0.1", upstreamServer.localPort)
+        }
+
+        try {
+            val bootConn = URL(proxy.launchUrl).openConnection() as HttpURLConnection
+            bootConn.instanceFollowRedirects = false
+            val authCookiePair = bootConn.getHeaderField("Set-Cookie").substringBefore(';')
+
+            val c1 = URL("http://127.0.0.1:${proxy.localPort}/first").openConnection() as HttpURLConnection
+            c1.setRequestProperty("Cookie", authCookiePair)
+            assertEquals(200, c1.responseCode)
+            assertTrue(c1.inputStream.bufferedReader().readText().contains("/first"))
+
+            // Second request should hit the closed pooled socket, transparently retry once, and succeed
+            val c2 = URL("http://127.0.0.1:${proxy.localPort}/second").openConnection() as HttpURLConnection
+            c2.setRequestProperty("Cookie", authCookiePair)
+            assertEquals(200, c2.responseCode)
+            assertTrue(c2.inputStream.bufferedReader().readText().contains("/second"))
+            assertEquals(2, upstreamOpens.get())
+        } finally {
+            proxy.close()
+            runCatching { upstreamServer.close() }
+        }
+    }
+
+    @Test
+    fun `returns 502 Arabic HTML page instead of empty response when upstream fails`() {
+        val proxy = LocalLoopbackDeviceProxy(
+            targetIp = "10.10.0.100",
+            targetPort = 80
+        ) { _, _ ->
+            throw java.io.IOException("SOCKS5 connect failed with reply code 0x01")
+        }
+
+        try {
+            val bootConn = URL(proxy.launchUrl).openConnection() as HttpURLConnection
+            bootConn.instanceFollowRedirects = false
+            val authCookiePair = bootConn.getHeaderField("Set-Cookie").substringBefore(';')
+
+            val conn = URL("http://127.0.0.1:${proxy.localPort}/").openConnection() as HttpURLConnection
+            conn.setRequestProperty("Cookie", authCookiePair)
+            assertEquals(502, conn.responseCode)
+            val html = conn.errorStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertTrue(html.contains("10.10.0.100:80"))
+            assertTrue(html.contains("0x01"))
+            assertTrue(html.contains("تعذر الوصول إلى الجهاز عبر النفق"))
+        } finally {
+            proxy.close()
+        }
+    }
+
     private fun readLineAscii(input: InputStream): String? {
         val out = ByteArrayOutputStream()
         while (true) {

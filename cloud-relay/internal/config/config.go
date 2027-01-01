@@ -46,6 +46,15 @@ type Config struct {
 	WatchdogInterval           time.Duration
 	WatchdogMasterKeyBase64    string
 	AdminEmails                []string
+	OpsDashboardEnabled        bool
+	OpsAdminUsername           string
+	OpsAdminPasswordHash       string
+	OpsSessionSecret           string
+	OpsSessionTTL              time.Duration
+	OpsSecureCookie            bool
+	OpsProbeInterval           time.Duration
+	OpsMonitorServices         string
+	OpsExternalLinks           string
 }
 
 func LoadFromEnv() Config {
@@ -79,6 +88,15 @@ func LoadFromEnv() Config {
 		WatchdogInterval:           time.Duration(envInt("WATCHDOG_INTERVAL_SEC", 180)) * time.Second,
 		WatchdogMasterKeyBase64:    envStr("WATCHDOG_MASTER_KEY_BASE64", ""),
 		AdminEmails:                envCSV("ADMIN_EMAILS", "mosthassan.ye@gmail.com,mosthassan.ye4@gmail.com"),
+		OpsDashboardEnabled:        envBool("OPS_DASHBOARD_ENABLED", false),
+		OpsAdminUsername:           envStr("OPS_ADMIN_USERNAME", "admin"),
+		OpsAdminPasswordHash:       envStr("OPS_ADMIN_PASSWORD_HASH", ""),
+		OpsSessionSecret:           envStr("OPS_SESSION_SECRET", ""),
+		OpsSessionTTL:              time.Duration(envInt("OPS_SESSION_TTL_HOURS", 12)) * time.Hour,
+		OpsSecureCookie:            envBool("OPS_SECURE_COOKIE", true),
+		OpsProbeInterval:           time.Duration(envInt("OPS_PROBE_INTERVAL_SEC", 20)) * time.Second,
+		OpsMonitorServices:         envStr("OPS_MONITOR_SERVICES", "sam-relay|self|127.0.0.1:8080|SamMikrotik Relay;accel-ppp|tcp|127.0.0.1:8444|SSTP VPN (accel-ppp);wg0|wg|wg0|WireGuard (wg0);onecard-api|http|http://127.0.0.1:4000/health|OneCard Backend API;onecard-web|tcp|127.0.0.1:3000|OneCard Web Portal;onecard-db|tcp|127.0.0.1:5432|OneCard PostgreSQL;onecard-radius|udp-port|1812|OneCard FreeRADIUS"),
+		OpsExternalLinks:           envStr("OPS_EXTERNAL_LINKS", "لوحة كرت أبراد|https://abrad.samtecai.com"),
 	}
 }
 

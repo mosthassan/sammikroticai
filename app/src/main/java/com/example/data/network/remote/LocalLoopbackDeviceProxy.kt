@@ -83,6 +83,19 @@ class LocalLoopbackDeviceProxy(
     private val trackedSockets: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
     private val upstreamSemaphore = java.util.concurrent.Semaphore(MAX_CONCURRENT_UPSTREAMS)
+    private val idlePoolLock = Any()
+    private val idleUpstreams = ArrayDeque<PooledUpstream>()
+
+    private class PooledUpstream(
+        val socket: Socket,
+        val input: BufferedInputStream,
+        val output: OutputStream,
+        val returnedAtMs: Long
+    ) {
+        fun closeQuietly() {
+            runCatching { socket.close() }
+        }
+    }
 
     private val threadSeq = AtomicInteger(0)
     private val workerPool = Executors.newFixedThreadPool(MAX_WORKER_THREADS, ThreadFactory { r ->
@@ -135,16 +148,19 @@ class LocalLoopbackDeviceProxy(
     fun isClosed(): Boolean = closed.get()
 
     private fun handleClientConnection(clientSocket: Socket) {
-        var upstreamSocket: Socket? = null
+        var clientOutForError: OutputStream? = null
+        var wroteResponseHeaders = false
         try {
             clientSocket.soTimeout = CLIENT_READ_TIMEOUT_MS
             val clientIn = BufferedInputStream(clientSocket.getInputStream(), 8192)
             val clientOut = clientSocket.getOutputStream()
+            clientOutForError = clientOut
 
             val requestLine = readAsciiLine(clientIn) ?: return
             val parts = requestLine.trim().split(Regex("\\s+"))
             if (parts.size < 2) {
                 sendSimpleResponse(clientOut, 400, "Bad Request", "Invalid HTTP request line")
+                wroteResponseHeaders = true
                 return
             }
             val method = parts[0].uppercase(Locale.ROOT)
@@ -159,6 +175,7 @@ class LocalLoopbackDeviceProxy(
                 totalHeaderBytes += line.length + 2
                 if (totalHeaderBytes > MAX_HEADER_BYTES || requestHeaders.size >= MAX_HEADER_COUNT) {
                     sendSimpleResponse(clientOut, 431, "Request Header Fields Too Large", "Headers too large")
+                    wroteResponseHeaders = true
                     return
                 }
                 val colon = line.indexOf(':')
@@ -178,6 +195,7 @@ class LocalLoopbackDeviceProxy(
             val expectedHost = "127.0.0.1:$localPort"
             if (hostHeader != null && hostHeader != expectedHost && hostHeader != "127.0.0.1") {
                 sendSimpleResponse(clientOut, 403, "Forbidden", "Invalid Host header")
+                wroteResponseHeaders = true
                 return
             }
 
@@ -186,10 +204,12 @@ class LocalLoopbackDeviceProxy(
             if (bootCheck.hasParam) {
                 if (!constantTimeEquals(bootCheck.tokenValue, bootstrapToken)) {
                     sendSimpleResponse(clientOut, 403, "Forbidden", "Invalid session token")
+                    wroteResponseHeaders = true
                     return
                 }
                 if (!bootstrapConsumed.compareAndSet(false, true)) {
                     sendSimpleResponse(clientOut, 403, "Forbidden", "Bootstrap token already used")
+                    wroteResponseHeaders = true
                     return
                 }
                 val rawCleanLoc = bootCheck.strippedTarget.ifBlank { "/" }
@@ -209,6 +229,7 @@ class LocalLoopbackDeviceProxy(
                 }
                 clientOut.write(redirectHeaders.toByteArray(StandardCharsets.ISO_8859_1))
                 clientOut.flush()
+                wroteResponseHeaders = true
                 return
             }
 
@@ -217,184 +238,299 @@ class LocalLoopbackDeviceProxy(
                 .joinToString("; ") { it.second }
             if (!hasValidProxyAuthCookie(cookieHeaderValue, bootstrapToken)) {
                 sendSimpleResponse(clientOut, 403, "Forbidden", "Missing loopback proxy authorization")
+                wroteResponseHeaders = true
                 return
             }
 
             // 2. Acquire bounded upstream concurrency permit (stays safely below server MAX_SESSIONS_PER_USER)
             if (!upstreamSemaphore.tryAcquire(UPSTREAM_CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)) {
                 sendSimpleResponse(clientOut, 503, "Service Unavailable", "Too many concurrent tunnel requests")
+                wroteResponseHeaders = true
                 return
             }
-            var acquiredUpstreamPermit = true
+            var currentUpstream: PooledUpstream? = null
+            var returnToPool = false
             try {
-            upstreamSocket = upstreamSocketOpener(UPSTREAM_CONNECT_TIMEOUT_MS, UPSTREAM_READ_TIMEOUT_MS)
-            trackedSockets.add(upstreamSocket)
-            upstreamSocket.soTimeout = UPSTREAM_READ_TIMEOUT_MS
+                val targetHostHeader = if ((!useHttpsOnLan && safeTargetPort == 80) || (useHttpsOnLan && safeTargetPort == 443)) {
+                    safeTargetIp
+                } else {
+                    "$safeTargetIp:$safeTargetPort"
+                }
+                val targetOrigin = "${if (useHttpsOnLan) "https" else "http"}://$targetHostHeader"
+                val localOrigin = "http://127.0.0.1:$localPort"
 
-            val upstreamIn = BufferedInputStream(upstreamSocket.getInputStream(), 8192)
-            val upstreamOut = upstreamSocket.getOutputStream()
+                val isWebSocketUpgrade = requestHeaders.any {
+                    it.first.equals("Upgrade", ignoreCase = true) && it.second.equals("websocket", ignoreCase = true)
+                }
 
-            val targetHostHeader = if ((!useHttpsOnLan && safeTargetPort == 80) || (useHttpsOnLan && safeTargetPort == 443)) {
-                safeTargetIp
-            } else {
-                "$safeTargetIp:$safeTargetPort"
-            }
-            val targetOrigin = "${if (useHttpsOnLan) "https" else "http"}://$targetHostHeader"
-            val localOrigin = "http://127.0.0.1:$localPort"
+                val contentLength = requestHeaders
+                    .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
+                    ?.second?.toLongOrNull()
+                val isChunkedReq = requestHeaders.any {
+                    it.first.equals("Transfer-Encoding", ignoreCase = true) &&
+                        it.second.contains("chunked", ignoreCase = true)
+                }
 
-            val isWebSocketUpgrade = requestHeaders.any {
-                it.first.equals("Upgrade", ignoreCase = true) && it.second.equals("websocket", ignoreCase = true)
-            }
+                val hasRequestBody = isChunkedReq || (contentLength != null && contentLength > 0L)
+                // Buffer small request bodies only when needed? No, simply disable stale-pool retry for requests with a body
+                val allowStaleRetry = !hasRequestBody && !isWebSocketUpgrade
 
-            val contentLength = requestHeaders
-                .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
-                ?.second?.toLongOrNull()
-            val isChunkedReq = requestHeaders.any {
-                it.first.equals("Transfer-Encoding", ignoreCase = true) &&
-                    it.second.contains("chunked", ignoreCase = true)
-            }
+                val forwardedReqBuilder = StringBuilder(512)
+                forwardedReqBuilder.append(method).append(' ').append(rawTarget).append(' ').append(httpVersion).append("\r\n")
+                forwardedReqBuilder.append("Host: ").append(targetHostHeader).append("\r\n")
 
-            val forwardedReqBuilder = StringBuilder(512)
-            forwardedReqBuilder.append(method).append(' ').append(rawTarget).append(' ').append(httpVersion).append("\r\n")
-            forwardedReqBuilder.append("Host: ").append(targetHostHeader).append("\r\n")
-
-            for ((rawName, rawVal) in requestHeaders) {
-                val lower = rawName.lowercase(Locale.ROOT)
-                when {
-                    lower == "host" -> continue
-                    lower == "connection" && !isWebSocketUpgrade -> continue
-                    lower == "content-length" && isChunkedReq -> continue // RFC 7230: strip Content-Length when Transfer-Encoding: chunked
-                    lower == "accept-encoding" -> continue // keep uncompressed or let device decide cleanly
-                    lower == "cookie" -> {
-                        val sanitizedCookie = stripAuthCookie(rawVal)
-                        if (sanitizedCookie.isNotEmpty()) {
-                            forwardedReqBuilder.append("Cookie: ").append(sanitizedCookie).append("\r\n")
+                for ((rawName, rawVal) in requestHeaders) {
+                    val lower = rawName.lowercase(Locale.ROOT)
+                    when {
+                        lower == "host" -> continue
+                        lower == "connection" && !isWebSocketUpgrade -> continue
+                        lower == "content-length" && isChunkedReq -> continue // RFC 7230: strip Content-Length when Transfer-Encoding: chunked
+                        lower == "accept-encoding" -> continue // keep uncompressed or let device decide cleanly
+                        lower == "cookie" -> {
+                            val sanitizedCookie = stripAuthCookie(rawVal)
+                            if (sanitizedCookie.isNotEmpty()) {
+                                forwardedReqBuilder.append("Cookie: ").append(sanitizedCookie).append("\r\n")
+                            }
+                        }
+                        lower == "origin" -> {
+                            val rewritten = rewriteOriginPrefix(rawVal, localOrigin, targetOrigin)
+                            forwardedReqBuilder.append("Origin: ").append(rewritten).append("\r\n")
+                        }
+                        lower == "referer" -> {
+                            val rewritten = rewriteOriginPrefix(rawVal, localOrigin, targetOrigin)
+                            forwardedReqBuilder.append("Referer: ").append(rewritten).append("\r\n")
+                        }
+                        else -> {
+                            forwardedReqBuilder.append(rawName).append(": ").append(rawVal).append("\r\n")
                         }
                     }
-                    lower == "origin" -> {
-                        val rewritten = rewriteOriginPrefix(rawVal, localOrigin, targetOrigin)
-                        forwardedReqBuilder.append("Origin: ").append(rewritten).append("\r\n")
-                    }
-                    lower == "referer" -> {
-                        val rewritten = rewriteOriginPrefix(rawVal, localOrigin, targetOrigin)
-                        forwardedReqBuilder.append("Referer: ").append(rewritten).append("\r\n")
-                    }
-                    else -> {
-                        forwardedReqBuilder.append(rawName).append(": ").append(rawVal).append("\r\n")
+                }
+                if (!isWebSocketUpgrade) {
+                    forwardedReqBuilder.append("Connection: keep-alive\r\n")
+                }
+                forwardedReqBuilder.append("\r\n")
+                val headerBytes = forwardedReqBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1)
+
+                var statusLine: String? = null
+                var attempt = 0
+                while (true) {
+                    val pooled = if (!isWebSocketUpgrade && attempt == 0) pollIdleUpstream() else null
+                    val fromPool = pooled != null
+                    val activeUpstream = pooled ?: openFreshUpstream()
+                    currentUpstream = activeUpstream
+                    try {
+                        activeUpstream.output.write(headerBytes)
+                        if (isChunkedReq) {
+                            copyChunkedStream(clientIn, activeUpstream.output)
+                        } else if (contentLength != null && contentLength > 0L) {
+                            copyFixedBytes(clientIn, activeUpstream.output, contentLength)
+                        }
+                        activeUpstream.output.flush()
+
+                        // 3. Read upstream status line
+                        statusLine = readAsciiLine(activeUpstream.input)
+                        if (statusLine == null) {
+                            if (fromPool && allowStaleRetry && attempt == 0) {
+                                closeUpstream(activeUpstream)
+                                currentUpstream = null
+                                attempt++
+                                continue
+                            }
+                            throw EOFException("أغلق الجهاز البعيد الاتصال دون إرسال استجابة HTTP.")
+                        }
+                        break
+                    } catch (ioe: IOException) {
+                        closeUpstream(activeUpstream)
+                        currentUpstream = null
+                        if (fromPool && allowStaleRetry && attempt == 0) {
+                            attempt++
+                            continue
+                        }
+                        throw ioe
                     }
                 }
-            }
-            if (!isWebSocketUpgrade) {
-                forwardedReqBuilder.append("Connection: close\r\n")
-            }
-            forwardedReqBuilder.append("\r\n")
 
-            upstreamOut.write(forwardedReqBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1))
+                val safeUpstream = currentUpstream!!
+                val statusCode = parseStatusCode(statusLine!!)
 
-            if (isChunkedReq) {
-                copyChunkedStream(clientIn, upstreamOut)
-            } else if (contentLength != null && contentLength > 0L) {
-                copyFixedBytes(clientIn, upstreamOut, contentLength)
-            }
-            upstreamOut.flush()
-
-            // 3. Read & rewrite upstream response headers
-            val statusLine = readAsciiLine(upstreamIn)
-                ?: throw EOFException("أغلق الجهاز البعيد الاتصال دون إرسال استجابة HTTP.")
-            val statusCode = parseStatusCode(statusLine)
-
-            val responseHeaders = mutableListOf<Pair<String, String>>()
-            while (true) {
-                val line = readAsciiLine(upstreamIn) ?: break
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon > 0) {
-                    responseHeaders.add(
-                        line.substring(0, colon).trim() to line.substring(colon + 1).trim()
-                    )
+                val responseHeaders = mutableListOf<Pair<String, String>>()
+                while (true) {
+                    val line = readAsciiLine(safeUpstream.input) ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        responseHeaders.add(
+                            line.substring(0, colon).trim() to line.substring(colon + 1).trim()
+                        )
+                    }
                 }
-            }
 
-            lastActivityMs.set(System.currentTimeMillis())
+                lastActivityMs.set(System.currentTimeMillis())
 
-            // Enforce RFC1918 redirect containment
-            val locationHeader = responseHeaders.firstOrNull { it.first.equals("Location", ignoreCase = true) }?.second
-            if (statusCode in 300..399 && !locationHeader.isNullOrBlank()) {
-                if (!PrivateIpGuard.isAllowedRedirectLocation(locationHeader, safeTargetIp)) {
-                    sendSimpleResponse(clientOut, 403, "Forbidden", "Blocked external redirect from device")
+                // Enforce RFC1918 redirect containment
+                val locationHeader = responseHeaders.firstOrNull { it.first.equals("Location", ignoreCase = true) }?.second
+                if (statusCode in 300..399 && !locationHeader.isNullOrBlank()) {
+                    if (!PrivateIpGuard.isAllowedRedirectLocation(locationHeader, safeTargetIp)) {
+                        sendSimpleResponse(clientOut, 403, "Forbidden", "Blocked external redirect from device")
+                        wroteResponseHeaders = true
+                        return
+                    }
+                }
+
+                val respBuilder = StringBuilder(512)
+                respBuilder.append(statusLine).append("\r\n")
+                val isSwitchingProtocols = statusCode == 101
+
+                val isChunkedRespHeader = responseHeaders.any {
+                    it.first.equals("Transfer-Encoding", ignoreCase = true) &&
+                        it.second.contains("chunked", ignoreCase = true)
+                }
+                val upstreamWantsClose = responseHeaders.any {
+                    it.first.equals("Connection", ignoreCase = true) &&
+                        it.second.contains("close", ignoreCase = true)
+                }
+                val isHttp10 = statusLine.startsWith("HTTP/1.0", ignoreCase = true)
+                val upstreamExplicitKeepAlive = responseHeaders.any {
+                    it.first.equals("Connection", ignoreCase = true) &&
+                        it.second.contains("keep-alive", ignoreCase = true)
+                }
+
+                for ((rawName, rawVal) in responseHeaders) {
+                    val lower = rawName.lowercase(Locale.ROOT)
+                    when {
+                        lower == "connection" && !isSwitchingProtocols -> continue
+                        lower == "content-length" && isChunkedRespHeader -> continue
+                        lower == "location" -> {
+                            val rewrittenLoc = rewriteResponseLocation(rawVal, safeTargetIp, safeTargetPort, localPort)
+                            respBuilder.append("Location: ").append(rewrittenLoc).append("\r\n")
+                        }
+                        lower == "set-cookie" -> {
+                            val sanitizedSetCookie = stripSecureCookieAttribute(rawVal)
+                            respBuilder.append("Set-Cookie: ").append(sanitizedSetCookie).append("\r\n")
+                        }
+                        else -> {
+                            respBuilder.append(rawName).append(": ").append(rawVal).append("\r\n")
+                        }
+                    }
+                }
+                if (!isSwitchingProtocols) {
+                    respBuilder.append("Connection: close\r\n")
+                }
+                respBuilder.append("\r\n")
+
+                clientOut.write(respBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1))
+                wroteResponseHeaders = true
+
+                if (isSwitchingProtocols) {
+                    clientOut.flush()
+                    runCatching { clientSocket.soTimeout = 0 }
+                    runCatching { safeUpstream.socket.soTimeout = 0 }
+                    relayBidirectionalUpgrade(clientIn, clientOut, safeUpstream.input, safeUpstream.output)
                     return
                 }
-            }
 
-            val respBuilder = StringBuilder(512)
-            respBuilder.append(statusLine).append("\r\n")
-            val isSwitchingProtocols = statusCode == 101
-
-            val isChunkedRespHeader = responseHeaders.any {
-                it.first.equals("Transfer-Encoding", ignoreCase = true) &&
-                    it.second.contains("chunked", ignoreCase = true)
-            }
-            for ((rawName, rawVal) in responseHeaders) {
-                val lower = rawName.lowercase(Locale.ROOT)
-                when {
-                    lower == "connection" && !isSwitchingProtocols -> continue
-                    lower == "content-length" && isChunkedRespHeader -> continue
-                    lower == "location" -> {
-                        val rewrittenLoc = rewriteResponseLocation(rawVal, safeTargetIp, safeTargetPort, localPort)
-                        respBuilder.append("Location: ").append(rewrittenLoc).append("\r\n")
-                    }
-                    lower == "set-cookie" -> {
-                        val sanitizedSetCookie = stripSecureCookieAttribute(rawVal)
-                        respBuilder.append("Set-Cookie: ").append(sanitizedSetCookie).append("\r\n")
-                    }
-                    else -> {
-                        respBuilder.append(rawName).append(": ").append(rawVal).append("\r\n")
-                    }
-                }
-            }
-            if (!isSwitchingProtocols) {
-                respBuilder.append("Connection: close\r\n")
-            }
-            respBuilder.append("\r\n")
-
-            clientOut.write(respBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1))
-
-            if (isSwitchingProtocols) {
-                clientOut.flush()
-                runCatching { clientSocket.soTimeout = 0 }
-                runCatching { upstreamSocket.soTimeout = 0 }
-                relayBidirectionalUpgrade(clientIn, clientOut, upstreamIn, upstreamOut)
-                return
-            }
-
-            val hasBody = method != "HEAD" && statusCode != 204 && statusCode != 304 && statusCode !in 100..199
-            if (hasBody) {
+                val hasBody = method != "HEAD" && statusCode != 204 && statusCode != 304 && statusCode !in 100..199
                 val respContentLength = responseHeaders
                     .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
                     ?.second?.toLongOrNull()
 
-                when {
-                    isChunkedRespHeader -> copyChunkedStream(upstreamIn, clientOut)
-                    respContentLength != null && respContentLength >= 0L -> copyFixedBytes(upstreamIn, clientOut, respContentLength)
-                    else -> copyUntilEof(upstreamIn, clientOut)
+                val isFramedBody = !hasBody || isChunkedRespHeader || (respContentLength != null && respContentLength >= 0L)
+
+                if (hasBody) {
+                    when {
+                        isChunkedRespHeader -> copyChunkedStream(safeUpstream.input, clientOut)
+                        respContentLength != null && respContentLength >= 0L -> copyFixedBytes(safeUpstream.input, clientOut, respContentLength)
+                        else -> copyUntilEof(safeUpstream.input, clientOut)
+                    }
                 }
-            }
-            clientOut.flush()
+                clientOut.flush()
+
+                val canReuseUpstream = !closed.get() &&
+                    !isSwitchingProtocols &&
+                    isFramedBody &&
+                    !upstreamWantsClose &&
+                    (!isHttp10 || upstreamExplicitKeepAlive) &&
+                    !safeUpstream.socket.isClosed &&
+                    !safeUpstream.socket.isInputShutdown &&
+                    !safeUpstream.socket.isOutputShutdown
+
+                if (canReuseUpstream) {
+                    returnToPool = offerIdleUpstream(safeUpstream)
+                }
             } finally {
-                if (acquiredUpstreamPermit) {
-                    upstreamSemaphore.release()
+                val upstreamToClose = currentUpstream
+                if (upstreamToClose != null && !returnToPool) {
+                    closeUpstream(upstreamToClose)
+                }
+                upstreamSemaphore.release()
+            }
+        } catch (err: Exception) {
+            if (!wroteResponseHeaders && clientOutForError != null && !clientSocket.isClosed) {
+                runCatching {
+                    sendBadGatewayHtml(
+                        out = clientOutForError,
+                        target = "$safeTargetIp:$safeTargetPort",
+                        reason = err.message ?: err.javaClass.simpleName
+                    )
                 }
             }
-        } catch (_: Exception) {
-            // Silently close aborted client/upstream legs on teardown or timeout
         } finally {
-            if (upstreamSocket != null) {
-                trackedSockets.remove(upstreamSocket)
-                runCatching { upstreamSocket.close() }
-            }
             trackedSockets.remove(clientSocket)
             runCatching { clientSocket.close() }
         }
+    }
+
+    private fun openFreshUpstream(): PooledUpstream {
+        val socket = upstreamSocketOpener(UPSTREAM_CONNECT_TIMEOUT_MS, UPSTREAM_READ_TIMEOUT_MS)
+        trackedSockets.add(socket)
+        socket.soTimeout = UPSTREAM_READ_TIMEOUT_MS
+        return PooledUpstream(
+            socket = socket,
+            input = BufferedInputStream(socket.getInputStream(), 8192),
+            output = socket.getOutputStream(),
+            returnedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun pollIdleUpstream(): PooledUpstream? {
+        val now = System.currentTimeMillis()
+        synchronized(idlePoolLock) {
+            while (idleUpstreams.isNotEmpty()) {
+                val candidate = idleUpstreams.removeFirst()
+                val expired = (now - candidate.returnedAtMs) > UPSTREAM_POOL_IDLE_TTL_MS
+                val invalid = candidate.socket.isClosed ||
+                    candidate.socket.isInputShutdown ||
+                    candidate.socket.isOutputShutdown
+                if (!expired && !invalid) {
+                    return candidate
+                }
+                closeUpstream(candidate)
+            }
+        }
+        return null
+    }
+
+    private fun offerIdleUpstream(upstream: PooledUpstream): Boolean {
+        if (closed.get()) return false
+        val refreshed = PooledUpstream(
+            socket = upstream.socket,
+            input = upstream.input,
+            output = upstream.output,
+            returnedAtMs = System.currentTimeMillis()
+        )
+        synchronized(idlePoolLock) {
+            while (idleUpstreams.size >= MAX_CONCURRENT_UPSTREAMS) {
+                val evicted = idleUpstreams.removeFirst()
+                closeUpstream(evicted)
+            }
+            idleUpstreams.addLast(refreshed)
+        }
+        return true
+    }
+
+    private fun closeUpstream(upstream: PooledUpstream) {
+        trackedSockets.remove(upstream.socket)
+        upstream.closeQuietly()
     }
 
     private fun relayBidirectionalUpgrade(
@@ -421,6 +557,10 @@ class LocalLoopbackDeviceProxy(
         if (!closed.compareAndSet(false, true)) return
         LocalLoopbackProxyRegistry.unregister(this)
         runCatching { serverSocket.close() }
+        synchronized(idlePoolLock) {
+            idleUpstreams.forEach { it.closeQuietly() }
+            idleUpstreams.clear()
+        }
         trackedSockets.toList().forEach { sock ->
             runCatching { sock.close() }
         }
@@ -445,6 +585,7 @@ class LocalLoopbackDeviceProxy(
         private const val CLIENT_READ_TIMEOUT_MS = 20_000
         private const val UPSTREAM_CONNECT_TIMEOUT_MS = 8_000
         private const val UPSTREAM_READ_TIMEOUT_MS = 20_000
+        private const val UPSTREAM_POOL_IDLE_TTL_MS = 25_000L
         private const val MAX_HEADER_BYTES = 32 * 1024
         private const val MAX_HEADER_COUNT = 128
         private val secureRandom = SecureRandom()
@@ -559,6 +700,42 @@ class LocalLoopbackDeviceProxy(
             val bodyBytes = body.toByteArray(StandardCharsets.UTF_8)
             val resp = "HTTP/1.1 $code $reason\r\n" +
                 "Content-Type: text/plain; charset=utf-8\r\n" +
+                "Content-Length: ${bodyBytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(resp.toByteArray(StandardCharsets.ISO_8859_1))
+            out.write(bodyBytes)
+            out.flush()
+        }
+
+        private fun escapeHtml(raw: String): String = raw
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+
+        private fun sendBadGatewayHtml(out: OutputStream, target: String, reason: String) {
+            val safeTarget = escapeHtml(target)
+            val safeReason = escapeHtml(reason.take(280))
+            val html = """
+                <!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+                <meta name="viewport" content="width=device-width,initial-scale=1">
+                <style>
+                body{background:#0b1220;color:#e5eef7;font-family:sans-serif;padding:24px;line-height:1.6}
+                .card{background:#131f33;border:1px solid #243652;border-radius:14px;padding:18px;max-width:460px;margin:24px auto}
+                h2{color:#ff6b6b;margin:0 0 8px;font-size:18px}
+                code{display:block;background:#09101d;color:#7dd3fc;padding:10px;border-radius:8px;direction:ltr;text-align:left;word-break:break-word;margin-top:10px;font-size:12px}
+                p{color:#b6c7dc;font-size:14px;margin:8px 0}
+                </style></head><body><div class="card">
+                <h2>تعذر الوصول إلى الجهاز عبر النفق</h2>
+                <p>الهدف المطلوب: <b>$safeTarget</b></p>
+                <p>تحقق من أن الجهاز يعمل ويستجيب للـ Ping من داخل راوتر الميكروتك، وأن منفذ الويب صحيح.</p>
+                <code>$safeReason</code>
+                </div></body></html>
+            """.trimIndent()
+            val bodyBytes = html.toByteArray(StandardCharsets.UTF_8)
+            val resp = "HTTP/1.1 502 Bad Gateway\r\n" +
+                "Content-Type: text/html; charset=utf-8\r\n" +
+                "Cache-Control: no-store\r\n" +
                 "Content-Length: ${bodyBytes.size}\r\n" +
                 "Connection: close\r\n\r\n"
             out.write(resp.toByteArray(StandardCharsets.ISO_8859_1))

@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>SamMikrotik Ops — مركز مراقبة وإدارة السيرفر</title>
+  <link rel="stylesheet" href="/ops/assets/app.css" />
+</head>
+<body>
+  <!-- Background Ambient Glow -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="glow glow-cyan"></div>
+    <div class="glow glow-indigo"></div>
+  </div>
+
+  <!-- LOGIN VIEW -->
+  <main id="login-view" class="login-shell">
+    <section class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark brand-mark-lg" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1>SamMikrotik Ops</h1>
+          <p class="subtitle">لوحة مراقبة السيرفر والراوترات والخدمات المشتركة</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="login-form" autocomplete="on" novalidate>
+        <div class="field-group">
+          <label for="login-username">اسم المستخدم</label>
+          <input
+            id="login-username"
+            name="username"
+            type="text"
+            dir="ltr"
+            autocomplete="username"
+            placeholder="admin"
+            required
+          />
+        </div>
+
+        <div class="field-group">
+          <label for="login-password">كلمة المرور</label>
+          <div class="password-wrap">
+            <input
+              id="login-password"
+              name="password"
+              type="password"
+              dir="ltr"
+              autocomplete="current-password"
+              placeholder="••••••••••••"
+              required
+            />
+            <button id="toggle-password" type="button" class="icon-btn" aria-label="إظهار أو إخفاء كلمة المرور" title="إظهار / إخفاء">
+              <svg id="eye-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">
+          <span class="btn-label">دخول آمن إلى اللوحة</span>
+          <span class="spinner hidden" aria-hidden="true"></span>
+        </button>
+      </form>
+
+      <div class="login-footer">
+        <span class="dot dot-emerald"></span>
+        <span>جلسة محمية بتوقيع HMAC وحماية CSRF ومحدّد محاولات</span>
+      </div>
+    </section>
+  </main>
+
+  <!-- DASHBOARD VIEW -->
+  <div id="dashboard-view" class="app-shell hidden">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">SamMikrotik Ops</div>
+            <div class="brand-sub">مركز مراقبة وإدارة السيرفر</div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div id="live-indicator" class="status-pill status-connecting" title="حالة البث الحي (SSE)">
+            <span class="pulse-dot"></span>
+            <span id="live-indicator-text">جارٍ الاتصال...</span>
+          </div>
+          <span id="last-updated" class="last-updated" dir="ltr">--:--:--</span>
+
+          <button id="btn-probe-all" type="button" class="btn btn-primary btn-sm">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+              <path d="M21 3v5h-5"/>
+            </svg>
+            <span class="btn-label">فحص الكل</span>
+            <span class="spinner hidden" aria-hidden="true"></span>
+          </button>
+
+          <button id="btn-refresh-services" type="button" class="btn btn-ghost btn-sm" title="تحديث صحة الخدمات">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="20" height="8" x="2" y="2" rx="2"/>
+              <rect width="20" height="8" x="2" y="14" rx="2"/>
+              <line x1="6" x2="6.01" y1="6" y2="6"/>
+              <line x1="6" x2="6.01" y1="18" y2="18"/>
+            </svg>
+            <span>الخدمات</span>
+          </button>
+
+          <button id="btn-logout" type="button" class="btn btn-danger-ghost btn-sm" title="تسجيل الخروج">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+              <polyline points="16 17 21 12 16 7"/>
+              <line x1="21" x2="9" y1="12" y2="12"/>
+            </svg>
+            <span id="logout-label">خروج</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Unified Server & Co-hosted Services Health Panel -->
+      <section class="panel health-panel" aria-label="صحة السيرفر والخدمات المشتركة">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <h2>حالة السيرفر والخدمات المشتركة</h2>
+            <span id="vps-hostname" class="mono-chip">VPS</span>
+          </div>
+          <div id="external-links" class="external-links"></div>
+        </div>
+
+        <div class="vitals-grid">
+          <div class="vital-card">
+            <span class="vital-label">حمل المعالج (CPU Load)</span>
+            <strong id="vps-load" class="mono-val" dir="ltr">- / -</strong>
+          </div>
+          <div class="vital-card">
+            <div class="vital-row">
+              <span class="vital-label">الذاكرة (RAM)</span>
+              <span id="vps-ram-pct" class="mono-subtle" dir="ltr">-%</span>
+            </div>
+            <div class="progress-track">
+              <div id="vps-ram-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <span id="vps-ram-detail" class="vital-sub" dir="ltr">- MB / - MB</span>
+          </div>
+          <div class="vital-card">
+            <span class="vital-label">مدة التشغيل (Uptime)</span>
+            <strong id="vps-uptime" class="vital-val">-</strong>
+          </div>
+          <div class="vital-card">
+            <span class="vital-label">الأنفاق / الجسور النشطة</span>
+            <strong id="vps-tunnels" class="mono-val" dir="ltr">0 WS · 0 WB</strong>
+          </div>
+        </div>
+
+        <div id="services-grid" class="services-grid"></div>
+      </section>
+
+      <!-- KPI Summary Cards -->
+      <section class="kpi-grid" aria-label="ملخص الراوترات">
+        <article class="kpi-card">
+          <div class="kpi-meta">
+            <span class="kpi-label">إجمالي الراوترات</span>
+            <span class="kpi-sub" id="kpi-proto-split">0 WG · 0 SSTP</span>
+          </div>
+          <div class="kpi-num" id="kpi-total">0</div>
+        </article>
+        <article class="kpi-card kpi-emerald">
+          <div class="kpi-meta">
+            <span class="kpi-label">WinBox 8291 مفتوح</span>
+            <span class="kpi-sub">متاح للاتصال الفوري</span>
+          </div>
+          <div class="kpi-num" id="kpi-open">0</div>
+        </article>
+        <article class="kpi-card kpi-amber">
+          <div class="kpi-meta">
+            <span class="kpi-label">مهلة / مغلق / غير متصل</span>
+            <span class="kpi-sub">بحاجة لمتابعة أو فحص</span>
+          </div>
+          <div class="kpi-num" id="kpi-issues">0</div>
+        </article>
+        <article class="kpi-card kpi-cyan">
+          <div class="kpi-meta">
+            <span class="kpi-label">جسور WinBox النشطة</span>
+            <span class="kpi-sub">محمية بقفل IP الأول</span>
+          </div>
+          <div class="kpi-num" id="kpi-bridges">0</div>
+        </article>
+      </section>
+
+      <!-- Search & Filters -->
+      <section class="panel routers-panel">
+        <div class="toolbar">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"/>
+              <path d="m21 21-4.3-4.3"/>
+            </svg>
+            <input
+              id="search-input"
+              type="search"
+              placeholder="بحث بالاسم، المعرّف، عنوان النفق، المنفذ، أو الـ IP المقفل..."
+            />
+          </div>
+
+          <div id="filter-chips" class="filter-chips" role="tablist" aria-label="تصفية الراوترات">
+            <button type="button" class="chip active" data-filter="all">الكل <span class="chip-count" id="fc-all">0</span></button>
+            <button type="button" class="chip" data-filter="open">WinBox مفتوح <span class="chip-count" id="fc-open">0</span></button>
+            <button type="button" class="chip" data-filter="bridge">جسور نشطة <span class="chip-count" id="fc-bridge">0</span></button>
+            <button type="button" class="chip" data-filter="wg">WireGuard <span class="chip-count" id="fc-wg">0</span></button>
+            <button type="button" class="chip" data-filter="sstp">SSTP <span class="chip-count" id="fc-sstp">0</span></button>
+            <button type="button" class="chip" data-filter="issue">غير متصل / خطأ <span class="chip-count" id="fc-issue">0</span></button>
+          </div>
+        </div>
+
+        <!-- Desktop Table -->
+        <div class="table-wrap">
+          <table class="routers-table">
+            <thead>
+              <tr>
+                <th>الراوتر</th>
+                <th>البروتوكول / النفق</th>
+                <th>منفذ WinBox 8291</th>
+                <th>جسر WinBox وقفل IP الأول</th>
+                <th>تحكم سريع</th>
+              </tr>
+            </thead>
+            <tbody id="routers-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- Mobile Card Stack -->
+        <div id="routers-cards" class="routers-cards"></div>
+
+        <!-- Empty State -->
+        <div id="empty-state" class="empty-state hidden">
+          <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="20" height="8" x="2" y="2" rx="2"/>
+            <rect width="20" height="8" x="2" y="14" rx="2"/>
+            <line x1="6" x2="6.01" y1="6" y2="6"/>
+            <line x1="6" x2="6.01" y1="18" y2="18"/>
+          </svg>
+          <p id="empty-state-text">لا توجد راوترات مطابقة للبحث الحالي.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/ops/assets/app.js"></script>
+</body>
+</html>

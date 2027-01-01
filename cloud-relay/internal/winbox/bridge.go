@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,14 +31,18 @@ type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
 
 // Session describes an active temporary laptop WinBox bridge session.
 type Session struct {
-	RouterID         string `json:"routerId"`
-	OwnerUID         string `json:"ownerUid"`
-	PublicHost       string `json:"publicHost"`
-	Port             int    `json:"port"`
-	WinboxAddress    string `json:"winboxAddress"`
-	TargetIP         string `json:"targetIp"`
-	LockedClientIP   string `json:"lockedClientIp,omitempty"`
-	ExpiresAtEpochMs int64  `json:"expiresAtEpochMs"`
+	RouterID            string `json:"routerId"`
+	OwnerUID            string `json:"ownerUid"`
+	PublicHost          string `json:"publicHost"`
+	Port                int    `json:"port"`
+	WinboxAddress       string `json:"winboxAddress"`
+	TargetIP            string `json:"targetIp"`
+	LockedClientIP      string `json:"lockedClientIp,omitempty"`
+	FirstIPLockEnabled  bool   `json:"firstIpLockEnabled"`
+	ActiveClientConns   int    `json:"activeClientConns"`
+	MaxConcurrentConns  int    `json:"maxConcurrentConns"`
+	LastActivityEpochMs int64  `json:"lastActivityEpochMs"`
+	ExpiresAtEpochMs    int64  `json:"expiresAtEpochMs"`
 }
 
 type activeSession struct {
@@ -148,13 +153,16 @@ func (m *Manager) openSessionWithDuration(routerID, ownerUID, tunnelIP string, t
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &activeSession{
 		info: Session{
-			RouterID:         cleanRouter,
-			OwnerUID:         cleanOwner,
-			PublicHost:       m.publicHost,
-			Port:             chosenPort,
-			WinboxAddress:    fmt.Sprintf("%s:%d", m.publicHost, chosenPort),
-			TargetIP:         cleanIP,
-			ExpiresAtEpochMs: expiresAt.UnixMilli(),
+			RouterID:            cleanRouter,
+			OwnerUID:            cleanOwner,
+			PublicHost:          m.publicHost,
+			Port:                chosenPort,
+			WinboxAddress:       fmt.Sprintf("%s:%d", m.publicHost, chosenPort),
+			TargetIP:            cleanIP,
+			FirstIPLockEnabled:  true,
+			MaxConcurrentConns:  MaxConcurrentTCP,
+			LastActivityEpochMs: now.UnixMilli(),
+			ExpiresAtEpochMs:    expiresAt.UnixMilli(),
 		},
 		listener:     ln,
 		cancel:       cancel,
@@ -183,6 +191,14 @@ func (m *Manager) openSessionWithDuration(routerID, ownerUID, tunnelIP string, t
 	return retInfo, nil
 }
 
+func (s *activeSession) snapshotLocked() Session {
+	info := s.info
+	info.ActiveClientConns = len(s.clientConns)
+	info.MaxConcurrentConns = MaxConcurrentTCP
+	info.LastActivityEpochMs = s.lastActivity.UnixMilli()
+	return info
+}
+
 func (m *Manager) GetSession(routerID string) (Session, bool) {
 	m.mu.Lock()
 	sess, ok := m.sessions[strings.TrimSpace(routerID)]
@@ -195,7 +211,89 @@ func (m *Manager) GetSession(routerID string) (Session, bool) {
 	if sess.closed {
 		return Session{}, false
 	}
-	return sess.info, true
+	return sess.snapshotLocked(), true
+}
+
+func (m *Manager) ListSessions() []Session {
+	m.mu.Lock()
+	list := make([]*activeSession, 0, len(m.sessions))
+	for _, sess := range m.sessions {
+		list = append(list, sess)
+	}
+	m.mu.Unlock()
+
+	out := make([]Session, 0, len(list))
+	for _, sess := range list {
+		sess.mu.Lock()
+		if !sess.closed {
+			out = append(out, sess.snapshotLocked())
+		}
+		sess.mu.Unlock()
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].RouterID < out[j].RouterID
+	})
+	return out
+}
+
+// ResetLock clears the bound First-IP Lock, re-enables lock enforcement, and drops
+// existing client/target TCP connections while keeping the listener open on the same port.
+func (m *Manager) ResetLock(routerID string) (Session, bool) {
+	m.mu.Lock()
+	sess, ok := m.sessions[strings.TrimSpace(routerID)]
+	m.mu.Unlock()
+	if !ok {
+		return Session{}, false
+	}
+
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		return Session{}, false
+	}
+	sess.info.LockedClientIP = ""
+	sess.info.FirstIPLockEnabled = true
+	sess.lastActivity = m.now()
+
+	conns := make([]net.Conn, 0, len(sess.clientConns)+len(sess.targetConns))
+	for c := range sess.clientConns {
+		conns = append(conns, c)
+	}
+	for c := range sess.targetConns {
+		conns = append(conns, c)
+	}
+	sess.clientConns = make(map[net.Conn]struct{})
+	sess.targetConns = make(map[net.Conn]struct{})
+	snap := sess.snapshotLocked()
+	sess.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return snap, true
+}
+
+// SetLockEnabled toggles First-IP Lock enforcement on an active bridge session.
+// Disabling the lock clears any currently locked IP; re-enabling arms it for the next connection.
+func (m *Manager) SetLockEnabled(routerID string, enabled bool) (Session, bool) {
+	m.mu.Lock()
+	sess, ok := m.sessions[strings.TrimSpace(routerID)]
+	m.mu.Unlock()
+	if !ok {
+		return Session{}, false
+	}
+
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.closed {
+		return Session{}, false
+	}
+	sess.info.FirstIPLockEnabled = enabled
+	if !enabled {
+		sess.info.LockedClientIP = ""
+	}
+	sess.lastActivity = m.now()
+	return sess.snapshotLocked(), true
 }
 
 func (m *Manager) CloseSession(routerID string) bool {
@@ -328,13 +426,15 @@ func (m *Manager) acceptLoop(ctx context.Context, sess *activeSession) {
 			_ = clientConn.Close()
 			return
 		}
-		// First-IP Lock: bind session strictly to the first source IP that connects.
-		if sess.info.LockedClientIP == "" {
-			sess.info.LockedClientIP = clientIP
-		} else if clientIP != sess.info.LockedClientIP {
-			sess.mu.Unlock()
-			_ = clientConn.Close()
-			continue
+		// First-IP Lock: bind session strictly to the first source IP that connects when enabled.
+		if sess.info.FirstIPLockEnabled {
+			if sess.info.LockedClientIP == "" {
+				sess.info.LockedClientIP = clientIP
+			} else if clientIP != sess.info.LockedClientIP {
+				sess.mu.Unlock()
+				_ = clientConn.Close()
+				continue
+			}
 		}
 		if len(sess.clientConns) >= MaxConcurrentTCP {
 			sess.mu.Unlock()

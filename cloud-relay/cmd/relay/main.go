@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -16,12 +18,43 @@ import (
 	"sammikrotik/cloud-relay/internal/fcm"
 	"sammikrotik/cloud-relay/internal/firestore"
 	"sammikrotik/cloud-relay/internal/gateway"
+	"sammikrotik/cloud-relay/internal/ops"
 	"sammikrotik/cloud-relay/internal/registry"
 	"sammikrotik/cloud-relay/internal/watchdog"
 	"sammikrotik/cloud-relay/internal/winbox"
 )
 
+func runHashPasswordCLI() {
+	raw := strings.TrimSpace(os.Getenv("OPS_NEW_PASSWORD"))
+	if raw == "" {
+		fmt.Fprint(os.Stderr, "Enter Ops dashboard password: ")
+		scanner := bufio.NewScanner(os.Stdin)
+		if scanner.Scan() {
+			raw = strings.TrimSpace(scanner.Text())
+		}
+		if err := scanner.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to read password: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if len(raw) < 8 {
+		fmt.Fprintln(os.Stderr, "ERROR: password must be at least 8 characters long")
+		os.Exit(1)
+	}
+	hash, err := ops.HashPassword(raw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to hash password: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("OPS_ADMIN_PASSWORD_HASH=%s\n", hash)
+}
+
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "--hash-password" || os.Args[1] == "-hash-password") {
+		runHashPasswordCLI()
+		return
+	}
+
 	logger := log.New(os.Stdout, "[sam-relay] ", log.LstdFlags|log.LUTC)
 	cfg := config.LoadFromEnv()
 
@@ -109,6 +142,38 @@ func main() {
 		wdScheduler = sched
 	}
 
+	var opsHandler *ops.Handler
+	if cfg.OpsDashboardEnabled {
+		if strings.TrimSpace(cfg.OpsAdminPasswordHash) == "" {
+			logger.Println("WARNING: OPS_DASHBOARD_ENABLED=true but OPS_ADMIN_PASSWORD_HASH is empty; ops dashboard remains disabled (fail-closed).")
+		} else {
+			oh, oErr := ops.NewHandler(ops.Dependencies{
+				Config:   cfg,
+				Registry: store,
+				Winbox:   winboxMgr,
+				HasActiveWS: func(routerID string) bool {
+					return srv != nil && srv.HasActiveSessionForRouter(routerID)
+				},
+				ActiveTunnelCount: func() int64 {
+					if srv == nil {
+						return 0
+					}
+					return srv.ActiveTunnelCount()
+				},
+				Logger: logger,
+			})
+			if oErr != nil {
+				logger.Fatalf("failed to initialize ops dashboard: %v", oErr)
+			}
+			opsHandler = oh
+		}
+	}
+
+	var opsHTTPHandler http.Handler
+	if opsHandler != nil {
+		opsHTTPHandler = opsHandler
+	}
+
 	srv = gateway.NewServer(gateway.Dependencies{
 		Config:      cfg,
 		Verifier:    verifier,
@@ -118,6 +183,7 @@ func main() {
 		UserLookup:  userLookup,
 		Winbox:      winboxMgr,
 		Watchdog:    wdScheduler,
+		OpsHandler:  opsHTTPHandler,
 		Logger:      logger,
 	})
 
@@ -125,6 +191,10 @@ func main() {
 	if wdScheduler != nil {
 		go wdScheduler.Start(wdCtx)
 		logger.Printf("cloud watchdog 24/7 scheduler active (interval=%s, state=%s)", cfg.WatchdogInterval, cfg.WatchdogStateFile)
+	}
+	if opsHandler != nil {
+		go opsHandler.StartBackgroundLoop(wdCtx)
+		logger.Printf("ops web dashboard enabled at /ops (user=%s, probeInterval=%s)", cfg.OpsAdminUsername, cfg.OpsProbeInterval)
 	}
 
 	httpServer := &http.Server{

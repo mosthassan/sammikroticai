@@ -44,6 +44,7 @@ type Dependencies struct {
 	UserLookup        firestore.UserLookup
 	Winbox            *winbox.Manager
 	Watchdog          *watchdog.Scheduler
+	OpsHandler        http.Handler
 	DialTarget        DialTargetFunc
 	GenerateWGKeypair func() (privateKey, publicKey string, err error)
 	Logger            *log.Logger
@@ -158,6 +159,11 @@ func (s *Server) HasActiveSessionForRouter(routerID string) bool {
 	return false
 }
 
+// ActiveTunnelCount returns the number of currently active WebSocket tunnel sessions.
+func (s *Server) ActiveTunnelCount() int64 {
+	return s.activeTunnels.Load()
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/v1/pair", s.handlePair)
@@ -167,6 +173,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/v1/routers/", s.handleRouterRoutes)
 	s.mux.HandleFunc("/v1/tunnel/", s.handleTunnel)
 	s.mux.HandleFunc("/v1/watchdog/configure", s.handleWatchdogConfigure)
+	if s.deps.OpsHandler != nil {
+		s.mux.Handle("/ops", s.deps.OpsHandler)
+		s.mux.Handle("/ops/", s.deps.OpsHandler)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
