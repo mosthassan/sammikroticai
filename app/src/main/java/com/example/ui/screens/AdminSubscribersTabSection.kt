@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.example.domain.subscription.AdminCustomerInspectionResult
 import com.example.domain.subscription.AdminSubscriberPlanFilter
 import com.example.domain.subscription.AdminSubscriberRecord
+import com.example.domain.subscription.RepeatTrialConfirmationRequiredException
 import com.example.domain.subscription.SubscriptionTier
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberDarkCanvas
@@ -98,6 +99,8 @@ fun AdminSubscribersTabSection(
     var pendingSuspendTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingResetDeviceTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingMaxDevicesTarget by remember { mutableStateOf<Triple<String, String, Int>?>(null) }
+    var pendingTrial7dTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) } // uid, label, customerName
+    var pendingRepeatTrial7dTarget by remember { mutableStateOf<Triple<String, String, RepeatTrialConfirmationRequiredException>?>(null) }
     var pairPrefillEmail by remember { mutableStateOf("") }
     var pairPrefillUid by remember { mutableStateOf("") }
     var pairPrefillRouterName by remember { mutableStateOf("") }
@@ -108,6 +111,9 @@ fun AdminSubscribersTabSection(
     }
     val proCount = remember(activeSubscribers) {
         activeSubscribers.count { AdminSubscriberPlanFilter.PRO.matches(it) }
+    }
+    val trial7dCount = remember(activeSubscribers) {
+        activeSubscribers.count { AdminSubscriberPlanFilter.TRIAL_7D.matches(it) }
     }
     val inactiveCount = remember(activeSubscribers) {
         activeSubscribers.count { AdminSubscriberPlanFilter.INACTIVE.matches(it) }
@@ -188,13 +194,28 @@ fun AdminSubscribersTabSection(
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, SemanticExpenseRed)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = SemanticExpenseRed, modifier = Modifier.size(18.dp))
-                            Text(err, color = SemanticExpenseRed, style = MaterialTheme.typography.bodySmall)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = SemanticExpenseRed, modifier = Modifier.size(18.dp))
+                                Text(err, color = SemanticExpenseRed, style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (searchQuery.isNotBlank() && !isInspecting) {
+                                OutlinedButton(
+                                    onClick = { viewModel.inspectCustomerSubscription(searchQuery) },
+                                    border = BorderStroke(1.dp, SemanticExpenseRed),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("btn_retry_inspect_customer")
+                                ) {
+                                    Text("إعادة المحاولة", color = SemanticExpenseRed, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                 }
@@ -215,6 +236,13 @@ fun AdminSubscribersTabSection(
                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 viewModel.inspectCustomerSubscription(inspected.resolvedUid)
                             }
+                        },
+                        onRequestTrial7Days = {
+                            pendingTrial7dTarget = Triple(
+                                inspected.resolvedUid,
+                                inspected.resolvedEmail.ifBlank { inspected.resolvedUid },
+                                inspected.cloudCustomerName.ifBlank { inspected.ownerDisplayName.ifBlank { inspected.resolvedEmail } }
+                            )
                         },
                         onRequestSuspend = {
                             pendingSuspendTarget = inspected.resolvedUid to (inspected.resolvedEmail.ifBlank { inspected.resolvedUid })
@@ -304,6 +332,7 @@ fun AdminSubscribersTabSection(
                     Triple(AdminSubscriberPlanFilter.ALL, activeSubscribers.size, BrandCyanPrimary),
                     Triple(AdminSubscriberPlanFilter.PRO_MAX, proMaxCount, BrandCyanPrimary),
                     Triple(AdminSubscriberPlanFilter.PRO, proCount, Color(0xFFFFD700)),
+                    Triple(AdminSubscriberPlanFilter.TRIAL_7D, trial7dCount, SemanticWarningAmber),
                     Triple(AdminSubscriberPlanFilter.INACTIVE, inactiveCount, Color.Gray)
                 )
                 filterChips.forEach { (filter, count, accent) ->
@@ -594,6 +623,98 @@ fun AdminSubscribersTabSection(
             }
         )
     }
+    pendingTrial7dTarget?.let { (uid, label, customerName) ->
+        AlertDialog(
+            onDismissRequest = { if (!isActionBusy) pendingTrial7dTarget = null },
+            title = { Text("منح تجربة Pro Max (7 أيام)", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("هل تريد تفعيل باقة Pro Max تجريبياً لمدة 7 أيام للحساب ($label)؟\n\nملاحظة: تنتهي التجربة تلقائياً بعد 7 أيام دقيقة بدون أي فترة سماح إضافية (Zero Grace Period) في التطبيق والسحابة، ولن تُستبدل إذا كان للعميل اشتراك مدفوع نشط.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isActionBusy = true
+                        pendingTrial7dTarget = null
+                        viewModel.setCloudSubscriptionForUser(
+                            targetUid = uid,
+                            tier = SubscriptionTier.ENTERPRISE.name,
+                            months = 0,
+                            customerName = customerName,
+                            isTrial = true,
+                            allowRepeatTrial = false,
+                            onRepeatTrialConfirmationRequired = { repeatErr ->
+                                pendingRepeatTrial7dTarget = Triple(uid, label, repeatErr)
+                            }
+                        ) { _, msg ->
+                            isActionBusy = false
+                            if (msg.isNotBlank()) Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (inspectedCustomer?.resolvedUid == uid) {
+                                viewModel.inspectCustomerSubscription(uid)
+                            }
+                        }
+                    },
+                    enabled = !isActionBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticWarningAmber)
+                ) {
+                    Text("تفعيل التجربة (7 أيام)", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingTrial7dTarget = null }, enabled = !isActionBusy) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
+    pendingRepeatTrial7dTarget?.let { (uid, label, repeatErr) ->
+        AlertDialog(
+            onDismissRequest = { if (!isActionBusy) pendingRepeatTrial7dTarget = null },
+            title = { Text("تأكيد تكرار التجربة للعميل", fontWeight = FontWeight.Bold, color = SemanticWarningAmber) },
+            text = {
+                Text(
+                    buildString {
+                        append(repeatErr.message ?: "حصل هذا الحساب سابقاً على تجربة Pro Max.")
+                        if (repeatErr.lastTrialGrantedAtMs > 0L) {
+                            append("\nآخر تجربة: ${TransactionDateUtils.formatDateTime(repeatErr.lastTrialGrantedAtMs)} (عدد المرات: ${repeatErr.trialCount})")
+                        }
+                        append("\n\nهل تريد منح الحساب ($label) تجربة Pro Max إضافية لمدة 7 أيام؟")
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isActionBusy = true
+                        pendingRepeatTrial7dTarget = null
+                        viewModel.setCloudSubscriptionForUser(
+                            targetUid = uid,
+                            tier = SubscriptionTier.ENTERPRISE.name,
+                            months = 0,
+                            customerName = inspectedCustomer?.cloudCustomerName.orEmpty(),
+                            isTrial = true,
+                            allowRepeatTrial = true
+                        ) { _, msg ->
+                            isActionBusy = false
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (inspectedCustomer?.resolvedUid == uid) {
+                                viewModel.inspectCustomerSubscription(uid)
+                            }
+                        }
+                    },
+                    enabled = !isActionBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticWarningAmber)
+                ) {
+                    Text("نعم، امنح تجربة إضافية", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRepeatTrial7dTarget = null }, enabled = !isActionBusy) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -601,6 +722,7 @@ private fun InspectedCustomerDetailCard(
     result: AdminCustomerInspectionResult,
     isActionBusy: Boolean,
     onQuickActivate: (SubscriptionTier, Int) -> Unit,
+    onRequestTrial7Days: () -> Unit,
     onRequestSuspend: () -> Unit,
     onRequestResetDevice: () -> Unit,
     onRequestSetMaxDevices: (Int) -> Unit,
@@ -696,8 +818,16 @@ private fun InspectedCustomerDetailCard(
                         Text("السحابة (Firestore)", fontWeight = FontWeight.Bold, color = BrandCyanPrimary, fontSize = 11.sp)
                     }
                     Text(
-                        text = if (result.hasCloudSubscriptionDoc) result.cloudTier.titleAr else "غير مسجل بعد (FREE)",
-                        color = if (result.isCloudSubscriptionCurrentlyActive) Color(0xFFFFD700) else Color.LightGray,
+                        text = when {
+                            !result.hasCloudSubscriptionDoc -> "غير مسجل بعد (FREE)"
+                            result.isCloudTrialAccount -> "تجربة Pro Max (7 أيام)"
+                            else -> result.cloudTier.titleAr
+                        },
+                        color = when {
+                            result.isCloudTrialAccount && result.isCloudSubscriptionCurrentlyActive -> SemanticWarningAmber
+                            result.isCloudSubscriptionCurrentlyActive -> Color(0xFFFFD700)
+                            else -> Color.LightGray
+                        },
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp
                     )
@@ -710,6 +840,13 @@ private fun InspectedCustomerDetailCard(
                         color = Color.LightGray,
                         fontSize = 10.sp
                     )
+                    if (result.cloudTrialCount > 0) {
+                        Text(
+                            text = "تجارب سابقة: ${result.cloudTrialCount}",
+                            color = SemanticWarningAmber,
+                            fontSize = 10.sp
+                        )
+                    }
                 }
 
                 Column(
@@ -775,6 +912,17 @@ private fun InspectedCustomerDetailCard(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                Button(
+                    onClick = onRequestTrial7Days,
+                    enabled = !isActionBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticWarningAmber),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("btn_admin_grant_trial_7d_inspected")
+                ) {
+                    Text("تجربة Pro Max (7 أيام)", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                }
                 Button(
                     onClick = { onQuickActivate(SubscriptionTier.ENTERPRISE, 12) },
                     enabled = !isActionBusy,
@@ -925,14 +1073,19 @@ private fun AdminSubscriberListCard(
                         )
                     }
                 }
+                val badgeColor = if (subscriber.isCurrentlyValid && subscriber.isTrialAccount) SemanticWarningAmber else accent
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = accent.copy(alpha = 0.18f),
-                    border = BorderStroke(1.dp, accent)
+                    color = badgeColor.copy(alpha = 0.18f),
+                    border = BorderStroke(1.dp, badgeColor)
                 ) {
                     Text(
-                        text = if (subscriber.isCurrentlyValid) subscriber.tier.shortBadgeAr else "متوقف/منتهي",
-                        color = accent,
+                        text = when {
+                            !subscriber.isCurrentlyValid -> "متوقف/منتهي"
+                            subscriber.isTrialAccount -> "تجريبي 7 أيام"
+                            else -> subscriber.tier.shortBadgeAr
+                        },
+                        color = badgeColor,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)

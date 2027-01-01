@@ -1,5 +1,6 @@
 package com.example.domain.subscription
 
+import androidx.annotation.Keep
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -145,11 +146,46 @@ object SubscriptionLimits {
     fun buildActivationWhatsAppMessage(hardwareDeviceId: String): String {
         return "مرحباً، أود تفعيل ترخيص تطبيق SamMikrotik.\nمعرف جهازي:\n$hardwareDeviceId"
     }
+
+    /**
+     * Primary cloud activation WhatsApp message prioritizing Google Account Email + UID + Network Name,
+     * with Hardware Device ID included only as secondary reference.
+     */
+    fun buildActivationWhatsAppMessage(
+        userEmail: String,
+        userUid: String,
+        networkName: String = "",
+        hardwareDeviceId: String = "",
+        planSummary: String = ""
+    ): String = buildString {
+        append("مرحباً، أود تفعيل اشتراك تطبيق SamMikrotik:\n")
+        val cleanEmail = userEmail.trim()
+        val cleanUid = userUid.trim()
+        val cleanNetwork = networkName.trim()
+        val cleanHw = hardwareDeviceId.trim()
+        val cleanPlan = planSummary.trim()
+        if (cleanEmail.isNotBlank()) {
+            append("• البريد الإلكتروني (Google): $cleanEmail\n")
+        }
+        if (cleanUid.isNotBlank()) {
+            append("• معرف الحساب (UID): $cleanUid\n")
+        }
+        if (cleanNetwork.isNotBlank()) {
+            append("• اسم الشبكة: $cleanNetwork\n")
+        }
+        if (cleanPlan.isNotBlank()) {
+            append("• الباقة المطلوبة: $cleanPlan\n")
+        }
+        if (cleanHw.isNotBlank()) {
+            append("• معرف الجهاز (مرجعي): $cleanHw")
+        }
+    }.trim()
 }
 
 /**
  * Dynamic transfer/payment method configured in Firestore (app_config/subscription_settings).
  */
+@Keep
 data class PaymentMethodConfig(
     val id: String,
     val providerName: String,
@@ -217,6 +253,7 @@ data class PaymentMethodConfig(
  * Dynamic subscription prices (in whole SAR), FX conversion integer micros, and transfer methods.
  * Synced from Firestore app_config/subscription_settings and cached locally offline.
  */
+@Keep
 data class DynamicSubscriptionConfig(
     val pro3mSar: Long = 29L,
     val pro6mSar: Long = 49L,
@@ -228,6 +265,8 @@ data class DynamicSubscriptionConfig(
     val usdPerSarMicros: Long = 266_667L,
     val yerPerSarMicros: Long = 140_000_000L,
     val paymentMethods: List<PaymentMethodConfig> = defaultMethods(),
+    val resellerCommissionMinPercent: Int = 20,
+    val resellerCommissionMaxPercent: Int = 30,
     val updatedAtEpochMs: Long = 0L
 ) {
     fun priceInSar(tier: SubscriptionTier, cycle: BillingCycle): Long {
@@ -288,6 +327,11 @@ data class DynamicSubscriptionConfig(
         "usdPerSarMicros" to usdPerSarMicros,
         "yerPerSarMicros" to yerPerSarMicros,
         "paymentMethods" to paymentMethods.map { it.toMap() },
+        "resellerCommissionMinPercent" to resellerCommissionMinPercent.coerceIn(1, 90),
+        "resellerCommissionMaxPercent" to resellerCommissionMaxPercent.coerceIn(
+            resellerCommissionMinPercent.coerceIn(1, 90),
+            90
+        ),
         "updatedAtEpochMs" to System.currentTimeMillis()
     )
 
@@ -300,6 +344,8 @@ data class DynamicSubscriptionConfig(
         put("enterprise12mSar", enterprise12mSar)
         put("usdPerSarMicros", usdPerSarMicros)
         put("yerPerSarMicros", yerPerSarMicros)
+        put("resellerCommissionMinPercent", resellerCommissionMinPercent)
+        put("resellerCommissionMaxPercent", resellerCommissionMaxPercent)
         put("updatedAtEpochMs", updatedAtEpochMs)
         val arr = JSONArray()
         paymentMethods.forEach { arr.put(it.toJson()) }
@@ -336,6 +382,8 @@ data class DynamicSubscriptionConfig(
                     @Suppress("UNCHECKED_CAST")
                     (item as? Map<String, Any?>)?.let { PaymentMethodConfig.fromMap(it) }
                 }.orEmpty()
+            val minComm = (map["resellerCommissionMinPercent"] as? Number)?.toInt()?.coerceIn(1, 90) ?: 20
+            val maxComm = (map["resellerCommissionMaxPercent"] as? Number)?.toInt()?.coerceIn(minComm, 90) ?: maxOf(minComm, 30)
             return DynamicSubscriptionConfig(
                 pro3mSar = (map["pro3mSar"] as? Number)?.toLong()?.takeIf { it > 0L } ?: 29L,
                 pro6mSar = (map["pro6mSar"] as? Number)?.toLong()?.takeIf { it > 0L } ?: 49L,
@@ -346,6 +394,8 @@ data class DynamicSubscriptionConfig(
                 usdPerSarMicros = (map["usdPerSarMicros"] as? Number)?.toLong()?.takeIf { it > 0L } ?: 266_667L,
                 yerPerSarMicros = (map["yerPerSarMicros"] as? Number)?.toLong()?.takeIf { it > 0L } ?: 140_000_000L,
                 paymentMethods = if (rawMethods.isNotEmpty()) rawMethods else defaultMethods(),
+                resellerCommissionMinPercent = minComm,
+                resellerCommissionMaxPercent = maxComm,
                 updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: 0L
             )
         }
@@ -364,6 +414,8 @@ data class DynamicSubscriptionConfig(
                         }
                     }
                 }
+                val minComm = json.optInt("resellerCommissionMinPercent", 20).coerceIn(1, 90)
+                val maxComm = json.optInt("resellerCommissionMaxPercent", maxOf(minComm, 30)).coerceIn(minComm, 90)
                 DynamicSubscriptionConfig(
                     pro3mSar = json.optLong("pro3mSar", 29L).takeIf { it > 0L } ?: 29L,
                     pro6mSar = json.optLong("pro6mSar", 49L).takeIf { it > 0L } ?: 49L,
@@ -374,6 +426,8 @@ data class DynamicSubscriptionConfig(
                     usdPerSarMicros = json.optLong("usdPerSarMicros", 266_667L).takeIf { it > 0L } ?: 266_667L,
                     yerPerSarMicros = json.optLong("yerPerSarMicros", 140_000_000L).takeIf { it > 0L } ?: 140_000_000L,
                     paymentMethods = if (methods.isNotEmpty()) methods else defaultMethods(),
+                    resellerCommissionMinPercent = minComm,
+                    resellerCommissionMaxPercent = maxComm,
                     updatedAtEpochMs = json.optLong("updatedAtEpochMs", 0L)
                 )
             }.getOrDefault(defaultFallback())
@@ -520,7 +574,11 @@ data class SubscriptionStatus(
         get() = when {
             isGracePeriod && !isExpired -> "فترة سماح (${remainingDays ?: 0}ي)"
             isTempReceiptActive && !isExpired -> "تفعيل مؤقت 24س"
-            isTrial && !isExpired -> "تجربة Pro (${remainingDays ?: 0}ي)"
+            isTrial && !isExpired -> if (tier == SubscriptionTier.ENTERPRISE) {
+                "تجربة Pro Max (${remainingDays ?: 0} يوم)"
+            } else {
+                "تجربة Pro (${remainingDays ?: 0} يوم)"
+            }
             isPro && !isExpired -> tier.shortBadgeAr
             else -> SubscriptionTier.FREE.shortBadgeAr
         }
@@ -572,6 +630,7 @@ data class LicenseTokenPayload(
 // App Reseller & Activation Vouchers System Models
 // =========================================================================
 
+@Keep
 enum class ResellerQuotaKey(
     val key: String,
     val tier: SubscriptionTier,
@@ -581,6 +640,8 @@ enum class ResellerQuotaKey(
     PRO_3M("PRO_3M", SubscriptionTier.PRO, BillingCycle.QUARTERLY_3M, "Pro — 3 شهور"),
     PRO_6M("PRO_6M", SubscriptionTier.PRO, BillingCycle.SEMESTER_6M, "Pro — 6 شهور"),
     PRO_1Y("PRO_1Y", SubscriptionTier.PRO, BillingCycle.ANNUAL_12M, "Pro — سنة كاملة"),
+    ENTERPRISE_3M("ENTERPRISE_3M", SubscriptionTier.ENTERPRISE, BillingCycle.QUARTERLY_3M, "Pro Max — 3 شهور"),
+    ENTERPRISE_6M("ENTERPRISE_6M", SubscriptionTier.ENTERPRISE, BillingCycle.SEMESTER_6M, "Pro Max — 6 شهور"),
     ENTERPRISE_1Y("ENTERPRISE_1Y", SubscriptionTier.ENTERPRISE, BillingCycle.ANNUAL_12M, "Pro Max — سنة كاملة");
 
     val durationMonths: Int get() = cycle.months
@@ -593,6 +654,7 @@ enum class ResellerQuotaKey(
     }
 }
 
+@Keep
 enum class ActivationVoucherStatus(val labelAr: String) {
     UNUSED("غير مستخدم"),
     USED("مستخدم"),
@@ -680,6 +742,7 @@ object ActivationVoucherCodeGenerator {
 /**
  * Approved App Reseller profile stored in Firestore `app_resellers/{resellerUid}`.
  */
+@Keep
 data class AppResellerProfile(
     val resellerUid: String = "",
     val email: String = "",
@@ -693,6 +756,7 @@ data class AppResellerProfile(
     val totalSoldAmount: Long = 0L,
     val totalCommissionEarned: Long = 0L,
     val unsettledBalanceDue: Long = 0L,
+    val maxUnsettledBalanceSar: Long = 0L, // 0 = unlimited / prepaid
     val lastSettledAtEpochMs: Long = 0L,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = System.currentTimeMillis()
@@ -718,6 +782,7 @@ data class AppResellerProfile(
         "totalSoldAmount" to totalSoldAmount,
         "totalCommissionEarned" to totalCommissionEarned,
         "unsettledBalanceDue" to unsettledBalanceDue,
+        "maxUnsettledBalanceSar" to maxUnsettledBalanceSar.coerceAtLeast(0L),
         "lastSettledAtEpochMs" to lastSettledAtEpochMs,
         "createdAtEpochMs" to createdAtEpochMs,
         "updatedAtEpochMs" to updatedAtEpochMs
@@ -748,6 +813,7 @@ data class AppResellerProfile(
                 totalSoldAmount = (map["totalSoldAmount"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
                 totalCommissionEarned = (map["totalCommissionEarned"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
                 unsettledBalanceDue = (map["unsettledBalanceDue"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+                maxUnsettledBalanceSar = (map["maxUnsettledBalanceSar"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
                 lastSettledAtEpochMs = (map["lastSettledAtEpochMs"] as? Number)?.toLong() ?: 0L,
                 createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: 0L,
                 updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: 0L
@@ -759,6 +825,7 @@ data class AppResellerProfile(
 /**
  * Single-use Activation Voucher issued by an approved reseller in `activation_vouchers/{voucherCode}`.
  */
+@Keep
 data class ActivationVoucher(
     val voucherCode: String = "",
     val quotaKey: String = ResellerQuotaKey.PRO_1Y.key,
@@ -771,8 +838,15 @@ data class ActivationVoucher(
     val usedByDeviceId: String = "",
     val usedAtEpochMs: Long? = null,
     val salePriceSar: Long = 0L,
-    val createdAtEpochMs: Long = System.currentTimeMillis()
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val expiresAtEpochMs: Long = 0L // 0 = legacy no expiry; newly issued codes default to createdAt + 60 days
 ) {
+    fun isExpiredAt(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        return status == ActivationVoucherStatus.UNUSED &&
+            expiresAtEpochMs > 0L &&
+            nowEpochMs > expiresAtEpochMs
+    }
+
     fun toFirestoreMap(): Map<String, Any> = mapOf(
         "voucherCode" to voucherCode,
         "quotaKey" to quotaKey,
@@ -785,10 +859,14 @@ data class ActivationVoucher(
         "usedByDeviceId" to usedByDeviceId,
         "usedAtEpochMs" to (usedAtEpochMs ?: 0L),
         "salePriceSar" to salePriceSar,
-        "createdAtEpochMs" to createdAtEpochMs
+        "createdAtEpochMs" to createdAtEpochMs,
+        "expiresAtEpochMs" to expiresAtEpochMs.coerceAtLeast(0L)
     )
 
     companion object {
+        const val DEFAULT_UNUSED_EXPIRY_DAYS = 60L
+        const val DEFAULT_UNUSED_EXPIRY_MS = DEFAULT_UNUSED_EXPIRY_DAYS * 24L * 60L * 60L * 1000L
+
         fun fromMap(docId: String, map: Map<String, Any?>): ActivationVoucher {
             val tierStr = map["tier"]?.toString() ?: SubscriptionTier.PRO.name
             val resolvedTier = runCatching { SubscriptionTier.valueOf(tierStr) }.getOrDefault(SubscriptionTier.PRO)
@@ -805,7 +883,8 @@ data class ActivationVoucher(
                 usedByDeviceId = map["usedByDeviceId"]?.toString().orEmpty(),
                 usedAtEpochMs = if (usedAtRaw > 0L) usedAtRaw else null,
                 salePriceSar = (map["salePriceSar"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
-                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: 0L
+                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: 0L,
+                expiresAtEpochMs = (map["expiresAtEpochMs"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
             )
         }
     }
@@ -814,6 +893,7 @@ data class ActivationVoucher(
 /**
  * Immutable financial ledger record stored in `reseller_sales_ledger/{entryId}` inside the same Firestore Transaction.
  */
+@Keep
 data class ResellerSaleLedgerEntry(
     val id: String = "",
     val resellerUid: String = "",
@@ -873,4 +953,118 @@ data class ResellerSaleLedgerEntry(
         }
     }
 }
+
+// =========================================================================
+// Governed Reseller Application Models (`reseller_applications/{applicantUid}`)
+// =========================================================================
+
+@Keep
+enum class ResellerApplicationStatus(val labelAr: String) {
+    PENDING("قيد المراجعة"),
+    APPROVED("معتمد كوكيل"),
+    REJECTED("مرفوض");
+
+    companion object {
+        fun fromRaw(raw: String?): ResellerApplicationStatus {
+            return entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: PENDING
+        }
+    }
+}
+
+@Keep
+enum class ResellerBusinessType(val labelAr: String) {
+    NETWORK_ENGINEER("مهندس شبكات"),
+    NETWORK_OWNER("صاحب شبكة"),
+    EQUIPMENT_STORE("محل تجهيزات شبكات"),
+    TECH_MARKETER("مسوّق تقني");
+
+    companion object {
+        fun fromRaw(raw: String?): ResellerBusinessType {
+            return entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: NETWORK_ENGINEER
+        }
+    }
+}
+
+@Keep
+data class ResellerApplication(
+    val applicantUid: String = "",
+    val applicantEmail: String = "",
+    val fullName: String = "",
+    val phone: String = "",
+    val country: String = "",
+    val region: String = "",
+    val businessType: ResellerBusinessType = ResellerBusinessType.NETWORK_ENGINEER,
+    val estimatedNetworksCount: Int = 5,
+    val notes: String = "",
+    val acceptedTermsVersion: String = RESELLER_TERMS_VERSION,
+    val acceptedTermsAtEpochMs: Long = 0L,
+    val status: ResellerApplicationStatus = ResellerApplicationStatus.PENDING,
+    val rejectionReason: String = "",
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val reviewedAtEpochMs: Long = 0L,
+    val reviewedBy: String = ""
+) {
+    fun canReapplyAt(nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        if (status != ResellerApplicationStatus.REJECTED) return false
+        if (reviewedAtEpochMs <= 0L) return true
+        return (nowEpochMs - reviewedAtEpochMs) >= REAPPLY_COOLDOWN_MS
+    }
+
+    fun remainingCooldownDaysAt(nowEpochMs: Long = System.currentTimeMillis()): Int {
+        if (status != ResellerApplicationStatus.REJECTED) return 0
+        if (reviewedAtEpochMs <= 0L) return 0
+        val elapsed = (nowEpochMs - reviewedAtEpochMs).coerceAtLeast(0L)
+        if (elapsed >= REAPPLY_COOLDOWN_MS) return 0
+        val remaining = REAPPLY_COOLDOWN_MS - elapsed
+        return ((remaining + DAY_MS - 1L) / DAY_MS).toInt().coerceAtLeast(1)
+    }
+
+    fun toFirestoreMap(): Map<String, Any> = mapOf(
+        "applicantUid" to applicantUid,
+        "applicantEmail" to applicantEmail.trim().lowercase(java.util.Locale.US),
+        "fullName" to fullName.trim(),
+        "phone" to phone.trim(),
+        "country" to country.trim(),
+        "region" to region.trim(),
+        "businessType" to businessType.name,
+        "estimatedNetworksCount" to estimatedNetworksCount.coerceIn(1, 100_000),
+        "notes" to notes.trim().take(500),
+        "acceptedTermsVersion" to acceptedTermsVersion.trim(),
+        "acceptedTermsAtEpochMs" to acceptedTermsAtEpochMs,
+        "status" to status.name,
+        "rejectionReason" to rejectionReason.trim().take(300),
+        "createdAtEpochMs" to createdAtEpochMs,
+        "reviewedAtEpochMs" to reviewedAtEpochMs,
+        "reviewedBy" to reviewedBy.trim()
+    )
+
+    companion object {
+        const val RESELLER_TERMS_VERSION = "v1.0"
+        const val DAY_MS = 24L * 60L * 60L * 1000L
+        const val REAPPLY_COOLDOWN_DAYS = 30L
+        const val REAPPLY_COOLDOWN_MS = REAPPLY_COOLDOWN_DAYS * DAY_MS
+
+        fun fromMap(docId: String, map: Map<String, Any?>): ResellerApplication {
+            return ResellerApplication(
+                applicantUid = map["applicantUid"]?.toString()?.takeIf { it.isNotBlank() } ?: docId,
+                applicantEmail = map["applicantEmail"]?.toString().orEmpty(),
+                fullName = map["fullName"]?.toString().orEmpty(),
+                phone = map["phone"]?.toString().orEmpty(),
+                country = map["country"]?.toString().orEmpty(),
+                region = map["region"]?.toString().orEmpty(),
+                businessType = ResellerBusinessType.fromRaw(map["businessType"]?.toString()),
+                estimatedNetworksCount = (map["estimatedNetworksCount"] as? Number)?.toInt()?.coerceAtLeast(1) ?: 1,
+                notes = map["notes"]?.toString().orEmpty(),
+                acceptedTermsVersion = map["acceptedTermsVersion"]?.toString().orEmpty(),
+                acceptedTermsAtEpochMs = (map["acceptedTermsAtEpochMs"] as? Number)?.toLong() ?: 0L,
+                status = ResellerApplicationStatus.fromRaw(map["status"]?.toString()),
+                rejectionReason = map["rejectionReason"]?.toString().orEmpty(),
+                createdAtEpochMs = (map["createdAtEpochMs"] as? Number)?.toLong() ?: 0L,
+                reviewedAtEpochMs = (map["reviewedAtEpochMs"] as? Number)?.toLong() ?: 0L,
+                reviewedBy = map["reviewedBy"]?.toString().orEmpty()
+            )
+        }
+    }
+}
+
 

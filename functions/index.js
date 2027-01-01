@@ -341,3 +341,170 @@ exports.onSubscriptionRequestReviewed = onDocumentUpdated(
     }
   }
 );
+
+function tierRank(tierRaw) {
+  const norm = String(tierRaw || "").trim().toUpperCase();
+  if (norm === "ENTERPRISE" || norm === "PRO_MAX") return 2;
+  if (norm === "PRO" || norm === "PRO_ISP") return 1;
+  return 0;
+}
+
+/**
+ * 4) Fires when an Activation Voucher transitions from UNUSED -> USED.
+ * Atomically syncs the customer's authoritative `users/{usedByUid}/subscription/status`
+ * and `admin_active_subscriptions/{usedByUid}` via Admin SDK with cumulative renewal support.
+ */
+exports.onActivationVoucherRedeemed = onDocumentUpdated(
+  "activation_vouchers/{voucherCode}",
+  async (event) => {
+    const before = event.data && event.data.before ? event.data.before.data() : null;
+    const after = event.data && event.data.after ? event.data.after.data() : null;
+    if (!before || !after) return;
+
+    const prevStatus = String(before.status || "").toUpperCase();
+    const nextStatus = String(after.status || "").toUpperCase();
+    if (prevStatus !== "UNUSED" || nextStatus !== "USED") return;
+
+    const usedByUid = String(after.usedByUid || "").trim();
+    if (!usedByUid || usedByUid.startsWith("DIRECT:") || usedByUid.startsWith("LOCAL_")) {
+      return;
+    }
+
+    const voucherCode = event.params.voucherCode;
+    const voucherTier = String(after.tier || "PRO").trim().toUpperCase();
+    if (tierRank(voucherTier) <= 0) return;
+
+    const durationMonths = Math.max(1, Number(after.durationMonths || 1));
+    const dayMs = 24 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    const baseMs = Number(after.usedAtEpochMs || 0) > 0 ? Number(after.usedAtEpochMs) : nowMs;
+    const resellerName = String(after.issuedByResellerName || "").trim();
+
+    const subRef = db.collection("users").doc(usedByUid).collection("subscription").doc("status");
+    const mirrorRef = db.collection("admin_active_subscriptions").doc(usedByUid);
+    const userRef = db.collection("users").doc(usedByUid);
+
+    await db.runTransaction(async (tx) => {
+      const [subSnap, userSnap] = await Promise.all([tx.get(subRef), tx.get(userRef)]);
+      const existing = subSnap.exists ? (subSnap.data() || {}) : {};
+      const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+
+      const existingTier = String(existing.tier || "FREE").trim().toUpperCase();
+      const existingActive = existing.isActive !== false && tierRank(existingTier) > 0;
+      const existingIsTrial = existing.isTrial === true || String(existing.source || "").toUpperCase() === "ADMIN_TRIAL_7D";
+      const existingExpiry = Number(existing.expirationEpochMs || 0);
+
+      // Cumulative renewal when extending an active non-trial paid subscription of same or higher tier
+      const anchorMs = (
+        existingActive &&
+        !existingIsTrial &&
+        existingExpiry > baseMs &&
+        tierRank(existingTier) >= tierRank(voucherTier)
+      ) ? existingExpiry : baseMs;
+
+      const finalTier = (
+        existingActive &&
+        !existingIsTrial &&
+        existingExpiry > baseMs &&
+        tierRank(existingTier) > tierRank(voucherTier)
+      ) ? existingTier : voucherTier;
+
+      const finalExpiryMs = anchorMs + (durationMonths * 30 * dayMs);
+      const resolvedEmail = String(existing.userEmail || userData.email || "").trim().toLowerCase();
+      const resolvedCustomerName = String(
+        existing.customerName || userData.ownerDisplayName || userData.displayName || (resellerName ? `وكيل: ${resellerName}` : "")
+      ).trim();
+
+      const payload = {
+        tier: finalTier,
+        isActive: true,
+        expirationEpochMs: finalExpiryMs,
+        customerName: resolvedCustomerName,
+        userEmail: resolvedEmail,
+        activatedBy: resellerName || String(after.issuedByResellerUid || "RESELLER"),
+        source: "RESELLER_VOUCHER",
+        voucherCode,
+        isTrial: false,
+        trialCount: Number(existing.trialCount || 0),
+        lastTrialGrantedAtMs: Number(existing.lastTrialGrantedAtMs || 0),
+        updatedAt: nowMs,
+      };
+
+      tx.set(subRef, payload, { merge: false });
+      tx.set(mirrorRef, { ...payload, uid: usedByUid }, { merge: true });
+    });
+
+    logger.info("Synced redeemed activation voucher to cloud subscription", {
+      voucherCode,
+      usedByUid,
+      voucherTier,
+      durationMonths,
+    });
+  }
+);
+
+/**
+ * 5) Fires whenever a new reseller application is created in `reseller_applications/{applicantUid}`.
+ * Writes an inbox notification for every Super Admin and sends an immediate FCM push.
+ */
+exports.onResellerApplicationCreated = onDocumentCreated(
+  "reseller_applications/{applicantUid}",
+  async (event) => {
+    const snap = event.data;
+    if (!snap) return;
+    const data = snap.data() || {};
+    const applicantUid = event.params.applicantUid;
+
+    const fullName = String(data.fullName || data.applicantEmail || "متقدم جديد").trim();
+    const email = String(data.applicantEmail || "").trim();
+    const location = [data.country, data.region].map((s) => String(s || "").trim()).filter(Boolean).join(" - ");
+    const phone = String(data.phone || "").trim();
+
+    const title = "طلب انضمام وكيل جديد";
+    const body = `${fullName}${location ? ` (${location})` : ""}${phone ? ` • ${phone}` : ""}${email ? ` • ${email}` : ""}`;
+
+    const adminUids = await resolveSuperAdminUids();
+    if (!adminUids.length) {
+      logger.warn("No Super Admin UIDs resolved for reseller_applications notification", { applicantUid });
+      return;
+    }
+
+    const nowMs = Date.now();
+    await Promise.all(
+      adminUids.map(async (adminUid) => {
+        const notifId = `reseller_app_${applicantUid}_${nowMs}`;
+        try {
+          await db
+            .collection("users")
+            .doc(adminUid)
+            .collection("notifications")
+            .doc(notifId)
+            .set({
+              id: notifId,
+              recipientUid: adminUid,
+              senderUid: applicantUid,
+              networkId: adminUid,
+              title,
+              body,
+              type: "SUBSCRIPTION_ALERT",
+              isRead: false,
+              deepLinkTarget: DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS,
+              referenceId: applicantUid,
+              createdAt: nowMs,
+            }, { merge: true });
+        } catch (err) {
+          logger.warn("Failed writing reseller application notification", { adminUid, error: err.message });
+        }
+
+        await sendFcmToUser(adminUid, {
+          title,
+          body,
+          deepLinkTarget: DEEP_LINK_ADMIN_SUBSCRIPTION_REQUESTS,
+          referenceId: applicantUid,
+          notificationId: notifId,
+        });
+      })
+    );
+  }
+);
+

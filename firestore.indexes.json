@@ -85,6 +85,14 @@
         { "fieldPath": "issuedByResellerUid", "order": "ASCENDING" },
         { "fieldPath": "createdAtEpochMs", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "reseller_applications",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "createdAtEpochMs", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

@@ -730,6 +730,8 @@ service cloud.firestore {
       return (quotaKey == 'PRO_3M' && tier == 'PRO' && durationMonths == 3)
         || (quotaKey == 'PRO_6M' && tier == 'PRO' && durationMonths == 6)
         || (quotaKey == 'PRO_1Y' && tier == 'PRO' && durationMonths == 12)
+        || (quotaKey == 'ENTERPRISE_3M' && tier == 'ENTERPRISE' && durationMonths == 3)
+        || (quotaKey == 'ENTERPRISE_6M' && tier == 'ENTERPRISE' && durationMonths == 6)
         || (quotaKey == 'ENTERPRISE_1Y' && tier == 'ENTERPRISE' && durationMonths == 12);
     }
 
@@ -748,6 +750,11 @@ service cloud.firestore {
           && request.resource.data.get('isActive', false) == resource.data.get('isActive', false)
           && request.resource.data.get('commissionPercentBps', 0) == resource.data.get('commissionPercentBps', 0)
           && request.resource.data.get('commissionPercent', 0) == resource.data.get('commissionPercent', 0)
+          && request.resource.data.get('maxUnsettledBalanceSar', 0) == resource.data.get('maxUnsettledBalanceSar', 0)
+          && (
+            resource.data.get('maxUnsettledBalanceSar', 0) == 0
+            || request.resource.data.get('unsettledBalanceDue', 0) <= resource.data.get('maxUnsettledBalanceSar', 0)
+          )
           && request.resource.data.get('totalSoldCount', 0) == resource.data.get('totalSoldCount', 0) + 1
           && request.resource.data.get('totalSoldAmount', 0) > resource.data.get('totalSoldAmount', 0)
           && request.resource.data.get('totalCommissionEarned', 0) >= resource.data.get('totalCommissionEarned', 0)
@@ -767,24 +774,34 @@ service cloud.firestore {
           && request.resource.data.get('quotas', {}).get('PRO_3M', 0) <= resource.data.get('quotas', {}).get('PRO_3M', 0)
           && request.resource.data.get('quotas', {}).get('PRO_6M', 0) <= resource.data.get('quotas', {}).get('PRO_6M', 0)
           && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) <= resource.data.get('quotas', {}).get('PRO_1Y', 0)
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_3M', 0) <= resource.data.get('quotas', {}).get('ENTERPRISE_3M', 0)
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_6M', 0) <= resource.data.get('quotas', {}).get('ENTERPRISE_6M', 0)
           && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) <= resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0)
           && request.resource.data.get('quotas', {}).get('PRO_3M', 0) >= resource.data.get('quotas', {}).get('PRO_3M', 0) - 1
           && request.resource.data.get('quotas', {}).get('PRO_6M', 0) >= resource.data.get('quotas', {}).get('PRO_6M', 0) - 1
           && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) >= resource.data.get('quotas', {}).get('PRO_1Y', 0) - 1
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_3M', 0) >= resource.data.get('quotas', {}).get('ENTERPRISE_3M', 0) - 1
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_6M', 0) >= resource.data.get('quotas', {}).get('ENTERPRISE_6M', 0) - 1
           && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) >= resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) - 1
           && request.resource.data.get('quotas', {}).get('PRO_3M', 0) >= 0
           && request.resource.data.get('quotas', {}).get('PRO_6M', 0) >= 0
           && request.resource.data.get('quotas', {}).get('PRO_1Y', 0) >= 0
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_3M', 0) >= 0
+          && request.resource.data.get('quotas', {}).get('ENTERPRISE_6M', 0) >= 0
           && request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0) >= 0
           && (
             request.resource.data.get('quotas', {}).get('PRO_3M', 0)
             + request.resource.data.get('quotas', {}).get('PRO_6M', 0)
             + request.resource.data.get('quotas', {}).get('PRO_1Y', 0)
+            + request.resource.data.get('quotas', {}).get('ENTERPRISE_3M', 0)
+            + request.resource.data.get('quotas', {}).get('ENTERPRISE_6M', 0)
             + request.resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0)
           ) == (
             resource.data.get('quotas', {}).get('PRO_3M', 0)
             + resource.data.get('quotas', {}).get('PRO_6M', 0)
             + resource.data.get('quotas', {}).get('PRO_1Y', 0)
+            + resource.data.get('quotas', {}).get('ENTERPRISE_3M', 0)
+            + resource.data.get('quotas', {}).get('ENTERPRISE_6M', 0)
             + resource.data.get('quotas', {}).get('ENTERPRISE_1Y', 0)
           ) - 1
         );
@@ -828,6 +845,11 @@ service cloud.firestore {
         || (
           signedIn()
           && resource.data.get('status', '') == 'UNUSED'
+          && resource.data.get('issuedByResellerUid', '') != request.auth.uid
+          && (
+            resource.data.get('expiresAtEpochMs', 0) == 0
+            || request.time.toMillis() <= resource.data.get('expiresAtEpochMs', 0)
+          )
           && request.resource.data.get('status', '') == 'USED'
           && request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['status', 'usedByUid', 'usedByDeviceId', 'usedAtEpochMs'])
@@ -905,6 +927,57 @@ service cloud.firestore {
     // - Strictly System Admin read-only; writes remain locked to users/{userId}/subscription/{docId}.
     match /{path=**}/subscription/{docId} {
       allow list, get: if isSystemAdmin();
+    }
+
+    // 17. Governed Reseller Applications (`reseller_applications/{applicantUid}`)
+    // - Fail-closed: only authenticated Google account owner can submit PENDING application for self,
+    //   and may re-apply ONLY if previously REJECTED after 30 days elapsed by Firestore server clock.
+    // - Only System Admin can list, approve, reject, or delete applications.
+    match /reseller_applications/{applicantUid} {
+      allow get: if signedIn() && (request.auth.uid == applicantUid || isSystemAdmin());
+      allow list: if isSystemAdmin();
+      allow create: if signedIn()
+        && request.auth.uid == applicantUid
+        && tokenEmailLower() != ''
+        && request.resource.data.get('applicantUid', '') == request.auth.uid
+        && request.resource.data.get('applicantEmail', '').lower() == tokenEmailLower()
+        && request.resource.data.get('status', '') == 'PENDING'
+        && request.resource.data.get('acceptedTermsVersion', '') != ''
+        && request.resource.data.get('fullName', '') is string
+        && request.resource.data.get('fullName', '').size() >= 3
+        && request.resource.data.get('phone', '') is string
+        && request.resource.data.get('phone', '').size() >= 7
+        && request.resource.data.keys().hasOnly([
+          'applicantUid', 'applicantEmail', 'fullName', 'phone', 'country', 'region',
+          'businessType', 'estimatedNetworksCount', 'notes', 'acceptedTermsVersion',
+          'acceptedTermsAtEpochMs', 'status', 'rejectionReason', 'createdAtEpochMs',
+          'reviewedAtEpochMs', 'reviewedBy'
+        ]);
+      allow update: if isSystemAdmin()
+        || (
+          signedIn()
+          && request.auth.uid == applicantUid
+          && tokenEmailLower() != ''
+          && resource.data.get('status', '') == 'REJECTED'
+          && (
+            (resource.data.get('reviewedAtServer', null) is timestamp
+              && resource.data.reviewedAtServer.toMillis() + 2592000000 <= request.time.toMillis())
+            || (resource.data.get('reviewedAtEpochMs', 0) is int
+              && resource.data.get('reviewedAtEpochMs', 0) > 0
+              && resource.data.get('reviewedAtEpochMs', 0) + 2592000000 <= request.time.toMillis())
+          )
+          && request.resource.data.get('applicantUid', '') == request.auth.uid
+          && request.resource.data.get('applicantEmail', '').lower() == tokenEmailLower()
+          && request.resource.data.get('status', '') == 'PENDING'
+          && request.resource.data.get('acceptedTermsVersion', '') != ''
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'fullName', 'phone', 'country', 'region', 'businessType',
+            'estimatedNetworksCount', 'notes', 'acceptedTermsVersion',
+            'acceptedTermsAtEpochMs', 'status', 'rejectionReason',
+            'createdAtEpochMs', 'reviewedAtEpochMs', 'reviewedBy'
+          ])
+        );
+      allow delete: if isSystemAdmin();
     }
 
     // Default deny for everything else

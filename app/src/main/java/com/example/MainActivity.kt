@@ -667,6 +667,10 @@ class MainActivity : FragmentActivity() {
                                 showSubscriptionScreen = false
                                 showAdminDashboard = true
                             }
+                        },
+                        onOpenResellerPortal = {
+                            showSubscriptionScreen = false
+                            showResellerPortal = true
                         }
                     )
                 } else if (showAiAssistant && RoleAccessPolicy.canAccessRouterOsSettings(activeRole)) {

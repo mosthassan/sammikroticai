@@ -53,12 +53,21 @@ object ResellerEmailUidResolver {
             upper.startsWith("OFFLINE_")
     }
 
+    private val hardwareDeviceIdRegex = Regex("^SAM-[A-Z0-9-]{4,}$", RegexOption.IGNORE_CASE)
+
+    fun isHardwareDeviceId(candidate: String?): Boolean {
+        val clean = candidate?.let(::normalizeInput).orEmpty()
+        if (clean.isBlank()) return false
+        return hardwareDeviceIdRegex.matches(clean)
+    }
+
     fun isValidFirebaseAuthUid(candidate: String?): Boolean {
         val clean = candidate?.let(::normalizeInput).orEmpty()
         if (clean.length < 6) return false
         if (clean.any { it.isWhitespace() } || clean.contains("@") || clean.contains("/")) return false
         if (isLocalPlaceholderUid(clean)) return false
         if (isLegacySanitizedEmailId(clean)) return false
+        if (isHardwareDeviceId(clean)) return false
         return true
     }
 

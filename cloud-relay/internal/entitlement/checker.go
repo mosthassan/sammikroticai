@@ -195,9 +195,15 @@ func (c *Checker) checkInternal(
 	// 4. Firestore users/{uid}/subscription/status
 	sub, err := c.store.GetUserSubscription(ctx, cleanUID)
 	if err == nil && sub != nil && sub.IsActive && isEnterpriseTier(sub.Tier) {
+		isTrial := sub.IsTrial || strings.EqualFold(strings.TrimSpace(sub.Source), "ADMIN_TRIAL_7D")
 		graceLimitMs := int64(0)
 		if sub.ExpirationEpochMs > 0 {
-			graceLimitMs = sub.ExpirationEpochMs + (offlineGraceDays * dayMs)
+			if isTrial {
+				// Strict 7-day Admin Trial rule: zero extra grace period after expirationEpochMs.
+				graceLimitMs = sub.ExpirationEpochMs
+			} else {
+				graceLimitMs = sub.ExpirationEpochMs + (offlineGraceDays * dayMs)
+			}
 		}
 		if sub.ExpirationEpochMs <= 0 || nowMs <= graceLimitMs {
 			if enforceDeviceBinding {
@@ -206,10 +212,14 @@ func (c *Checker) checkInternal(
 					return devDec
 				}
 			}
+			sourceTag := "FIRESTORE_SUBSCRIPTION"
+			if isTrial {
+				sourceTag = "ADMIN_TRIAL_7D"
+			}
 			dec := Decision{
 				Allowed:   true,
 				Tier:      sub.Tier,
-				Source:    "FIRESTORE_SUBSCRIPTION",
+				Source:    sourceTag,
 				CheckedAt: nowTime,
 			}
 			c.putCache(cKey, dec, c.cacheTTL, nowTime)

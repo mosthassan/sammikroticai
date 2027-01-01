@@ -89,6 +89,9 @@ import com.example.domain.subscription.AppResellerProfile
 import com.example.domain.subscription.DynamicSubscriptionConfig
 import com.example.domain.subscription.PaymentMethodConfig
 import com.example.domain.subscription.PricingCurrency
+import com.example.domain.subscription.RepeatTrialConfirmationRequiredException
+import com.example.domain.subscription.ResellerApplication
+import com.example.domain.subscription.ResellerBusinessType
 import com.example.domain.subscription.ResellerQuotaKey
 import com.example.domain.subscription.SubscriptionRequest
 import com.example.domain.subscription.SubscriptionStatus
@@ -451,7 +454,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val currentResellerProfile: StateFlow<AppResellerProfile?> get() = cloudAuthViewModel.currentResellerProfile
     val adminResellersList: StateFlow<List<AppResellerProfile>> get() = cloudAuthViewModel.adminResellersList
     val isLoadingResellers: StateFlow<Boolean> get() = cloudAuthViewModel.isLoadingResellers
+    val adminResellersError: StateFlow<String?> get() = cloudAuthViewModel.adminResellersError
     val resellerVouchers: StateFlow<List<ActivationVoucher>> get() = cloudAuthViewModel.resellerVouchers
+    val adminInspectedResellerVouchers: StateFlow<List<ActivationVoucher>> get() = cloudAuthViewModel.adminInspectedResellerVouchers
+    val isLoadingAdminResellerVouchers: StateFlow<Boolean> get() = cloudAuthViewModel.isLoadingAdminResellerVouchers
+    val currentResellerApplication: StateFlow<ResellerApplication?> get() = cloudAuthViewModel.currentResellerApplication
+    val adminResellerApplications: StateFlow<List<ResellerApplication>> get() = cloudAuthViewModel.adminResellerApplications
+    val isLoadingResellerApplications: StateFlow<Boolean> get() = cloudAuthViewModel.isLoadingResellerApplications
+    val adminResellerApplicationsError: StateFlow<String?> get() = cloudAuthViewModel.adminResellerApplicationsError
     val pendingCloudRestorePrompt get() = cloudAuthViewModel.pendingCloudRestorePrompt
     val pendingSyncOverwriteConflictPrompt get() = cloudAuthViewModel.pendingSyncOverwriteConflictPrompt
     val signingDiagnostics: StateFlow<com.example.util.SigningDiagnosticsReport?> get() = cloudAuthViewModel.signingDiagnostics
@@ -768,14 +778,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // =========================================================================
 
     fun refreshCurrentResellerProfile(uidOverride: String? = null) = cloudAuthViewModel.refreshCurrentResellerProfile(uidOverride)
+    fun refreshCurrentResellerApplication(uidOverride: String? = null) = cloudAuthViewModel.refreshCurrentResellerApplication(uidOverride)
     fun refreshCurrentResellerPortal() = cloudAuthViewModel.refreshCurrentResellerPortal()
     fun loadAdminResellers() = cloudAuthViewModel.loadAdminResellers()
-    fun upsertAppReseller(emailOrUid: String, name: String, phone: String, region: String, commissionPercentText: String, initialQuotas: Map<String, Int>, onResult: (Result<AppResellerProfile>) -> Unit) =
-        cloudAuthViewModel.upsertAppReseller(emailOrUid, name, phone, region, commissionPercentText, initialQuotas, onResult)
+    fun upsertAppReseller(emailOrUid: String, name: String, phone: String, region: String, commissionPercentText: String, initialQuotas: Map<String, Int>, maxUnsettledBalanceSar: Long = 0L, onResult: (Result<AppResellerProfile>) -> Unit) =
+        cloudAuthViewModel.upsertAppReseller(emailOrUid, name, phone, region, commissionPercentText, initialQuotas, maxUnsettledBalanceSar, onResult)
+    fun setAppResellerActiveStatus(resellerUid: String, isActive: Boolean, onResult: (Result<AppResellerProfile>) -> Unit) =
+        cloudAuthViewModel.setAppResellerActiveStatus(resellerUid, isActive, onResult)
+    fun updateAppResellerDetails(resellerUid: String, name: String, phone: String, region: String, commissionPercentText: String, maxUnsettledBalanceSar: Long, onResult: (Result<AppResellerProfile>) -> Unit) =
+        cloudAuthViewModel.updateAppResellerDetails(resellerUid, name, phone, region, commissionPercentText, maxUnsettledBalanceSar, onResult)
+    fun loadResellerVouchersForAdmin(resellerUid: String) = cloudAuthViewModel.loadResellerVouchersForAdmin(resellerUid)
+    fun revokeAdminActivationVoucher(voucherCode: String, resellerUid: String, onResult: (Result<ActivationVoucher>) -> Unit) =
+        cloudAuthViewModel.revokeAdminActivationVoucher(voucherCode, resellerUid, onResult)
     fun rechargeAppResellerQuotas(resellerUid: String, quotaDeltas: Map<String, Int>, onResult: (Result<AppResellerProfile>) -> Unit) =
         cloudAuthViewModel.rechargeAppResellerQuotas(resellerUid, quotaDeltas, onResult)
     fun settleAppResellerAccount(resellerUid: String, onResult: (Result<AppResellerProfile>) -> Unit) =
         cloudAuthViewModel.settleAppResellerAccount(resellerUid, onResult)
+    fun submitResellerApplication(fullName: String, phone: String, country: String, region: String, businessType: ResellerBusinessType, estimatedNetworksCount: Int, notes: String, onResult: (Result<ResellerApplication>) -> Unit) =
+        cloudAuthViewModel.submitResellerApplication(fullName, phone, country, region, businessType, estimatedNetworksCount, notes, onResult)
+    fun loadAdminResellerApplications() = cloudAuthViewModel.loadAdminResellerApplications()
+    fun approveResellerApplication(application: ResellerApplication, commissionPercentText: String, maxUnsettledBalanceSar: Long, initialQuotas: Map<String, Int>, onResult: (Result<AppResellerProfile>) -> Unit) =
+        cloudAuthViewModel.approveResellerApplication(application, commissionPercentText, maxUnsettledBalanceSar, initialQuotas, onResult)
+    fun rejectResellerApplication(applicantUid: String, reason: String, onResult: (Result<Unit>) -> Unit) =
+        cloudAuthViewModel.rejectResellerApplication(applicantUid, reason, onResult)
     fun clearAiTrainingActionMessage() = cloudAuthViewModel.clearAiTrainingActionMessage()
     fun loadAdminAiTrainingData() = cloudAuthViewModel.loadAdminAiTrainingData()
     fun approveAdminTrainingSubmission(
@@ -844,8 +869,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun deactivateLicense() = cloudAuthViewModel.deactivateLicense()
     fun syncSubscriptionFromCloud(silentIfFree: Boolean = false, onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
         cloudAuthViewModel.syncSubscriptionFromCloud(silentIfFree, onComplete)
-    fun setCloudSubscriptionForUser(targetUid: String, tier: String = "ENTERPRISE", months: Int = 12, customerName: String = "", onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
-        cloudAuthViewModel.setCloudSubscriptionForUser(targetUid, tier, months, customerName, onComplete)
+    fun setCloudSubscriptionForUser(
+        targetUid: String,
+        tier: String = "ENTERPRISE",
+        months: Int = 12,
+        customerName: String = "",
+        isTrial: Boolean = false,
+        allowRepeatTrial: Boolean = false,
+        onRepeatTrialConfirmationRequired: ((RepeatTrialConfirmationRequiredException) -> Unit)? = null,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) = cloudAuthViewModel.setCloudSubscriptionForUser(
+        targetUid = targetUid,
+        tier = tier,
+        months = months,
+        customerName = customerName,
+        isTrial = isTrial,
+        allowRepeatTrial = allowRepeatTrial,
+        onRepeatTrialConfirmationRequired = onRepeatTrialConfirmationRequired,
+        onComplete = onComplete
+    )
     fun suspendCloudSubscriptionForUser(targetEmailOrUid: String, onComplete: (Boolean, String) -> Unit = { _, _ -> }) =
         cloudAuthViewModel.suspendCloudSubscriptionForUser(targetEmailOrUid, onComplete)
     fun loadAdminActiveSubscribers() = cloudAuthViewModel.loadAdminActiveSubscribers()

@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -81,6 +80,7 @@ import com.example.ui.theme.SemanticExpenseRed
 import com.example.ui.theme.SemanticIncomeGreen
 import com.example.ui.theme.SemanticWarningAmber
 import com.example.ui.viewmodel.AppViewModel
+import com.example.util.WhatsAppDispatcher
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -279,6 +279,30 @@ fun ResellerPortalScreen(
                                 color = Color.White,
                                 modifier = Modifier.weight(1f)
                             )
+                        }
+
+                        if (profile.maxUnsettledBalanceSar > 0L) {
+                            val reachedCap = profile.unsettledBalanceDue >= profile.maxUnsettledBalanceSar
+                            Surface(
+                                color = if (reachedCap) SemanticExpenseRed.copy(alpha = 0.14f) else BrandCyanPrimary.copy(alpha = 0.10f),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (reachedCap) SemanticExpenseRed else BrandCyanPrimary.copy(alpha = 0.4f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("reseller_debt_limit_banner")
+                            ) {
+                                Text(
+                                    text = if (reachedCap) {
+                                        "تنبيه: وصلت لسقف المستحقات (${profile.unsettledBalanceDue} / ${profile.maxUnsettledBalanceSar} ر.س) — يرجى تسوية الحساب مع الإدارة لمواصلة الإصدار."
+                                    } else {
+                                        "سقف المستحقات المسموح به قبل التسوية: ${profile.unsettledBalanceDue} / ${profile.maxUnsettledBalanceSar} ر.س"
+                                    },
+                                    color = if (reachedCap) SemanticExpenseRed else BrandCyanPrimary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -515,16 +539,16 @@ fun ResellerPortalScreen(
                                         Button(
                                             onClick = {
                                                 val shareText = "كود تفعيل تطبيق SamMikrotik (${issued.tier.badge} - ${issued.durationMonths} شهر):\n$formattedCode\n\nافتح شاشة الاشتراك في التطبيق وأدخل الكود في خانة (لديك كود تفعيل من وكيل معتمد؟)."
-                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                    type = "text/plain"
-                                                    putExtra(Intent.EXTRA_TEXT, shareText)
-                                                }
-                                                runCatching {
-                                                    context.startActivity(Intent.createChooser(shareIntent, "مشاركة كود التفعيل عبر واتساب"))
-                                                }
+                                                WhatsAppDispatcher.sendTextMessage(
+                                                    context = context,
+                                                    phoneNumber = "",
+                                                    message = shareText,
+                                                    pickerTitleAr = "مشاركة كود التفعيل"
+                                                )
                                             },
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .height(48.dp)
                                                 .testTag("btn_share_issued_voucher"),
                                             colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen)
                                         ) {
@@ -595,6 +619,14 @@ fun ResellerPortalScreen(
                                         text = "جهاز: ${voucher.usedByDeviceId}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = SemanticIncomeGreen
+                                    )
+                                } else if (voucher.status == ActivationVoucherStatus.UNUSED && voucher.expiresAtEpochMs > 0L) {
+                                    val isExpired = voucher.isExpiredAt()
+                                    val expStr = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date(voucher.expiresAtEpochMs))
+                                    Text(
+                                        text = if (isExpired) "منتهي الصلاحية ($expStr)" else "صالح حتى: $expStr",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isExpired) SemanticExpenseRed else SemanticWarningAmber
                                     )
                                 }
                             }

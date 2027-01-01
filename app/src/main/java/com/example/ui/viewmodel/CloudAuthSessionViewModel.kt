@@ -49,6 +49,9 @@ import com.example.domain.subscription.AppResellerProfile
 import com.example.domain.subscription.DynamicSubscriptionConfig
 import com.example.domain.subscription.PaymentMethodConfig
 import com.example.domain.subscription.PricingCurrency
+import com.example.domain.subscription.RepeatTrialConfirmationRequiredException
+import com.example.domain.subscription.ResellerApplication
+import com.example.domain.subscription.ResellerBusinessType
 import com.example.domain.subscription.ResellerCommissionCalculator
 import com.example.domain.subscription.ResellerQuotaKey
 import com.example.domain.subscription.SubscriptionRequest
@@ -79,6 +82,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -194,6 +199,8 @@ class CloudAuthSessionViewModel(
     private var adminPendingRequestsListenerRegistration: ListenerRegistration? = null
     private var adminPendingInitialProcessed = false
     private val notifiedAdminRequestIds = mutableSetOf<String>()
+    private val syncSubscriptionMutex = Mutex()
+    private val deviceBindingMutex = Mutex()
 
     companion object {
         internal fun evaluateVerifiedCloudSession(
@@ -271,8 +278,29 @@ class CloudAuthSessionViewModel(
     private val _isLoadingResellers = MutableStateFlow(false)
     val isLoadingResellers: StateFlow<Boolean> = _isLoadingResellers.asStateFlow()
 
+    private val _adminResellersError = MutableStateFlow<String?>(null)
+    val adminResellersError: StateFlow<String?> = _adminResellersError.asStateFlow()
+
     private val _resellerVouchers = MutableStateFlow<List<ActivationVoucher>>(emptyList())
     val resellerVouchers: StateFlow<List<ActivationVoucher>> = _resellerVouchers.asStateFlow()
+
+    private val _adminInspectedResellerVouchers = MutableStateFlow<List<ActivationVoucher>>(emptyList())
+    val adminInspectedResellerVouchers: StateFlow<List<ActivationVoucher>> = _adminInspectedResellerVouchers.asStateFlow()
+
+    private val _isLoadingAdminResellerVouchers = MutableStateFlow(false)
+    val isLoadingAdminResellerVouchers: StateFlow<Boolean> = _isLoadingAdminResellerVouchers.asStateFlow()
+
+    private val _currentResellerApplication = MutableStateFlow<ResellerApplication?>(null)
+    val currentResellerApplication: StateFlow<ResellerApplication?> = _currentResellerApplication.asStateFlow()
+
+    private val _adminResellerApplications = MutableStateFlow<List<ResellerApplication>>(emptyList())
+    val adminResellerApplications: StateFlow<List<ResellerApplication>> = _adminResellerApplications.asStateFlow()
+
+    private val _isLoadingResellerApplications = MutableStateFlow(false)
+    val isLoadingResellerApplications: StateFlow<Boolean> = _isLoadingResellerApplications.asStateFlow()
+
+    private val _adminResellerApplicationsError = MutableStateFlow<String?>(null)
+    val adminResellerApplicationsError: StateFlow<String?> = _adminResellerApplicationsError.asStateFlow()
 
     private data class PendingAccountSwitchContinuation(
         val previousUid: String,
@@ -333,6 +361,7 @@ class CloudAuthSessionViewModel(
                     launch { notificationRepository.syncCurrentFcmToken(uid) }
                     launch { recordActiveUserHeartbeat(uid) }
                     launch { refreshCurrentResellerProfile(uid) }
+                    launch { refreshCurrentResellerApplication(uid) }
                     if (verifiedSession && AdminAuthPolicy.isAdmin(session?.email)) {
                         startAdminPendingRequestsListener()
                     } else {
@@ -343,7 +372,12 @@ class CloudAuthSessionViewModel(
                     stopSubscriptionRealtimeListener()
                     stopAdminPendingRequestsListener()
                     _currentResellerProfile.value = null
+                    _currentResellerApplication.value = null
                     _resellerVouchers.value = emptyList()
+                    _adminInspectedResellerVouchers.value = emptyList()
+                    _adminResellerApplications.value = emptyList()
+                    _adminResellerApplicationsError.value = null
+                    _adminResellersError.value = null
                     _adminSubscriptionRequests.value = emptyList()
                     _adminSubscriptionRequestsError.value = null
                     _adminActiveSubscribers.value = emptyList()
@@ -403,56 +437,74 @@ class CloudAuthSessionViewModel(
                     val expiry = (data["expirationEpochMs"] as? Number)?.toLong()
                     val name = data["customerName"]?.toString()
                     val isActive = data["isActive"] as? Boolean
+                    val isTrial = (data["isTrial"] as? Boolean) == true
+                    val source = data["source"]?.toString().orEmpty()
 
                     val previousStatus = licenseManager.subscriptionStatus.value
                     workScope.launch {
-                        val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
-                            .getOrDefault(SubscriptionTier.FREE)
-                        val sessionUser = currentUser.value
-                        val verifiedAdmin = isVerifiedAdminSession(sessionUser)
-                        val shouldEnforceBinding = parsedTier.isPaidTier &&
-                            (isActive ?: true) &&
-                            !verifiedAdmin
-                        if (shouldEnforceBinding) {
-                            val decision = syncManager.registerOrVerifyDeviceBinding(
-                                uid = cleanUid,
-                                deviceId = licenseManager.hardwareDeviceId,
-                                deviceModel = AnalyticsTracker.resolveDeviceModel(),
-                                userEmail = if (verifiedAdmin) sessionUser?.email else null
-                            )
-                            when (decision) {
-                                is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
-                                    _deviceLockConflict.value = decision.conflict
-                                    if (licenseManager.subscriptionStatus.value.isPro) {
-                                        licenseManager.deactivateLicense()
+                        try {
+                            val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
+                                .getOrDefault(SubscriptionTier.FREE)
+                            val sessionUser = currentUser.value
+                            val verifiedAdmin = isVerifiedAdminSession(sessionUser)
+                            val shouldEnforceBinding = parsedTier.isPaidTier &&
+                                (isActive ?: true) &&
+                                !verifiedAdmin
+                            if (shouldEnforceBinding) {
+                                val decision = deviceBindingMutex.withLock {
+                                    syncManager.registerOrVerifyDeviceBinding(
+                                        uid = cleanUid,
+                                        deviceId = licenseManager.hardwareDeviceId,
+                                        deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                                        userEmail = if (verifiedAdmin) sessionUser?.email else null
+                                    )
+                                }
+                                when (decision) {
+                                    is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                                        _deviceLockConflict.value = decision.conflict
+                                        if (licenseManager.subscriptionStatus.value.isPro) {
+                                            licenseManager.deactivateLicense()
+                                        }
+                                        sharedUserMessage.emit(decision.conflict.messageArabic)
+                                        return@launch
                                     }
-                                    sharedUserMessage.emit(decision.conflict.messageArabic)
-                                    return@launch
+                                    is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                                        sharedUserMessage.emit(decision.messageArabic)
+                                        return@launch
+                                    }
+                                    else -> Unit
                                 }
-                                is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
-                                    sharedUserMessage.emit(decision.messageArabic)
-                                    return@launch
-                                }
-                                else -> Unit
                             }
-                        }
-                        _deviceLockConflict.value = null
-                        licenseManager.applyCloudSubscription(
-                            tierName = tierStr,
-                            expirationEpochMs = expiry,
-                            customerName = name,
-                            isActive = isActive
-                        )
-                        val updatedStatus = licenseManager.subscriptionStatus.value
-                        recordActiveUserHeartbeat(cleanUid)
+                            _deviceLockConflict.value = null
+                            licenseManager.applyCloudSubscription(
+                                tierName = tierStr,
+                                expirationEpochMs = expiry,
+                                customerName = name,
+                                isActive = isActive,
+                                isTrial = isTrial,
+                                source = source
+                            )
+                            val updatedStatus = licenseManager.subscriptionStatus.value
+                            recordActiveUserHeartbeat(cleanUid)
 
-                        val newlyActivatedPaid = updatedStatus.isPro && !updatedStatus.isExpired && (
-                            !previousStatus.isPro ||
-                                previousStatus.isTempReceiptActive ||
-                                previousStatus.tier != updatedStatus.tier
-                        )
-                        if (newlyActivatedPaid) {
-                            sharedUserMessage.emit("مبارك! تم تفعيل ${updatedStatus.tier.titleAr} لحسابك بنجاح.")
+                            val newlyActivatedPaid = updatedStatus.isPro && !updatedStatus.isExpired && (
+                                !previousStatus.isPro ||
+                                    previousStatus.isTempReceiptActive ||
+                                    previousStatus.tier != updatedStatus.tier ||
+                                    previousStatus.isTrial != updatedStatus.isTrial
+                            )
+                            if (newlyActivatedPaid) {
+                                val planLabel = if (updatedStatus.isTrial && updatedStatus.tier == SubscriptionTier.ENTERPRISE) {
+                                    "تجربة Pro Max (7 أيام)"
+                                } else {
+                                    updatedStatus.tier.titleAr
+                                }
+                                sharedUserMessage.emit("مبارك! تم تفعيل $planLabel لحسابك بنجاح.")
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            Log.w("CloudAuthSessionVM", "Subscription SnapshotListener processing failed: ${t.message}")
                         }
                     }
                 }
@@ -603,24 +655,42 @@ class CloudAuthSessionViewModel(
 
     fun refreshCurrentResellerProfile(uidOverride: String? = null) {
         val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() }
-            ?: currentUser.value?.uid?.trim().orEmpty()
+            ?: resolveAuthenticatedFirebaseUid().ifBlank { currentUser.value?.uid?.trim().orEmpty() }
         if (uid.isBlank()) {
             _currentResellerProfile.value = null
             return
         }
         workScope.launch {
-            _currentResellerProfile.value = appResellerRepository.fetchResellerProfile(uid)
+            runCatching {
+                _currentResellerProfile.value = appResellerRepository.fetchResellerProfile(uid)
+            }
+        }
+    }
+
+    fun refreshCurrentResellerApplication(uidOverride: String? = null) {
+        val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: resolveAuthenticatedFirebaseUid().ifBlank { currentUser.value?.uid?.trim().orEmpty() }
+        if (uid.isBlank()) {
+            _currentResellerApplication.value = null
+            return
+        }
+        workScope.launch {
+            runCatching {
+                _currentResellerApplication.value = appResellerRepository.fetchResellerApplication(uid)
+            }
         }
     }
 
     fun refreshCurrentResellerPortal() {
-        val uid = currentUser.value?.uid?.trim().orEmpty()
+        val uid = resolveAuthenticatedFirebaseUid().ifBlank { currentUser.value?.uid?.trim().orEmpty() }
         if (uid.isBlank()) return
         workScope.launch {
-            val profile = appResellerRepository.fetchResellerProfile(uid)
-            _currentResellerProfile.value = profile
-            if (profile != null) {
-                _resellerVouchers.value = appResellerRepository.fetchResellerVouchers(uid)
+            runCatching {
+                val profile = appResellerRepository.fetchResellerProfile(uid)
+                _currentResellerProfile.value = profile
+                if (profile != null) {
+                    _resellerVouchers.value = appResellerRepository.fetchResellerVouchers(uid)
+                }
             }
         }
     }
@@ -629,10 +699,21 @@ class CloudAuthSessionViewModel(
         if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) return
         workScope.launch {
             _isLoadingResellers.value = true
-            appResellerRepository.fetchAllResellers().onSuccess { list ->
-                _adminResellersList.value = list
+            _adminResellersError.value = null
+            try {
+                appResellerRepository.fetchAllResellers().fold(
+                    onSuccess = { list -> _adminResellersList.value = list },
+                    onFailure = { err ->
+                        _adminResellersError.value = err.message ?: "تعذر تحميل قائمة الوكلاء."
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _adminResellersError.value = t.message ?: "حدث خطأ غير متوقع أثناء تحميل الوكلاء."
+            } finally {
+                _isLoadingResellers.value = false
             }
-            _isLoadingResellers.value = false
         }
     }
 
@@ -643,6 +724,7 @@ class CloudAuthSessionViewModel(
         region: String,
         commissionPercentText: String,
         initialQuotas: Map<String, Int>,
+        maxUnsettledBalanceSar: Long = 0L,
         onResult: (Result<AppResellerProfile>) -> Unit
     ) {
         if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
@@ -650,17 +732,120 @@ class CloudAuthSessionViewModel(
             return
         }
         workScope.launch {
-            val bps = ResellerCommissionCalculator.percentToBps(commissionPercentText)
-            val res = appResellerRepository.upsertResellerByEmailOrUid(
-                emailOrUid = emailOrUid,
-                name = name,
-                phone = phone,
-                region = region,
-                commissionPercentBps = bps,
-                initialQuotas = initialQuotas,
-                isActive = true
-            )
+            val res = try {
+                val bps = ResellerCommissionCalculator.percentToBps(commissionPercentText)
+                appResellerRepository.upsertResellerByEmailOrUid(
+                    emailOrUid = emailOrUid,
+                    name = name,
+                    phone = phone,
+                    region = region,
+                    commissionPercentBps = bps,
+                    initialQuotas = initialQuotas,
+                    isActive = true,
+                    maxUnsettledBalanceSar = maxUnsettledBalanceSar
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             if (res.isSuccess) loadAdminResellers()
+            onResult(res)
+        }
+    }
+
+    fun setAppResellerActiveStatus(
+        resellerUid: String,
+        isActive: Boolean,
+        onResult: (Result<AppResellerProfile>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية تجميد/تفعيل الوكلاء محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = try {
+                appResellerRepository.setResellerActiveStatus(resellerUid, isActive)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (res.isSuccess) loadAdminResellers()
+            onResult(res)
+        }
+    }
+
+    fun updateAppResellerDetails(
+        resellerUid: String,
+        name: String,
+        phone: String,
+        region: String,
+        commissionPercentText: String,
+        maxUnsettledBalanceSar: Long,
+        onResult: (Result<AppResellerProfile>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية تعديل بيانات الوكلاء محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = try {
+                val bps = ResellerCommissionCalculator.percentToBps(commissionPercentText)
+                appResellerRepository.updateResellerDetails(
+                    resellerUid = resellerUid,
+                    name = name,
+                    phone = phone,
+                    region = region,
+                    commissionPercentBps = bps,
+                    maxUnsettledBalanceSar = maxUnsettledBalanceSar
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (res.isSuccess) loadAdminResellers()
+            onResult(res)
+        }
+    }
+
+    fun loadResellerVouchersForAdmin(resellerUid: String) {
+        if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) return
+        workScope.launch {
+            _isLoadingAdminResellerVouchers.value = true
+            try {
+                _adminInspectedResellerVouchers.value = appResellerRepository.fetchResellerVouchers(resellerUid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                _adminInspectedResellerVouchers.value = emptyList()
+            } finally {
+                _isLoadingAdminResellerVouchers.value = false
+            }
+        }
+    }
+
+    fun revokeAdminActivationVoucher(
+        voucherCode: String,
+        resellerUid: String,
+        onResult: (Result<ActivationVoucher>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية إلغاء أكواد التفعيل محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        workScope.launch {
+            val res = try {
+                appResellerRepository.revokeActivationVoucher(voucherCode)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (res.isSuccess && resellerUid.isNotBlank()) {
+                loadResellerVouchersForAdmin(resellerUid)
+            }
             onResult(res)
         }
     }
@@ -675,7 +860,13 @@ class CloudAuthSessionViewModel(
             return
         }
         workScope.launch {
-            val res = appResellerRepository.rechargeResellerQuotas(resellerUid, quotaDeltas)
+            val res = try {
+                appResellerRepository.rechargeResellerQuotas(resellerUid, quotaDeltas)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             if (res.isSuccess) loadAdminResellers()
             onResult(res)
         }
@@ -690,8 +881,148 @@ class CloudAuthSessionViewModel(
             return
         }
         workScope.launch {
-            val res = appResellerRepository.settleResellerAccount(resellerUid)
+            val res = try {
+                appResellerRepository.settleResellerAccount(resellerUid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             if (res.isSuccess) loadAdminResellers()
+            onResult(res)
+        }
+    }
+
+    fun submitResellerApplication(
+        fullName: String,
+        phone: String,
+        country: String,
+        region: String,
+        businessType: ResellerBusinessType,
+        estimatedNetworksCount: Int,
+        notes: String,
+        onResult: (Result<ResellerApplication>) -> Unit
+    ) {
+        val session = currentUser.value
+        val uid = resolveAuthenticatedFirebaseUid().ifBlank { session?.uid?.trim().orEmpty() }
+        val email = session?.email?.trim().orEmpty()
+        if (uid.isBlank() || email.isBlank() || !email.contains("@")) {
+            onResult(Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب Google الموثّق أولاً لتقديم طلب الوكالة.")))
+            return
+        }
+        workScope.launch {
+            val res = try {
+                val appModel = ResellerApplication(
+                    applicantUid = uid,
+                    applicantEmail = email,
+                    fullName = fullName.trim(),
+                    phone = phone.trim(),
+                    country = country.trim(),
+                    region = region.trim(),
+                    businessType = businessType,
+                    estimatedNetworksCount = estimatedNetworksCount.coerceAtLeast(1),
+                    notes = notes.trim(),
+                    acceptedTermsVersion = ResellerApplication.RESELLER_TERMS_VERSION,
+                    createdAtEpochMs = System.currentTimeMillis()
+                )
+                appResellerRepository.submitResellerApplication(appModel)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            res.onSuccess { saved ->
+                _currentResellerApplication.value = saved
+                sharedUserMessage.emit("تم استلام طلب الوكالة بنجاح! سيتم مراجعته وإشعارك فور الاعتماد.")
+            }
+            onResult(res)
+        }
+    }
+
+    fun loadAdminResellerApplications() {
+        if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) return
+        workScope.launch {
+            _isLoadingResellerApplications.value = true
+            _adminResellerApplicationsError.value = null
+            try {
+                appResellerRepository.fetchAllResellerApplications().fold(
+                    onSuccess = { list -> _adminResellerApplications.value = list },
+                    onFailure = { err ->
+                        _adminResellerApplicationsError.value = err.message ?: "تعذر تحميل طلبات الوكالة."
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _adminResellerApplicationsError.value = t.message ?: "حدث خطأ غير متوقع أثناء تحميل طلبات الوكالة."
+            } finally {
+                _isLoadingResellerApplications.value = false
+            }
+        }
+    }
+
+    fun approveResellerApplication(
+        application: ResellerApplication,
+        commissionPercentText: String,
+        maxUnsettledBalanceSar: Long,
+        initialQuotas: Map<String, Int>,
+        onResult: (Result<AppResellerProfile>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية اعتماد طلبات الوكالة محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        val adminEmail = currentUser.value?.email.orEmpty()
+        workScope.launch {
+            val res = try {
+                val bps = ResellerCommissionCalculator.percentToBps(commissionPercentText)
+                appResellerRepository.approveResellerApplication(
+                    application = application,
+                    commissionPercentBps = bps,
+                    maxUnsettledBalanceSar = maxUnsettledBalanceSar,
+                    initialQuotas = initialQuotas,
+                    adminEmail = adminEmail
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (res.isSuccess) {
+                loadAdminResellerApplications()
+                loadAdminResellers()
+                sharedUserMessage.emit("تم اعتماد الوكيل (${application.fullName}) بنجاح وإرسال إشعار فوري له.")
+            }
+            onResult(res)
+        }
+    }
+
+    fun rejectResellerApplication(
+        applicantUid: String,
+        reason: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        if (!AdminAuthPolicy.canManageAppResellers(currentUser.value?.email)) {
+            onResult(Result.failure(SecurityException("صلاحية رفض طلبات الوكالة محصورة بالمشرف الأعلى فقط.")))
+            return
+        }
+        val adminEmail = currentUser.value?.email.orEmpty()
+        workScope.launch {
+            val res = try {
+                appResellerRepository.rejectResellerApplication(
+                    applicantUid = applicantUid,
+                    reason = reason,
+                    adminEmail = adminEmail
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (res.isSuccess) {
+                loadAdminResellerApplications()
+                sharedUserMessage.emit("تم رفض طلب الوكالة وإشعار المتقدم بالسبب.")
+            }
             onResult(res)
         }
     }
@@ -833,19 +1164,25 @@ class CloudAuthSessionViewModel(
         directDeviceId: String?,
         onResult: (Result<ResellerIssuanceOutcome>) -> Unit
     ) {
-        val uid = currentUser.value?.uid?.trim().orEmpty()
+        val uid = resolveAuthenticatedFirebaseUid().ifBlank { currentUser.value?.uid?.trim().orEmpty() }
         if (uid.isBlank()) {
             onResult(Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب الوكيل أولاً.")))
             return
         }
         workScope.launch {
-            val salePriceSar = subscriptionSettings.value.priceInSar(quotaKey.tier, quotaKey.cycle)
-            val res = appResellerRepository.issueVoucherOrDirectActivate(
-                resellerUid = uid,
-                quotaKey = quotaKey,
-                salePriceSar = salePriceSar,
-                directDeviceId = directDeviceId
-            )
+            val res = try {
+                val salePriceSar = subscriptionSettings.value.priceInSar(quotaKey.tier, quotaKey.cycle)
+                appResellerRepository.issueVoucherOrDirectActivate(
+                    resellerUid = uid,
+                    quotaKey = quotaKey,
+                    salePriceSar = salePriceSar,
+                    directDeviceId = directDeviceId
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
             res.onSuccess { outcome ->
                 _currentResellerProfile.value = outcome.updatedProfile
                 _resellerVouchers.value = listOf(outcome.voucher) + _resellerVouchers.value.filterNot { it.voucherCode == outcome.voucher.voucherCode }
@@ -859,53 +1196,61 @@ class CloudAuthSessionViewModel(
         onResult: (Result<SubscriptionStatus>) -> Unit
     ) {
         val sessionUser = currentUser.value
-        val uid = sessionUser?.uid?.trim().orEmpty()
+        val uid = resolveAuthenticatedFirebaseUid().ifBlank { sessionUser?.uid?.trim().orEmpty() }
         if (uid.isBlank()) {
             onResult(Result.failure(IllegalStateException("يرجى تسجيل الدخول بحساب Google أولاً لتفعيل كود الوكيل.")))
             return
         }
         workScope.launch {
-            val deviceId = licenseManager.hardwareDeviceId
-            val verifiedAdmin = isVerifiedAdminSession(sessionUser)
-            if (!verifiedAdmin) {
-                val bindingDecision = syncManager.registerOrVerifyDeviceBinding(
-                    uid = uid,
-                    deviceId = deviceId,
-                    deviceModel = AnalyticsTracker.resolveDeviceModel(),
-                    userEmail = null
-                )
-                when (bindingDecision) {
-                    is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
-                        _deviceLockConflict.value = bindingDecision.conflict
-                        if (licenseManager.subscriptionStatus.value.isPro) {
-                            licenseManager.deactivateLicense()
+            try {
+                val deviceId = licenseManager.hardwareDeviceId
+                val verifiedAdmin = isVerifiedAdminSession(sessionUser)
+                if (!verifiedAdmin) {
+                    val bindingDecision = deviceBindingMutex.withLock {
+                        syncManager.registerOrVerifyDeviceBinding(
+                            uid = uid,
+                            deviceId = deviceId,
+                            deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                            userEmail = null
+                        )
+                    }
+                    when (bindingDecision) {
+                        is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                            _deviceLockConflict.value = bindingDecision.conflict
+                            if (licenseManager.subscriptionStatus.value.isPro) {
+                                licenseManager.deactivateLicense()
+                            }
+                            sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                            onResult(Result.failure(IllegalStateException(bindingDecision.conflict.messageArabic)))
+                            return@launch
                         }
-                        sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
-                        onResult(Result.failure(IllegalStateException(bindingDecision.conflict.messageArabic)))
-                        return@launch
+                        is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                            sharedUserMessage.emit(bindingDecision.messageArabic)
+                            onResult(Result.failure(IllegalStateException(bindingDecision.messageArabic)))
+                            return@launch
+                        }
+                        else -> _deviceLockConflict.value = null
                     }
-                    is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
-                        sharedUserMessage.emit(bindingDecision.messageArabic)
-                        onResult(Result.failure(IllegalStateException(bindingDecision.messageArabic)))
-                        return@launch
-                    }
-                    else -> _deviceLockConflict.value = null
                 }
+                val redeemRes = appResellerRepository.redeemActivationVoucher(
+                    rawCode = rawCode,
+                    userUid = uid,
+                    hardwareDeviceId = deviceId
+                )
+                val finalResult = redeemRes.fold(
+                    onSuccess = { redeemedVoucher ->
+                        val localRes = licenseManager.activateFromResellerVoucher(redeemedVoucher)
+                        if (localRes.isSuccess) recordActiveUserHeartbeat(uid)
+                        localRes
+                    },
+                    onFailure = { err -> Result.failure(err) }
+                )
+                onResult(finalResult)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                onResult(Result.failure(t))
             }
-            val redeemRes = appResellerRepository.redeemActivationVoucher(
-                rawCode = rawCode,
-                userUid = uid,
-                hardwareDeviceId = deviceId
-            )
-            val finalResult = redeemRes.fold(
-                onSuccess = { redeemedVoucher ->
-                    val localRes = licenseManager.activateFromResellerVoucher(redeemedVoucher)
-                    if (localRes.isSuccess) recordActiveUserHeartbeat(uid)
-                    localRes
-                },
-                onFailure = { err -> Result.failure(err) }
-            )
-            onResult(finalResult)
         }
     }
 
@@ -1880,135 +2225,156 @@ class CloudAuthSessionViewModel(
         onComplete: (Boolean, String) -> Unit = { _, _ -> }
     ) {
         val user = currentUser.value
-        if (user == null || user.uid.isBlank()) {
+        val resolvedUid = resolveAuthenticatedFirebaseUid().ifBlank { user?.uid?.trim().orEmpty() }
+        if (user == null || resolvedUid.isBlank()) {
             onComplete(false, "يجب تسجيل الدخول أولاً للتحقق من الاشتراك السحابي.")
             return
         }
+        if (silentIfFree && syncSubscriptionMutex.isLocked) {
+            return
+        }
         workScope.launch {
-            try {
-                val previousStatus = licenseManager.subscriptionStatus.value
-                val data = syncManager.getCloudSubscriptionStatus(user.uid, user.email)
-                if (data != null && data["tier"] != null) {
-                    val tierStr = data["tier"].toString()
-                    val expiry = (data["expirationEpochMs"] as? Number)?.toLong()
-                    val name = data["customerName"]?.toString()
-                    val isActive = data["isActive"] as? Boolean
-                    val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
-                        .getOrDefault(SubscriptionTier.FREE)
-                    val verifiedAdmin = isVerifiedAdminSession(user)
-                    if (parsedTier.isPaidTier && (isActive ?: true) && !verifiedAdmin) {
-                        val bindingDecision = syncManager.registerOrVerifyDeviceBinding(
-                            uid = user.uid,
-                            deviceId = licenseManager.hardwareDeviceId,
-                            deviceModel = AnalyticsTracker.resolveDeviceModel(),
-                            userEmail = null
+            syncSubscriptionMutex.withLock {
+                try {
+                    val previousStatus = licenseManager.subscriptionStatus.value
+                    val data = syncManager.getCloudSubscriptionStatus(resolvedUid, user.email)
+                    if (data != null && data["tier"] != null) {
+                        val tierStr = data["tier"].toString()
+                        val expiry = (data["expirationEpochMs"] as? Number)?.toLong()
+                        val name = data["customerName"]?.toString()
+                        val isActive = data["isActive"] as? Boolean
+                        val isTrial = (data["isTrial"] as? Boolean) == true
+                        val source = data["source"]?.toString().orEmpty()
+                        val parsedTier = runCatching { SubscriptionTier.valueOf(tierStr.uppercase()) }
+                            .getOrDefault(SubscriptionTier.FREE)
+                        val verifiedAdmin = isVerifiedAdminSession(user)
+                        if (parsedTier.isPaidTier && (isActive ?: true) && !verifiedAdmin) {
+                            val bindingDecision = deviceBindingMutex.withLock {
+                                syncManager.registerOrVerifyDeviceBinding(
+                                    uid = resolvedUid,
+                                    deviceId = licenseManager.hardwareDeviceId,
+                                    deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                                    userEmail = null
+                                )
+                            }
+                            when (bindingDecision) {
+                                is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                                    _deviceLockConflict.value = bindingDecision.conflict
+                                    if (licenseManager.subscriptionStatus.value.isPro) {
+                                        licenseManager.deactivateLicense()
+                                    }
+                                    if (!silentIfFree) {
+                                        sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                                    }
+                                    onComplete(false, bindingDecision.conflict.messageArabic)
+                                    return@withLock
+                                }
+                                is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                                    if (!silentIfFree) {
+                                        sharedUserMessage.emit(bindingDecision.messageArabic)
+                                    }
+                                    onComplete(false, bindingDecision.messageArabic)
+                                    return@withLock
+                                }
+                                else -> Unit
+                            }
+                        }
+                        _deviceLockConflict.value = null
+                        licenseManager.applyCloudSubscription(
+                            tierName = tierStr,
+                            expirationEpochMs = expiry,
+                            customerName = name,
+                            isActive = isActive,
+                            isTrial = isTrial,
+                            source = source
                         )
-                        when (bindingDecision) {
-                            is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
-                                _deviceLockConflict.value = bindingDecision.conflict
-                                if (licenseManager.subscriptionStatus.value.isPro) {
-                                    licenseManager.deactivateLicense()
-                                }
-                                if (!silentIfFree) {
-                                    sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
-                                }
-                                onComplete(false, bindingDecision.conflict.messageArabic)
-                                return@launch
-                            }
-                            is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
-                                if (!silentIfFree) {
-                                    sharedUserMessage.emit(bindingDecision.messageArabic)
-                                }
-                                onComplete(false, bindingDecision.messageArabic)
-                                return@launch
-                            }
-                            else -> Unit
-                        }
-                    }
-                    _deviceLockConflict.value = null
-                    licenseManager.applyCloudSubscription(
-                        tierName = tierStr,
-                        expirationEpochMs = expiry,
-                        customerName = name,
-                        isActive = isActive
-                    )
-                    val updated = licenseManager.subscriptionStatus.value
-                    recordActiveUserHeartbeat(user.uid)
+                        val updated = licenseManager.subscriptionStatus.value
+                        recordActiveUserHeartbeat(resolvedUid)
 
-                    if (updated.isPro && !updated.isExpired) {
-                        val msg = "مبارك! تم تفعيل ${updated.tier.titleAr} لحسابك بنجاح."
-                        if (!silentIfFree || !previousStatus.isPro || previousStatus.isTempReceiptActive || previousStatus.tier != updated.tier) {
-                            sharedUserMessage.emit(msg)
-                        }
-                        onComplete(true, msg)
-                        return@launch
-                    }
-                }
-
-                // Fallback recovery: check if the user redeemed a Reseller Activation Voucher previously
-                val redeemedVouchers = syncManager.fetchRedeemedVouchersForUser(user.uid)
-                val now = System.currentTimeMillis()
-                val validVoucher = redeemedVouchers.firstOrNull { voucher ->
-                    val months = voucher.durationMonths.coerceAtLeast(1)
-                    val baseTime = (voucher.usedAtEpochMs ?: 0L).takeIf { it > 0L } ?: now
-                    val expiryMs = baseTime + (months.toLong() * 30L * 24L * 60L * 60L * 1000L)
-                    expiryMs > now
-                }
-                if (validVoucher != null) {
-                    val verifiedAdmin = isVerifiedAdminSession(user)
-                    if (!verifiedAdmin) {
-                        val bindingDecision = syncManager.registerOrVerifyDeviceBinding(
-                            uid = user.uid,
-                            deviceId = licenseManager.hardwareDeviceId,
-                            deviceModel = AnalyticsTracker.resolveDeviceModel(),
-                            userEmail = null
-                        )
-                        when (bindingDecision) {
-                            is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
-                                _deviceLockConflict.value = bindingDecision.conflict
-                                if (licenseManager.subscriptionStatus.value.isPro) {
-                                    licenseManager.deactivateLicense()
-                                }
-                                if (!silentIfFree) {
-                                    sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
-                                }
-                                onComplete(false, bindingDecision.conflict.messageArabic)
-                                return@launch
+                        if (updated.isPro && !updated.isExpired) {
+                            val planLabel = if (updated.isTrial && updated.tier == SubscriptionTier.ENTERPRISE) {
+                                "تجربة Pro Max (7 أيام)"
+                            } else {
+                                updated.tier.titleAr
                             }
-                            is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
-                                if (!silentIfFree) {
-                                    sharedUserMessage.emit(bindingDecision.messageArabic)
-                                }
-                                onComplete(false, bindingDecision.messageArabic)
-                                return@launch
+                            val msg = "مبارك! تم تفعيل $planLabel لحسابك بنجاح."
+                            if (!silentIfFree || !previousStatus.isPro || previousStatus.isTempReceiptActive || previousStatus.tier != updated.tier || previousStatus.isTrial != updated.isTrial) {
+                                sharedUserMessage.emit(msg)
                             }
-                            else -> _deviceLockConflict.value = null
+                            onComplete(true, msg)
+                            return@withLock
                         }
                     }
-                    val recovered = licenseManager.activateFromResellerVoucher(validVoucher)
-                    if (recovered.isSuccess) {
-                        val updated = recovered.getOrThrow()
-                        recordActiveUserHeartbeat(user.uid)
-                        val msg = "تم استعادة اشتراك كود الوكيل (${updated.tier.titleAr}) تلقائياً بنجاح."
-                        if (!silentIfFree || !previousStatus.isPro || previousStatus.tier != updated.tier) {
-                            sharedUserMessage.emit(msg)
-                        }
-                        onComplete(true, msg)
-                        return@launch
-                    }
-                }
 
-                val freeMsg = "لا يوجد اشتراك مدفوع نشط مسجل في السحابة لهذا الحساب حالياً."
-                if (!silentIfFree) {
-                    sharedUserMessage.emit(freeMsg)
+                    // Fallback recovery: check if the user redeemed a Reseller Activation Voucher previously
+                    val redeemedVouchers = syncManager.fetchRedeemedVouchersForUser(resolvedUid)
+                    val now = System.currentTimeMillis()
+                    val validVoucher = redeemedVouchers.firstOrNull { voucher ->
+                        val months = voucher.durationMonths.coerceAtLeast(1)
+                        val baseTime = (voucher.usedAtEpochMs ?: 0L).takeIf { it > 0L } ?: now
+                        val expiryMs = baseTime + (months.toLong() * 30L * 24L * 60L * 60L * 1000L)
+                        expiryMs > now
+                    }
+                    if (validVoucher != null) {
+                        val verifiedAdmin = isVerifiedAdminSession(user)
+                        if (!verifiedAdmin) {
+                            val bindingDecision = deviceBindingMutex.withLock {
+                                syncManager.registerOrVerifyDeviceBinding(
+                                    uid = resolvedUid,
+                                    deviceId = licenseManager.hardwareDeviceId,
+                                    deviceModel = AnalyticsTracker.resolveDeviceModel(),
+                                    userEmail = null
+                                )
+                            }
+                            when (bindingDecision) {
+                                is com.example.domain.subscription.DeviceBindingDecision.Blocked -> {
+                                    _deviceLockConflict.value = bindingDecision.conflict
+                                    if (licenseManager.subscriptionStatus.value.isPro) {
+                                        licenseManager.deactivateLicense()
+                                    }
+                                    if (!silentIfFree) {
+                                        sharedUserMessage.emit(bindingDecision.conflict.messageArabic)
+                                    }
+                                    onComplete(false, bindingDecision.conflict.messageArabic)
+                                    return@withLock
+                                }
+                                is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> {
+                                    if (!silentIfFree) {
+                                        sharedUserMessage.emit(bindingDecision.messageArabic)
+                                    }
+                                    onComplete(false, bindingDecision.messageArabic)
+                                    return@withLock
+                                }
+                                else -> _deviceLockConflict.value = null
+                            }
+                        }
+                        val recovered = licenseManager.activateFromResellerVoucher(validVoucher)
+                        if (recovered.isSuccess) {
+                            val updated = recovered.getOrThrow()
+                            recordActiveUserHeartbeat(resolvedUid)
+                            val msg = "تم استعادة اشتراك كود الوكيل (${updated.tier.titleAr}) تلقائياً بنجاح."
+                            if (!silentIfFree || !previousStatus.isPro || previousStatus.tier != updated.tier) {
+                                sharedUserMessage.emit(msg)
+                            }
+                            onComplete(true, msg)
+                            return@withLock
+                        }
+                    }
+
+                    val freeMsg = "لا يوجد اشتراك مدفوع نشط مسجل في السحابة لهذا الحساب حالياً."
+                    if (!silentIfFree) {
+                        sharedUserMessage.emit(freeMsg)
+                    }
+                    onComplete(false, freeMsg)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    val err = t.message?.takeIf { it.isNotBlank() } ?: "فشل التحقق من السحابة. تحقق من اتصال الإنترنت ثم أعد المحاولة."
+                    if (!silentIfFree) {
+                        sharedUserMessage.emit(err)
+                    }
+                    onComplete(false, err)
                 }
-                onComplete(false, freeMsg)
-            } catch (e: Exception) {
-                val err = "فشل التحقق من السحابة: ${e.message}"
-                if (!silentIfFree) {
-                    sharedUserMessage.emit(err)
-                }
-                onComplete(false, err)
             }
         }
     }
@@ -2018,40 +2384,65 @@ class CloudAuthSessionViewModel(
         tier: String = "ENTERPRISE",
         months: Int = 12,
         customerName: String = "",
+        isTrial: Boolean = false,
+        allowRepeatTrial: Boolean = false,
+        onRepeatTrialConfirmationRequired: ((RepeatTrialConfirmationRequiredException) -> Unit)? = null,
         onComplete: (Boolean, String) -> Unit = { _, _ -> }
     ) {
         val adminEmail = currentUser.value?.email.orEmpty()
         workScope.launch {
-            val res = syncManager.setCloudSubscriptionDetailed(
-                targetEmailOrUid = targetUid,
-                tier = tier,
-                durationMonths = months,
-                explicitExpirationEpochMs = null,
-                customerName = customerName,
-                adminEmail = adminEmail,
-                source = "DIRECT_ADMIN",
-                sendClientNotification = true
-            )
-            res.fold(
-                onSuccess = { outcome ->
-                    val extText = if (outcome.extendedFromExisting) " (تم تمديد المدة فوق اشتراكه السابق)" else ""
-                    val identityLabel = outcome.resolvedEmail.ifBlank { outcome.resolvedUid }
-                    val msg = if (outcome.isActive) {
-                        "تم تفعيل ${outcome.tier.titleAr} للحساب ($identityLabel) وإرسال إشعار فوري للعميل$extText."
-                    } else {
-                        "تم إيقاف الاشتراك وإرجاع الحساب ($identityLabel) للباقة المجانية."
+            try {
+                val effectiveTier = if (isTrial) SubscriptionTier.ENTERPRISE.name else tier
+                val effectiveMonths = if (isTrial) 0 else months
+                val effectiveSource = if (isTrial) "ADMIN_TRIAL_7D" else "DIRECT_ADMIN"
+                val res = syncManager.setCloudSubscriptionDetailed(
+                    targetEmailOrUid = targetUid,
+                    tier = effectiveTier,
+                    durationMonths = effectiveMonths,
+                    explicitExpirationEpochMs = null,
+                    customerName = customerName,
+                    adminEmail = adminEmail,
+                    source = effectiveSource,
+                    sendClientNotification = true,
+                    isTrial = isTrial,
+                    allowRepeatTrial = allowRepeatTrial
+                )
+                res.fold(
+                    onSuccess = { outcome ->
+                        val identityLabel = outcome.resolvedEmail.ifBlank { outcome.resolvedUid }
+                        val msg = when {
+                            outcome.isTrial && outcome.isActive ->
+                                "تم تفعيل تجربة Pro Max (7 أيام بدون فترة سماح إضافية) للحساب ($identityLabel) وإرسال إشعار فوري للعميل."
+                            outcome.isActive -> {
+                                val extText = if (outcome.extendedFromExisting) " (تم تمديد المدة فوق اشتراكه السابق)" else ""
+                                "تم تفعيل ${outcome.tier.titleAr} للحساب ($identityLabel) وإرسال إشعار فوري للعميل$extText."
+                            }
+                            else ->
+                                "تم إيقاف الاشتراك وإرجاع الحساب ($identityLabel) للباقة المجانية."
+                        }
+                        loadAdminActiveSubscribers()
+                        loadPlatformUserStats()
+                        sharedUserMessage.emit(msg)
+                        onComplete(true, msg)
+                    },
+                    onFailure = { err ->
+                        if (err is RepeatTrialConfirmationRequiredException && onRepeatTrialConfirmationRequired != null) {
+                            onRepeatTrialConfirmationRequired(err)
+                            onComplete(false, err.message.orEmpty())
+                        } else {
+                            val msg = err.message ?: "فشل تحديث الاشتراك السحابي في Firestore."
+                            sharedUserMessage.emit(msg)
+                            onComplete(false, msg)
+                        }
                     }
-                    loadAdminActiveSubscribers()
-                    loadPlatformUserStats()
-                    sharedUserMessage.emit(msg)
-                    onComplete(true, msg)
-                },
-                onFailure = { err ->
-                    val msg = err.message ?: "فشل تحديث الاشتراك السحابي في Firestore."
-                    sharedUserMessage.emit(msg)
-                    onComplete(false, msg)
-                }
-            )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val msg = t.message ?: "حدث خطأ غير متوقع أثناء تحديث الاشتراك السحابي."
+                sharedUserMessage.emit(msg)
+                onComplete(false, msg)
+            }
         }
     }
 
@@ -2173,17 +2564,25 @@ class CloudAuthSessionViewModel(
         workScope.launch {
             _isInspectingCustomer.value = true
             _inspectCustomerError.value = null
-            val res = syncManager.inspectCustomerSubscription(emailOrUid)
-            res.fold(
-                onSuccess = { result ->
-                    _inspectedCustomer.value = result
-                },
-                onFailure = { err ->
-                    _inspectedCustomer.value = null
-                    _inspectCustomerError.value = err.message ?: "تعذر فحص حالة حساب العميل."
-                }
-            )
-            _isInspectingCustomer.value = false
+            try {
+                val res = syncManager.inspectCustomerSubscription(emailOrUid)
+                res.fold(
+                    onSuccess = { result ->
+                        _inspectedCustomer.value = result
+                    },
+                    onFailure = { err ->
+                        _inspectedCustomer.value = null
+                        _inspectCustomerError.value = err.message ?: "تعذر فحص حالة حساب العميل."
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _inspectedCustomer.value = null
+                _inspectCustomerError.value = t.message ?: "حدث خطأ غير متوقع أثناء فحص حساب العميل."
+            } finally {
+                _isInspectingCustomer.value = false
+            }
         }
     }
 
@@ -2344,22 +2743,31 @@ class CloudAuthSessionViewModel(
         workScope.launch {
             _isLoadingSubscriptionRequests.value = true
             _adminSubscriptionRequestsError.value = null
-            val res = syncManager.fetchAllSubscriptionRequests(statusFilter = statusFilter)
-            res.fold(
-                onSuccess = { list ->
-                    _adminSubscriptionRequests.value = list
-                    if (statusFilter.isNullOrBlank() || statusFilter.equals("ALL", ignoreCase = true)) {
-                        _pendingAdminSubscriptionRequestsCount.value =
-                            list.count { it.status == SubscriptionRequest.STATUS_PENDING }
+            try {
+                val res = syncManager.fetchAllSubscriptionRequests(statusFilter = statusFilter)
+                res.fold(
+                    onSuccess = { list ->
+                        _adminSubscriptionRequests.value = list
+                        if (statusFilter.isNullOrBlank() || statusFilter.equals("ALL", ignoreCase = true)) {
+                            _pendingAdminSubscriptionRequestsCount.value =
+                                list.count { it.status == SubscriptionRequest.STATUS_PENDING }
+                        }
+                    },
+                    onFailure = { err ->
+                        val errMsg = err.message ?: "تعذر جلب طلبات التفعيل من السحابة"
+                        _adminSubscriptionRequestsError.value = errMsg
+                        sharedUserMessage.emit(errMsg)
                     }
-                },
-                onFailure = { err ->
-                    val errMsg = err.message ?: "تعذر جلب طلبات التفعيل من السحابة"
-                    _adminSubscriptionRequestsError.value = errMsg
-                    sharedUserMessage.emit(errMsg)
-                }
-            )
-            _isLoadingSubscriptionRequests.value = false
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val errMsg = t.message ?: "حدث خطأ غير متوقع أثناء جلب الطلبات."
+                _adminSubscriptionRequestsError.value = errMsg
+                sharedUserMessage.emit(errMsg)
+            } finally {
+                _isLoadingSubscriptionRequests.value = false
+            }
         }
     }
 
@@ -2371,16 +2779,24 @@ class CloudAuthSessionViewModel(
     ) {
         val adminEmail = currentUser.value?.email ?: "admin"
         workScope.launch {
-            val res = syncManager.approveSubscriptionRequest(request, approvedTier, durationMonths, adminEmail)
-            if (res.isSuccess) {
-                loadAdminSubscriptionRequests()
-                loadAdminActiveSubscribers()
-                loadPlatformUserStats()
-                val msg = "تم اعتماد الطلب وتفعيل ${approvedTier.titleAr} للعميل وإشعاره بنجاح."
-                sharedUserMessage.emit(msg)
-                onComplete(true, msg)
-            } else {
-                val err = res.exceptionOrNull()?.message ?: "فشل اعتماد الطلب"
+            try {
+                val res = syncManager.approveSubscriptionRequest(request, approvedTier, durationMonths, adminEmail)
+                if (res.isSuccess) {
+                    loadAdminSubscriptionRequests()
+                    loadAdminActiveSubscribers()
+                    loadPlatformUserStats()
+                    val msg = "تم اعتماد الطلب وتفعيل ${approvedTier.titleAr} للعميل وإشعاره بنجاح."
+                    sharedUserMessage.emit(msg)
+                    onComplete(true, msg)
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "فشل اعتماد الطلب"
+                    sharedUserMessage.emit(err)
+                    onComplete(false, err)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val err = t.message ?: "حدث خطأ غير متوقع أثناء اعتماد الطلب"
                 sharedUserMessage.emit(err)
                 onComplete(false, err)
             }
@@ -2395,19 +2811,27 @@ class CloudAuthSessionViewModel(
     ) {
         val adminEmail = currentUser.value?.email ?: "admin"
         workScope.launch {
-            val res = syncManager.rejectSubscriptionRequest(
-                requestId = requestId,
-                reason = reason,
-                adminEmail = adminEmail,
-                targetUserId = targetUserId
-            )
-            if (res.isSuccess) {
-                loadAdminSubscriptionRequests()
-                val msg = "تم رفض الطلب وإشعار العميل فوراً."
-                sharedUserMessage.emit(msg)
-                onComplete(true, msg)
-            } else {
-                val err = res.exceptionOrNull()?.message ?: "فشل رفض الطلب"
+            try {
+                val res = syncManager.rejectSubscriptionRequest(
+                    requestId = requestId,
+                    reason = reason,
+                    adminEmail = adminEmail,
+                    targetUserId = targetUserId
+                )
+                if (res.isSuccess) {
+                    loadAdminSubscriptionRequests()
+                    val msg = "تم رفض الطلب وإشعار العميل فوراً."
+                    sharedUserMessage.emit(msg)
+                    onComplete(true, msg)
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "فشل رفض الطلب"
+                    sharedUserMessage.emit(err)
+                    onComplete(false, err)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val err = t.message ?: "حدث خطأ غير متوقع أثناء رفض الطلب"
                 sharedUserMessage.emit(err)
                 onComplete(false, err)
             }

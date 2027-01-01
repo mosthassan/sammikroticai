@@ -90,6 +90,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.domain.subscription.DynamicSubscriptionConfig
 import com.example.domain.subscription.PaymentMethodConfig
 import com.example.domain.subscription.PricingCurrency
+import com.example.domain.subscription.RepeatTrialConfirmationRequiredException
 import com.example.domain.subscription.SubscriptionRequest
 import com.example.domain.subscription.SubscriptionTier
 import com.example.ui.theme.BrandCyanPrimary
@@ -135,6 +136,8 @@ fun AdminDashboardScreen(
     var cloudCustomerName by remember { mutableStateOf("") }
     var cloudTier by remember { mutableStateOf(SubscriptionTier.ENTERPRISE) }
     var cloudDurationMonths by remember { mutableIntStateOf(12) }
+    var isCloudTrial7Days by remember { mutableStateOf(false) }
+    var pendingRepeatTrialWarning by remember { mutableStateOf<RepeatTrialConfirmationRequiredException?>(null) }
     var isSubmittingCloud by remember { mutableStateOf(false) }
     var cloudActionMessage by remember { mutableStateOf<String?>(null) }
     var isCloudError by remember { mutableStateOf(false) }
@@ -323,6 +326,7 @@ fun AdminDashboardScreen(
                     onClick = {
                         selectedTab = 6
                         viewModel.loadAdminResellers()
+                        viewModel.loadAdminResellerApplications()
                     },
                     label = { Text("وكلاء توزيع التطبيق", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
                     colors = FilterChipDefaults.filterChipColors(
@@ -718,6 +722,8 @@ fun AdminDashboardScreen(
                                                 usdPerSarMicros = parsePlainToMicros(usdRateText) ?: subscriptionSettings.usdPerSarMicros,
                                                 yerPerSarMicros = parsePlainToMicros(yerRateText) ?: subscriptionSettings.yerPerSarMicros,
                                                 paymentMethods = editingMethods,
+                                                resellerCommissionMinPercent = subscriptionSettings.resellerCommissionMinPercent,
+                                                resellerCommissionMaxPercent = subscriptionSettings.resellerCommissionMaxPercent,
                                                 updatedAtEpochMs = System.currentTimeMillis()
                                             )
                                             isSavingSettings = true
@@ -808,7 +814,8 @@ fun AdminDashboardScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         listOf(SubscriptionTier.ENTERPRISE, SubscriptionTier.PRO).forEach { tierOpt ->
                                             FilterChip(
-                                                selected = cloudTier == tierOpt,
+                                                selected = if (isCloudTrial7Days) tierOpt == SubscriptionTier.ENTERPRISE else cloudTier == tierOpt,
+                                                enabled = !isCloudTrial7Days || tierOpt == SubscriptionTier.ENTERPRISE,
                                                 onClick = { cloudTier = tierOpt },
                                                 label = { Text(tierOpt.titleAr, fontWeight = FontWeight.Bold, fontSize = 11.sp) },
                                                 colors = FilterChipDefaults.filterChipColors(
@@ -826,10 +833,27 @@ fun AdminDashboardScreen(
                                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
+                                        FilterChip(
+                                            selected = isCloudTrial7Days,
+                                            onClick = {
+                                                isCloudTrial7Days = true
+                                                cloudTier = SubscriptionTier.ENTERPRISE
+                                                cloudDurationMonths = 0
+                                            },
+                                            label = { Text("تجربة Pro Max (7 أيام)", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = SemanticWarningAmber,
+                                                selectedLabelColor = Color.Black
+                                            ),
+                                            modifier = Modifier.testTag("direct_cloud_duration_trial_7d")
+                                        )
                                         listOf(3 to "3 شهور", 6 to "6 شهور", 12 to "12 شهراً", 0 to "مدى الحياة").forEach { (m, label) ->
                                             FilterChip(
-                                                selected = cloudDurationMonths == m,
-                                                onClick = { cloudDurationMonths = m },
+                                                selected = !isCloudTrial7Days && cloudDurationMonths == m,
+                                                onClick = {
+                                                    isCloudTrial7Days = false
+                                                    cloudDurationMonths = m
+                                                },
                                                 label = { Text(label, fontSize = 12.sp) },
                                                 colors = FilterChipDefaults.filterChipColors(
                                                     selectedContainerColor = BrandCyanPrimary,
@@ -839,49 +863,104 @@ fun AdminDashboardScreen(
                                         }
                                     }
 
+                                    if (isCloudTrial7Days) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Surface(
+                                            color = SemanticWarningAmber.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(1.dp, SemanticWarningAmber.copy(alpha = 0.65f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = "تُفعّل باقة Pro Max تجريبياً لمدة 7 أيام دقيقة بدون أي فترة سماح إضافية (Zero Grace Period) في التطبيق أو السحابة، مع حماية كاملة تمنع استبدال أي اشتراك مدفوع نشط.",
+                                                color = SemanticWarningAmber,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontSize = 11.sp,
+                                                modifier = Modifier.padding(10.dp)
+                                            )
+                                        }
+                                    }
+
                                     Spacer(modifier = Modifier.height(14.dp))
 
-                                    Button(
-                                        onClick = {
-                                            if (cloudTargetUid.isBlank()) {
-                                                cloudActionMessage = "يرجى إدخال البريد الإلكتروني لحساب Google أو معرّف Firebase UID."
-                                                isCloudError = true
-                                                return@Button
-                                            }
+                                    val triggerDirectCloudActivation: (Boolean) -> Unit = { allowRepeat ->
+                                        if (cloudTargetUid.isBlank()) {
+                                            cloudActionMessage = "يرجى إدخال البريد الإلكتروني لحساب Google أو معرّف Firebase UID."
+                                            isCloudError = true
+                                        } else {
                                             isSubmittingCloud = true
                                             cloudActionMessage = null
                                             viewModel.setCloudSubscriptionForUser(
                                                 targetUid = cloudTargetUid,
-                                                tier = cloudTier.name,
-                                                months = cloudDurationMonths,
-                                                customerName = cloudCustomerName
+                                                tier = if (isCloudTrial7Days) SubscriptionTier.ENTERPRISE.name else cloudTier.name,
+                                                months = if (isCloudTrial7Days) 0 else cloudDurationMonths,
+                                                customerName = cloudCustomerName,
+                                                isTrial = isCloudTrial7Days,
+                                                allowRepeatTrial = allowRepeat,
+                                                onRepeatTrialConfirmationRequired = { repeatErr ->
+                                                    pendingRepeatTrialWarning = repeatErr
+                                                }
                                             ) { success, msg ->
                                                 isSubmittingCloud = false
                                                 isCloudError = !success
                                                 cloudActionMessage = msg
                                             }
-                                        },
+                                        }
+                                    }
+
+                                    Button(
+                                        onClick = { triggerDirectCloudActivation(false) },
                                         enabled = !isSubmittingCloud,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(48.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
+                                            .height(48.dp)
+                                            .testTag("btn_direct_cloud_activate"),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (isCloudTrial7Days) SemanticWarningAmber else BrandCyanPrimary
+                                        ),
                                         shape = RoundedCornerShape(8.dp)
                                     ) {
                                         if (isSubmittingCloud) {
-                                            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.Black)
+                                            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.Black, strokeWidth = 2.dp)
                                             Spacer(modifier = Modifier.width(8.dp))
                                         }
-                                        Text("تفعيل الاشتراك السحابي في Firestore", color = Color.Black, fontWeight = FontWeight.Bold)
+                                        Text(
+                                            text = if (isCloudTrial7Days) "منح تجربة Pro Max (7 أيام) الآن" else "تفعيل الاشتراك السحابي في Firestore",
+                                            color = Color.Black,
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
 
                                     cloudActionMessage?.let { msg ->
                                         Spacer(modifier = Modifier.height(10.dp))
-                                        Text(
-                                            text = msg,
-                                            color = if (isCloudError) SemanticExpenseRed else SemanticIncomeGreen,
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
+                                        Surface(
+                                            color = if (isCloudError) SemanticExpenseRed.copy(alpha = 0.14f) else SemanticIncomeGreen.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(1.dp, if (isCloudError) SemanticExpenseRed else SemanticIncomeGreen),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = msg,
+                                                    color = if (isCloudError) SemanticExpenseRed else SemanticIncomeGreen,
+                                                    style = MaterialTheme.typography.bodySmall
+                                                )
+                                                if (isCloudError && !isSubmittingCloud) {
+                                                    OutlinedButton(
+                                                        onClick = { triggerDirectCloudActivation(false) },
+                                                        border = BorderStroke(1.dp, SemanticExpenseRed),
+                                                        modifier = Modifier
+                                                            .height(48.dp)
+                                                            .testTag("btn_retry_direct_cloud_activation")
+                                                    ) {
+                                                        Text("إعادة المحاولة", color = SemanticExpenseRed, fontWeight = FontWeight.Bold)
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1035,6 +1114,72 @@ fun AdminDashboardScreen(
                 item { Spacer(modifier = Modifier.height(20.dp)) }
             }
         }
+    }
+
+    // Repeat 7-Day Trial Confirmation Dialog (Tab 1)
+    pendingRepeatTrialWarning?.let { repeatErr ->
+        AlertDialog(
+            onDismissRequest = { if (!isSubmittingCloud) pendingRepeatTrialWarning = null },
+            containerColor = CyberDarkSurface,
+            title = {
+                Text("تأكيد تكرار التجربة المجانية (7 أيام)", color = SemanticWarningAmber, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = repeatErr.message ?: "حصل هذا العميل سابقاً على تجربة Pro Max.",
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (repeatErr.lastTrialGrantedAtMs > 0L) {
+                        Text(
+                            text = "تاريخ آخر تجربة: ${TransactionDateUtils.formatDateTime(repeatErr.lastTrialGrantedAtMs)} (عدد المرات: ${repeatErr.trialCount})",
+                            color = Color.LightGray,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Text(
+                        text = "هل تريد بالتأكيد منح هذا الحساب تجربة Pro Max إضافية لمدة 7 أيام بدون فترة سماح؟",
+                        color = SemanticWarningAmber,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRepeatTrialWarning = null
+                        isSubmittingCloud = true
+                        cloudActionMessage = null
+                        viewModel.setCloudSubscriptionForUser(
+                            targetUid = cloudTargetUid,
+                            tier = SubscriptionTier.ENTERPRISE.name,
+                            months = 0,
+                            customerName = cloudCustomerName,
+                            isTrial = true,
+                            allowRepeatTrial = true
+                        ) { success, msg ->
+                            isSubmittingCloud = false
+                            isCloudError = !success
+                            cloudActionMessage = msg
+                        }
+                    },
+                    enabled = !isSubmittingCloud,
+                    colors = ButtonDefaults.buttonColors(containerColor = SemanticWarningAmber)
+                ) {
+                    Text("نعم، امنح تجربة إضافية", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRepeatTrialWarning = null },
+                    enabled = !isSubmittingCloud
+                ) {
+                    Text("إلغاء", color = Color.White)
+                }
+            }
+        )
     }
 
     // Fullscreen Receipt Image Zoom Dialog

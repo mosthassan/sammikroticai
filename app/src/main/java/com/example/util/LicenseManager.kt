@@ -47,6 +47,8 @@ class LicenseManager(private val context: Context) {
         private const val KEY_DEVICE_ID = "hardware_device_id"
         private const val KEY_CUSTOMER_NAME = "customer_name"
         private const val KEY_ISSUED_AT = "issued_at_ms"
+        private const val KEY_IS_CLOUD_TRIAL = "is_cloud_trial"
+        private const val KEY_CLOUD_SOURCE = "cloud_source"
 
         private const val KEY_TRIAL_USED_BINDING = "trial_used_binding"
         private const val KEY_TRIAL_EXPIRY_MS = "trial_expiry_ms"
@@ -237,9 +239,11 @@ class LicenseManager(private val context: Context) {
         val remainingScans = remainingSpectrumScansInternal()
 
         // 1. Check active paid license (offline RSA or cloud)
+        val isCloudTrial = prefs.getBoolean(KEY_IS_CLOUD_TRIAL, false) ||
+            prefs.getString(KEY_CLOUD_SOURCE, null).equals("ADMIN_TRIAL_7D", ignoreCase = true)
         if (savedTier.isPaidTier) {
-            val isLifetime = expiry <= 0L
-            if (isLifetime || effectiveNow <= expiry) {
+            val isLifetime = expiry <= 0L && !isCloudTrial
+            if (isLifetime || (expiry > 0L && effectiveNow <= expiry)) {
                 return SubscriptionStatus(
                     tier = savedTier,
                     isActive = true,
@@ -249,17 +253,18 @@ class LicenseManager(private val context: Context) {
                     hardwareDeviceId = hardwareDeviceId,
                     issuedAtEpochMs = if (issuedAt > 0L) issuedAt else null,
                     customerName = customerName,
+                    isTrial = isCloudTrial,
                     isEmergencyExtensionActive = isEmergencyActive,
                     emergencyExtensionEndsAtMs = emergencyEnd,
-                    hasUsedTrial = hasUsedTrial,
+                    hasUsedTrial = hasUsedTrial || isCloudTrial,
                     hasUsedEmergencyExtensionThisMonth = usedEmergencyMonth,
                     freeSpectrumScansRemaining = remainingScans,
                     lastVerifiedEpochMs = effectiveNow,
                     clockTamperingDetected = clockTampered
                 )
-            } else {
-                // Expired paid license -> check 7-day offline grace period (EXPIRED_GRACE_PERIOD)
-                // Only allowed if clock wasn't rolled backward
+            } else if (!isCloudTrial && expiry > 0L) {
+                // Expired non-trial paid license -> check 7-day offline grace period (EXPIRED_GRACE_PERIOD)
+                // Strictly disabled for 7-day Admin Trials (must expire at exact 7-day boundary).
                 val graceEnd = expiry + (SubscriptionLimits.OFFLINE_GRACE_DAYS * DAY_MS)
                 if (!clockTampered && effectiveNow <= graceEnd) {
                     return SubscriptionStatus(
@@ -427,6 +432,8 @@ class LicenseManager(private val context: Context) {
                 .putLong(KEY_EXPIRY_MS, payload.expirationEpochMs ?: -1L)
                 .putString(KEY_CUSTOMER_NAME, payload.customerName)
                 .putLong(KEY_ISSUED_AT, payload.issuedAtEpochMs)
+                .putBoolean(KEY_IS_CLOUD_TRIAL, false)
+                .putString(KEY_CLOUD_SOURCE, "OFFLINE_RSA")
                 .apply()
 
             refreshStatus()
@@ -446,6 +453,8 @@ class LicenseManager(private val context: Context) {
             .remove(KEY_EXPIRY_MS)
             .remove(KEY_CUSTOMER_NAME)
             .remove(KEY_ISSUED_AT)
+            .remove(KEY_IS_CLOUD_TRIAL)
+            .remove(KEY_CLOUD_SOURCE)
             .remove(KEY_TRIAL_EXPIRY_MS)
             .remove(KEY_TEMP_RECEIPT_EXPIRY_MS)
             .remove(KEY_TEMP_RECEIPT_TIER)
@@ -466,14 +475,17 @@ class LicenseManager(private val context: Context) {
 
     /**
      * Synchronize online subscription status from Firebase Firestore.
-     * Supports 7-day offline grace period if a previously active paid subscription expired recently.
+     * Supports 7-day offline grace period for standard paid subscriptions,
+     * while enforcing ZERO extra grace period for 7-day Admin Trials (`isTrial` / `ADMIN_TRIAL_7D`).
      */
     @Synchronized
     fun applyCloudSubscription(
         tierName: String,
         expirationEpochMs: Long?,
         customerName: String? = null,
-        isActive: Boolean? = null
+        isActive: Boolean? = null,
+        isTrial: Boolean = false,
+        source: String = ""
     ) {
         val tier = runCatching { SubscriptionTier.valueOf(tierName.trim().uppercase()) }
             .getOrDefault(SubscriptionTier.FREE)
@@ -484,9 +496,15 @@ class LicenseManager(private val context: Context) {
             return
         }
 
+        val cleanSource = source.trim()
+        val effectiveTrial = isTrial || cleanSource.equals("ADMIN_TRIAL_7D", ignoreCase = true)
         val normalizedExpiry = if (expirationEpochMs != null && expirationEpochMs > 0L) expirationEpochMs else -1L
-        val graceEnd = if (normalizedExpiry > 0L) normalizedExpiry + (SubscriptionLimits.OFFLINE_GRACE_DAYS * DAY_MS) else Long.MAX_VALUE
-        val withinGrace = normalizedExpiry > 0L && !clockTampered && now <= graceEnd
+        val graceEnd = if (!effectiveTrial && normalizedExpiry > 0L) {
+            normalizedExpiry + (SubscriptionLimits.OFFLINE_GRACE_DAYS * DAY_MS)
+        } else {
+            normalizedExpiry
+        }
+        val withinGrace = !effectiveTrial && normalizedExpiry > 0L && !clockTampered && now <= graceEnd
 
         if (normalizedExpiry > 0L && now > normalizedExpiry && !withinGrace) {
             deactivateLicense()
@@ -494,10 +512,12 @@ class LicenseManager(private val context: Context) {
         }
 
         prefs.edit()
-            .putString(KEY_ACTIVATION_KEY, "CLOUD_MANAGED")
+            .putString(KEY_ACTIVATION_KEY, if (effectiveTrial) "ADMIN_TRIAL_7D" else "CLOUD_MANAGED")
             .putString(KEY_TIER, tier.name)
             .putLong(KEY_EXPIRY_MS, normalizedExpiry)
             .putString(KEY_CUSTOMER_NAME, customerName ?: "")
+            .putBoolean(KEY_IS_CLOUD_TRIAL, effectiveTrial)
+            .putString(KEY_CLOUD_SOURCE, cleanSource)
             .remove(KEY_TEMP_RECEIPT_EXPIRY_MS)
             .remove(KEY_TEMP_RECEIPT_TIER)
             .apply()
@@ -507,6 +527,7 @@ class LicenseManager(private val context: Context) {
 
     /**
      * Activates the subscription immediately from a verified single-use reseller ActivationVoucher.
+     * Supports cumulative extension when renewing an active non-trial paid subscription of the same tier.
      */
     @Synchronized
     fun activateFromResellerVoucher(
@@ -522,12 +543,27 @@ class LicenseManager(private val context: Context) {
             }
             val months = voucher.durationMonths.coerceAtLeast(1)
             val baseTime = (voucher.usedAtEpochMs ?: 0L).takeIf { it > 0L } ?: now
-            val expiryMs = baseTime + (months.toLong() * 30L * DAY_MS)
+            val existingTier = runCatching {
+                SubscriptionTier.valueOf(prefs.getString(KEY_TIER, SubscriptionTier.FREE.name) ?: "")
+            }.getOrDefault(SubscriptionTier.FREE)
+            val existingExpiry = prefs.getLong(KEY_EXPIRY_MS, -1L)
+            val existingIsTrial = prefs.getBoolean(KEY_IS_CLOUD_TRIAL, false) ||
+                prefs.getString(KEY_CLOUD_SOURCE, null).equals("ADMIN_TRIAL_7D", ignoreCase = true)
+
+            val shouldExtendCumulatively = !existingIsTrial &&
+                existingTier.isPaidTier &&
+                existingTier == voucher.tier &&
+                existingExpiry > baseTime
+            val anchorMs = if (shouldExtendCumulatively) existingExpiry else baseTime
+            val expiryMs = anchorMs + (months.toLong() * 30L * DAY_MS)
+
             prefs.edit()
                 .putString(KEY_ACTIVATION_KEY, "VOUCHER:${voucher.voucherCode}")
                 .putString(KEY_TIER, voucher.tier.name)
                 .putLong(KEY_EXPIRY_MS, expiryMs)
                 .putLong(KEY_ISSUED_AT, baseTime)
+                .putBoolean(KEY_IS_CLOUD_TRIAL, false)
+                .putString(KEY_CLOUD_SOURCE, "RESELLER_VOUCHER")
                 .putString(
                     KEY_CUSTOMER_NAME,
                     voucher.issuedByResellerName.takeIf { it.isNotBlank() }?.let { "وكيل: $it" } ?: "كود وكيل معتمد"

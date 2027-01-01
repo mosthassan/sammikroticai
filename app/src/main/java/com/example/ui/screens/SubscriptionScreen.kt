@@ -128,21 +128,31 @@ fun SubscriptionScreen(
     viewModel: AppViewModel,
     onNavigateBack: () -> Unit,
     onNavigateToAdmin: () -> Unit = {},
+    onOpenResellerPortal: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
     val monthlyInvoices by viewModel.monthlyActiveInvoicesCount.collectAsState()
     val networkDevices by viewModel.networkRepository.devices.collectAsState()
+    val networkConfig by viewModel.networkRepository.config.collectAsState()
     val accessCodes by viewModel.accessCodes.collectAsState()
     val subscriptionConfig by viewModel.subscriptionSettings.collectAsState()
     val userRequests by viewModel.userSubscriptionRequests.collectAsState()
     val isAdmin by viewModel.isAdmin.collectAsState()
     val pendingAdminRequestsCount by viewModel.pendingAdminSubscriptionRequestsCount.collectAsState()
     val currentUser by viewModel.currentUser.collectAsState()
+    val currentResellerProfile by viewModel.currentResellerProfile.collectAsState()
+    val currentResellerApplication by viewModel.currentResellerApplication.collectAsState()
     val deviceLockConflict by viewModel.deviceLockConflict.collectAsState()
     var isTransferringDevice by remember { mutableStateOf(false) }
+    var showResellerApplicationSheet by rememberSaveable { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
+
+    val isActiveReseller = com.example.domain.subscription.AdminAuthPolicy.isActiveReseller(currentResellerProfile)
+    val userGoogleEmail = currentUser?.email?.trim().orEmpty()
+    val userFirebaseUid = currentUser?.uid?.trim().orEmpty()
+    val currentNetworkName = networkConfig.networkName.trim()
 
     val totalDevices = networkDevices.size
     val activeAgentsCount = remember(accessCodes) {
@@ -234,6 +244,8 @@ fun SubscriptionScreen(
         viewModel.syncSubscriptionFromCloud(silentIfFree = true)
         viewModel.refreshDynamicSubscriptionSettings()
         viewModel.refreshUserSubscriptionRequests()
+        viewModel.refreshCurrentResellerProfile()
+        viewModel.refreshCurrentResellerApplication()
     }
 
     Scaffold(
@@ -501,6 +513,8 @@ fun SubscriptionScreen(
                                     text = when {
                                         subscriptionStatus.isGracePeriod -> "فترة سماح مجانية بعد الانتهاء — جدد الآن دون انقطاع"
                                         subscriptionStatus.isTempReceiptActive -> "تفعيل مؤقت 24 ساعة قيد المراجعة الإدارية"
+                                        subscriptionStatus.isTrial && subscriptionStatus.tier == SubscriptionTier.ENTERPRISE ->
+                                            "تجربة Pro Max الشاملة نشطة لمدة 7 أيام (بدون فترة سماح إضافية)"
                                         subscriptionStatus.isTrial -> "تجربة Pro المجانية نشطة لمدة 7 أيام"
                                         isPaidActive -> "اشتراك مفعّل بالكامل بدون علامة مائية"
                                         else -> "150 فاتورة شهرياً • 3 أجهزة • وكيل واحد • 3 فحوصات Wi-Fi"
@@ -789,6 +803,18 @@ fun SubscriptionScreen(
                 )
             }
 
+            // 4b. Become an Approved App Reseller Promo Card (shown to non-resellers)
+            if (!isActiveReseller) {
+                item {
+                    ResellerApplicationPromoCard(
+                        subscriptionConfig = subscriptionConfig,
+                        existingApplication = currentResellerApplication,
+                        onOpenApplicationSheet = { showResellerApplicationSheet = true },
+                        onOpenResellerPortal = onOpenResellerPortal
+                    )
+                }
+            }
+
             // 5. User's Manual Transfer Requests History (if any)
             if (userRequests.isNotEmpty()) {
                 item {
@@ -851,11 +877,17 @@ fun SubscriptionScreen(
                         Button(
                             onClick = {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Hardware ID", hardwareId))
+                                val copyPayload = userGoogleEmail.ifBlank { hardwareId }
+                                clipboard.setPrimaryClip(ClipData.newPlainText("SamMikrotik Account", copyPayload))
                                 com.example.util.WhatsAppDispatcher.sendTextMessage(
                                     context = context,
                                     phoneNumber = SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
-                                    message = SubscriptionLimits.buildActivationWhatsAppMessage(hardwareId)
+                                    message = SubscriptionLimits.buildActivationWhatsAppMessage(
+                                        userEmail = userGoogleEmail,
+                                        userUid = userFirebaseUid,
+                                        networkName = currentNetworkName,
+                                        hardwareDeviceId = hardwareId
+                                    )
                                 )
                             },
                             modifier = Modifier
@@ -878,7 +910,7 @@ fun SubscriptionScreen(
                 }
             }
 
-            // 7. Hardware ID Card
+            // 7. Account Identity & Hardware ID Card (Prioritizes Google Email for Instant Cloud Activation)
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -886,20 +918,73 @@ fun SubscriptionScreen(
                     colors = CardDefaults.cardColors(containerColor = CyberDarkSurface),
                     border = BorderStroke(1.dp, Color(0xFF2C3E50))
                 ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (userGoogleEmail.isNotBlank()) {
+                            Text(
+                                text = "البريد الإلكتروني للتفعيل السحابي الفوري (Google)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = SemanticIncomeGreen
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color.Black.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                    .border(1.dp, SemanticIncomeGreen.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = userGoogleEmail,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.testTag("subscription_google_email_text")
+                                    )
+                                    if (userFirebaseUid.isNotBlank()) {
+                                        Text(
+                                            text = "UID: $userFirebaseUid",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.Gray
+                                        )
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Google Email", userGoogleEmail))
+                                        Toast.makeText(context, "تم نسخ البريد الإلكتروني بنجاح", Toast.LENGTH_SHORT).show()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SemanticIncomeGreen),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("copy_google_email_btn")
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.Black)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("نسخ البريد", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
                         Text(
-                            text = "بصمة الجهاز للتفعيل (Hardware ID)",
-                            style = MaterialTheme.typography.titleSmall,
+                            text = "بصمة الجهاز (Hardware ID — للمفاتيح غير المتصلة فقط)",
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = BrandCyanPrimary
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(Color.Black.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
                                 .border(1.dp, Color(0xFF37474F), RoundedCornerShape(8.dp))
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -918,7 +1003,9 @@ fun SubscriptionScreen(
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),
                                 shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier.testTag("copy_hardware_id_btn")
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("copy_hardware_id_btn")
                             ) {
                                 Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.Black)
                                 Spacer(modifier = Modifier.width(4.dp))
@@ -1144,16 +1231,18 @@ fun SubscriptionScreen(
                             }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
+                        val triggerCloudCheck = {
+                            isCheckingCloud = true
+                            actionMessage = null
+                            viewModel.syncSubscriptionFromCloud { success, msg ->
+                                isCheckingCloud = false
+                                isError = !success
+                                actionMessage = msg
+                            }
+                            viewModel.refreshUserSubscriptionRequests()
+                        }
                         OutlinedButton(
-                            onClick = {
-                                isCheckingCloud = true
-                                viewModel.syncSubscriptionFromCloud { success, msg ->
-                                    isCheckingCloud = false
-                                    isError = !success
-                                    actionMessage = msg
-                                }
-                                viewModel.refreshUserSubscriptionRequests()
-                            },
+                            onClick = triggerCloudCheck,
                             enabled = !isCheckingCloud,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1166,7 +1255,20 @@ fun SubscriptionScreen(
                                 CircularProgressIndicator(modifier = Modifier.size(18.dp), color = BrandCyanPrimary, strokeWidth = 2.dp)
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
-                            Text("مزامنة والتحقق من الاشتراك عبر السحاب")
+                            Text(if (isCheckingCloud) "جاري التحقق من السحابة..." else "مزامنة والتحقق من الاشتراك عبر السحاب")
+                        }
+                        if (isError && actionMessage != null && !isCheckingCloud) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = triggerCloudCheck,
+                                border = BorderStroke(1.dp, SemanticExpenseRed),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("btn_retry_cloud_subscription_sync")
+                            ) {
+                                Text("إعادة المحاولة الآن", color = SemanticExpenseRed, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -1215,6 +1317,28 @@ fun SubscriptionScreen(
                 TextButton(onClick = { showResetLicenseConfirmDialog = false }) {
                     Text("إلغاء")
                 }
+            }
+        )
+    }
+
+    if (showResellerApplicationSheet) {
+        ResellerApplicationBottomSheet(
+            initialFullName = currentUser?.displayName?.takeIf { it.isNotBlank() } ?: networkConfig.ownerName,
+            initialPhone = networkConfig.supportPhone,
+            applicantEmail = userGoogleEmail,
+            subscriptionConfig = subscriptionConfig,
+            onDismiss = { showResellerApplicationSheet = false },
+            onSubmit = { fullName, phone, country, region, businessType, estimatedNetworksCount, notes, onResult ->
+                viewModel.submitResellerApplication(
+                    fullName = fullName,
+                    phone = phone,
+                    country = country,
+                    region = region,
+                    businessType = businessType,
+                    estimatedNetworksCount = estimatedNetworksCount,
+                    notes = notes,
+                    onResult = onResult
+                )
             }
         )
     }
@@ -1308,7 +1432,13 @@ fun SubscriptionScreen(
                                     com.example.util.WhatsAppDispatcher.sendTextMessage(
                                         context = context,
                                         phoneNumber = SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
-                                        message = "مرحباً، أرغب بالدفع الإلكتروني الفوري لباقة ${sheetTargetTier.shortBadgeAr} لمدة ${selectedCycle.titleAr} ($formattedExpected).\nمعرف جهازي: $hardwareId"
+                                        message = SubscriptionLimits.buildActivationWhatsAppMessage(
+                                            userEmail = userGoogleEmail,
+                                            userUid = userFirebaseUid,
+                                            networkName = currentNetworkName,
+                                            hardwareDeviceId = hardwareId,
+                                            planSummary = "${sheetTargetTier.shortBadgeAr} لمدة ${selectedCycle.titleAr} ($formattedExpected)"
+                                        )
                                     )
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = BrandCyanPrimary),

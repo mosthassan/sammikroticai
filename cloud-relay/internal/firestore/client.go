@@ -22,6 +22,8 @@ type SubscriptionDoc struct {
 	Tier              string
 	ExpirationEpochMs int64
 	IsActive          bool
+	IsTrial           bool
+	Source            string
 }
 
 type VoucherDoc struct {
@@ -150,11 +152,17 @@ func (c *Client) GetUserSubscription(ctx context.Context, uid string) (*Subscrip
 	if val, ok := doc.Fields["isActive"]; ok && val.BooleanValue != nil {
 		isActive = *val.BooleanValue
 	}
+	isTrial := false
+	if val, ok := doc.Fields["isTrial"]; ok && val.BooleanValue != nil {
+		isTrial = *val.BooleanValue
+	}
 
 	return &SubscriptionDoc{
 		Tier:              strings.ToUpper(strings.TrimSpace(readString(doc.Fields["tier"]))),
 		ExpirationEpochMs: readInt64(doc.Fields["expirationEpochMs"]),
 		IsActive:          isActive,
+		IsTrial:           isTrial,
+		Source:            strings.TrimSpace(readString(doc.Fields["source"])),
 	}, nil
 }
 

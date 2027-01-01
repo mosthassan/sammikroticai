@@ -27,6 +27,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -106,6 +107,11 @@ interface FirestoreAdapter {
     suspend fun listCollection(collectionPath: String): List<Pair<String, Map<String, Any?>>> = emptyList()
     suspend fun listCollectionResult(collectionPath: String): Result<List<Pair<String, Map<String, Any?>>>> =
         runCatching { listCollection(collectionPath) }
+    suspend fun listCollectionLimitedResult(
+        collectionPath: String,
+        limit: Long
+    ): Result<List<Pair<String, Map<String, Any?>>>> =
+        listCollectionResult(collectionPath).map { it.take(limit.toInt().coerceAtLeast(1)) }
     suspend fun listSubscriptionRequestsResult(
         statusFilter: String? = null,
         limit: Long = 50L
@@ -255,6 +261,33 @@ class DefaultFirestoreAdapter(private val firestoreProvider: () -> FirebaseFires
             Result.failure(classifyFirestoreException(e, "تعذر جلب البيانات من السحابة"))
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "Firestore listCollectionResult error at $collectionPath: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun listCollectionLimitedResult(
+        collectionPath: String,
+        limit: Long
+    ): Result<List<Pair<String, Map<String, Any?>>>> {
+        val fs = firestoreProvider()
+            ?: return Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو غير متاحة على هذا الجهاز."))
+        return try {
+            val query = getCollectionRef(fs, collectionPath).limit(limit.coerceAtLeast(1L))
+            val snapshot = try {
+                query.get(com.google.firebase.firestore.Source.SERVER).await()
+            } catch (serverEx: FirebaseFirestoreException) {
+                if (serverEx.code == FirebaseFirestoreException.Code.UNAVAILABLE) {
+                    query.get(com.google.firebase.firestore.Source.DEFAULT).await()
+                } else {
+                    throw serverEx
+                }
+            }
+            Result.success(snapshot.documents.map { doc -> doc.id to (doc.data ?: emptyMap()) })
+        } catch (e: FirebaseFirestoreException) {
+            Log.w("FirestoreSyncManager", "Firestore listCollectionLimitedResult error [code=${e.code}] at $collectionPath: ${e.message}")
+            Result.failure(classifyFirestoreException(e, "تعذر جلب البيانات من السحابة"))
+        } catch (e: Exception) {
+            Log.w("FirestoreSyncManager", "Firestore listCollectionLimitedResult error at $collectionPath: ${e.message}")
             Result.failure(e)
         }
     }
@@ -574,6 +607,7 @@ class FirestoreSyncManager(
 
     /**
      * Retrieves active subscription status document from users/{uid}/subscription/status in Firestore.
+     * Protected by a strict 7-second timeout so weak/local MikroTik Wi-Fi never hangs UI spinners.
      */
     suspend fun getCloudSubscriptionStatus(uid: String, userEmail: String): Map<String, Any?>? = withContext(Dispatchers.IO) {
         val adapter = effectiveAdapter
@@ -581,7 +615,11 @@ class FirestoreSyncManager(
         val safeUid = resolveEffectiveUid(uid, userEmail)
         if (safeUid.isBlank()) return@withContext null
         try {
-            adapter.get("users/$safeUid/subscription/status")
+            kotlinx.coroutines.withTimeoutOrNull(7_000L) {
+                adapter.get("users/$safeUid/subscription/status")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "getCloudSubscriptionStatus error: ${e.message}")
             null
@@ -601,7 +639,8 @@ class FirestoreSyncManager(
 
     /**
      * Resolves an admin-entered Google email or Firebase Auth UID into a verified `(uid, email)` pair.
-     * Strictly rejects `SAM-*` hardware fingerprints and `LOCAL_*` placeholder IDs.
+     * Executes all indexed cloud sources in parallel within a 6-second budget (preserving priority order)
+     * and strictly rejects `SAM-*` hardware fingerprints and `LOCAL_*` placeholder IDs.
      */
     suspend fun resolveUserUidByEmailOrUid(
         emailOrUid: String
@@ -625,9 +664,11 @@ class FirestoreSyncManager(
                     IllegalArgumentException("صيغة المعرّف غير صالحة. أدخل البريد الإلكتروني لحساب Google أو معرّف Firebase UID الصحيح.")
                 )
             }
-            val knownEmail = runCatching {
-                adapter.get("users/$normalized")?.get("email")?.toString()?.trim()?.lowercase(java.util.Locale.US).orEmpty()
-            }.getOrDefault("")
+            val knownEmail = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                runCatching {
+                    adapter.get("users/$normalized")?.get("email")?.toString()?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+                }.getOrDefault("")
+            }.orEmpty()
             return@withContext Result.success(normalized to knownEmail)
         }
 
@@ -651,50 +692,85 @@ class FirestoreSyncManager(
             }
         }
 
-        // 1. users collection indexed by email (authoritative Firebase Auth UID)
-        val usersMatches = adapter.queryCollectionWithIds("users", "email", emailLower).getOrDefault(emptyList())
-        for ((docId, data) in usersMatches) {
-            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersDoc(docId, data, emailLower))
-                ?.let { return@withContext Result.success(it to emailLower) }
-        }
+        // Parallel indexed lookups capped strictly to 6 seconds total while preserving exact source priority.
+        val parallelResult = kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+            kotlinx.coroutines.coroutineScope {
+                val usersDef = async {
+                    runCatching {
+                        adapter.queryCollectionWithIds("users", "email", emailLower).getOrDefault(emptyList())
+                    }.getOrDefault(emptyList())
+                }
+                val reqDef = async {
+                    runCatching {
+                        adapter.queryCollectionWithIds("subscription_requests", "userEmail", emailLower).getOrDefault(emptyList())
+                    }.getOrDefault(emptyList())
+                }
+                val resellerDef = async {
+                    runCatching {
+                        adapter.queryCollectionWithIds("app_resellers", "email", emailLower).getOrDefault(emptyList())
+                    }.getOrDefault(emptyList())
+                }
+                val emailIndexDef = async {
+                    runCatching { adapter.get("users_by_email/$sanitizedKey") }.getOrNull()
+                }
+                val globalRoleDef = async {
+                    runCatching { adapter.get("global_role_directory/$emailLower") }.getOrNull()
+                }
+                val legacyEmailIndexDef = async {
+                    if (emailLower != sanitizedKey) {
+                        runCatching { adapter.get("users_by_email/$emailLower") }.getOrNull()
+                    } else null
+                }
 
-        // 2. subscription_requests matching userEmail
-        val reqMatches = adapter.queryCollectionWithIds("subscription_requests", "userEmail", emailLower).getOrDefault(emptyList())
-        for ((_, data) in reqMatches) {
-            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromSubscriptionRequestDoc(data, emailLower))
-                ?.let { return@withContext Result.success(it to emailLower) }
-        }
-
-        // 3. app_resellers matching email
-        val resellerMatches = adapter.queryCollectionWithIds("app_resellers", "email", emailLower).getOrDefault(emptyList())
-        for ((docId, data) in resellerMatches) {
-            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromResellerDoc(docId, data, emailLower))
-                ?.let { return@withContext Result.success(it to emailLower) }
-        }
-
-        // 4. Canonical users_by_email/{sanitizedEmail}
-        runCatching { adapter.get("users_by_email/$sanitizedKey") }.getOrNull()?.let { doc ->
-            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
-                ?.let { return@withContext Result.success(it to emailLower) }
-        }
-
-        // 5. global_role_directory/{emailLower}
-        runCatching { adapter.get("global_role_directory/$emailLower") }.getOrNull()?.let { doc ->
-            handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromGlobalRoleDirectoryDoc(doc))
-                ?.let { return@withContext Result.success(it to emailLower) }
-        }
-
-        // 6. Legacy raw users_by_email/{emailLower}
-        if (emailLower != sanitizedKey) {
-            runCatching { adapter.get("users_by_email/$emailLower") }.getOrNull()?.let { doc ->
-                handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
-                    ?.let { return@withContext Result.success(it to emailLower) }
+                // Evaluate in deterministic priority order:
+                // 1. users (email)
+                for ((docId, data) in usersDef.await()) {
+                    handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersDoc(docId, data, emailLower))
+                        ?.let { return@coroutineScope it }
+                }
+                // 2. subscription_requests (userEmail)
+                for ((_, data) in reqDef.await()) {
+                    handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromSubscriptionRequestDoc(data, emailLower))
+                        ?.let { return@coroutineScope it }
+                }
+                // 3. app_resellers (email)
+                for ((docId, data) in resellerDef.await()) {
+                    handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromResellerDoc(docId, data, emailLower))
+                        ?.let { return@coroutineScope it }
+                }
+                // 4. Canonical users_by_email/{sanitizedKey}
+                emailIndexDef.await()?.let { doc ->
+                    handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
+                        ?.let { return@coroutineScope it }
+                }
+                // 5. global_role_directory/{emailLower}
+                globalRoleDef.await()?.let { doc ->
+                    handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromGlobalRoleDirectoryDoc(doc))
+                        ?.let { return@coroutineScope it }
+                }
+                // 6. Legacy users_by_email/{emailLower}
+                legacyEmailIndexDef.await()?.let { doc ->
+                    handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersByEmailDoc(doc))
+                        ?.let { return@coroutineScope it }
+                }
+                ""
             }
         }
 
-        // 7. Full scan fallback on users (handles uppercase emails or userEmail field)
-        val allUsers = adapter.listCollectionResult("users").getOrDefault(emptyList())
-        for ((docId, data) in allUsers) {
+        if (parallelResult == null) {
+            return@withContext Result.failure(
+                IllegalStateException("انتهت مهلة البحث عن حساب العميل في السحابة. تحقق من اتصال الإنترنت ثم أعد المحاولة.")
+            )
+        }
+        if (parallelResult.isNotBlank()) {
+            return@withContext Result.success(parallelResult to emailLower)
+        }
+
+        // 7. Bounded fallback scan on `users` (max 100 docs, 3.5s cap) for legacy mixed-case emails
+        val limitedUsers = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+            adapter.listCollectionLimitedResult("users", 100L).getOrDefault(emptyList())
+        }.orEmpty()
+        for ((docId, data) in limitedUsers) {
             handleCandidate(com.example.data.reseller.ResellerEmailUidResolver.extractUidFromUsersDoc(docId, data, emailLower))
                 ?.let { return@withContext Result.success(it to emailLower) }
         }
@@ -710,10 +786,10 @@ class FirestoreSyncManager(
     /**
      * Full-featured cloud subscription activation/update/suspension with:
      * - Email -> Firebase Auth UID resolution & strict SAM-/LOCAL_ rejection
-     * - Cumulative duration extension when renewing an active same-or-higher tier
-     * - Full Firestore payload (`tier`, `isActive`, `expirationEpochMs`, `customerName`, `userEmail`, `activatedBy`, `source`, `updatedAt`)
-     * - Admin active-subscribers mirror index (`admin_active_subscriptions/{uid}`)
-     * - Instant client notification (`users/{uid}/notifications/{notifId}`)
+     * - 7-day Pro Max (`ENTERPRISE`) Admin Trial support with accidental downgrade protection,
+     *   repeat-trial confirmation gate, and zero extra grace period (`isTrial = true`, `source = ADMIN_TRIAL_7D`)
+     * - Cumulative duration extension when renewing an active non-trial same-or-higher tier
+     * - Parallel best-effort mirror & notification writes (capped to 4s) so UI never stalls
      */
     suspend fun setCloudSubscriptionDetailed(
         targetEmailOrUid: String,
@@ -725,138 +801,218 @@ class FirestoreSyncManager(
         adminEmail: String = "",
         source: String = "DIRECT_ADMIN",
         referenceId: String = "",
-        sendClientNotification: Boolean = true
+        sendClientNotification: Boolean = true,
+        isTrial: Boolean = false,
+        allowRepeatTrial: Boolean = false
     ): Result<com.example.domain.subscription.CloudSubscriptionActivationResult> = withContext(Dispatchers.IO) {
         val adapter = effectiveAdapter
         if (!adapter.isAvailable()) {
             return@withContext Result.failure(IllegalStateException("خدمة Firebase غير مهيأة أو لا يوجد اتصال بالإنترنت."))
         }
-        val (resolvedUid, resolvedEmailFromLookup) = resolveUserUidByEmailOrUid(targetEmailOrUid)
-            .getOrElse { return@withContext Result.failure(it) }
-
-        val parsedTier = runCatching {
-            com.example.domain.subscription.SubscriptionTier.valueOf(tier.trim().uppercase(java.util.Locale.US))
-        }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
-
-        val now = System.currentTimeMillis()
-        val isActive = parsedTier.isPaidTier
-        var extendedFromExisting = false
-
-        val existingDoc = runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
-        val existingTier = runCatching {
-            com.example.domain.subscription.SubscriptionTier.valueOf(
-                existingDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
-            )
-        }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
-        val existingIsActive = (existingDoc?.get("isActive") as? Boolean) ?: existingTier.isPaidTier
-        val existingExpiry = (existingDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L
-        val existingEmail = existingDoc?.get("userEmail")?.toString()?.trim()?.lowercase(java.util.Locale.US).orEmpty()
-        val existingCustomerName = existingDoc?.get("customerName")?.toString()?.trim().orEmpty()
-
-        val finalExpiryMs: Long = when {
-            !isActive -> -1L
-            explicitExpirationEpochMs != null -> explicitExpirationEpochMs
-            durationMonths <= 0 -> -1L
-            else -> {
-                val baseMs = if (
-                    existingIsActive &&
-                    existingTier.isPaidTier &&
-                    existingExpiry > now &&
-                    tierPriorityRank(existingTier) >= tierPriorityRank(parsedTier)
-                ) {
-                    extendedFromExisting = true
-                    maxOf(now, existingExpiry)
-                } else {
-                    now
-                }
-                baseMs + (durationMonths.toLong() * 30L * 24L * 60L * 60L * 1000L)
-            }
-        }
-
-        val finalEmail = listOf(
-            resolvedEmailFromLookup,
-            userEmailHint.trim().lowercase(java.util.Locale.US),
-            existingEmail
-        ).firstOrNull { it.contains("@") }.orEmpty()
-
-        val finalCustomerName = customerName.trim()
-            .ifBlank { existingCustomerName }
-            .ifBlank { finalEmail }
-
-        val resolvedAdminEmail = adminEmail.trim().ifBlank {
-            runCatching {
-                if (FirebaseApp.getApps(context).isNotEmpty()) {
-                    FirebaseAuth.getInstance().currentUser?.email.orEmpty()
-                } else ""
-            }.getOrDefault("")
-        }
-
-        val payload = mapOf<String, Any?>(
-            "tier" to parsedTier.name,
-            "isActive" to isActive,
-            "expirationEpochMs" to finalExpiryMs,
-            "customerName" to finalCustomerName,
-            "userEmail" to finalEmail,
-            "activatedBy" to resolvedAdminEmail,
-            "source" to source,
-            "updatedAt" to now
-        )
-
         return@withContext try {
-            adapter.set("users/$resolvedUid/subscription/status", payload, false)
+            kotlinx.coroutines.withTimeout(15_000L) {
+                val (resolvedUid, resolvedEmailFromLookup) = resolveUserUidByEmailOrUid(targetEmailOrUid)
+                    .getOrElse { return@withTimeout Result.failure(it) }
 
-            // Mirror to admin_active_subscriptions/{uid} for fast admin subscribers list & accurate paid counts
-            runCatching {
-                val mirrorPayload = payload.toMutableMap().apply {
-                    put("uid", resolvedUid)
+                val effectiveTrial = isTrial || source.trim().equals("ADMIN_TRIAL_7D", ignoreCase = true)
+                val parsedTier = if (effectiveTrial) {
+                    com.example.domain.subscription.SubscriptionTier.ENTERPRISE
+                } else {
+                    runCatching {
+                        com.example.domain.subscription.SubscriptionTier.valueOf(tier.trim().uppercase(java.util.Locale.US))
+                    }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
                 }
-                adapter.set("admin_active_subscriptions/$resolvedUid", mirrorPayload, true)
-            }
 
-            // Send automatic instant client notification
-            if (sendClientNotification) {
-                runCatching {
-                    val senderUid = adapter.currentAuthUid().orEmpty()
-                    val durationLabel = if (finalExpiryMs <= 0L) {
-                        "دائم مدى الحياة"
-                    } else if (durationMonths > 0) {
-                        "$durationMonths شهر"
-                    } else {
-                        "ساري المفعول"
-                    }
-                    val (notifTitle, notifBody) = if (isActive) {
-                        val extSuffix = if (extendedFromExisting) " (تم تمديد المدة تلقائياً فوق اشتراكك السابق)" else ""
-                        "تم تفعيل ${parsedTier.titleAr} بنجاح" to
-                            "مبارك! تم تفعيل ${parsedTier.titleAr} لحسابك ($durationLabel)$extSuffix."
-                    } else {
-                        "تحديث حالة الاشتراك" to
-                            "تم تحديث حالة اشتراك حسابك إلى الباقة المجانية (Starter)."
-                    }
-                    val notif = com.example.data.notifications.AppNotification(
-                        recipientUid = resolvedUid,
-                        senderUid = senderUid,
-                        networkId = resolvedUid,
-                        title = notifTitle,
-                        body = notifBody,
-                        type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
-                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
-                        referenceId = referenceId.ifBlank { "sub_$now" }
+                val now = System.currentTimeMillis()
+                val dayMs = 24L * 60L * 60L * 1000L
+                val isActive = parsedTier.isPaidTier
+                var extendedFromExisting = false
+
+                val existingDoc = kotlinx.coroutines.withTimeoutOrNull(4_500L) {
+                    runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
+                }
+                val existingTier = runCatching {
+                    com.example.domain.subscription.SubscriptionTier.valueOf(
+                        existingDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
                     )
-                    adapter.set("users/$resolvedUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
-                }
-            }
+                }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
+                val existingIsActive = (existingDoc?.get("isActive") as? Boolean) ?: existingTier.isPaidTier
+                val existingExpiry = (existingDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L
+                val existingSource = existingDoc?.get("source")?.toString()?.trim().orEmpty()
+                val existingIsTrial = (existingDoc?.get("isTrial") as? Boolean) == true ||
+                    existingSource.equals("ADMIN_TRIAL_7D", ignoreCase = true)
+                val existingTrialCount = (existingDoc?.get("trialCount") as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
+                val existingLastTrialMs = (existingDoc?.get("lastTrialGrantedAtMs") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                val existingEmail = existingDoc?.get("userEmail")?.toString()?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+                val existingCustomerName = existingDoc?.get("customerName")?.toString()?.trim().orEmpty()
 
-            Result.success(
-                com.example.domain.subscription.CloudSubscriptionActivationResult(
-                    resolvedUid = resolvedUid,
-                    resolvedEmail = finalEmail,
-                    tier = parsedTier,
-                    isActive = isActive,
-                    expirationEpochMs = finalExpiryMs,
-                    customerName = finalCustomerName,
-                    extendedFromExisting = extendedFromExisting
+                if (effectiveTrial) {
+                    // Guard 1: Prevent accidentally downgrading an active non-trial paid customer with > 7 days left
+                    val hasLongerActivePaidPlan = existingIsActive &&
+                        existingTier.isPaidTier &&
+                        !existingIsTrial &&
+                        (existingExpiry <= 0L || (existingExpiry - now) > (7L * dayMs))
+                    if (hasLongerActivePaidPlan) {
+                        return@withTimeout Result.failure(
+                            IllegalStateException(
+                                "لا يمكن استبدال اشتراك مدفوع نشط للعميل (${existingTier.titleAr}) بتجربة 7 أيام. استخدم التفعيل المدفوع لتمديد أو ترقية الباقة."
+                            )
+                        )
+                    }
+                    // Guard 2: Warn Admin before granting a repeat trial to the same account
+                    if (existingTrialCount > 0 && !allowRepeatTrial) {
+                        val lastDateLabel = if (existingLastTrialMs > 0L) {
+                            java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                                .format(java.util.Date(existingLastTrialMs))
+                        } else "غير محدد"
+                        return@withTimeout Result.failure(
+                            com.example.domain.subscription.RepeatTrialConfirmationRequiredException(
+                                trialCount = existingTrialCount,
+                                lastTrialGrantedAtMs = existingLastTrialMs,
+                                message = "سبق لهذا العميل الحصول على تجربة مجانية ($existingTrialCount مرة، آخرها بتاريخ $lastDateLabel). هل تؤكد منحه تجربة 7 أيام إضافية؟"
+                            )
+                        )
+                    }
+                }
+
+                val finalSource = if (effectiveTrial) "ADMIN_TRIAL_7D" else source
+                val finalTrialCount = if (effectiveTrial) existingTrialCount + 1 else existingTrialCount
+                val finalLastTrialMs = if (effectiveTrial) now else existingLastTrialMs
+
+                val finalExpiryMs: Long = when {
+                    !isActive -> -1L
+                    effectiveTrial -> explicitExpirationEpochMs ?: (now + (7L * dayMs))
+                    explicitExpirationEpochMs != null -> explicitExpirationEpochMs
+                    durationMonths <= 0 -> -1L
+                    else -> {
+                        val baseMs = if (
+                            existingIsActive &&
+                            existingTier.isPaidTier &&
+                            !existingIsTrial &&
+                            existingExpiry > now &&
+                            tierPriorityRank(existingTier) >= tierPriorityRank(parsedTier)
+                        ) {
+                            extendedFromExisting = true
+                            maxOf(now, existingExpiry)
+                        } else {
+                            now
+                        }
+                        baseMs + (durationMonths.toLong() * 30L * dayMs)
+                    }
+                }
+
+                val finalEmail = listOf(
+                    resolvedEmailFromLookup,
+                    userEmailHint.trim().lowercase(java.util.Locale.US),
+                    existingEmail
+                ).firstOrNull { it.contains("@") }.orEmpty()
+
+                val finalCustomerName = customerName.trim()
+                    .ifBlank { existingCustomerName }
+                    .ifBlank { finalEmail }
+
+                val resolvedAdminEmail = adminEmail.trim().ifBlank {
+                    runCatching {
+                        if (FirebaseApp.getApps(context).isNotEmpty()) {
+                            FirebaseAuth.getInstance().currentUser?.email.orEmpty()
+                        } else ""
+                    }.getOrDefault("")
+                }
+
+                val payload = mapOf<String, Any?>(
+                    "tier" to parsedTier.name,
+                    "isActive" to isActive,
+                    "expirationEpochMs" to finalExpiryMs,
+                    "customerName" to finalCustomerName,
+                    "userEmail" to finalEmail,
+                    "activatedBy" to resolvedAdminEmail,
+                    "source" to finalSource,
+                    "isTrial" to effectiveTrial,
+                    "trialCount" to finalTrialCount,
+                    "lastTrialGrantedAtMs" to finalLastTrialMs,
+                    "updatedAt" to now
                 )
+
+                adapter.set("users/$resolvedUid/subscription/status", payload, false)
+
+                // Mirror + client notification run concurrently with a strict 4s cap so primary activation returns fast
+                kotlinx.coroutines.coroutineScope {
+                    launch {
+                        kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                            runCatching {
+                                val mirrorPayload = payload.toMutableMap().apply {
+                                    put("uid", resolvedUid)
+                                }
+                                adapter.set("admin_active_subscriptions/$resolvedUid", mirrorPayload, true)
+                            }
+                        }
+                    }
+                    if (sendClientNotification) {
+                        launch {
+                            kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                                runCatching {
+                                    val senderUid = adapter.currentAuthUid().orEmpty()
+                                    val (notifTitle, notifBody) = when {
+                                        effectiveTrial -> {
+                                            "تم تفعيل تجربة Pro Max (7 أيام)" to
+                                                "مبارك! تم منح حسابك تجربة مجانية للباقة الشاملة Pro Max لمدة 7 أيام كاملة (تنتهي تلقائياً بعد 7 أيام دون فترة سماح إضافية)."
+                                        }
+                                        isActive -> {
+                                            val durationLabel = if (finalExpiryMs <= 0L) {
+                                                "دائم مدى الحياة"
+                                            } else if (durationMonths > 0) {
+                                                "$durationMonths شهر"
+                                            } else {
+                                                "ساري المفعول"
+                                            }
+                                            val extSuffix = if (extendedFromExisting) " (تم تمديد المدة تلقائياً فوق اشتراكك السابق)" else ""
+                                            "تم تفعيل ${parsedTier.titleAr} بنجاح" to
+                                                "مبارك! تم تفعيل ${parsedTier.titleAr} لحسابك ($durationLabel)$extSuffix."
+                                        }
+                                        else -> {
+                                            "تحديث حالة الاشتراك" to
+                                                "تم تحديث حالة اشتراك حسابك إلى الباقة المجانية (Starter)."
+                                        }
+                                    }
+                                    val notif = com.example.data.notifications.AppNotification(
+                                        recipientUid = resolvedUid,
+                                        senderUid = senderUid,
+                                        networkId = resolvedUid,
+                                        title = notifTitle,
+                                        body = notifBody,
+                                        type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
+                                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
+                                        referenceId = referenceId.ifBlank { "sub_$now" }
+                                    )
+                                    adapter.set("users/$resolvedUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Result.success(
+                    com.example.domain.subscription.CloudSubscriptionActivationResult(
+                        resolvedUid = resolvedUid,
+                        resolvedEmail = finalEmail,
+                        tier = parsedTier,
+                        isActive = isActive,
+                        expirationEpochMs = finalExpiryMs,
+                        customerName = finalCustomerName,
+                        extendedFromExisting = extendedFromExisting,
+                        isTrial = effectiveTrial,
+                        trialCount = finalTrialCount,
+                        lastTrialGrantedAtMs = finalLastTrialMs
+                    )
+                )
+            }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Log.w("FirestoreSyncManager", "setCloudSubscriptionDetailed timed out")
+            Result.failure(
+                IllegalStateException("انتهت مهلة الاتصال بالسحابة أثناء التفعيل. تحقق من اتصال الإنترنت ثم أعد المحاولة.")
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: FirebaseFirestoreException) {
             Log.w("FirestoreSyncManager", "setCloudSubscriptionDetailed Firestore error [code=${e.code}]: ${e.message}")
             Result.failure(classifyFirestoreExceptionMessage(e, "فشل حفظ حالة الاشتراك في السحابة"))
@@ -1072,36 +1228,42 @@ class FirestoreSyncManager(
             return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
         }
         return@withContext try {
-            val now = System.currentTimeMillis()
-            val targetIdentifier = request.userId.ifBlank { request.userEmail }
-            val activationResult = setCloudSubscriptionDetailed(
-                targetEmailOrUid = targetIdentifier,
-                tier = approvedTier.name,
-                durationMonths = durationMonths,
-                explicitExpirationEpochMs = null,
-                customerName = request.customerName.ifBlank { request.userEmail },
-                userEmailHint = request.userEmail,
-                adminEmail = adminEmail,
-                source = "REQUEST_APPROVED",
-                referenceId = request.id,
-                sendClientNotification = true
-            )
-            if (activationResult.isFailure) {
-                return@withContext Result.failure(
-                    activationResult.exceptionOrNull()
-                        ?: IllegalStateException("فشل تفعيل اشتراك المستخدم في Firestore")
+            kotlinx.coroutines.withTimeout(15_000L) {
+                val now = System.currentTimeMillis()
+                val targetIdentifier = request.userId.ifBlank { request.userEmail }
+                val activationResult = setCloudSubscriptionDetailed(
+                    targetEmailOrUid = targetIdentifier,
+                    tier = approvedTier.name,
+                    durationMonths = durationMonths,
+                    explicitExpirationEpochMs = null,
+                    customerName = request.customerName.ifBlank { request.userEmail },
+                    userEmailHint = request.userEmail,
+                    adminEmail = adminEmail,
+                    source = "REQUEST_APPROVED",
+                    referenceId = request.id,
+                    sendClientNotification = true
                 )
+                if (activationResult.isFailure) {
+                    return@withTimeout Result.failure(
+                        activationResult.exceptionOrNull()
+                            ?: IllegalStateException("فشل تفعيل اشتراك المستخدم في Firestore")
+                    )
+                }
+                val updates = mapOf(
+                    "status" to com.example.domain.subscription.SubscriptionRequest.STATUS_APPROVED,
+                    "requestedTier" to approvedTier.name,
+                    "durationMonths" to durationMonths,
+                    "reviewedAtEpochMs" to now,
+                    "reviewedBy" to adminEmail,
+                    "rejectionReason" to ""
+                )
+                adapter.set("subscription_requests/${request.id}", updates, true)
+                Result.success(Unit)
             }
-            val updates = mapOf(
-                "status" to com.example.domain.subscription.SubscriptionRequest.STATUS_APPROVED,
-                "requestedTier" to approvedTier.name,
-                "durationMonths" to durationMonths,
-                "reviewedAtEpochMs" to now,
-                "reviewedBy" to adminEmail,
-                "rejectionReason" to ""
-            )
-            adapter.set("subscription_requests/${request.id}", updates, true)
-            Result.success(Unit)
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Result.failure(IllegalStateException("انتهت مهلة اعتماد طلب التفعيل. تحقق من اتصال الإنترنت وأعد المحاولة."))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "approveSubscriptionRequest error: ${e.message}")
             Result.failure(e)
@@ -1122,35 +1284,45 @@ class FirestoreSyncManager(
             return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة"))
         }
         return@withContext try {
-            val updates = mapOf(
-                "status" to com.example.domain.subscription.SubscriptionRequest.STATUS_REJECTED,
-                "rejectionReason" to reason.trim(),
-                "reviewedAtEpochMs" to System.currentTimeMillis(),
-                "reviewedBy" to adminEmail
-            )
-            adapter.set("subscription_requests/$requestId", updates, true)
-            val resolvedTargetUid = targetUserId.trim().ifBlank {
-                runCatching {
-                    adapter.get("subscription_requests/$requestId")?.get("userId")?.toString()?.trim().orEmpty()
-                }.getOrDefault("")
-            }
-            if (resolvedTargetUid.isNotBlank()) {
-                runCatching {
-                    val senderUid = adapter.currentAuthUid().orEmpty()
-                    val notif = com.example.data.notifications.AppNotification(
-                        recipientUid = resolvedTargetUid,
-                        senderUid = senderUid,
-                        networkId = resolvedTargetUid,
-                        title = "تحديث حول طلب الاشتراك",
-                        body = "تعذر اعتماد طلب الاشتراك. السبب: ${reason.trim().ifBlank { "يرجى مراجعة بيانات الحوالة وإعادة الإرسال" }}",
-                        type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
-                        deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
-                        referenceId = requestId
-                    )
-                    adapter.set("users/$resolvedTargetUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
+            kotlinx.coroutines.withTimeout(10_000L) {
+                val updates = mapOf(
+                    "status" to com.example.domain.subscription.SubscriptionRequest.STATUS_REJECTED,
+                    "rejectionReason" to reason.trim(),
+                    "reviewedAtEpochMs" to System.currentTimeMillis(),
+                    "reviewedBy" to adminEmail
+                )
+                adapter.set("subscription_requests/$requestId", updates, true)
+                val resolvedTargetUid = targetUserId.trim().ifBlank {
+                    kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                        runCatching {
+                            adapter.get("subscription_requests/$requestId")?.get("userId")?.toString()?.trim().orEmpty()
+                        }.getOrDefault("")
+                    }.orEmpty()
                 }
+                if (resolvedTargetUid.isNotBlank()) {
+                    kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                        runCatching {
+                            val senderUid = adapter.currentAuthUid().orEmpty()
+                            val notif = com.example.data.notifications.AppNotification(
+                                recipientUid = resolvedTargetUid,
+                                senderUid = senderUid,
+                                networkId = resolvedTargetUid,
+                                title = "تحديث حول طلب الاشتراك",
+                                body = "تعذر اعتماد طلب الاشتراك. السبب: ${reason.trim().ifBlank { "يرجى مراجعة بيانات الحوالة وإعادة الإرسال" }}",
+                                type = com.example.data.notifications.NotificationType.SUBSCRIPTION_ALERT.name,
+                                deepLinkTarget = com.example.data.notifications.NotificationChannels.DEEP_LINK_SUBSCRIPTION,
+                                referenceId = requestId
+                            )
+                            adapter.set("users/$resolvedTargetUid/notifications/${notif.id}", notif.toFirestoreMap(), false)
+                        }
+                    }
+                }
+                Result.success(Unit)
             }
-            Result.success(Unit)
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Result.failure(IllegalStateException("انتهت مهلة رفض الطلب. تحقق من اتصال الإنترنت وأعد المحاولة."))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "rejectSubscriptionRequest error: ${e.message}")
             Result.failure(e)
@@ -1214,7 +1386,10 @@ class FirestoreSyncManager(
                     phoneLastPlan = hb?.get("currentPlan")?.toString()?.trim().orEmpty(),
                     phoneLastActiveAtMs = (hb?.get("lastActiveAt") as? Number)?.toLong() ?: 0L,
                     phoneAppVersion = hb?.get("appVersion")?.toString()?.trim().orEmpty(),
-                    phoneDeviceModel = hb?.get("deviceModel")?.toString()?.trim().orEmpty()
+                    phoneDeviceModel = hb?.get("deviceModel")?.toString()?.trim().orEmpty(),
+                    isTrial = (data["isTrial"] as? Boolean) == true,
+                    trialCount = (data["trialCount"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0,
+                    lastTrialGrantedAtMs = (data["lastTrialGrantedAtMs"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
                 )
             }
 
@@ -1267,7 +1442,10 @@ class FirestoreSyncManager(
                             phoneLastPlan = normalizedPlan,
                             phoneLastActiveAtMs = (hb["lastActiveAt"] as? Number)?.toLong() ?: 0L,
                             phoneAppVersion = hb["appVersion"]?.toString()?.trim().orEmpty(),
-                            phoneDeviceModel = hb["deviceModel"]?.toString()?.trim().orEmpty()
+                            phoneDeviceModel = hb["deviceModel"]?.toString()?.trim().orEmpty(),
+                            isTrial = (subDoc?.get("isTrial") as? Boolean) == true,
+                            trialCount = (subDoc?.get("trialCount") as? Number)?.toInt()?.coerceAtLeast(0) ?: 0,
+                            lastTrialGrantedAtMs = (subDoc?.get("lastTrialGrantedAtMs") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
                         )
                     }
                 }
@@ -1317,78 +1495,91 @@ class FirestoreSyncManager(
         if (!adapter.isAvailable()) {
             return@withContext Result.failure(IllegalStateException("خدمة Firebase غير متاحة أو لا يوجد اتصال بالإنترنت."))
         }
-        val (resolvedUid, resolvedEmail) = resolveUserUidByEmailOrUid(emailOrUid)
-            .getOrElse { return@withContext Result.failure(it) }
+        return@withContext try {
+            kotlinx.coroutines.withTimeout(12_000L) {
+                val (resolvedUid, resolvedEmail) = resolveUserUidByEmailOrUid(emailOrUid)
+                    .getOrElse { return@withTimeout Result.failure(it) }
 
-        val (subDoc, hbDoc, bindingDoc, vouchers) = kotlinx.coroutines.coroutineScope {
-            val subDef = async {
-                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
-                    runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
+                val (subDoc, hbDoc, bindingDoc, vouchers) = kotlinx.coroutines.coroutineScope {
+                    val subDef = async {
+                        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                            runCatching { adapter.get("users/$resolvedUid/subscription/status") }.getOrNull()
+                        }
+                    }
+                    val hbDef = async {
+                        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                            runCatching { adapter.get("users/$resolvedUid") }.getOrNull()
+                        }
+                    }
+                    val bindDef = async {
+                        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                            runCatching { adapter.get("users/$resolvedUid/subscription/device_binding") }.getOrNull()
+                        }
+                    }
+                    val vouchDef = async {
+                        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                            fetchRedeemedVouchersForUser(resolvedUid)
+                        }.orEmpty()
+                    }
+                    Quadruple(subDef.await(), hbDef.await(), bindDef.await(), vouchDef.await())
                 }
+                val binding = parseSubscriptionDeviceBinding(bindingDoc)
+
+                val cloudTier = runCatching {
+                    com.example.domain.subscription.SubscriptionTier.valueOf(
+                        subDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
+                    )
+                }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
+                val cloudIsActive = (subDoc?.get("isActive") as? Boolean) ?: (subDoc != null && cloudTier.isPaidTier)
+                val finalEmail = resolvedEmail
+                    .ifBlank { subDoc?.get("userEmail")?.toString()?.trim().orEmpty() }
+                    .ifBlank { hbDoc?.get("email")?.toString()?.trim().orEmpty() }
+
+                val inspectedCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty()
+                val inspectedNetworkName = subDoc?.get("networkName")?.toString()?.trim().orEmpty()
+                    .ifBlank { hbDoc?.get("networkName")?.toString()?.trim().orEmpty() }
+                val inspectedOwnerName = subDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty()
+                    .ifBlank { hbDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty() }
+                    .ifBlank { hbDoc?.get("displayName")?.toString()?.trim().orEmpty() }
+                    .ifBlank { inspectedCustomerName }
+
+                Result.success(
+                    com.example.domain.subscription.AdminCustomerInspectionResult(
+                        resolvedUid = resolvedUid,
+                        resolvedEmail = finalEmail,
+                        cloudTier = cloudTier,
+                        cloudIsActive = cloudIsActive,
+                        cloudExpirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
+                        cloudCustomerName = inspectedCustomerName,
+                        networkName = inspectedNetworkName,
+                        ownerDisplayName = inspectedOwnerName,
+                        cloudUpdatedAtEpochMs = (subDoc?.get("updatedAt") as? Number)?.toLong() ?: 0L,
+                        cloudActivatedBy = subDoc?.get("activatedBy")?.toString()?.trim().orEmpty(),
+                        cloudSource = subDoc?.get("source")?.toString()?.trim().orEmpty(),
+                        hasCloudSubscriptionDoc = subDoc != null,
+                        phoneCurrentPlan = hbDoc?.get("currentPlan")?.toString()?.trim().orEmpty(),
+                        phoneLastActiveAtMs = (hbDoc?.get("lastActiveAt") as? Number)?.toLong() ?: 0L,
+                        phoneAppVersion = hbDoc?.get("appVersion")?.toString()?.trim().orEmpty(),
+                        phoneDeviceModel = hbDoc?.get("deviceModel")?.toString()?.trim().orEmpty(),
+                        hasHeartbeatDoc = hbDoc != null,
+                        redeemedVouchers = vouchers,
+                        boundDeviceIds = binding?.boundDeviceIds.orEmpty(),
+                        boundDeviceModels = binding?.boundDeviceModels.orEmpty(),
+                        maxDevices = binding?.maxDevices ?: 1,
+                        lastTransferAtEpochMs = binding?.lastTransferAtEpochMs ?: 0L,
+                        cloudIsTrial = (subDoc?.get("isTrial") as? Boolean) == true,
+                        cloudTrialCount = (subDoc?.get("trialCount") as? Number)?.toInt()?.coerceAtLeast(0) ?: 0,
+                        cloudLastTrialGrantedAtMs = (subDoc?.get("lastTrialGrantedAtMs") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                    )
+                )
             }
-            val hbDef = async {
-                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
-                    runCatching { adapter.get("users/$resolvedUid") }.getOrNull()
-                }
-            }
-            val bindDef = async {
-                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
-                    runCatching { adapter.get("users/$resolvedUid/subscription/device_binding") }.getOrNull()
-                }
-            }
-            val vouchDef = async {
-                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
-                    fetchRedeemedVouchersForUser(resolvedUid)
-                }.orEmpty()
-            }
-            Quadruple(subDef.await(), hbDef.await(), bindDef.await(), vouchDef.await())
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Result.failure(IllegalStateException("انتهت مهلة فحص حساب العميل. تحقق من اتصال الإنترنت ثم أعد المحاولة."))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
-        val binding = parseSubscriptionDeviceBinding(bindingDoc)
-
-        val cloudTier = runCatching {
-            com.example.domain.subscription.SubscriptionTier.valueOf(
-                subDoc?.get("tier")?.toString()?.trim()?.uppercase(java.util.Locale.US).orEmpty()
-            )
-        }.getOrDefault(com.example.domain.subscription.SubscriptionTier.FREE)
-        val cloudIsActive = (subDoc?.get("isActive") as? Boolean) ?: (subDoc != null && cloudTier.isPaidTier)
-        val finalEmail = resolvedEmail
-            .ifBlank { subDoc?.get("userEmail")?.toString()?.trim().orEmpty() }
-            .ifBlank { hbDoc?.get("email")?.toString()?.trim().orEmpty() }
-
-        val inspectedCustomerName = subDoc?.get("customerName")?.toString()?.trim().orEmpty()
-        val inspectedNetworkName = subDoc?.get("networkName")?.toString()?.trim().orEmpty()
-            .ifBlank { hbDoc?.get("networkName")?.toString()?.trim().orEmpty() }
-        val inspectedOwnerName = subDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty()
-            .ifBlank { hbDoc?.get("ownerDisplayName")?.toString()?.trim().orEmpty() }
-            .ifBlank { hbDoc?.get("displayName")?.toString()?.trim().orEmpty() }
-            .ifBlank { inspectedCustomerName }
-
-        Result.success(
-            com.example.domain.subscription.AdminCustomerInspectionResult(
-                resolvedUid = resolvedUid,
-                resolvedEmail = finalEmail,
-                cloudTier = cloudTier,
-                cloudIsActive = cloudIsActive,
-                cloudExpirationEpochMs = (subDoc?.get("expirationEpochMs") as? Number)?.toLong() ?: -1L,
-                cloudCustomerName = inspectedCustomerName,
-                networkName = inspectedNetworkName,
-                ownerDisplayName = inspectedOwnerName,
-                cloudUpdatedAtEpochMs = (subDoc?.get("updatedAt") as? Number)?.toLong() ?: 0L,
-                cloudActivatedBy = subDoc?.get("activatedBy")?.toString()?.trim().orEmpty(),
-                cloudSource = subDoc?.get("source")?.toString()?.trim().orEmpty(),
-                hasCloudSubscriptionDoc = subDoc != null,
-                phoneCurrentPlan = hbDoc?.get("currentPlan")?.toString()?.trim().orEmpty(),
-                phoneLastActiveAtMs = (hbDoc?.get("lastActiveAt") as? Number)?.toLong() ?: 0L,
-                phoneAppVersion = hbDoc?.get("appVersion")?.toString()?.trim().orEmpty(),
-                phoneDeviceModel = hbDoc?.get("deviceModel")?.toString()?.trim().orEmpty(),
-                hasHeartbeatDoc = hbDoc != null,
-                redeemedVouchers = vouchers,
-                boundDeviceIds = binding?.boundDeviceIds.orEmpty(),
-                boundDeviceModels = binding?.boundDeviceModels.orEmpty(),
-                maxDevices = binding?.maxDevices ?: 1,
-                lastTransferAtEpochMs = binding?.lastTransferAtEpochMs ?: 0L
-            )
-        )
     }
 
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
@@ -1530,47 +1721,49 @@ class FirestoreSyncManager(
         val ref = fs.collection("users").document(cleanUid)
             .collection("subscription").document("device_binding")
         return@withContext try {
-            val result = fs.runTransaction { tx ->
-                val snap = tx.get(ref)
-                if (!snap.exists()) {
-                    val payload = mapOf(
-                        "boundDeviceIds" to listOf(cleanDeviceId),
-                        "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
-                        "maxDevices" to 1,
-                        "boundAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
-                        "transferCount" to 0,
-                        "updatedAtEpochMs" to System.currentTimeMillis()
-                    )
-                    tx.set(ref, payload)
-                    return@runTransaction com.example.domain.subscription.DeviceBindingDecision.Allowed
-                }
-
-                val current = parseSubscriptionDeviceBinding(snap.data)
-                val decision = com.example.domain.subscription.DeviceBindingPolicy.evaluate(
-                    binding = current,
-                    currentDeviceId = cleanDeviceId,
-                    userEmail = userEmail
-                )
-                when (decision) {
-                    com.example.domain.subscription.DeviceBindingDecision.Allowed -> decision
-                    com.example.domain.subscription.DeviceBindingDecision.NeedsInitialOrSlotBind -> {
-                        val updatedIds = ((current?.boundDeviceIds.orEmpty()) + cleanDeviceId).distinct()
-                        val updatedModels = (current?.boundDeviceModels.orEmpty()) + (cleanDeviceId to cleanModel)
-                        val updateMap = hashMapOf<String, Any>(
-                            "boundDeviceIds" to updatedIds,
-                            "boundDeviceModels" to updatedModels,
+            val result = kotlinx.coroutines.withTimeout(10_000L) {
+                fs.runTransaction { tx ->
+                    val snap = tx.get(ref)
+                    if (!snap.exists()) {
+                        val payload = mapOf(
+                            "boundDeviceIds" to listOf(cleanDeviceId),
+                            "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
+                            "maxDevices" to 1,
+                            "boundAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                            "transferCount" to 0,
                             "updatedAtEpochMs" to System.currentTimeMillis()
                         )
-                        if (snap.get("boundAt") == null) {
-                            updateMap["boundAt"] = com.google.firebase.firestore.FieldValue.serverTimestamp()
-                        }
-                        tx.update(ref, updateMap)
-                        com.example.domain.subscription.DeviceBindingDecision.Allowed
+                        tx.set(ref, payload)
+                        return@runTransaction com.example.domain.subscription.DeviceBindingDecision.Allowed
                     }
-                    is com.example.domain.subscription.DeviceBindingDecision.Blocked -> decision
-                    is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> decision
-                }
-            }.await()
+
+                    val current = parseSubscriptionDeviceBinding(snap.data)
+                    val decision = com.example.domain.subscription.DeviceBindingPolicy.evaluate(
+                        binding = current,
+                        currentDeviceId = cleanDeviceId,
+                        userEmail = userEmail
+                    )
+                    when (decision) {
+                        com.example.domain.subscription.DeviceBindingDecision.Allowed -> decision
+                        com.example.domain.subscription.DeviceBindingDecision.NeedsInitialOrSlotBind -> {
+                            val updatedIds = ((current?.boundDeviceIds.orEmpty()) + cleanDeviceId).distinct()
+                            val updatedModels = (current?.boundDeviceModels.orEmpty()) + (cleanDeviceId to cleanModel)
+                            val updateMap = hashMapOf<String, Any>(
+                                "boundDeviceIds" to updatedIds,
+                                "boundDeviceModels" to updatedModels,
+                                "updatedAtEpochMs" to System.currentTimeMillis()
+                            )
+                            if (snap.get("boundAt") == null) {
+                                updateMap["boundAt"] = com.google.firebase.firestore.FieldValue.serverTimestamp()
+                            }
+                            tx.update(ref, updateMap)
+                            com.example.domain.subscription.DeviceBindingDecision.Allowed
+                        }
+                        is com.example.domain.subscription.DeviceBindingDecision.Blocked -> decision
+                        is com.example.domain.subscription.DeviceBindingDecision.VerificationError -> decision
+                    }
+                }.await()
+            }
             when (result) {
                 com.example.domain.subscription.DeviceBindingDecision.Allowed -> {
                     saveVerifiedDeviceBindingCache(cleanUid, cleanDeviceId)
@@ -1581,6 +1774,17 @@ class FirestoreSyncManager(
                 else -> Unit
             }
             result
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Log.w("FirestoreSyncManager", "registerOrVerifyDeviceBinding timed out")
+            if (hasVerifiedDeviceBindingOfflineGrace(cleanUid, cleanDeviceId)) {
+                com.example.domain.subscription.DeviceBindingDecision.Allowed
+            } else {
+                com.example.domain.subscription.DeviceBindingDecision.VerificationError(
+                    "انتهت مهلة التحقق من ربط الجهاز عبر السحابة. تأكد من اتصال الإنترنت ثم أعد المحاولة."
+                )
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w("FirestoreSyncManager", "registerOrVerifyDeviceBinding failed: ${e.message}")
             if (isTransientNetworkBindingError(e) && hasVerifiedDeviceBindingOfflineGrace(cleanUid, cleanDeviceId)) {
@@ -1616,37 +1820,43 @@ class FirestoreSyncManager(
         val ref = fs.collection("users").document(cleanUid)
             .collection("subscription").document("device_binding")
         return@withContext try {
-            fs.runTransaction { tx ->
-                val snap = tx.get(ref)
-                if (!snap.exists()) {
-                    tx.set(
-                        ref,
-                        mapOf(
-                            "boundDeviceIds" to listOf(cleanDeviceId),
-                            "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
-                            "maxDevices" to 1,
-                            "boundAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
-                            "transferCount" to 0,
-                            "updatedAtEpochMs" to System.currentTimeMillis()
+            kotlinx.coroutines.withTimeout(10_000L) {
+                fs.runTransaction { tx ->
+                    val snap = tx.get(ref)
+                    if (!snap.exists()) {
+                        tx.set(
+                            ref,
+                            mapOf(
+                                "boundDeviceIds" to listOf(cleanDeviceId),
+                                "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
+                                "maxDevices" to 1,
+                                "boundAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                                "transferCount" to 0,
+                                "updatedAtEpochMs" to System.currentTimeMillis()
+                            )
                         )
-                    )
-                } else {
-                    val currentTransferCount = ((snap.getLong("transferCount") ?: 0L).toInt()).coerceAtLeast(0)
-                    tx.update(
-                        ref,
-                        mapOf(
-                            "boundDeviceIds" to listOf(cleanDeviceId),
-                            "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
-                            "lastTransferAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
-                            "transferCount" to (currentTransferCount + 1),
-                            "updatedAtEpochMs" to System.currentTimeMillis()
+                    } else {
+                        val currentTransferCount = ((snap.getLong("transferCount") ?: 0L).toInt()).coerceAtLeast(0)
+                        tx.update(
+                            ref,
+                            mapOf(
+                                "boundDeviceIds" to listOf(cleanDeviceId),
+                                "boundDeviceModels" to mapOf(cleanDeviceId to cleanModel),
+                                "lastTransferAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                                "transferCount" to (currentTransferCount + 1),
+                                "updatedAtEpochMs" to System.currentTimeMillis()
+                            )
                         )
-                    )
-                }
-                null
-            }.await()
+                    }
+                    null
+                }.await()
+            }
             saveVerifiedDeviceBindingCache(cleanUid, cleanDeviceId)
             Result.success(Unit)
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Result.failure(IllegalStateException("انتهت مهلة نقل الاشتراك عبر السحابة. تحقق من اتصال الإنترنت ثم أعد المحاولة."))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             val msg = if (e.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true) {
                 "لا يمكن نقل الاشتراك الآن: يُسمح بالنقل مرة واحدة فقط كل 30 يوماً بعد أول ربط أو آخر نقل، أو تواصل مع الدعم الفني لفك الارتباط."

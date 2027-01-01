@@ -10,15 +10,27 @@ enum class AdminSubscriberPlanFilter(val labelArabic: String) {
     ALL("الكل"),
     PRO_MAX("Pro Max"),
     PRO("Pro"),
+    TRIAL_7D("تجريبي (7 أيام)"),
     INACTIVE("متوقف/منتهي");
 
     fun matches(record: AdminSubscriberRecord): Boolean = when (this) {
         ALL -> true
         PRO_MAX -> record.isCurrentlyValid && record.tier == SubscriptionTier.ENTERPRISE
         PRO -> record.isCurrentlyValid && record.tier == SubscriptionTier.PRO
+        TRIAL_7D -> record.isCurrentlyValid && record.isTrialAccount
         INACTIVE -> !record.isCurrentlyValid
     }
 }
+
+/**
+ * Typed exception raised when Super Admin attempts to grant a 7-day Pro Max trial to a customer
+ * who has already received one previously, allowing the UI to request explicit re-confirmation.
+ */
+class RepeatTrialConfirmationRequiredException(
+    val trialCount: Int,
+    val lastTrialGrantedAtMs: Long,
+    message: String
+) : IllegalStateException(message)
 
 /**
  * R8-safe DTO returned after direct or request-approved cloud subscription activation.
@@ -31,7 +43,10 @@ data class CloudSubscriptionActivationResult(
     val isActive: Boolean,
     val expirationEpochMs: Long,
     val customerName: String = "",
-    val extendedFromExisting: Boolean = false
+    val extendedFromExisting: Boolean = false,
+    val isTrial: Boolean = false,
+    val trialCount: Int = 0,
+    val lastTrialGrantedAtMs: Long = 0L
 )
 
 /**
@@ -58,8 +73,14 @@ data class AdminSubscriberRecord(
     val boundDeviceIds: List<String> = emptyList(),
     val boundDeviceModels: Map<String, String> = emptyMap(),
     val maxDevices: Int = 1,
-    val lastTransferAtEpochMs: Long = 0L
+    val lastTransferAtEpochMs: Long = 0L,
+    val isTrial: Boolean = false,
+    val trialCount: Int = 0,
+    val lastTrialGrantedAtMs: Long = 0L
 ) {
+    val isTrialAccount: Boolean
+        get() = isTrial || source.equals("ADMIN_TRIAL_7D", ignoreCase = true)
+
     val isCurrentlyValid: Boolean
         get() = isActive && tier.isPaidTier &&
             (expirationEpochMs <= 0L || expirationEpochMs > System.currentTimeMillis())
@@ -114,8 +135,14 @@ data class AdminCustomerInspectionResult(
     val boundDeviceIds: List<String> = emptyList(),
     val boundDeviceModels: Map<String, String> = emptyMap(),
     val maxDevices: Int = 1,
-    val lastTransferAtEpochMs: Long = 0L
+    val lastTransferAtEpochMs: Long = 0L,
+    val cloudIsTrial: Boolean = false,
+    val cloudTrialCount: Int = 0,
+    val cloudLastTrialGrantedAtMs: Long = 0L
 ) {
+    val isCloudTrialAccount: Boolean
+        get() = cloudIsTrial || cloudSource.equals("ADMIN_TRIAL_7D", ignoreCase = true)
+
     val isCloudSubscriptionCurrentlyActive: Boolean
         get() = hasCloudSubscriptionDoc &&
             cloudIsActive &&

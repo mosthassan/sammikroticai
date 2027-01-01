@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -50,6 +51,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -78,6 +80,7 @@ import com.example.data.auth.AppUserRole
 import com.example.data.auth.RoleAccessPolicy
 import com.example.data.sync.SyncState
 import com.example.domain.subscription.AdminAuthPolicy
+import com.example.domain.subscription.ResellerApplicationStatus
 import com.example.ui.components.BiometricSecuritySettingsCard
 import com.example.ui.components.RemoteAccessSettingsCard
 import com.example.ui.components.RouterCloudBackupCard
@@ -145,6 +148,8 @@ fun AppSettingsScreen(
     val isAdmin by viewModel.isAdmin.collectAsState()
     val pendingAdminRequestsCount by viewModel.pendingAdminSubscriptionRequestsCount.collectAsState()
     val currentResellerProfile by viewModel.currentResellerProfile.collectAsState()
+    val currentResellerApplication by viewModel.currentResellerApplication.collectAsState()
+    val subscriptionSettings by viewModel.subscriptionSettings.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
     val autoSyncEnabled by viewModel.autoSyncEnabled.collectAsState()
@@ -162,6 +167,8 @@ fun AppSettingsScreen(
     val canAccessOwnerSettings = RoleAccessPolicy.canAccessRouterOsSettings(activeRole)
 
     var subPage by rememberSaveable { mutableStateOf(SettingsSubPage.MAIN) }
+    var showResellerApplicationSheet by rememberSaveable { mutableStateOf(false) }
+    var showResellerStatusDialog by remember { mutableStateOf(false) }
     var preferredWhatsApp by remember {
         mutableStateOf(WhatsAppDispatcher.getPreferredTarget(context))
     }
@@ -172,6 +179,7 @@ fun AppSettingsScreen(
     LaunchedEffect(activeRouter?.id, isOwner) {
         if (isOwner) {
             viewModel.refreshRouterCloudBackupMeta()
+            viewModel.refreshCurrentResellerApplication()
         }
     }
 
@@ -407,6 +415,49 @@ fun AppSettingsScreen(
                                     iconTint = Color(0xFFFFD700),
                                     onClick = onOpenResellerPortal,
                                     testTag = "settings_row_reseller_portal"
+                                )
+                            } else if (canAccessOwnerSettings) {
+                                val appStatus = currentResellerApplication?.status
+                                val badgeText = when (appStatus) {
+                                    ResellerApplicationStatus.PENDING -> "قيد المراجعة"
+                                    ResellerApplicationStatus.APPROVED -> "معتمد"
+                                    ResellerApplicationStatus.REJECTED -> "مرفوض"
+                                    null -> "عمولة ${subscriptionSettings.resellerCommissionMinPercent}%–${subscriptionSettings.resellerCommissionMaxPercent}%"
+                                }
+                                val badgeColor = when (appStatus) {
+                                    ResellerApplicationStatus.PENDING -> SemanticWarningAmber
+                                    ResellerApplicationStatus.APPROVED -> SemanticIncomeGreen
+                                    ResellerApplicationStatus.REJECTED -> SemanticExpenseRed
+                                    null -> Color(0xFFFFD700)
+                                }
+                                HorizontalDivider(color = CyberBorder.copy(alpha = 0.6f))
+                                SettingsRowItem(
+                                    title = "كن وكيلاً معتمداً",
+                                    subtitle = when (appStatus) {
+                                        ResellerApplicationStatus.PENDING -> "طلب الوكالة الخاص بك قيد المراجعة الإدارية حالياً"
+                                        ResellerApplicationStatus.APPROVED -> "تمت الموافقة على طلبك — افتح بوابة الوكيل"
+                                        ResellerApplicationStatus.REJECTED -> "اضغط لمراجعة حالة الطلب أو إعادة التقديم"
+                                        null -> "اربح عمولة فورية على توزيع اشتراكات SamMikrotik في منطقتك"
+                                    },
+                                    icon = Icons.Default.Storefront,
+                                    iconTint = Color(0xFFFFD700),
+                                    badgeText = badgeText,
+                                    badgeColor = badgeColor,
+                                    onClick = {
+                                        when (appStatus) {
+                                            ResellerApplicationStatus.APPROVED -> onOpenResellerPortal()
+                                            ResellerApplicationStatus.PENDING -> showResellerStatusDialog = true
+                                            ResellerApplicationStatus.REJECTED -> {
+                                                if (currentResellerApplication?.canReapplyAt() == true) {
+                                                    showResellerApplicationSheet = true
+                                                } else {
+                                                    showResellerStatusDialog = true
+                                                }
+                                            }
+                                            null -> showResellerApplicationSheet = true
+                                        }
+                                    },
+                                    testTag = "settings_row_become_reseller"
                                 )
                             }
 
@@ -809,6 +860,70 @@ fun AppSettingsScreen(
                 }
             }
         }
+    }
+
+    if (showResellerApplicationSheet) {
+        val applicantEmail = currentUser?.email?.takeIf {
+            it.isNotBlank() && !it.endsWith("@sammikrotik.local")
+        }.orEmpty()
+        ResellerApplicationBottomSheet(
+            initialFullName = currentUser?.displayName?.takeIf { it.isNotBlank() }
+                ?: networkConfig.ownerName,
+            initialPhone = networkConfig.supportPhone,
+            applicantEmail = applicantEmail,
+            subscriptionConfig = subscriptionSettings,
+            onDismiss = { showResellerApplicationSheet = false },
+            onSubmit = { fullName, phone, country, region, businessType, estNetworks, notes, onRes ->
+                viewModel.submitResellerApplication(
+                    fullName = fullName,
+                    phone = phone,
+                    country = country,
+                    region = region,
+                    businessType = businessType,
+                    estimatedNetworksCount = estNetworks,
+                    notes = notes,
+                    onResult = onRes
+                )
+            }
+        )
+    }
+
+    if (showResellerStatusDialog) {
+        val app = currentResellerApplication
+        AlertDialog(
+            onDismissRequest = { showResellerStatusDialog = false },
+            containerColor = CyberDarkSurface,
+            title = {
+                Text(
+                    text = if (app?.status == ResellerApplicationStatus.PENDING) {
+                        "طلب الوكالة قيد المراجعة"
+                    } else {
+                        "حالة طلب الوكالة السابق"
+                    },
+                    color = Color(0xFFFFD700),
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = if (app?.status == ResellerApplicationStatus.PENDING) {
+                        "تم استلام طلبك بنجاح وهو قيد المراجعة الإدارية حالياً. سيتم إشعارك فور الاعتماد."
+                    } else {
+                        val remainingDays = app?.remainingCooldownDaysAt() ?: 30L
+                        val reasonLine = app?.rejectionReason?.takeIf { it.isNotBlank() }
+                            ?.let { "\nالسبب: $it" }.orEmpty()
+                        "لم يتم قبول الطلب السابق.$reasonLine\nيمكنك إعادة التقديم بعد $remainingDays يوم."
+                    },
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showResellerStatusDialog = false }) {
+                    Text("حسناً", color = BrandCyanPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 }
 

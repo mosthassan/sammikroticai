@@ -318,4 +318,47 @@ func TestChecker_OwnerOnlyCacheKeyCannotBeSpoofedAndTransientErrorFailsClosed(t 
 	}
 }
 
+func TestChecker_AdminTrialNoGracePeriod(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	expiry := now.Add(7 * 24 * time.Hour)
+	store := &fakeFirestoreStore{
+		sub: &firestore.SubscriptionDoc{
+			Tier:              "ENTERPRISE",
+			ExpirationEpochMs: expiry.UnixMilli(),
+			IsActive:          true,
+			IsTrial:           true,
+			Source:            "ADMIN_TRIAL_7D",
+		},
+		bindErr: firestore.ErrNotFound,
+	}
+	checker, err := NewChecker(store, "", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	checker.now = func() time.Time { return now }
+
+	// Active during the 7-day trial window
+	dActive := checker.CheckAccess(context.Background(), "uid-trial", "trial@isp.com", true, "", "DEV-1")
+	if !dActive.Allowed || dActive.Source != "ADMIN_TRIAL_7D" {
+		t.Fatalf("expected active 7-day trial to be allowed with ADMIN_TRIAL_7D, got %+v", dActive)
+	}
+
+	// 1 hour past expiration MUST be denied immediately (NO 7-day offline grace period)
+	checker.Invalidate("uid-trial")
+	now = expiry.Add(1 * time.Hour)
+	dExpired := checker.CheckAccess(context.Background(), "uid-trial", "trial@isp.com", true, "", "DEV-1")
+	if dExpired.Allowed {
+		t.Fatalf("expected expired 7-day trial to be denied immediately without grace period, got %+v", dExpired)
+	}
+
+	// Even if only Source == ADMIN_TRIAL_7D is set (IsTrial omitted), still zero grace period
+	store.sub.IsTrial = false
+	checker.Invalidate("uid-trial")
+	dSourceExpired := checker.CheckAccess(context.Background(), "uid-trial", "trial@isp.com", true, "", "DEV-1")
+	if dSourceExpired.Allowed {
+		t.Fatalf("expected ADMIN_TRIAL_7D source to deny immediately without grace period, got %+v", dSourceExpired)
+	}
+}
+
+
 
