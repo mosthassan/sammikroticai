@@ -945,6 +945,89 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _routerCloudBackupError = MutableStateFlow<String?>(null)
     val routerCloudBackupError: StateFlow<String?> = _routerCloudBackupError.asStateFlow()
 
+    // Full Local/Shareable RouterOS Text (.rsc) Export State (Owner-Only, Offline/LAN/Relay, No Google Sign-In Required)
+    private val _fullRouterRscExportState = MutableStateFlow(FullRouterRscExportUiState())
+    val fullRouterRscExportState: StateFlow<FullRouterRscExportUiState> = _fullRouterRscExportState.asStateFlow()
+
+    fun clearFullRouterRscExportResult() {
+        _fullRouterRscExportState.value = _fullRouterRscExportState.value.copy(result = null)
+    }
+
+    fun clearFullRouterRscExportError() {
+        _fullRouterRscExportState.value = _fullRouterRscExportState.value.copy(errorMessage = null)
+    }
+
+    fun pullFullRouterTextRsc(
+        showSensitive: Boolean,
+        includeUserManagerAppendix: Boolean = true
+    ) {
+        if (activeRole.value != AppUserRole.NETWORK_OWNER) {
+            _fullRouterRscExportState.value = FullRouterRscExportUiState(
+                isPulling = false,
+                result = null,
+                errorMessage = "هذه الميزة مخصصة لمالك الشبكة فقط."
+            )
+            return
+        }
+        if (_fullRouterRscExportState.value.isPulling) return
+
+        val active = routerMonitoringViewModel.routerProfilesRepository.resolveActiveProfile()
+        if (active == null || !active.isConnectable) {
+            _fullRouterRscExportState.value = FullRouterRscExportUiState(
+                isPulling = false,
+                result = null,
+                errorMessage = "لا يوجد راوتر MikroTik متصل حالياً. اتصل بالراوتر أولاً ثم أعد المحاولة."
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _fullRouterRscExportState.value = FullRouterRscExportUiState(
+                isPulling = true,
+                result = null,
+                errorMessage = null
+            )
+            try {
+                val client = com.example.data.network.remote.MikrotikClientFactory.createForProfile(
+                    profile = active,
+                    context = getApplication()
+                )
+                val exportRes = client.exportFullRouterTextRsc(
+                    showSensitive = showSensitive,
+                    includeUserManagerAppendix = includeUserManagerAppendix
+                )
+                if (exportRes.isSuccess) {
+                    val exportResult = exportRes.getOrThrow()
+                    _fullRouterRscExportState.value = FullRouterRscExportUiState(
+                        isPulling = false,
+                        result = exportResult,
+                        errorMessage = null
+                    )
+                } else {
+                    val err = exportRes.exceptionOrNull()?.message
+                        ?: "تعذر سحب النسخة النصية الكاملة (.rsc) من الراوتر."
+                    _fullRouterRscExportState.value = FullRouterRscExportUiState(
+                        isPulling = false,
+                        result = null,
+                        errorMessage = err
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _fullRouterRscExportState.value = FullRouterRscExportUiState(
+                    isPulling = false,
+                    result = null,
+                    errorMessage = e.message ?: "حدث خطأ غير متوقع أثناء سحب النسخة النصية."
+                )
+            } finally {
+                if (_fullRouterRscExportState.value.isPulling) {
+                    _fullRouterRscExportState.value = _fullRouterRscExportState.value.copy(isPulling = false)
+                }
+            }
+        }
+    }
+
     private fun resolveRouterBackupUid(): String {
         val firebaseUid = runCatching {
             if (com.google.firebase.FirebaseApp.getApps(getApplication()).isNotEmpty()) {
@@ -1190,3 +1273,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 }
+
+@androidx.annotation.Keep
+data class FullRouterRscExportUiState(
+    val isPulling: Boolean = false,
+    val result: com.example.data.network.FullRouterRscExportResult? = null,
+    val errorMessage: String? = null
+)
+

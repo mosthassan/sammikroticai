@@ -1,6 +1,7 @@
 package com.example.data.network
 
 import android.util.Base64
+import androidx.annotation.Keep
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -2988,31 +2989,97 @@ class MikrotikApiClient(
      *
      * Includes:
      * - Router metadata (`identity`, `boardName`, `routerOsVersion`, `timestamp`)
-     * - Raw `/export` output when supported by RouterOS API
-     * - Bridges, IP addresses, IP pools, DHCP servers/networks, DNS, Firewall NAT
-     * - Hotspot servers, server profiles, user profiles, and active/available Hotspot voucher users (`/ip/hotspot/user/print`)
+     * - Tier 1: Native 100% `/export` + `/file/read` (RouterOS v7.13+) or `/file/print =detail=` (`<= 4095` B)
+     * - Tier 2: Comprehensive deep API reconstruction (all interfaces, VLANs, bridges, WireGuard, wireless/wifi,
+     *   IP pools/addresses/routes, DHCP servers/networks/static leases, DNS, Firewall filter/NAT/mangle/RAW/address-list/L7,
+     *   Queues, Hotspot, PPP/PPPoE/SSTP/L2TP, IP services, clock/NTP/logging/scripts/schedulers/netwatch, User Manager)
      */
     suspend fun exportRouterConfigurationBackup(): Result<RouterConfigurationBackup> = withContext(Dispatchers.IO) {
+        exportFullRouterTextRsc(
+            showSensitive = true,
+            includeUserManagerAppendix = true
+        ).map { full ->
+            RouterConfigurationBackup(
+                identity = full.identity,
+                boardName = full.boardName,
+                routerOsVersion = full.routerOsVersion,
+                host = full.host,
+                timestampEpochMs = full.timestampEpochMs,
+                hotspotUsersCount = full.hotspotUsersCount,
+                hotspotProfilesCount = full.hotspotProfilesCount,
+                rscScript = full.rscScript,
+                sizeBytes = full.sizeBytes,
+                userManagerUsersCount = full.userManagerUsersCount,
+                userManagerProfilesCount = full.userManagerProfilesCount
+            )
+        }
+    }
+
+    /**
+     * Pulls a complete, non-truncated RouterOS text configuration script (`.rsc`) over LAN or Cloud Relay
+     * using a 3-tier strategy:
+     * 1) Native `/export` to a unique temporary file on router + chunked `/file/read` (v7.13+) or
+     *    `/file/print =detail=` (`<= 4095` B), with mandatory `finally` temp-file deletion (`/file/remove`).
+     * 2) Deep comprehensive API reconstruction (`RouterBackupScriptBuilder`) when `/file/read` is
+     *    unavailable on large exports (e.g., RouterOS v6), honoring [showSensitive].
+     * 3) Direct REST fallback (LAN-only when direct REST is permitted) if API socket fails.
+     */
+    suspend fun exportFullRouterTextRsc(
+        showSensitive: Boolean,
+        includeUserManagerAppendix: Boolean = true
+    ): Result<FullRouterRscExportResult> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        val socketResult = runCatching { exportRouterBackupViaApiSocket(now) }
+        val socketResult = runCatching {
+            exportFullRouterTextRscViaApiSocket(
+                timestampEpochMs = now,
+                showSensitive = showSensitive,
+                includeUserManagerAppendix = includeUserManagerAppendix
+            )
+        }
         if (socketResult.isSuccess) return@withContext socketResult
 
-        val restResult = runCatching { exportRouterBackupViaRestApi(now) }
-        if (restResult.isSuccess) return@withContext restResult
+        val canTryDirectRest = !isCloudTunneled &&
+            !lastSocketWasCloudTunnel.get() &&
+            cloudRouteAttemptedFlag?.get() != true
+        if (canTryDirectRest) {
+            val restResult = runCatching {
+                exportFullRouterTextRscViaRestApi(
+                    timestampEpochMs = now,
+                    showSensitive = showSensitive,
+                    includeUserManagerAppendix = includeUserManagerAppendix
+                )
+            }
+            if (restResult.isSuccess) return@withContext restResult
+
+            return@withContext Result.failure(
+                Exception(
+                    "تعذر سحب النسخة النصية الكاملة (.rsc) عبر API أو REST: " +
+                        "${socketResult.exceptionOrNull()?.message ?: "فشل API"}؛ " +
+                        "${restResult.exceptionOrNull()?.message ?: "فشل REST"}"
+                )
+            )
+        }
 
         Result.failure(
             Exception(
-                "تعذر سحب نسخة إعدادات الراوتر والكروت عبر API أو REST: " +
-                    "${socketResult.exceptionOrNull()?.message ?: "فشل API"}؛ " +
-                    "${restResult.exceptionOrNull()?.message ?: "فشل REST"}"
+                "تعذر سحب النسخة النصية الكاملة (.rsc) من الراوتر: " +
+                    (socketResult.exceptionOrNull()?.message ?: "فشل الاتصال عبر API")
             )
         )
     }
 
-    private fun exportRouterBackupViaApiSocket(timestampEpochMs: Long): RouterConfigurationBackup {
+    private fun exportFullRouterTextRscViaApiSocket(
+        timestampEpochMs: Long,
+        showSensitive: Boolean,
+        includeUserManagerAppendix: Boolean
+    ): FullRouterRscExportResult {
         return withAuthenticatedApiSocket(readTimeoutMs = BULK_API_READ_TIMEOUT_MS) { input, output ->
             fun safeCmd(words: List<String>): List<Map<String, String>> =
                 runCatching { runApiCommand(input, output, words) }.getOrDefault(emptyList())
+
+            fun safeCount(path: String): Int? = runCatching {
+                executeCommandWithRet(input, output, listOf(path, "=count-only=")).second?.trim()?.toIntOrNull()
+            }.getOrNull()
 
             val identityRow = safeCmd(listOf("/system/identity/print")).firstOrNull().orEmpty()
             val resourceRow = safeCmd(listOf("/system/resource/print")).firstOrNull().orEmpty()
@@ -3020,45 +3087,141 @@ class MikrotikApiClient(
             val identity = identityRow["name"].orEmpty().ifBlank { host }
             val boardName = resourceRow["board-name"].orEmpty().ifBlank { "MikroTik RouterOS" }
             val routerOsVersion = resourceRow["version"].orEmpty().ifBlank { "unknown" }
+            val umVersion = UserManagerRouterOsProtocol.detectVersion(routerOsVersion)
 
-            // Attempt native /export (some RouterOS versions return raw export lines in `ret` or text fields)
-            val rawExportRows = runCatching {
-                runApiCommand(input, output, listOf("/export", "=terse="))
-            }.getOrDefault(emptyList())
-            val rawExportText = rawExportRows
-                .mapNotNull { row -> row["ret"] ?: row["message"] ?: row["text"] }
-                .joinToString("\n")
-                .trim()
+            // -----------------------------------------------------------------
+            // Tier 1: Native 100% /export + /file/read (v7.13+) or <= 4095B detail read
+            // -----------------------------------------------------------------
+            val nativeExportText = tryReadFullNativeExportViaTempFile(
+                input = input,
+                output = output,
+                timestampEpochMs = timestampEpochMs,
+                showSensitive = showSensitive
+            )
 
+            val umProfiles: List<Map<String, String>>
+            val umUsers: List<Map<String, String>>
+            val umUserProfiles: List<Map<String, String>>
+            if (includeUserManagerAppendix) {
+                umProfiles = if (umVersion == UserManagerVersion.V7) {
+                    safeCmd(listOf("/user-manager/profile/print"))
+                } else {
+                    safeCmd(listOf("/tool/user-manager/profile/print"))
+                }
+                umUsers = if (umVersion == UserManagerVersion.V7) {
+                    safeCmd(listOf("/user-manager/user/print"))
+                } else {
+                    safeCmd(listOf("/tool/user-manager/user/print"))
+                }
+                umUserProfiles = if (umVersion == UserManagerVersion.V7) {
+                    safeCmd(listOf("/user-manager/user-profile/print"))
+                } else {
+                    emptyList()
+                }
+            } else {
+                umProfiles = emptyList()
+                umUsers = emptyList()
+                umUserProfiles = emptyList()
+            }
+
+            if (!nativeExportText.isNullOrBlank()) {
+                val hotspotUsersCount = safeCount("/ip/hotspot/user/print")
+                    ?: RouterBackupScriptBuilder.estimateSectionAdds(nativeExportText, "/ip hotspot user")
+                val hotspotProfilesCount = safeCount("/ip/hotspot/user/profile/print")
+                    ?: RouterBackupScriptBuilder.estimateSectionAdds(nativeExportText, "/ip hotspot user profile")
+
+                val fullScript = RouterBackupScriptBuilder.buildNativeExportDocument(
+                    identity = identity,
+                    boardName = boardName,
+                    routerOsVersion = routerOsVersion,
+                    host = host,
+                    timestampEpochMs = timestampEpochMs,
+                    showSensitive = showSensitive,
+                    nativeExportBody = nativeExportText,
+                    includeUserManagerAppendix = includeUserManagerAppendix,
+                    userManagerVersion = umVersion,
+                    userManagerProfiles = umProfiles,
+                    userManagerUsers = umUsers,
+                    userManagerUserProfiles = umUserProfiles
+                )
+                val sizeBytes = fullScript.toByteArray(Charsets.UTF_8).size
+                return@withAuthenticatedApiSocket FullRouterRscExportResult(
+                    identity = identity,
+                    boardName = boardName,
+                    routerOsVersion = routerOsVersion,
+                    host = host,
+                    timestampEpochMs = timestampEpochMs,
+                    source = RouterRscExportSource.NATIVE_EXPORT_FULL,
+                    showSensitive = showSensitive,
+                    includeUserManagerAppendix = includeUserManagerAppendix,
+                    rscScript = fullScript,
+                    sizeBytes = sizeBytes,
+                    lineCount = fullScript.lines().size,
+                    sectionsCount = RouterBackupScriptBuilder.countScriptSections(fullScript),
+                    hotspotUsersCount = hotspotUsersCount,
+                    hotspotProfilesCount = hotspotProfilesCount,
+                    userManagerUsersCount = umUsers.size,
+                    userManagerProfilesCount = umProfiles.size
+                )
+            }
+
+            // -----------------------------------------------------------------
+            // Tier 2: Comprehensive Deep API Reconstructor (e.g., RouterOS v6 > 4KB)
+            // -----------------------------------------------------------------
+            val ethernets = safeCmd(listOf("/interface/ethernet/print"))
+            val vlans = safeCmd(listOf("/interface/vlan/print"))
+            val interfaceLists = safeCmd(listOf("/interface/list/print"))
+            val interfaceListMembers = safeCmd(listOf("/interface/list/member/print"))
             val bridges = safeCmd(listOf("/interface/bridge/print"))
             val bridgePorts = safeCmd(listOf("/interface/bridge/port/print"))
-            val ipAddresses = safeCmd(listOf("/ip/address/print"))
+            val wireguardInterfaces = safeCmd(listOf("/interface/wireguard/print"))
+            val wireguardPeers = safeCmd(listOf("/interface/wireguard/peers/print"))
+            val wirelessInterfaces = safeCmd(listOf("/interface/wireless/print"))
+            val wifiInterfaces = safeCmd(listOf("/interface/wifi/print")).ifEmpty {
+                safeCmd(listOf("/interface/wifiwave2/print"))
+            }
+
             val ipPools = safeCmd(listOf("/ip/pool/print"))
+            val ipAddresses = safeCmd(listOf("/ip/address/print"))
+            val ipRoutes = safeCmd(listOf("/ip/route/print"))
             val dhcpServers = safeCmd(listOf("/ip/dhcp-server/print"))
             val dhcpNetworks = safeCmd(listOf("/ip/dhcp-server/network/print"))
+            val dhcpLeases = safeCmd(listOf("/ip/dhcp-server/lease/print"))
             val dnsRow = safeCmd(listOf("/ip/dns/print")).firstOrNull().orEmpty()
+
+            val firewallFilter = safeCmd(listOf("/ip/firewall/filter/print"))
             val firewallNat = safeCmd(listOf("/ip/firewall/nat/print"))
-            val hotspotServers = safeCmd(listOf("/ip/hotspot/print"))
+            val firewallMangle = safeCmd(listOf("/ip/firewall/mangle/print"))
+            val firewallRaw = safeCmd(listOf("/ip/firewall/raw/print"))
+            val firewallAddressLists = safeCmd(listOf("/ip/firewall/address-list/print"))
+            val firewallLayer7 = safeCmd(listOf("/ip/firewall/layer7-protocol/print"))
+
+            val queueTypes = safeCmd(listOf("/queue/type/print"))
+            val simpleQueues = safeCmd(listOf("/queue/simple/print"))
+            val queueTrees = safeCmd(listOf("/queue/tree/print"))
+
             val hotspotServerProfiles = safeCmd(listOf("/ip/hotspot/profile/print"))
+            val hotspotServers = safeCmd(listOf("/ip/hotspot/print"))
             val hotspotUserProfiles = safeCmd(listOf("/ip/hotspot/user/profile/print"))
             val hotspotUsers = safeCmd(listOf("/ip/hotspot/user/print"))
+            val hotspotIpBindings = safeCmd(listOf("/ip/hotspot/ip-binding/print"))
+            val hotspotWalledGarden = safeCmd(listOf("/ip/hotspot/walled-garden/print"))
+            val hotspotWalledGardenIp = safeCmd(listOf("/ip/hotspot/walled-garden/ip/print"))
 
-            val umVersion = UserManagerRouterOsProtocol.detectVersion(routerOsVersion)
-            val umProfiles = if (umVersion == UserManagerVersion.V7) {
-                safeCmd(listOf("/user-manager/profile/print"))
-            } else {
-                safeCmd(listOf("/tool/user-manager/profile/print"))
-            }
-            val umUsers = if (umVersion == UserManagerVersion.V7) {
-                safeCmd(listOf("/user-manager/user/print"))
-            } else {
-                safeCmd(listOf("/tool/user-manager/user/print"))
-            }
-            val umUserProfiles = if (umVersion == UserManagerVersion.V7) {
-                safeCmd(listOf("/user-manager/user-profile/print"))
-            } else {
-                emptyList()
-            }
+            val pppProfiles = safeCmd(listOf("/ppp/profile/print"))
+            val pppSecrets = safeCmd(listOf("/ppp/secret/print"))
+            val pppoeClients = safeCmd(listOf("/interface/pppoe-client/print"))
+            val pppoeServers = safeCmd(listOf("/interface/pppoe-server/server/print"))
+            val sstpClients = safeCmd(listOf("/interface/sstp-client/print"))
+            val l2tpClients = safeCmd(listOf("/interface/l2tp-client/print"))
+
+            val ipServices = safeCmd(listOf("/ip/service/print"))
+            val systemClock = safeCmd(listOf("/system/clock/print")).firstOrNull().orEmpty()
+            val ntpClient = safeCmd(listOf("/system/ntp/client/print")).firstOrNull().orEmpty()
+            val systemLogging = safeCmd(listOf("/system/logging/print"))
+            val systemScripts = safeCmd(listOf("/system/script/print"))
+            val systemSchedulers = safeCmd(listOf("/system/scheduler/print"))
+            val toolNetwatch = safeCmd(listOf("/tool/netwatch/print"))
 
             val rscScript = RouterBackupScriptBuilder.buildRscBackupScript(
                 identity = identity,
@@ -3066,42 +3229,238 @@ class MikrotikApiClient(
                 routerOsVersion = routerOsVersion,
                 host = host,
                 timestampEpochMs = timestampEpochMs,
-                rawExportSnippet = rawExportText,
+                rawExportSnippet = "",
+                ethernets = ethernets,
+                vlans = vlans,
+                interfaceLists = interfaceLists,
+                interfaceListMembers = interfaceListMembers,
                 bridges = bridges,
                 bridgePorts = bridgePorts,
+                wireguardInterfaces = wireguardInterfaces,
+                wireguardPeers = wireguardPeers,
+                wirelessInterfaces = wirelessInterfaces,
+                wifiInterfaces = wifiInterfaces,
                 ipAddresses = ipAddresses,
                 ipPools = ipPools,
+                ipRoutes = ipRoutes,
                 dhcpServers = dhcpServers,
                 dhcpNetworks = dhcpNetworks,
+                dhcpStaticLeases = dhcpLeases,
                 dnsSettings = dnsRow,
+                firewallFilter = firewallFilter,
                 firewallNat = firewallNat,
+                firewallMangle = firewallMangle,
+                firewallRaw = firewallRaw,
+                firewallAddressLists = firewallAddressLists,
+                firewallLayer7Protocols = firewallLayer7,
+                queueTypes = queueTypes,
+                simpleQueues = simpleQueues,
+                queueTrees = queueTrees,
                 hotspotServers = hotspotServers,
                 hotspotServerProfiles = hotspotServerProfiles,
                 hotspotUserProfiles = hotspotUserProfiles,
                 hotspotUsers = hotspotUsers,
+                hotspotIpBindings = hotspotIpBindings,
+                hotspotWalledGarden = hotspotWalledGarden,
+                hotspotWalledGardenIp = hotspotWalledGardenIp,
+                pppProfiles = pppProfiles,
+                pppSecrets = pppSecrets,
+                pppoeClients = pppoeClients,
+                pppoeServers = pppoeServers,
+                sstpClients = sstpClients,
+                l2tpClients = l2tpClients,
+                ipServices = ipServices,
+                systemClock = systemClock,
+                ntpClient = ntpClient,
+                systemLogging = systemLogging,
+                systemScripts = systemScripts,
+                systemSchedulers = systemSchedulers,
+                toolNetwatch = toolNetwatch,
                 userManagerVersion = umVersion,
                 userManagerProfiles = umProfiles,
                 userManagerUsers = umUsers,
-                userManagerUserProfiles = umUserProfiles
+                userManagerUserProfiles = umUserProfiles,
+                showSensitive = showSensitive
             )
+            val sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size
 
-            RouterConfigurationBackup(
+            FullRouterRscExportResult(
                 identity = identity,
                 boardName = boardName,
                 routerOsVersion = routerOsVersion,
                 host = host,
                 timestampEpochMs = timestampEpochMs,
+                source = RouterRscExportSource.API_COMPREHENSIVE_RECONSTRUCTED,
+                showSensitive = showSensitive,
+                includeUserManagerAppendix = includeUserManagerAppendix,
+                rscScript = rscScript,
+                sizeBytes = sizeBytes,
+                lineCount = rscScript.lines().size,
+                sectionsCount = RouterBackupScriptBuilder.countScriptSections(rscScript),
                 hotspotUsersCount = hotspotUsers.size,
                 hotspotProfilesCount = hotspotUserProfiles.size,
-                rscScript = rscScript,
-                sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size,
                 userManagerUsersCount = umUsers.size,
                 userManagerProfilesCount = umProfiles.size
             )
         }
     }
 
-    private fun exportRouterBackupViaRestApi(timestampEpochMs: Long): RouterConfigurationBackup {
+    /**
+     * Runs `/export` into a unique temporary file on the router, reads its complete contents via
+     * `/file/read` (RouterOS v7.13+, 32KB chunks up to 12MB cap) or `/file/print =detail=` for small
+     * files (`<= 4095` bytes), and ALWAYS deletes the temporary file in `finally`.
+     *
+     * Returns `null` if the router does not support reading the complete export file (e.g. RouterOS v6 > 4KB),
+     * allowing clean fallback to Tier 2 deep API reconstruction.
+     */
+    private fun tryReadFullNativeExportViaTempFile(
+        input: InputStream,
+        output: OutputStream,
+        timestampEpochMs: Long,
+        showSensitive: Boolean
+    ): String? {
+        val tempBase = "sam_tmp_exp_${timestampEpochMs}_${(System.nanoTime() and 0xFFFFL)}"
+        val tempFileName = "$tempBase.rsc"
+        val flashFileName = "flash/$tempFileName"
+        var resolvedFileName: String? = null
+        var resolvedFileId: String? = null
+
+        try {
+            val exportSucceeded = runCatching {
+                if (showSensitive) {
+                    val v7Export = runCatching {
+                        executeCommand(input, output, listOf("/export", "=file=$tempBase", "=show-sensitive="))
+                    }
+                    if (v7Export.isFailure) {
+                        executeCommand(input, output, listOf("/export", "=file=$tempBase"))
+                    }
+                } else {
+                    // Try RouterOS v6 explicit hide-sensitive first so v6 never silently leaks plaintext secrets.
+                    val v6Hide = runCatching {
+                        executeCommand(input, output, listOf("/export", "=file=$tempBase", "=hide-sensitive="))
+                    }
+                    if (v6Hide.isFailure) {
+                        executeCommand(input, output, listOf("/export", "=file=$tempBase"))
+                    }
+                }
+            }.isSuccess
+
+            if (!exportSucceeded) return null
+
+            var fileRow: Map<String, String>? = null
+            for (attempt in 0 until 3) {
+                fileRow = runCatching {
+                    executeCommand(input, output, listOf("/file/print", "?name=$tempFileName")).firstOrNull()
+                }.getOrNull() ?: runCatching {
+                    executeCommand(input, output, listOf("/file/print", "?name=$flashFileName")).firstOrNull()
+                }.getOrNull()
+
+                val sizeNow = fileRow?.get("size")?.trim()?.toLongOrNull() ?: 0L
+                if (fileRow != null && sizeNow > 0L) break
+                if (attempt < 2) {
+                    runCatching { Thread.sleep(250L) }
+                }
+            }
+
+            if (fileRow == null) return null
+            resolvedFileName = fileRow["name"]?.trim().takeIf { !it.isNullOrBlank() } ?: tempFileName
+            resolvedFileId = fileRow[".id"]?.trim().takeIf { !it.isNullOrBlank() }
+            val expectedSizeBytes = fileRow["size"]?.trim()?.toLongOrNull() ?: 0L
+            if (expectedSizeBytes <= 0L) return null
+            if (expectedSizeBytes > MAX_FULL_RSC_EXPORT_BYTES) {
+                throw IllegalStateException("حجم ملف التصدير (${expectedSizeBytes / (1024 * 1024)} MB) يتجاوز الحد الآمن (12 MB).")
+            }
+
+            // Attempt chunked /file/read loop (RouterOS v7.13+)
+            val chunkedText = runCatching {
+                val sb = StringBuilder(expectedSizeBytes.toInt().coerceIn(4096, 512 * 1024))
+                var offset = 0L
+                var totalBytes = 0L
+                var iterations = 0
+                val maxIterations = (MAX_FULL_RSC_EXPORT_BYTES / 1024) + 16
+
+                while (offset < MAX_FULL_RSC_EXPORT_BYTES && iterations < maxIterations) {
+                    iterations++
+                    val rows = executeCommand(
+                        input,
+                        output,
+                        listOf(
+                            "/file/read",
+                            "=file=$resolvedFileName",
+                            "=offset=$offset",
+                            "=chunk-size=$FULL_RSC_READ_CHUNK_BYTES"
+                        )
+                    )
+                    val chunk = rows.firstOrNull()?.let { r ->
+                        r["data"] ?: r["contents"] ?: r["ret"]
+                    }.orEmpty()
+                    if (chunk.isEmpty()) break
+
+                    val chunkByteCount = chunk.toByteArray(Charsets.UTF_8).size
+                    if (chunkByteCount <= 0) break
+
+                    totalBytes += chunkByteCount
+                    if (totalBytes > MAX_FULL_RSC_EXPORT_BYTES) {
+                        throw IllegalStateException("حجم ملف التصدير تجاوز الحد الآمن (12 MB) أثناء القراءة.")
+                    }
+
+                    sb.append(chunk)
+                    offset += chunkByteCount
+
+                    if (expectedSizeBytes > 0L && offset >= expectedSizeBytes) break
+                    if (chunkByteCount < FULL_RSC_READ_CHUNK_BYTES) break
+                }
+                sb.toString()
+            }.getOrNull()
+
+            if (!chunkedText.isNullOrBlank()) {
+                val readBytes = chunkedText.toByteArray(Charsets.UTF_8).size.toLong()
+                // Accept when complete or within small newline-encoding delta
+                if (readBytes >= (expectedSizeBytes - 64L).coerceAtLeast(1L)) {
+                    return chunkedText
+                }
+            }
+
+            // Fallback for <= 4095 bytes when /file/read is unsupported (RouterOS v6 or v7.1–v7.12)
+            if (expectedSizeBytes <= LEGACY_FILE_CONTENTS_MAX_BYTES) {
+                val detailRow = runCatching {
+                    executeCommand(
+                        input,
+                        output,
+                        listOf("/file/print", "=detail=", "?name=$resolvedFileName")
+                    ).firstOrNull()
+                }.getOrNull()
+                val directContents = detailRow?.get("contents")
+                if (!directContents.isNullOrBlank()) {
+                    return directContents
+                }
+            }
+
+            return null
+        } finally {
+            // Mandatory cleanup so temporary export files NEVER accumulate on router flash
+            runCatching {
+                val idToRemove = resolvedFileId
+                    ?: runCatching {
+                        executeCommand(input, output, listOf("/file/print", "?name=${resolvedFileName ?: tempFileName}"))
+                            .firstOrNull()?.get(".id")
+                    }.getOrNull()
+                    ?: runCatching {
+                        executeCommand(input, output, listOf("/file/print", "?name=$flashFileName"))
+                            .firstOrNull()?.get(".id")
+                    }.getOrNull()
+                if (!idToRemove.isNullOrBlank()) {
+                    executeCommand(input, output, listOf("/file/remove", "=.id=$idToRemove"))
+                }
+            }
+        }
+    }
+
+    private fun exportFullRouterTextRscViaRestApi(
+        timestampEpochMs: Long,
+        showSensitive: Boolean,
+        includeUserManagerAppendix: Boolean
+    ): FullRouterRscExportResult {
         val authHeader = basicAuthHeader()
         fun safeRestList(path: String): List<Map<String, String>> = runCatching {
             val arr = httpGetJsonArray(path, authHeader)
@@ -3136,21 +3495,64 @@ class MikrotikApiClient(
         val boardName = resourceMap["board-name"].orEmpty().ifBlank { "MikroTik RouterOS" }
         val routerOsVersion = resourceMap["version"].orEmpty().ifBlank { "unknown" }
 
+        val ethernets = safeRestList("/rest/interface/ethernet")
+        val vlans = safeRestList("/rest/interface/vlan")
+        val interfaceLists = safeRestList("/rest/interface/list")
+        val interfaceListMembers = safeRestList("/rest/interface/list/member")
         val bridges = safeRestList("/rest/interface/bridge")
         val bridgePorts = safeRestList("/rest/interface/bridge/port")
-        val ipAddresses = safeRestList("/rest/ip/address")
+        val wireguardInterfaces = safeRestList("/rest/interface/wireguard")
+        val wireguardPeers = safeRestList("/rest/interface/wireguard/peers")
+        val wirelessInterfaces = safeRestList("/rest/interface/wireless")
+        val wifiInterfaces = safeRestList("/rest/interface/wifi").ifEmpty {
+            safeRestList("/rest/interface/wifiwave2")
+        }
+
         val ipPools = safeRestList("/rest/ip/pool")
+        val ipAddresses = safeRestList("/rest/ip/address")
+        val ipRoutes = safeRestList("/rest/ip/route")
         val dhcpServers = safeRestList("/rest/ip/dhcp-server")
         val dhcpNetworks = safeRestList("/rest/ip/dhcp-server/network")
+        val dhcpLeases = safeRestList("/rest/ip/dhcp-server/lease")
         val dnsMap = safeRestObj("/rest/ip/dns")
+
+        val firewallFilter = safeRestList("/rest/ip/firewall/filter")
         val firewallNat = safeRestList("/rest/ip/firewall/nat")
+        val firewallMangle = safeRestList("/rest/ip/firewall/mangle")
+        val firewallRaw = safeRestList("/rest/ip/firewall/raw")
+        val firewallAddressLists = safeRestList("/rest/ip/firewall/address-list")
+        val firewallLayer7 = safeRestList("/rest/ip/firewall/layer7-protocol")
+
+        val queueTypes = safeRestList("/rest/queue/type")
+        val simpleQueues = safeRestList("/rest/queue/simple")
+        val queueTrees = safeRestList("/rest/queue/tree")
+
         val hotspotServers = safeRestList("/rest/ip/hotspot")
         val hotspotServerProfiles = safeRestList("/rest/ip/hotspot/profile")
         val hotspotUserProfiles = safeRestList("/rest/ip/hotspot/user/profile")
         val hotspotUsers = safeRestList("/rest/ip/hotspot/user")
-        val umProfiles = safeRestList("/rest/user-manager/profile")
-        val umUsers = safeRestList("/rest/user-manager/user")
-        val umUserProfiles = safeRestList("/rest/user-manager/user-profile")
+        val hotspotIpBindings = safeRestList("/rest/ip/hotspot/ip-binding")
+        val hotspotWalledGarden = safeRestList("/rest/ip/hotspot/walled-garden")
+        val hotspotWalledGardenIp = safeRestList("/rest/ip/hotspot/walled-garden/ip")
+
+        val pppProfiles = safeRestList("/rest/ppp/profile")
+        val pppSecrets = safeRestList("/rest/ppp/secret")
+        val pppoeClients = safeRestList("/rest/interface/pppoe-client")
+        val pppoeServers = safeRestList("/rest/interface/pppoe-server/server")
+        val sstpClients = safeRestList("/rest/interface/sstp-client")
+        val l2tpClients = safeRestList("/rest/interface/l2tp-client")
+
+        val ipServices = safeRestList("/rest/ip/service")
+        val systemClock = safeRestObj("/rest/system/clock")
+        val ntpClient = safeRestObj("/rest/system/ntp/client")
+        val systemLogging = safeRestList("/rest/system/logging")
+        val systemScripts = safeRestList("/rest/system/script")
+        val systemSchedulers = safeRestList("/rest/system/scheduler")
+        val toolNetwatch = safeRestList("/rest/tool/netwatch")
+
+        val umProfiles = if (includeUserManagerAppendix) safeRestList("/rest/user-manager/profile") else emptyList()
+        val umUsers = if (includeUserManagerAppendix) safeRestList("/rest/user-manager/user") else emptyList()
+        val umUserProfiles = if (includeUserManagerAppendix) safeRestList("/rest/user-manager/user-profile") else emptyList()
 
         val rscScript = RouterBackupScriptBuilder.buildRscBackupScript(
             identity = identity,
@@ -3159,34 +3561,75 @@ class MikrotikApiClient(
             host = host,
             timestampEpochMs = timestampEpochMs,
             rawExportSnippet = "",
+            ethernets = ethernets,
+            vlans = vlans,
+            interfaceLists = interfaceLists,
+            interfaceListMembers = interfaceListMembers,
             bridges = bridges,
             bridgePorts = bridgePorts,
+            wireguardInterfaces = wireguardInterfaces,
+            wireguardPeers = wireguardPeers,
+            wirelessInterfaces = wirelessInterfaces,
+            wifiInterfaces = wifiInterfaces,
             ipAddresses = ipAddresses,
             ipPools = ipPools,
+            ipRoutes = ipRoutes,
             dhcpServers = dhcpServers,
             dhcpNetworks = dhcpNetworks,
+            dhcpStaticLeases = dhcpLeases,
             dnsSettings = dnsMap,
+            firewallFilter = firewallFilter,
             firewallNat = firewallNat,
+            firewallMangle = firewallMangle,
+            firewallRaw = firewallRaw,
+            firewallAddressLists = firewallAddressLists,
+            firewallLayer7Protocols = firewallLayer7,
+            queueTypes = queueTypes,
+            simpleQueues = simpleQueues,
+            queueTrees = queueTrees,
             hotspotServers = hotspotServers,
             hotspotServerProfiles = hotspotServerProfiles,
             hotspotUserProfiles = hotspotUserProfiles,
             hotspotUsers = hotspotUsers,
+            hotspotIpBindings = hotspotIpBindings,
+            hotspotWalledGarden = hotspotWalledGarden,
+            hotspotWalledGardenIp = hotspotWalledGardenIp,
+            pppProfiles = pppProfiles,
+            pppSecrets = pppSecrets,
+            pppoeClients = pppoeClients,
+            pppoeServers = pppoeServers,
+            sstpClients = sstpClients,
+            l2tpClients = l2tpClients,
+            ipServices = ipServices,
+            systemClock = systemClock,
+            ntpClient = ntpClient,
+            systemLogging = systemLogging,
+            systemScripts = systemScripts,
+            systemSchedulers = systemSchedulers,
+            toolNetwatch = toolNetwatch,
             userManagerVersion = UserManagerVersion.V7,
             userManagerProfiles = umProfiles,
             userManagerUsers = umUsers,
-            userManagerUserProfiles = umUserProfiles
+            userManagerUserProfiles = umUserProfiles,
+            showSensitive = showSensitive
         )
+        val sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size
 
-        return RouterConfigurationBackup(
+        return FullRouterRscExportResult(
             identity = identity,
             boardName = boardName,
             routerOsVersion = routerOsVersion,
             host = host,
             timestampEpochMs = timestampEpochMs,
+            source = RouterRscExportSource.API_COMPREHENSIVE_RECONSTRUCTED,
+            showSensitive = showSensitive,
+            includeUserManagerAppendix = includeUserManagerAppendix,
+            rscScript = rscScript,
+            sizeBytes = sizeBytes,
+            lineCount = rscScript.lines().size,
+            sectionsCount = RouterBackupScriptBuilder.countScriptSections(rscScript),
             hotspotUsersCount = hotspotUsers.size,
             hotspotProfilesCount = hotspotUserProfiles.size,
-            rscScript = rscScript,
-            sizeBytes = rscScript.toByteArray(Charsets.UTF_8).size,
             userManagerUsersCount = umUsers.size,
             userManagerProfilesCount = umProfiles.size
         )
@@ -3711,18 +4154,181 @@ class MikrotikApiClient(
     }
 }
 
+private const val MAX_FULL_RSC_EXPORT_BYTES = 12 * 1024 * 1024
+private const val FULL_RSC_READ_CHUNK_BYTES = 32_768
+private const val LEGACY_FILE_CONTENTS_MAX_BYTES = 4095L
+
 object RouterBackupScriptBuilder {
+    const val HIDDEN_SECRET_PLACEHOLDER = "<HIDDEN_SECRET>"
+
+    private val SENSITIVE_PARAM_KEYS = setOf(
+        "password",
+        "secret",
+        "private-key",
+        "preshared-key",
+        "wpa2-pre-shared-key",
+        "passphrase",
+        "security.passphrase",
+        "ipsec-secret"
+    )
+
     private fun escapeRsc(value: String): String =
         value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
 
-    private fun formatParams(row: Map<String, String>, keys: List<String>): String =
-        keys.mapNotNull { key ->
-            val raw = row[key]?.trim()
-            if (raw.isNullOrEmpty()) null else "$key=\"${escapeRsc(raw)}\""
-        }.joinToString(" ")
+    private fun formatParams(
+        row: Map<String, String>,
+        keys: List<String>,
+        showSensitive: Boolean = true
+    ): String = keys.mapNotNull { key ->
+        val raw = row[key]?.trim()
+        if (raw.isNullOrEmpty()) {
+            null
+        } else {
+            val effective = if (!showSensitive && key.lowercase(java.util.Locale.US) in SENSITIVE_PARAM_KEYS) {
+                HIDDEN_SECRET_PLACEHOLDER
+            } else {
+                raw
+            }
+            "$key=\"${escapeRsc(effective)}\""
+        }
+    }.joinToString(" ")
+
+    private fun formatUtcTimestamp(timestampEpochMs: Long): String {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
+        return sdf.format(java.util.Date(timestampEpochMs))
+    }
 
     /**
-     * Builds a clean, deterministic MikroTik RouterOS `.rsc` configuration & hotspot vouchers script.
+     * Counts RouterOS section header lines (lines starting with `/` outside comments).
+     */
+    fun countScriptSections(script: String): Int =
+        script.lineSequence()
+            .map { it.trim() }
+            .count { it.startsWith("/") && !it.startsWith("//") }
+
+    internal fun estimateSectionAdds(script: String, sectionPrefix: String): Int {
+        var inSection = false
+        var count = 0
+        script.lineSequence().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) return@forEach
+            if (line.startsWith("/")) {
+                inSection = line.equals(sectionPrefix, ignoreCase = true)
+            } else if (inSection && line.startsWith("add ")) {
+                count++
+            }
+        }
+        return count
+    }
+
+    /**
+     * Wraps a verbatim RouterOS native `/export` output with a short comment header and optional
+     * User Manager appendix, without removing any line of the original router export.
+     */
+    fun buildNativeExportDocument(
+        identity: String,
+        boardName: String,
+        routerOsVersion: String,
+        host: String,
+        timestampEpochMs: Long,
+        showSensitive: Boolean,
+        nativeExportBody: String,
+        includeUserManagerAppendix: Boolean = true,
+        userManagerVersion: UserManagerVersion = UserManagerVersion.V7,
+        userManagerProfiles: List<Map<String, String>> = emptyList(),
+        userManagerUsers: List<Map<String, String>> = emptyList(),
+        userManagerUserProfiles: List<Map<String, String>> = emptyList()
+    ): String {
+        val sb = StringBuilder(nativeExportBody.length + 1024)
+        sb.appendLine("# =======================================================================")
+        sb.appendLine("# SamMikrotik - Full Native MikroTik RouterOS Export (.rsc)")
+        sb.appendLine("# Identity        : ${escapeRsc(identity)}")
+        sb.appendLine("# Board / Model   : ${escapeRsc(boardName)}")
+        sb.appendLine("# RouterOS Version: ${escapeRsc(routerOsVersion)}")
+        sb.appendLine("# Host            : ${escapeRsc(host)}")
+        sb.appendLine("# Exported At     : ${formatUtcTimestamp(timestampEpochMs)}")
+        sb.appendLine("# Source          : NATIVE_EXPORT_FULL")
+        sb.appendLine("# Sensitive Data  : ${if (showSensitive) "INCLUDED" else "HIDDEN"}")
+        sb.appendLine("# =======================================================================")
+        sb.appendLine()
+        sb.append(nativeExportBody.trimEnd())
+        sb.appendLine()
+
+        if (includeUserManagerAppendix && (userManagerProfiles.isNotEmpty() || userManagerUsers.isNotEmpty() || userManagerUserProfiles.isNotEmpty())) {
+            sb.appendLine()
+            sb.appendLine("# =======================================================================")
+            sb.appendLine("# User Manager Appendix (${userManagerProfiles.size} profiles, ${userManagerUsers.size} users)")
+            sb.appendLine("# =======================================================================")
+            appendUserManagerSections(
+                sb = sb,
+                userManagerVersion = userManagerVersion,
+                userManagerProfiles = userManagerProfiles,
+                userManagerUsers = userManagerUsers,
+                userManagerUserProfiles = userManagerUserProfiles,
+                showSensitive = showSensitive
+            )
+        }
+        return sb.toString()
+    }
+
+    private fun appendUserManagerSections(
+        sb: StringBuilder,
+        userManagerVersion: UserManagerVersion,
+        userManagerProfiles: List<Map<String, String>>,
+        userManagerUsers: List<Map<String, String>>,
+        userManagerUserProfiles: List<Map<String, String>>,
+        showSensitive: Boolean
+    ) {
+        if (userManagerVersion == UserManagerVersion.V7) {
+            if (userManagerProfiles.isNotEmpty()) {
+                sb.appendLine("/user-manager profile")
+                userManagerProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("name", "name-for-users", "validity", "starts-when", "price", "override-shared-users"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+            if (userManagerUsers.isNotEmpty()) {
+                sb.appendLine("/user-manager user")
+                userManagerUsers.forEach { row ->
+                    val params = formatParams(row, listOf("name", "password", "group", "shared-users", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+            if (userManagerUserProfiles.isNotEmpty()) {
+                sb.appendLine("/user-manager user-profile")
+                userManagerUserProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("user", "profile"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        } else {
+            if (userManagerProfiles.isNotEmpty()) {
+                sb.appendLine("/tool user-manager profile")
+                userManagerProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("name", "name-for-users", "validity", "starts-when", "price", "owner"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+            if (userManagerUsers.isNotEmpty()) {
+                sb.appendLine("/tool user-manager user")
+                userManagerUsers.forEach { row ->
+                    val params = formatParams(row, listOf("username", "password", "customer", "shared-users", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+    }
+
+    /**
+     * Builds a comprehensive, deterministic MikroTik RouterOS `.rsc` configuration & vouchers script.
+     * Backward-compatible with all existing callers via default parameters.
      */
     fun buildRscBackupScript(
         identity: String,
@@ -3746,19 +4352,52 @@ object RouterBackupScriptBuilder {
         userManagerVersion: UserManagerVersion = UserManagerVersion.V7,
         userManagerProfiles: List<Map<String, String>> = emptyList(),
         userManagerUsers: List<Map<String, String>> = emptyList(),
-        userManagerUserProfiles: List<Map<String, String>> = emptyList()
+        userManagerUserProfiles: List<Map<String, String>> = emptyList(),
+        ethernets: List<Map<String, String>> = emptyList(),
+        vlans: List<Map<String, String>> = emptyList(),
+        interfaceLists: List<Map<String, String>> = emptyList(),
+        interfaceListMembers: List<Map<String, String>> = emptyList(),
+        wireguardInterfaces: List<Map<String, String>> = emptyList(),
+        wireguardPeers: List<Map<String, String>> = emptyList(),
+        wirelessInterfaces: List<Map<String, String>> = emptyList(),
+        wifiInterfaces: List<Map<String, String>> = emptyList(),
+        ipRoutes: List<Map<String, String>> = emptyList(),
+        dhcpStaticLeases: List<Map<String, String>> = emptyList(),
+        firewallFilter: List<Map<String, String>> = emptyList(),
+        firewallMangle: List<Map<String, String>> = emptyList(),
+        firewallRaw: List<Map<String, String>> = emptyList(),
+        firewallAddressLists: List<Map<String, String>> = emptyList(),
+        firewallLayer7Protocols: List<Map<String, String>> = emptyList(),
+        queueTypes: List<Map<String, String>> = emptyList(),
+        simpleQueues: List<Map<String, String>> = emptyList(),
+        queueTrees: List<Map<String, String>> = emptyList(),
+        hotspotIpBindings: List<Map<String, String>> = emptyList(),
+        hotspotWalledGarden: List<Map<String, String>> = emptyList(),
+        hotspotWalledGardenIp: List<Map<String, String>> = emptyList(),
+        pppProfiles: List<Map<String, String>> = emptyList(),
+        pppSecrets: List<Map<String, String>> = emptyList(),
+        pppoeClients: List<Map<String, String>> = emptyList(),
+        pppoeServers: List<Map<String, String>> = emptyList(),
+        sstpClients: List<Map<String, String>> = emptyList(),
+        l2tpClients: List<Map<String, String>> = emptyList(),
+        ipServices: List<Map<String, String>> = emptyList(),
+        systemClock: Map<String, String> = emptyMap(),
+        ntpClient: Map<String, String> = emptyMap(),
+        systemLogging: List<Map<String, String>> = emptyList(),
+        systemScripts: List<Map<String, String>> = emptyList(),
+        systemSchedulers: List<Map<String, String>> = emptyList(),
+        toolNetwatch: List<Map<String, String>> = emptyList(),
+        showSensitive: Boolean = true
     ): String {
-        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }
-        val sb = StringBuilder(4096)
+        val sb = StringBuilder(8192)
         sb.appendLine("# =======================================================================")
         sb.appendLine("# SamMikrotik - MikroTik RouterOS Configuration & Vouchers Backup")
         sb.appendLine("# Identity        : ${escapeRsc(identity)}")
         sb.appendLine("# Board / Model   : ${escapeRsc(boardName)}")
         sb.appendLine("# RouterOS Version: ${escapeRsc(routerOsVersion)}")
         sb.appendLine("# Host            : ${escapeRsc(host)}")
-        sb.appendLine("# Exported At     : ${sdf.format(java.util.Date(timestampEpochMs))}")
+        sb.appendLine("# Exported At     : ${formatUtcTimestamp(timestampEpochMs)}")
+        sb.appendLine("# Sensitive Data  : ${if (showSensitive) "INCLUDED" else "HIDDEN"}")
         sb.appendLine("# Hotspot Profiles: ${hotspotUserProfiles.size}")
         sb.appendLine("# Hotspot Vouchers: ${hotspotUsers.size}")
         if (userManagerProfiles.isNotEmpty() || userManagerUsers.isNotEmpty()) {
@@ -3776,46 +4415,176 @@ object RouterBackupScriptBuilder {
             sb.appendLine()
         }
 
+        // Interfaces
+        if (ethernets.isNotEmpty()) {
+            val lines = ethernets.mapNotNull { row ->
+                val selector = row["default-name"]?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { "default-name=\"${escapeRsc(it)}\"" }
+                    ?: row["name"]?.trim()?.takeIf { it.isNotEmpty() }
+                        ?.let { "name=\"${escapeRsc(it)}\"" }
+                    ?: return@mapNotNull null
+                val params = formatParams(row, listOf("name", "mtu", "arp", "disabled", "comment"), showSensitive)
+                if (params.isBlank()) null else "set [ find $selector ] $params"
+            }
+            if (lines.isNotEmpty()) {
+                sb.appendLine("/interface ethernet")
+                lines.forEach { sb.appendLine(it) }
+                sb.appendLine()
+            }
+        }
+
+        if (vlans.isNotEmpty()) {
+            sb.appendLine("/interface vlan")
+            vlans.forEach { row ->
+                val params = formatParams(row, listOf("name", "vlan-id", "interface", "mtu", "use-service-tag", "disabled", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (interfaceLists.isNotEmpty()) {
+            val customLists = interfaceLists.filter { it["builtin"] != "true" && it["dynamic"] != "true" }
+            if (customLists.isNotEmpty()) {
+                sb.appendLine("/interface list")
+                customLists.forEach { row ->
+                    val params = formatParams(row, listOf("name", "include", "exclude", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (interfaceListMembers.isNotEmpty()) {
+            val staticMembers = interfaceListMembers.filter { it["dynamic"] != "true" }
+            if (staticMembers.isNotEmpty()) {
+                sb.appendLine("/interface list member")
+                staticMembers.forEach { row ->
+                    val params = formatParams(row, listOf("list", "interface", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
         if (bridges.isNotEmpty()) {
             sb.appendLine("/interface bridge")
             bridges.forEach { row ->
-                val params = formatParams(row, listOf("name", "protocol-mode", "comment"))
+                val params = formatParams(row, listOf("name", "protocol-mode", "vlan-filtering", "mtu", "arp", "disabled", "comment"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
         }
 
         if (bridgePorts.isNotEmpty()) {
-            sb.appendLine("/interface bridge port")
-            bridgePorts.forEach { row ->
-                val params = formatParams(row, listOf("bridge", "interface", "comment"))
+            val staticPorts = bridgePorts.filter { it["dynamic"] != "true" }
+            if (staticPorts.isNotEmpty()) {
+                sb.appendLine("/interface bridge port")
+                staticPorts.forEach { row ->
+                    val params = formatParams(row, listOf("bridge", "interface", "pvid", "horizon", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (wireguardInterfaces.isNotEmpty()) {
+            sb.appendLine("/interface wireguard")
+            wireguardInterfaces.forEach { row ->
+                val params = formatParams(row, listOf("name", "listen-port", "mtu", "private-key", "disabled", "comment"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
         }
 
+        if (wireguardPeers.isNotEmpty()) {
+            sb.appendLine("/interface wireguard peers")
+            wireguardPeers.forEach { row ->
+                val params = formatParams(
+                    row,
+                    listOf("interface", "public-key", "preshared-key", "allowed-address", "endpoint-address", "endpoint-port", "persistent-keepalive", "disabled", "comment"),
+                    showSensitive
+                )
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (wirelessInterfaces.isNotEmpty()) {
+            sb.appendLine("/interface wireless")
+            wirelessInterfaces.forEach { row ->
+                val selector = row["name"]?.trim()?.takeIf { it.isNotEmpty() }
+                val params = formatParams(
+                    row,
+                    listOf("name", "mode", "ssid", "band", "frequency", "channel-width", "security-profile", "wpa2-pre-shared-key", "passphrase", "country", "disabled", "comment"),
+                    showSensitive
+                )
+                if (params.isNotBlank()) {
+                    if (selector != null) sb.appendLine("set [ find default-name=\"${escapeRsc(selector)}\" ] $params")
+                    else sb.appendLine("add $params")
+                }
+            }
+            sb.appendLine()
+        }
+
+        if (wifiInterfaces.isNotEmpty()) {
+            sb.appendLine("/interface wifi")
+            wifiInterfaces.forEach { row ->
+                val selector = row["name"]?.trim()?.takeIf { it.isNotEmpty() }
+                val params = formatParams(
+                    row,
+                    listOf("name", "configuration.mode", "configuration.ssid", "channel.band", "channel.frequency", "channel.width", "security.passphrase", "passphrase", "disabled", "comment"),
+                    showSensitive
+                )
+                if (params.isNotBlank()) {
+                    if (selector != null) sb.appendLine("set [ find default-name=\"${escapeRsc(selector)}\" ] $params")
+                    else sb.appendLine("add $params")
+                }
+            }
+            sb.appendLine()
+        }
+
+        // IP Pools, Addresses, Routes, DHCP, DNS
         if (ipPools.isNotEmpty()) {
             sb.appendLine("/ip pool")
             ipPools.forEach { row ->
-                val params = formatParams(row, listOf("name", "ranges", "next-pool"))
+                val params = formatParams(row, listOf("name", "ranges", "next-pool", "comment"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
         }
 
         if (ipAddresses.isNotEmpty()) {
-            sb.appendLine("/ip address")
-            ipAddresses.filter { it["dynamic"] != "true" }.forEach { row ->
-                val params = formatParams(row, listOf("address", "interface", "network", "comment"))
-                if (params.isNotBlank()) sb.appendLine("add $params")
+            val staticAddrs = ipAddresses.filter { it["dynamic"] != "true" }
+            if (staticAddrs.isNotEmpty()) {
+                sb.appendLine("/ip address")
+                staticAddrs.forEach { row ->
+                    val params = formatParams(row, listOf("address", "interface", "network", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
             }
-            sb.appendLine()
+        }
+
+        if (ipRoutes.isNotEmpty()) {
+            val staticRoutes = ipRoutes.filter { it["dynamic"] != "true" }
+            if (staticRoutes.isNotEmpty()) {
+                sb.appendLine("/ip route")
+                staticRoutes.forEach { row ->
+                    val params = formatParams(
+                        row,
+                        listOf("dst-address", "gateway", "distance", "routing-mark", "routing-table", "check-gateway", "disabled", "comment"),
+                        showSensitive
+                    )
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
         }
 
         if (dhcpServers.isNotEmpty()) {
             sb.appendLine("/ip dhcp-server")
             dhcpServers.forEach { row ->
-                val params = formatParams(row, listOf("name", "interface", "address-pool", "lease-time", "disabled"))
+                val params = formatParams(row, listOf("name", "interface", "address-pool", "lease-time", "disabled", "comment"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
@@ -3824,14 +4593,26 @@ object RouterBackupScriptBuilder {
         if (dhcpNetworks.isNotEmpty()) {
             sb.appendLine("/ip dhcp-server network")
             dhcpNetworks.forEach { row ->
-                val params = formatParams(row, listOf("address", "gateway", "dns-server", "comment"))
+                val params = formatParams(row, listOf("address", "gateway", "dns-server", "ntp-server", "domain", "comment"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
         }
 
+        if (dhcpStaticLeases.isNotEmpty()) {
+            val staticOnly = dhcpStaticLeases.filter { it["dynamic"] != "true" }
+            if (staticOnly.isNotEmpty()) {
+                sb.appendLine("/ip dhcp-server lease")
+                staticOnly.forEach { row ->
+                    val params = formatParams(row, listOf("address", "mac-address", "server", "rate-limit", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
         if (dnsSettings.isNotEmpty()) {
-            val params = formatParams(dnsSettings, listOf("servers", "allow-remote-requests", "cache-size"))
+            val params = formatParams(dnsSettings, listOf("servers", "allow-remote-requests", "cache-size", "max-udp-packet-size"), showSensitive)
             if (params.isNotBlank()) {
                 sb.appendLine("/ip dns")
                 sb.appendLine("set $params")
@@ -3839,101 +4620,377 @@ object RouterBackupScriptBuilder {
             }
         }
 
-        if (firewallNat.isNotEmpty()) {
-            sb.appendLine("/ip firewall nat")
-            firewallNat.filter { it["dynamic"] != "true" }.forEach { row ->
-                val params = formatParams(row, listOf("chain", "action", "out-interface", "src-address", "dst-address", "protocol", "dst-port", "to-addresses", "to-ports", "comment"))
+        // Firewall (Filter, NAT, Mangle, RAW, Address-List, Layer7)
+        val firewallKeys = listOf(
+            "chain", "action", "protocol", "src-address", "dst-address",
+            "src-address-list", "dst-address-list", "src-port", "dst-port",
+            "in-interface", "in-interface-list", "out-interface", "out-interface-list",
+            "connection-state", "connection-nat-state", "connection-mark", "packet-mark", "routing-mark",
+            "new-connection-mark", "new-packet-mark", "new-routing-mark", "passthrough",
+            "to-addresses", "to-ports", "address-list", "address-list-timeout",
+            "layer7-protocol", "content", "limit", "disabled", "comment"
+        )
+
+        if (firewallLayer7Protocols.isNotEmpty()) {
+            sb.appendLine("/ip firewall layer7-protocol")
+            firewallLayer7Protocols.forEach { row ->
+                val params = formatParams(row, listOf("name", "regexp", "comment"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
         }
 
-        if (hotspotServerProfiles.isNotEmpty()) {
-            sb.appendLine("/ip hotspot profile")
-            hotspotServerProfiles.filter { it["default"] != "true" }.forEach { row ->
-                val params = formatParams(row, listOf("name", "hotspot-address", "dns-name", "html-directory", "login-by", "rate-limit"))
-                if (params.isNotBlank()) sb.appendLine("add $params")
+        if (firewallAddressLists.isNotEmpty()) {
+            val staticLists = firewallAddressLists.filter { it["dynamic"] != "true" }
+            if (staticLists.isNotEmpty()) {
+                sb.appendLine("/ip firewall address-list")
+                staticLists.forEach { row ->
+                    val params = formatParams(row, listOf("list", "address", "timeout", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
             }
-            sb.appendLine()
+        }
+
+        if (firewallFilter.isNotEmpty()) {
+            val staticRules = firewallFilter.filter { it["dynamic"] != "true" }
+            if (staticRules.isNotEmpty()) {
+                sb.appendLine("/ip firewall filter")
+                staticRules.forEach { row ->
+                    val params = formatParams(row, firewallKeys, showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (firewallNat.isNotEmpty()) {
+            val staticRules = firewallNat.filter { it["dynamic"] != "true" }
+            if (staticRules.isNotEmpty()) {
+                sb.appendLine("/ip firewall nat")
+                staticRules.forEach { row ->
+                    val params = formatParams(row, firewallKeys, showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (firewallMangle.isNotEmpty()) {
+            val staticRules = firewallMangle.filter { it["dynamic"] != "true" }
+            if (staticRules.isNotEmpty()) {
+                sb.appendLine("/ip firewall mangle")
+                staticRules.forEach { row ->
+                    val params = formatParams(row, firewallKeys, showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (firewallRaw.isNotEmpty()) {
+            val staticRules = firewallRaw.filter { it["dynamic"] != "true" }
+            if (staticRules.isNotEmpty()) {
+                sb.appendLine("/ip firewall raw")
+                staticRules.forEach { row ->
+                    val params = formatParams(row, firewallKeys, showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        // Queues (Type, Simple, Tree)
+        if (queueTypes.isNotEmpty()) {
+            val customTypes = queueTypes.filter { it["default"] != "true" }
+            if (customTypes.isNotEmpty()) {
+                sb.appendLine("/queue type")
+                customTypes.forEach { row ->
+                    val params = formatParams(row, listOf("name", "kind", "pcq-rate", "pcq-limit", "pcq-classifier", "pcq-total-limit", "pcq-burst-rate", "pcq-burst-threshold", "pcq-burst-time"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (simpleQueues.isNotEmpty()) {
+            val staticQueues = simpleQueues.filter { it["dynamic"] != "true" }
+            if (staticQueues.isNotEmpty()) {
+                sb.appendLine("/queue simple")
+                staticQueues.forEach { row ->
+                    val params = formatParams(row, listOf("name", "target", "parent", "max-limit", "limit-at", "burst-limit", "burst-threshold", "burst-time", "priority", "queue", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (queueTrees.isNotEmpty()) {
+            val staticTrees = queueTrees.filter { it["dynamic"] != "true" }
+            if (staticTrees.isNotEmpty()) {
+                sb.appendLine("/queue tree")
+                staticTrees.forEach { row ->
+                    val params = formatParams(row, listOf("name", "parent", "packet-mark", "limit-at", "max-limit", "burst-limit", "burst-threshold", "burst-time", "priority", "queue", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        // Hotspot (Profile, Server, User Profile, User, IP-Binding, Walled Garden)
+        if (hotspotServerProfiles.isNotEmpty()) {
+            val customProfiles = hotspotServerProfiles.filter { it["default"] != "true" }
+            if (customProfiles.isNotEmpty()) {
+                sb.appendLine("/ip hotspot profile")
+                customProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("name", "hotspot-address", "dns-name", "html-directory", "login-by", "rate-limit", "use-radius"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
         }
 
         if (hotspotServers.isNotEmpty()) {
             sb.appendLine("/ip hotspot")
             hotspotServers.forEach { row ->
-                val params = formatParams(row, listOf("name", "interface", "address-pool", "profile", "disabled"))
+                val params = formatParams(row, listOf("name", "interface", "address-pool", "profile", "addresses-per-mac", "idle-timeout", "keepalive-timeout", "disabled"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
         }
 
         if (hotspotUserProfiles.isNotEmpty()) {
-            sb.appendLine("/ip hotspot user profile")
-            hotspotUserProfiles.filter { it["default"] != "true" }.forEach { row ->
-                val params = formatParams(row, listOf("name", "rate-limit", "shared-users", "session-timeout", "idle-timeout", "keepalive-timeout", "address-pool", "transparent-proxy"))
-                if (params.isNotBlank()) sb.appendLine("add $params")
+            val customProfiles = hotspotUserProfiles.filter { it["default"] != "true" }
+            if (customProfiles.isNotEmpty()) {
+                sb.appendLine("/ip hotspot user profile")
+                customProfiles.forEach { row ->
+                    val params = formatParams(row, listOf("name", "rate-limit", "shared-users", "session-timeout", "idle-timeout", "keepalive-timeout", "address-pool", "transparent-proxy", "on-login", "on-logout"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
             }
-            sb.appendLine()
         }
 
         if (hotspotUsers.isNotEmpty()) {
-            sb.appendLine("/ip hotspot user")
-            hotspotUsers.filter { it["default"] != "true" }.forEach { row ->
-                val params = formatParams(
-                    row,
-                    listOf("name", "password", "profile", "server", "limit-uptime", "limit-bytes-total", "limit-bytes-in", "limit-bytes-out", "disabled", "comment")
-                )
+            val nonDefaultUsers = hotspotUsers.filter { it["default"] != "true" }
+            if (nonDefaultUsers.isNotEmpty()) {
+                sb.appendLine("/ip hotspot user")
+                nonDefaultUsers.forEach { row ->
+                    val params = formatParams(
+                        row,
+                        listOf("name", "password", "profile", "server", "limit-uptime", "limit-bytes-total", "limit-bytes-in", "limit-bytes-out", "disabled", "comment"),
+                        showSensitive
+                    )
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (hotspotIpBindings.isNotEmpty()) {
+            sb.appendLine("/ip hotspot ip-binding")
+            hotspotIpBindings.forEach { row ->
+                val params = formatParams(row, listOf("mac-address", "address", "to-address", "server", "type", "disabled", "comment"), showSensitive)
                 if (params.isNotBlank()) sb.appendLine("add $params")
             }
             sb.appendLine()
         }
 
-        if (userManagerVersion == UserManagerVersion.V7) {
-            if (userManagerProfiles.isNotEmpty()) {
-                sb.appendLine("/user-manager profile")
-                userManagerProfiles.forEach { row ->
-                    val params = formatParams(row, listOf("name", "name-for-users", "validity", "starts-when", "price", "override-shared-users"))
-                    if (params.isNotBlank()) sb.appendLine("add $params")
-                }
-                sb.appendLine()
-            }
-            if (userManagerUsers.isNotEmpty()) {
-                sb.appendLine("/user-manager user")
-                userManagerUsers.forEach { row ->
-                    val params = formatParams(row, listOf("name", "password", "group", "shared-users", "disabled", "comment"))
-                    if (params.isNotBlank()) sb.appendLine("add $params")
-                }
-                sb.appendLine()
-            }
-            if (userManagerUserProfiles.isNotEmpty()) {
-                sb.appendLine("/user-manager user-profile")
-                userManagerUserProfiles.forEach { row ->
-                    val params = formatParams(row, listOf("user", "profile"))
-                    if (params.isNotBlank()) sb.appendLine("add $params")
-                }
-                sb.appendLine()
-            }
-        } else {
-            if (userManagerProfiles.isNotEmpty()) {
-                sb.appendLine("/tool user-manager profile")
-                userManagerProfiles.forEach { row ->
-                    val params = formatParams(row, listOf("name", "name-for-users", "validity", "starts-when", "price", "owner"))
-                    if (params.isNotBlank()) sb.appendLine("add $params")
-                }
-                sb.appendLine()
-            }
-            if (userManagerUsers.isNotEmpty()) {
-                sb.appendLine("/tool user-manager user")
-                userManagerUsers.forEach { row ->
-                    val params = formatParams(row, listOf("username", "password", "customer", "shared-users", "disabled", "comment"))
+        if (hotspotWalledGarden.isNotEmpty()) {
+            val staticWg = hotspotWalledGarden.filter { it["dynamic"] != "true" }
+            if (staticWg.isNotEmpty()) {
+                sb.appendLine("/ip hotspot walled-garden")
+                staticWg.forEach { row ->
+                    val params = formatParams(row, listOf("action", "dst-host", "dst-port", "path", "server", "disabled", "comment"), showSensitive)
                     if (params.isNotBlank()) sb.appendLine("add $params")
                 }
                 sb.appendLine()
             }
         }
+
+        if (hotspotWalledGardenIp.isNotEmpty()) {
+            val staticWgIp = hotspotWalledGardenIp.filter { it["dynamic"] != "true" }
+            if (staticWgIp.isNotEmpty()) {
+                sb.appendLine("/ip hotspot walled-garden ip")
+                staticWgIp.forEach { row ->
+                    val params = formatParams(row, listOf("action", "dst-address", "dst-host", "dst-port", "protocol", "server", "disabled", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        // PPP / PPPoE / SSTP / L2TP
+        if (pppProfiles.isNotEmpty()) {
+            val customPpp = pppProfiles.filter { it["default"] != "true" }
+            if (customPpp.isNotEmpty()) {
+                sb.appendLine("/ppp profile")
+                customPpp.forEach { row ->
+                    val params = formatParams(row, listOf("name", "local-address", "remote-address", "dns-server", "rate-limit", "only-one", "use-encryption", "comment"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (pppSecrets.isNotEmpty()) {
+            sb.appendLine("/ppp secret")
+            pppSecrets.forEach { row ->
+                val params = formatParams(row, listOf("name", "password", "service", "profile", "local-address", "remote-address", "routes", "disabled", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (pppoeClients.isNotEmpty()) {
+            sb.appendLine("/interface pppoe-client")
+            pppoeClients.forEach { row ->
+                val params = formatParams(row, listOf("name", "interface", "user", "password", "service-name", "add-default-route", "use-peer-dns", "disabled", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (pppoeServers.isNotEmpty()) {
+            sb.appendLine("/interface pppoe-server server")
+            pppoeServers.forEach { row ->
+                val params = formatParams(row, listOf("service-name", "interface", "default-profile", "one-session-per-host", "authentication", "disabled"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (sstpClients.isNotEmpty()) {
+            sb.appendLine("/interface sstp-client")
+            sstpClients.forEach { row ->
+                val params = formatParams(row, listOf("name", "connect-to", "user", "password", "profile", "authentication", "disabled", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (l2tpClients.isNotEmpty()) {
+            sb.appendLine("/interface l2tp-client")
+            l2tpClients.forEach { row ->
+                val params = formatParams(row, listOf("name", "connect-to", "user", "password", "use-ipsec", "ipsec-secret", "secret", "profile", "disabled", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        // System, Services, Clock, NTP, Logging, Scripts, Schedulers, Netwatch
+        if (ipServices.isNotEmpty()) {
+            sb.appendLine("/ip service")
+            ipServices.forEach { row ->
+                val svcName = row["name"]?.trim().takeIf { !it.isNullOrEmpty() } ?: return@forEach
+                val params = formatParams(row, listOf("port", "address", "disabled"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("set ${escapeRsc(svcName)} $params")
+            }
+            sb.appendLine()
+        }
+
+        if (systemClock.isNotEmpty()) {
+            val params = formatParams(systemClock, listOf("time-zone-name", "time-zone-autodetect"), showSensitive)
+            if (params.isNotBlank()) {
+                sb.appendLine("/system clock")
+                sb.appendLine("set $params")
+                sb.appendLine()
+            }
+        }
+
+        if (ntpClient.isNotEmpty()) {
+            val params = formatParams(ntpClient, listOf("enabled", "mode", "servers", "primary-ntp", "secondary-ntp"), showSensitive)
+            if (params.isNotBlank()) {
+                sb.appendLine("/system ntp client")
+                sb.appendLine("set $params")
+                sb.appendLine()
+            }
+        }
+
+        if (systemLogging.isNotEmpty()) {
+            val customLogs = systemLogging.filter { it["default"] != "true" }
+            if (customLogs.isNotEmpty()) {
+                sb.appendLine("/system logging")
+                customLogs.forEach { row ->
+                    val params = formatParams(row, listOf("topics", "action", "prefix", "disabled"), showSensitive)
+                    if (params.isNotBlank()) sb.appendLine("add $params")
+                }
+                sb.appendLine()
+            }
+        }
+
+        if (systemScripts.isNotEmpty()) {
+            sb.appendLine("/system script")
+            systemScripts.forEach { row ->
+                val params = formatParams(row, listOf("name", "owner", "policy", "dont-require-permissions", "source", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (systemSchedulers.isNotEmpty()) {
+            sb.appendLine("/system scheduler")
+            systemSchedulers.forEach { row ->
+                val params = formatParams(row, listOf("name", "interval", "start-date", "start-time", "policy", "on-event", "disabled", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        if (toolNetwatch.isNotEmpty()) {
+            sb.appendLine("/tool netwatch")
+            toolNetwatch.forEach { row ->
+                val params = formatParams(row, listOf("host", "type", "interval", "timeout", "up-script", "down-script", "disabled", "comment"), showSensitive)
+                if (params.isNotBlank()) sb.appendLine("add $params")
+            }
+            sb.appendLine()
+        }
+
+        // User Manager (v7 or v6)
+        appendUserManagerSections(
+            sb = sb,
+            userManagerVersion = userManagerVersion,
+            userManagerProfiles = userManagerProfiles,
+            userManagerUsers = userManagerUsers,
+            userManagerUserProfiles = userManagerUserProfiles,
+            showSensitive = showSensitive
+        )
 
         return sb.toString()
     }
 }
+
+/**
+ * Source strategy used to produce a full `.rsc` text export.
+ */
+@Keep
+enum class RouterRscExportSource {
+    NATIVE_EXPORT_FULL,
+    API_COMPREHENSIVE_RECONSTRUCTED
+}
+
+/**
+ * Result of pulling a complete RouterOS `.rsc` text configuration script from the active router.
+ */
+@Keep
+data class FullRouterRscExportResult(
+    val identity: String,
+    val boardName: String,
+    val routerOsVersion: String,
+    val host: String,
+    val timestampEpochMs: Long,
+    val source: RouterRscExportSource,
+    val showSensitive: Boolean,
+    val includeUserManagerAppendix: Boolean,
+    val rscScript: String,
+    val sizeBytes: Int,
+    val lineCount: Int,
+    val sectionsCount: Int,
+    val hotspotUsersCount: Int = 0,
+    val hotspotProfilesCount: Int = 0,
+    val userManagerUsersCount: Int = 0,
+    val userManagerProfilesCount: Int = 0
+)
 
 /**
  * Thread-safe handle allowing the Terminal UI (`Ctrl+C`) to send RouterOS API `/cancel`

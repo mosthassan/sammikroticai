@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Router
@@ -66,7 +67,10 @@ fun RouterCloudBackupCard(
     onBackupNow: () -> Unit,
     onExportRsc: () -> Unit,
     modifier: Modifier = Modifier,
-    darkSurfaceStyle: Boolean = false
+    darkSurfaceStyle: Boolean = false,
+    isPullingFullRsc: Boolean = false,
+    fullRscErrorMessage: String? = null,
+    onPullFullTextRsc: (() -> Unit)? = null
 ) {
     val dateFormatter = remember {
         SimpleDateFormat("yyyy-MM-dd • HH:mm", Locale.US)
@@ -289,11 +293,27 @@ fun RouterCloudBackupCard(
                 }
             }
 
+            if (!fullRscErrorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SemanticExpenseRed.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = fullRscErrorMessage,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SemanticExpenseRed,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
             // Action Buttons
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = onBackupNow,
-                    enabled = !isBusy,
+                    enabled = !isBusy && !isPullingFullRsc,
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = BrandCyanPrimary,
@@ -323,9 +343,49 @@ fun RouterCloudBackupCard(
                     }
                 }
 
+                if (onPullFullTextRsc != null) {
+                    Button(
+                        onClick = onPullFullTextRsc,
+                        enabled = !isPullingFullRsc && !isBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SemanticIncomeGreen,
+                            contentColor = Color(0xFF041424)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("btn_pull_full_router_rsc_text")
+                    ) {
+                        if (isPullingFullRsc) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color(0xFF041424)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("جارٍ سحب النسخة النصية الكاملة...", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Description,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "أخذ نسخة نصية كاملة (.rsc) — حفظ أو مشاركة",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 OutlinedButton(
                     onClick = onExportRsc,
-                    enabled = !isBusy && backupMeta != null,
+                    enabled = !isBusy && !isPullingFullRsc && backupMeta != null,
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(
                         1.dp,

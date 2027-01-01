@@ -1,7 +1,12 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -82,8 +87,13 @@ import com.example.data.sync.SyncState
 import com.example.domain.subscription.AdminAuthPolicy
 import com.example.domain.subscription.ResellerApplicationStatus
 import com.example.ui.components.BiometricSecuritySettingsCard
+import com.example.ui.components.FullRouterRscExportOptionsDialog
+import com.example.ui.components.FullRouterRscResultSheet
 import com.example.ui.components.RemoteAccessSettingsCard
 import com.example.ui.components.RouterCloudBackupCard
+import com.example.util.BackupShareHelper
+import com.example.util.RouterRscFileExporter
+import kotlinx.coroutines.launch
 import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
@@ -161,6 +171,7 @@ fun AppSettingsScreen(
     val isRouterCloudBackupBusy by viewModel.isRouterCloudBackupBusy.collectAsState()
     val routerCloudBackupStatus by viewModel.routerCloudBackupStatus.collectAsState()
     val routerCloudBackupError by viewModel.routerCloudBackupError.collectAsState()
+    val fullRscExportState by viewModel.fullRouterRscExportState.collectAsState()
     val activeThemeMode = LocalAppThemeMode.current
 
     val isOwner = activeRole == AppUserRole.NETWORK_OWNER
@@ -169,6 +180,36 @@ fun AppSettingsScreen(
     var subPage by rememberSaveable { mutableStateOf(SettingsSubPage.MAIN) }
     var showResellerApplicationSheet by rememberSaveable { mutableStateOf(false) }
     var showResellerStatusDialog by remember { mutableStateOf(false) }
+    var showFullRscOptionsDialog by remember { mutableStateOf(false) }
+
+    val saveFullRscDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val exportResult = fullRscExportState.result
+        if (uri != null && exportResult != null) {
+            scope.launch {
+                val writeRes = RouterRscFileExporter.writeToSafUri(
+                    context = context,
+                    uri = uri,
+                    rscContent = exportResult.rscScript
+                )
+                writeRes.onSuccess { writtenBytes ->
+                    val sizeLabel = BackupShareHelper.formatFileSize(writtenBytes)
+                    Toast.makeText(
+                        context,
+                        "تم حفظ ملف النسخة النصية بنجاح ($sizeLabel)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: "تعذر حفظ الملف على الجهاز",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
     var preferredWhatsApp by remember {
         mutableStateOf(WhatsAppDispatcher.getPreferredTarget(context))
     }
@@ -727,7 +768,13 @@ fun AppSettingsScreen(
                                     errorMessage = routerCloudBackupError,
                                     onBackupNow = { viewModel.backupActiveRouterToCloud() },
                                     onExportRsc = { viewModel.exportDecryptedRouterBackupRsc(context) },
-                                    darkSurfaceStyle = true
+                                    darkSurfaceStyle = true,
+                                    isPullingFullRsc = fullRscExportState.isPulling,
+                                    fullRscErrorMessage = fullRscExportState.errorMessage,
+                                    onPullFullTextRsc = {
+                                        viewModel.clearFullRouterRscExportError()
+                                        showFullRscOptionsDialog = true
+                                    }
                                 )
                             }
                         }
@@ -921,6 +968,74 @@ fun AppSettingsScreen(
             confirmButton = {
                 TextButton(onClick = { showResellerStatusDialog = false }) {
                     Text("حسناً", color = BrandCyanPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    if (showFullRscOptionsDialog && isOwner) {
+        FullRouterRscExportOptionsDialog(
+            activeRouterLabel = activeRouter?.let { it.name.ifBlank { it.host } },
+            onDismiss = { showFullRscOptionsDialog = false },
+            onConfirmPull = { showSensitive, includeUserManagerAppendix ->
+                showFullRscOptionsDialog = false
+                viewModel.pullFullRouterTextRsc(
+                    showSensitive = showSensitive,
+                    includeUserManagerAppendix = includeUserManagerAppendix
+                )
+            }
+        )
+    }
+
+    val readyFullRsc = fullRscExportState.result
+    if (readyFullRsc != null && isOwner) {
+        FullRouterRscResultSheet(
+            result = readyFullRsc,
+            onDismiss = { viewModel.clearFullRouterRscExportResult() },
+            onSaveToDevice = {
+                val suggestedName = RouterRscFileExporter.buildSuggestedFileName(
+                    identity = readyFullRsc.identity,
+                    timestampEpochMs = readyFullRsc.timestampEpochMs
+                )
+                saveFullRscDocumentLauncher.launch(suggestedName)
+            },
+            onShareExternal = {
+                val suggestedName = RouterRscFileExporter.buildSuggestedFileName(
+                    identity = readyFullRsc.identity,
+                    timestampEpochMs = readyFullRsc.timestampEpochMs
+                )
+                val shareRes = RouterRscFileExporter.createCacheShareFile(
+                    context = context,
+                    fileName = suggestedName,
+                    rscContent = readyFullRsc.rscScript
+                ).mapCatching { file ->
+                    RouterRscFileExporter.shareRscFile(
+                        context = context,
+                        file = file,
+                        routerIdentity = readyFullRsc.identity
+                    ).getOrThrow()
+                }
+                shareRes.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: "تعذر فتح نافذة المشاركة الخارجية",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            },
+            onCopyText = {
+                if (readyFullRsc.sizeBytes <= BackupShareHelper.SAFE_CLIPBOARD_MAX_BYTES) {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(
+                        ClipData.newPlainText("MikroTik Full Export (.rsc)", readyFullRsc.rscScript)
+                    )
+                    Toast.makeText(context, "تم نسخ النص الكامل (.rsc) إلى الحافظة", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "حجم الملف أكبر من حد الحافظة (256 KB) — استخدم الحفظ في الجهاز أو المشاركة",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         )
