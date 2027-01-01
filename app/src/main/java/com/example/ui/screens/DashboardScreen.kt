@@ -81,8 +81,10 @@ import com.example.data.notifications.LocalNotificationDispatcher
 import com.example.ui.components.AmountSemanticType
 import com.example.ui.components.AmountText
 import com.example.ui.components.InvariantBanner
+import com.example.ui.components.NetworkConsultationCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatCard
+import com.example.ui.components.shouldShowNetworkConsultationCard
 import com.example.ui.theme.AiGeminiPurple
 import com.example.ui.theme.BrandCyanContainer
 import com.example.ui.theme.BrandCyanPrimary
@@ -134,6 +136,7 @@ fun DashboardScreen(
     val activeRole by viewModel.activeRole.collectAsState()
     val currentResellerProfile by viewModel.currentResellerProfile.collectAsState()
     val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
+    val subscriptionSettings by viewModel.subscriptionSettings.collectAsState()
     val monthlyInvoicesCount by viewModel.monthlyActiveInvoicesCount.collectAsState()
     val networkDevices by viewModel.networkRepository.devices.collectAsState()
     val networkConfig by viewModel.networkRepository.config.collectAsState()
@@ -745,6 +748,18 @@ fun DashboardScreen(
                 creditTotal = invariantResult?.trialBalanceCredit ?: 0L,
                 onRunCheck = { viewModel.runInvariantCheck() }
             )
+        }
+
+        // Compact Engineering Consultation Card (NETWORK_OWNER only, dynamically enabled)
+        if (shouldShowNetworkConsultationCard(activeRole, subscriptionSettings)) {
+            item {
+                NetworkConsultationCard(
+                    networkName = networkConfig.networkName.ifBlank { organization?.name.orEmpty() },
+                    devicesCount = networkDevices.size,
+                    planLabelAr = subscriptionStatus.badgeLabelAr,
+                    consultationWhatsAppNumber = subscriptionSettings.consultationWhatsAppNumber
+                )
+            }
         }
     }
 }

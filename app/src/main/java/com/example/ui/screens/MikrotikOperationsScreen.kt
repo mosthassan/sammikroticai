@@ -73,7 +73,9 @@ import com.example.data.network.NetworkRepository
 import com.example.ui.components.CardQuotaAndExpiredDetailsCard
 import com.example.ui.components.LiveInternetTrafficCard
 import com.example.ui.components.MkCardsLiveTelemetryQuadRow
+import com.example.ui.components.NetworkConsultationCard
 import com.example.ui.components.RemoteAccessSettingsCard
+import com.example.ui.components.shouldShowNetworkConsultationCard
 import com.example.ui.theme.AiGeminiPurple
 import com.example.ui.theme.BrandCyanPrimary
 import com.example.ui.theme.CyberBorder
@@ -323,6 +325,10 @@ private fun MikrotikOperationsOverviewContent(
     val selectedIface by viewModel.selectedInterfaceTraffic.collectAsState()
     val cardQuota by viewModel.cardQuotaTelemetry.collectAsState()
     val isLiveConnected by viewModel.isRouterLiveConnected.collectAsState()
+    val subscriptionSettings by viewModel.subscriptionSettings.collectAsState()
+    val subscriptionStatus by viewModel.subscriptionStatus.collectAsState()
+    val networkConfig by networkRepository.config.collectAsState()
+    val networkDevices by networkRepository.devices.collectAsState()
 
     // Focused 8 MikroTik operational tools in a compact 2-column grid (zero non-MikroTik clutter)
     val services = buildList {
@@ -781,6 +787,18 @@ private fun MikrotikOperationsOverviewContent(
                         }
                     }
                 }
+            }
+        }
+
+        // 2b. Engineering Consultation Card (NETWORK_OWNER only, dynamically enabled)
+        if (shouldShowNetworkConsultationCard(activeRole, subscriptionSettings)) {
+            item {
+                NetworkConsultationCard(
+                    networkName = networkConfig.networkName,
+                    devicesCount = networkDevices.size,
+                    planLabelAr = subscriptionStatus.badgeLabelAr,
+                    consultationWhatsAppNumber = subscriptionSettings.consultationWhatsAppNumber
+                )
             }
         }
 

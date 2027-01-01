@@ -267,6 +267,8 @@ data class DynamicSubscriptionConfig(
     val paymentMethods: List<PaymentMethodConfig> = defaultMethods(),
     val resellerCommissionMinPercent: Int = 20,
     val resellerCommissionMaxPercent: Int = 30,
+    val consultationEnabled: Boolean = true,
+    val consultationWhatsAppNumber: String = SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
     val updatedAtEpochMs: Long = 0L
 ) {
     fun priceInSar(tier: SubscriptionTier, cycle: BillingCycle): Long {
@@ -332,6 +334,9 @@ data class DynamicSubscriptionConfig(
             resellerCommissionMinPercent.coerceIn(1, 90),
             90
         ),
+        "consultationEnabled" to consultationEnabled,
+        "consultationWhatsAppNumber" to consultationWhatsAppNumber.trim()
+            .ifBlank { SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER },
         "updatedAtEpochMs" to System.currentTimeMillis()
     )
 
@@ -346,6 +351,11 @@ data class DynamicSubscriptionConfig(
         put("yerPerSarMicros", yerPerSarMicros)
         put("resellerCommissionMinPercent", resellerCommissionMinPercent)
         put("resellerCommissionMaxPercent", resellerCommissionMaxPercent)
+        put("consultationEnabled", consultationEnabled)
+        put(
+            "consultationWhatsAppNumber",
+            consultationWhatsAppNumber.trim().ifBlank { SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER }
+        )
         put("updatedAtEpochMs", updatedAtEpochMs)
         val arr = JSONArray()
         paymentMethods.forEach { arr.put(it.toJson()) }
@@ -396,6 +406,11 @@ data class DynamicSubscriptionConfig(
                 paymentMethods = if (rawMethods.isNotEmpty()) rawMethods else defaultMethods(),
                 resellerCommissionMinPercent = minComm,
                 resellerCommissionMaxPercent = maxComm,
+                consultationEnabled = (map["consultationEnabled"] as? Boolean) ?: true,
+                consultationWhatsAppNumber = (map["consultationWhatsAppNumber"] as? String)
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER,
                 updatedAtEpochMs = (map["updatedAtEpochMs"] as? Number)?.toLong() ?: 0L
             )
         }
@@ -416,6 +431,9 @@ data class DynamicSubscriptionConfig(
                 }
                 val minComm = json.optInt("resellerCommissionMinPercent", 20).coerceIn(1, 90)
                 val maxComm = json.optInt("resellerCommissionMaxPercent", maxOf(minComm, 30)).coerceIn(minComm, 90)
+                val consultPhone = json.optString("consultationWhatsAppNumber", "")
+                    .trim()
+                    .ifBlank { SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER }
                 DynamicSubscriptionConfig(
                     pro3mSar = json.optLong("pro3mSar", 29L).takeIf { it > 0L } ?: 29L,
                     pro6mSar = json.optLong("pro6mSar", 49L).takeIf { it > 0L } ?: 49L,
@@ -428,6 +446,8 @@ data class DynamicSubscriptionConfig(
                     paymentMethods = if (methods.isNotEmpty()) methods else defaultMethods(),
                     resellerCommissionMinPercent = minComm,
                     resellerCommissionMaxPercent = maxComm,
+                    consultationEnabled = json.optBoolean("consultationEnabled", true),
+                    consultationWhatsAppNumber = consultPhone,
                     updatedAtEpochMs = json.optLong("updatedAtEpochMs", 0L)
                 )
             }.getOrDefault(defaultFallback())

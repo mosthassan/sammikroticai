@@ -91,6 +91,7 @@ import com.example.domain.subscription.DynamicSubscriptionConfig
 import com.example.domain.subscription.PaymentMethodConfig
 import com.example.domain.subscription.PricingCurrency
 import com.example.domain.subscription.RepeatTrialConfirmationRequiredException
+import com.example.domain.subscription.SubscriptionLimits
 import com.example.domain.subscription.SubscriptionRequest
 import com.example.domain.subscription.SubscriptionTier
 import com.example.ui.theme.BrandCyanPrimary
@@ -168,6 +169,12 @@ fun AdminDashboardScreen(
     }
     var yerRateText by remember(subscriptionSettings) {
         mutableStateOf(formatMicrosToPlain(subscriptionSettings.yerPerSarMicros))
+    }
+    var consultationEnabledEdit by remember(subscriptionSettings) {
+        mutableStateOf(subscriptionSettings.consultationEnabled)
+    }
+    var consultationWhatsAppText by remember(subscriptionSettings) {
+        mutableStateOf(subscriptionSettings.consultationWhatsAppNumber)
     }
     var isSavingSettings by remember { mutableStateOf(false) }
     var settingsFeedback by remember { mutableStateOf<String?>(null) }
@@ -701,6 +708,59 @@ fun AdminDashboardScreen(
                                         )
                                     }
 
+                                    HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                                    Text(
+                                        text = "إعدادات بطاقة «خبير شبكتك تحت الطلب» (الاستشارات الهندسية)",
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF25D366),
+                                        fontSize = 12.sp
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "تفعيل بطاقة الاستشارة الهندسية لملاك الشبكات",
+                                                color = Color.White,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "تظهر حصرياً لمالك الشبكة لتحويله إلى واتساب المهندسين",
+                                                color = Color.LightGray,
+                                                fontSize = 10.5.sp
+                                            )
+                                        }
+                                        Switch(
+                                            checked = consultationEnabledEdit,
+                                            onCheckedChange = { consultationEnabledEdit = it },
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = Color.Black,
+                                                checkedTrackColor = Color(0xFF25D366)
+                                            ),
+                                            modifier = Modifier.testTag("switch_admin_consultation_enabled")
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = consultationWhatsAppText,
+                                        onValueChange = { consultationWhatsAppText = it.filter { ch -> ch.isDigit() || ch == '+' }.take(20) },
+                                        label = { Text("رقم واتساب الاستشارات الهندسية (مع مفتاح الدولة)") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("input_admin_consultation_whatsapp"),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = Color(0xFF25D366),
+                                            unfocusedBorderColor = Color.Gray,
+                                            focusedTextColor = Color.White,
+                                            unfocusedTextColor = Color.White
+                                        )
+                                    )
+
                                     settingsFeedback?.let { fb ->
                                         Text(
                                             text = fb,
@@ -724,6 +784,9 @@ fun AdminDashboardScreen(
                                                 paymentMethods = editingMethods,
                                                 resellerCommissionMinPercent = subscriptionSettings.resellerCommissionMinPercent,
                                                 resellerCommissionMaxPercent = subscriptionSettings.resellerCommissionMaxPercent,
+                                                consultationEnabled = consultationEnabledEdit,
+                                                consultationWhatsAppNumber = consultationWhatsAppText.trim()
+                                                    .ifBlank { SubscriptionLimits.ACTIVATION_WHATSAPP_NUMBER },
                                                 updatedAtEpochMs = System.currentTimeMillis()
                                             )
                                             isSavingSettings = true
